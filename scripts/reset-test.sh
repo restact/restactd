@@ -111,7 +111,7 @@ body "the post-reset object survived the restart" '"alive"' "$B/v1/fresh/1"
 
 say "(5) auth gating: 401 / 403 / 200"
 if command -v openssl >/dev/null 2>&1; then
-  SECRET=reset-test-secret
+  SECRET="reset-test-secret-padding-to-32-bytes"
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   mint() {  # mint <sub> <roles-json-or-empty>
     local sub="$1" roles="${2:-}" exp h p sig

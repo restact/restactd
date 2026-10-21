@@ -1023,9 +1023,9 @@ impl ExecCtx {
                 break 'fetch;
             }
             for row in &rows {
-                if !is_addressable_object_path(&row.path) {
-                    continue;
-                }
+                // restact#458: every row the store hands back spends the scan cap and
+                // advances the resume point, addressable or not (a prefix scan over
+                // host-reserved rows must not walk them for free).
                 if scanned >= max_scan {
                     capped = true;
                     break 'fetch;
@@ -1038,6 +1038,9 @@ impl ExecCtx {
                     None => row.path.clone(),
                 };
                 last_seen = Some((order_value.clone(), row.path.clone()));
+                if !is_addressable_object_path(&row.path) {
+                    continue;
+                }
                 let Some(readable) = self.read_object_from_attrs(&row.path, &row.attrs, principal)
                 else {
                     continue;
@@ -7658,6 +7661,50 @@ mod tests {
         assert!(super::check_object_size(&after).is_ok(), "the commit overshot the per-object cap");
         assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
         assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
+    }
+
+    /// RED (#450): the conditional commit's `@shared/<def>` merge never runs the
+    /// per-object size caps: a 600 KB buffered shared value folded into a reload that a
+    /// concurrent writer grew by another 600 KB overshoots the 1 MiB cap.
+    #[test]
+    fn s450_conditional_commit_rechecks_the_size_cap_on_shared_state() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.shared_attrs.insert("big".into(), "b".repeat(600_000));
+        d.wrote_shared.insert("big".into());
+        let mut cur = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
+        cur.insert("other".into(), "o".repeat(600_000));
+        exec.ctx.store.put_attrs("@shared/m1/1", &cur).expect("concurrent write");
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("@shared/m1/1").expect("attrs");
+        assert!(super::check_object_size(&after).is_ok(), "the shared commit overshot the per-object cap");
+        assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
+        assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
+    }
+
+    /// RED (#450): the same race under `RESTACT_CONSISTENCY=atomic-invocation`:
+    /// `persist_atomic`'s shared Pending never runs the caps, so the oversize shared
+    /// state is committed.
+    #[test]
+    fn s450_atomic_commit_rechecks_the_size_cap_on_shared_state() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_atomic_invocation(true);
+        put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Shared, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.shared_attrs.insert("big".into(), "b".repeat(600_000));
+        d.wrote_shared.insert("big".into());
+        let mut cur = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
+        cur.insert("other".into(), "o".repeat(600_000));
+        exec.ctx.store.put_attrs("@shared/m1/1", &cur).expect("concurrent write");
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("@shared/m1/1").expect("attrs");
+        assert!(super::check_object_size(&after).is_ok(), "the atomic shared commit overshot the per-object cap");
+        assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
     }
 
     /// PIN (#295 M8): the commit recheck vetoes on the declared ACL ALONE. The object

@@ -5,7 +5,7 @@ summary: >-
   Three layered, optional capabilities make the object the entity: an owner-settable object `$policy`
   (`{read,write,delete}`, readable via `?meta=policy`), opt-in per-property value `inherit` (with a
   `default` base case), and accessor-verb dispatch of bare-object CRUD (`:get`/`:list`/`:update`/`:set`/
-  `:create`/`:delete`). Root-scope reserved names are operator-only. A declared ACL only narrows.
+  `:create`/`:delete`). Root-scope verbs are operator-only under auth. A declared ACL only narrows.
 ---
 # ADR-0031 — Object-level policy, property value inheritance, and accessor-verb dispatch
 
@@ -140,7 +140,7 @@ The host **enforces** the reserved-name/kind contract: deploying `get`/`list` re
 on-by-default dispatch safe — a `get` verb is guaranteed to be the GET-safe function the dispatcher
 invokes.
 
-### 4. Root-scope reserved names are operator-only
+### 4. Root-scope verbs are operator-only
 
 Accessor resolution walks up to the service root, and the root is exempt from the object-binding
 ownership gate, so without a rule any authenticated principal could bind a reserved accessor at the
@@ -149,11 +149,12 @@ root and capture every bare data-plane request, running as the caller.
 - **Root scope** is the unbound service root OR a route whose first segment is a wildcard (`{id}:get`,
   `{id}/x:get`); it is decided by `registry::concrete_ancestor(route).is_none()`, the registry's own
   parse.
-- **Refused names** at root scope: the reserved accessors AND the lifecycle hooks
-  (`onCreate`, `onChange`, `onDelete`) — a root-scope hook sees every creation's path and creator.
+- **Refused names** at root scope: every verb name. The reserved accessors and the lifecycle hooks
+  (`onCreate`, `onChange`, `onDelete`) are the sharpest cases (a root-scope hook sees every
+  creation's path and creator), but any verb bound at the root is reachable from every object.
   Creating or replacing one (deploy, `PUT :verb/code`, rollback) is `403` unless auth is off or the
   caller matches the `RESTACT_ADMIN_RESET` operator matcher (never a path-scoped sub-token or a delegated request: ADR-0109 D7, restact#285). It applies in every binding mode; with
-  no operator configured nobody may. Owned-object hooks (`obj:onCreate`) are unaffected.
+  no operator configured nobody may. Verbs and hooks bound to an owned object (`obj:onCreate`) are unaffected.
 - **Non-canonical paths.** An object path with an empty segment, or a leading or trailing `/` (also
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for
   every caller: the registry drops empty segments, so `/:get`, `//:get`, `/{id}:get` would otherwise
@@ -166,6 +167,13 @@ root and capture every bare data-plane request, running as the caller.
 - **Not covered:** a non-root ancestor an attacker does not own, under `implicit` binding, can still
   host a captured accessor; the root-scope gate is root-only. [ADR-0113](0113-authenticated-host-defaults-to-strict-binding.md) D7 covers that case.
 - `RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks; `RESTACT_LIFECYCLE_HOOKS=off` does.
+
+*Note (2026-10-20, restact#469): the operator-only rule covers every verb name at root scope, not only
+the reserved accessors and hooks. A root-scope verb of any name is reachable from every object, and
+the root is exempt from the ownership gate, so on an auth host deploy, `PUT :verb/code` and rollback
+there answer `403` to anyone but the operator, with a fixed refusal text per case. Where this section names
+only accessors and hooks, it describes the code before that amendment. The decision is made before
+the existence lookup, so a not-yet-deployed root verb is refused rather than `404`.*
 
 This is host policy within the latitude the draft leaves a server, so it is not a standard change and
 has no conformance check.

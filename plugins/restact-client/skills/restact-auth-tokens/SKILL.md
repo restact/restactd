@@ -46,8 +46,8 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`):
 
 ```sh
-scripts/mint-hs256-token.sh --sub alice --secret dev-secret                 # plain user
-scripts/mint-hs256-token.sh --sub wizard --role admin --secret dev-secret  # role:admin
+scripts/mint-hs256-token.sh --sub alice --secret replace-with-at-least-32-random-bytes   # plain user
+scripts/mint-hs256-token.sh --sub wizard --role admin --secret replace-with-at-least-32-random-bytes  # role:admin
 scripts/mint-hs256-token.sh --sub b1 --group builders --scope write:docs \
     --claim dept=eng --ttl 86400                                           # uses $RESTACT_JWT_SECRET
 ```

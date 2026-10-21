@@ -167,7 +167,7 @@ inherit_leg() {
   fi
 }
 
-SECRET="atomic-inherit-secret-$$"
+SECRET="atomic-inherit-secret-$$-padding-to-32-bytes"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

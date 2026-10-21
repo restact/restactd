@@ -292,7 +292,7 @@ cap_leg
 say "ACL parity under HS256 auth — the query never widens authority"
 command -v openssl >/dev/null 2>&1 || { echo "skip: ACL leg needs openssl to mint JWTs"; }
 if command -v openssl >/dev/null 2>&1; then
-  SECRET="query-test-secret-$$"
+  SECRET="query-test-secret-$$-padding-to-32-bytes"
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
     h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

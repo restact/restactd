@@ -39,7 +39,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JWTs"; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 for the origin stub"; exit 2; }
 
-SECRET="egress-secret-$$"
+SECRET="egress-secret-$$-padding-to-32-bytes"
 # A free port rather than the host's default 8080: this suite already needs a
 # second listener (the origin stub), and a machine running anything on 8080
 # (a k3d load balancer, another suite) would otherwise fail at boot with

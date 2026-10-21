@@ -551,7 +551,7 @@ fn adr0100_d6_guest_log_process_ceiling_binds_before_the_tenant_bucket() {
 #[test]
 fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
     let runner = require_js_runner!();
-    let secret = "adr0100-d6-invoker-secret";
+    let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(
         &runner,
         &[
@@ -742,7 +742,7 @@ fn adr0100_d10_access_log_escapes_newline_in_object_path() {
 #[test]
 fn adr0100_d10_access_log_escapes_newline_in_subject() {
     let runner = require_js_runner!();
-    let secret = "adr0100-d10-subject-secret";
+    let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(
         &runner,
         &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
@@ -773,7 +773,7 @@ fn adr0100_d10_access_log_escapes_newline_in_subject() {
 #[test]
 fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let runner = require_js_runner!();
-    let secret = "adr0100-d10-sites-secret";
+    let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(
         &runner,
         &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret), ("RESTACT_OBJECT_BINDING", "implicit")],
@@ -1488,7 +1488,7 @@ fn adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_tok
 #[test]
 fn adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8() {
     let runner = require_js_runner!();
-    let secret = "adr0100-fix-b4b-secret";
+    let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(
         &runner,
         &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],

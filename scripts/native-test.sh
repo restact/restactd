@@ -16,7 +16,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
-SECRET="native-secret-$$"
+SECRET="native-secret-$$-padding-to-32-bytes"
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-native.log"
 
 # HS256 JWT minting (same secret the host validates), for the run-as-caller scoping run.

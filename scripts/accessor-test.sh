@@ -190,7 +190,7 @@ start_host RESTACT_ISOLATION=process && suite "process"
 # suite_inherit_auth <label> — restact#407 (ADR-0112 amendment): an inherited value is gated
 # at the HOLDING ancestor, never at the child, under HS256 auth. RESTACT_OBJECT_BINDING=implicit
 # is deliberate (as conformance-test.sh): it lets bob define a verb on his own child.
-SECRET="accessor-inherit-secret-$$"
+SECRET="accessor-inherit-secret-$$-padding-to-32-bytes"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
   h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

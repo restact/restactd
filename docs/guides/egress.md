@@ -108,7 +108,7 @@ The third case matters in production as well as in tests. Private and loopback a
 For this guide the origin is on loopback, so the acknowledgement is set:
 
 ```sh
-export SECRET=dev-secret-change-me
+export SECRET=replace-with-at-least-32-random-bytes
 RESTACT_JWT_SECRET=$SECRET \
 RESTACT_DATA_DIR=./data \
 RESTACT_DEMO_NATIVE=1 \
@@ -135,7 +135,7 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token) for the helper) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
 
 ```sh
-export RESTACT_JWT_SECRET=dev-secret-change-me     # the value the host was started with
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes     # the value the host was started with
 TOKEN=$(./mint.sh alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \

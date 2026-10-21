@@ -27,6 +27,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 HOOK=examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm
+PROBE=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+SECRET="lifecycle-hs256-secret-0123456789abcdef-0123456789"
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
@@ -81,6 +83,7 @@ say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/lifecycle-hook && cargo component build --release >/dev/null 2>&1 ) || { echo "lifecycle-hook build failed"; exit 2; }
+( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
 
 say "In-process backend: firing + deploy gate + best-effort + discovery"
 start_host || exit 1
@@ -128,6 +131,73 @@ say "Parity: firing matrix under process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process || exit 1
 grep -q 'per-request worker process' "$LOG" && ok "[iso] worker isolation enabled" || bad "[iso] isolation not enabled (see $LOG)"
 firing_checks "iso"   # the hook invoke runs in a worker subprocess
+
+# --- A hook its registrant cannot read is skipped (hook read gate) ---------------
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JWTs"; exit 2; }
+
+# gate_checks <label> <via>: bob registers the three widget hooks; alice writes an open object
+# (control: every event reaches bob's hooklog) and an object whose $policy reads only its owner
+# (bob is not the owner, so none of its events may reach bob's hooklog). <via> is "plane" (data-plane
+# PUT/DELETE) or "verb" (alice's verb writes through the object capability's set-at).
+gate_checks() {
+  local p="$1" via="$2" A B
+  A="Authorization: Bearer $(mint alice)"; B="Authorization: Bearer $(mint bob)"
+  local pol='{"read":["owner"],"write":["owner"],"delete":["owner"]}'
+  for h in onCreate onChange onDelete; do
+    code "[$p] bob deploys widget/{id}:$h" 201 -X POST -H "$B" --data-binary @"$HOOK" "${B_URL}/v1/modules?verb=widget/%7Bid%7D:$h&kind=action&object=allow&$WALL"
+  done
+  # The hooklog keeps only the LAST event, so each step checks it straight after the write: a
+  # readable object's step must land in it (control), an unreadable one's must not.
+  local HL="${B_URL}/v1/hooklog" mark=0
+  if [ "$via" = verb ]; then
+    code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/v1/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
+    code "[$p] alice creates widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
+    code "[$p] alice creates widget/closed (owner-only read)" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/v1/poke:probe"
+    body "[$p] control: the verb's write to the open object reached bob's hooklog" '"event\":\"onChange\",\"object\":\"widget/open' -H "$B" "$HL"
+    # In the verb leg only the capability write (made inside the worker) may satisfy the stderr
+    # checks below: the parent's own data-plane PUT of widget/closed above also logs a skip.
+    mark=$(wc -l < "$LOG")
+    code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/v1/poke:probe"
+    nbody "[$p] the verb's write to the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
+  else
+    code "[$p] alice creates widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
+    body "[$p] control: onCreate of the open object reached bob's hooklog" "widget/open" -H "$B" "$HL"
+    code "[$p] alice re-PUTs widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"blue"}' "${B_URL}/v1/widget/open"
+    body "[$p] control: onChange of the open object reached bob's hooklog" '"onChange' -H "$B" "$HL"
+    code "[$p] alice creates widget/closed (owner-only read)" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    nbody "[$p] onCreate of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
+    code "[$p] alice re-PUTs widget/closed" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"blue\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
+    nbody "[$p] onChange of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
+    code "[$p] alice deletes widget/closed" 204 -X DELETE -H "$A" "${B_URL}/v1/widget/closed"
+    nbody "[$p] onDelete of the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
+    code "[$p] alice deletes widget/open" 204 -X DELETE -H "$A" "${B_URL}/v1/widget/open"
+    body "[$p] control: onDelete of the open object reached bob's hooklog" "onDelete" -H "$B" "$HL"
+  fi
+  # The host's stderr carries the operator line for the skip, and never the object's path.
+  tail -n +$((mark + 1)) "$LOG" | grep -q 'not fired: registrant .bob. cannot read the object, reason=not-readable' \
+    && ok "[$p] stderr has the not-readable line" || bad "[$p] stderr lacks the not-readable line (see $LOG)"
+  if tail -n +$((mark + 1)) "$LOG" | grep 'not-readable' | grep -q 'widget/closed'; then bad "[$p] the not-readable line names the object path"; else ok "[$p] the not-readable line does not name the object"; fi
+}
+
+say "Hook read gate: a registrant that cannot read the object is skipped (HS256, in-process)"
+B_URL="$B"
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+gate_checks "gate-inproc" plane
+say "Hook read gate: process isolation, data plane then a verb's capability write"
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
+gate_checks "gate-iso" plane
+start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
+gate_checks "gate-iso-verb" verb
 
 echo
 say "Results: $PASS passed, $FAIL failed"

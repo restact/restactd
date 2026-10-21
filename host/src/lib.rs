@@ -133,6 +133,9 @@ mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]
 mod paused_hook_tests;
+/// restact#307 (ADR-0120 D8): the hook read-gate tests.
+#[cfg(test)]
+mod hook_read_gate_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]
@@ -1166,6 +1169,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // restact#186: the sub-token mint switch; unset is on, a bad value refuses boot.
+    let sub_tokens_enabled = match env_set("RESTACT_SUB_TOKENS").and_then(|v| v.map_or(Ok(true), |v| parse_switch("RESTACT_SUB_TOKENS", &v))) {
+        Ok(on) => on,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -1595,6 +1606,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         // `deployments.json`), bounds from env.
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled,
         mcp_enabled,
         // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the
         // engine got above, so the splice resolves through one backend and one
@@ -1861,6 +1873,24 @@ pub(crate) fn build_router_assembled(
     if builtin_site {
         router = router.merge(site::site_routes());
     }
+    // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
+    // read-only, single-prefix-confined, short-lived credential minted from an
+    // authenticated caller's own authority. A static route, like `/v1/modules`
+    // (it shadows an object literally named `tokens`), mounted unless the
+    // operator set `RESTACT_SUB_TOKENS` off (restact#186). The switch gates
+    // minting only; an issued sub-token still verifies.
+    if state.sub_tokens_enabled {
+        router = router.route(
+            "/v1/tokens/sub",
+            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
+        );
+    } else {
+        // Off: the path stays reserved. Every method answers 404 here instead of
+        // falling through to the `/v1/{*path}` data plane, where a deployed
+        // `tokens/...` accessor could capture a client's bearer posted to the
+        // well-known mint path.
+        router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
+    }
     router = router
         .route("/.well-known/restact", get(discovery))
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
@@ -1875,14 +1905,6 @@ pub(crate) fn build_router_assembled(
             get(list_objects_handler).options(options_object_collection),
         )
         .route("/v1/modules", post(upload_module))
-        // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
-        // read-only, single-prefix-confined, short-lived credential minted
-        // from an authenticated caller's own authority. Static route, like
-        // `/v1/modules` — shadows an object literally named `tokens`.
-        .route(
-            "/v1/tokens/sub",
-            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
-        )
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.
@@ -2584,6 +2606,9 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))
 }
 
+/// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
+const HS256_MIN_SECRET_BYTES: usize = 32;
+
 /// restact#415: the shared-secret and trusted-header auth variables, checked as
 /// one unit before any is used. A value that is set but unusable (non-Unicode, or
 /// an empty/blank secret or identity header name) refuses boot, and so does a
@@ -2598,6 +2623,13 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     let secret = env_set("RESTACT_JWT_SECRET")?;
     if secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err("RESTACT_JWT_SECRET is set but empty; unset it or give it a value".into());
+    }
+    if let Some(s) = secret.as_deref() {
+        if s.len() < HS256_MIN_SECRET_BYTES {
+            return Err(format!(
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
+            ));
+        }
     }
     let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
     if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {

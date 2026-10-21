@@ -1377,7 +1377,7 @@ fn mint_hs256(secret: &str, sub: &str) -> String {
 #[test]
 fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
     let runner = require_js_runner!();
-    let secret = "b6c1-l3-secret";
+    let secret = "test-secret-padding-to-32-bytes-or-more";
     let host = HostProc::start(
         &runner,
         &[("RESTACT_SUB_MIN_GAP_MS", "1"), ("RESTACT_JWT_SECRET", secret), ("RESTACT_OBJECT_BINDING", "implicit")],

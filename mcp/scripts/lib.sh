@@ -20,7 +20,7 @@ VBIN="${VBIN:-$REPO_ROOT/target/debug/verbsmith}"
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (shared with scripts/).
 . "$REPO_ROOT/scripts/lib/test-host.sh"
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
-SECRET="${SECRET:-dev-secret}"
+SECRET="${SECRET:-mcp-test-secret-padding-to-32-bytes}"
 # The shared QuickJS runner component (ADR-0024): optional at the host level, but every m0+
 # suite here deploys JavaScript verbs, so require_js_runner gates on it up front.
 JS_RUNNER_WASM="${JS_RUNNER_WASM:-$REPO_ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm}"

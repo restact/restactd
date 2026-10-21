@@ -493,7 +493,14 @@ impl PropertyDefRecord {
 /// `owner`, `role:x`, …). An empty list for a field means "use the default for
 /// that action" — so a partial `$policy` (e.g. only `read`) leaves write/delete
 /// at today's behavior rather than denying everyone.
+///
+/// Strict (restact#221): an unknown top-level member fails to parse, so a `deny`
+/// list, a typo or the `{"rules": [...]}` form is refused instead of silently
+/// dropped and stored as all-defaults. The write paths name the member via
+/// [`policy_unknown_member`]; a stored value that no longer parses is "cannot
+/// evaluate" and resolves to deny-all ([`object_policy_parseable`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectPolicyRecord {
     #[serde(default)]
     pub read: Vec<String>,
@@ -509,11 +516,22 @@ pub struct ObjectPolicyRecord {
     /// field is inert until an owner deliberately marks an anchor AND the host
     /// enables `RESTACT_POLICY_INHERITANCE`. `skip_serializing_if` keeps the
     /// read-back JSON (`?meta=policy`, `raw=1`) byte-identical for every
-    /// unmarked policy, and an OLDER host that lacks this field simply ignores it
-    /// on round-trip (serde drops the unknown key; the marker survives storage
-    /// because `$policy` is a client-PUT opaque string the host never rewrites).
+    /// unmarked policy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub inherit: bool,
+}
+
+/// The top-level members an [`ObjectPolicyRecord`] accepts.
+const POLICY_MEMBERS: [&str; 4] = ["read", "write", "delete", "inherit"];
+
+/// The first top-level member of a `$policy` value that [`ObjectPolicyRecord`]
+/// does not know, rendered safe for an error detail (ASCII-escaped, so no control
+/// character survives, and length-capped). `None` for a non-object or a value
+/// with only known members.
+pub fn policy_unknown_member(v: &serde_json::Value) -> Option<String> {
+    let k = v.as_object()?.keys().find(|k| !POLICY_MEMBERS.contains(&k.as_str()))?;
+    let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
+    Some(esc)
 }
 
 /// `#[serde(skip_serializing_if)]` predicate: omit the `inherit` marker when
@@ -4338,11 +4356,15 @@ mod tests {
         assert!(!object_policy_marked_inherit(r#"{"inherit":false}"#));
         assert!(!object_policy_marked_inherit("{not json"));
 
-        // Mixed-version round-trip: an OLDER host lacks the field, so it ignores an
-        // unknown member on deserialize (no `deny_unknown_fields`) — governance stays
-        // per-object and the value survives because `$policy` is stored verbatim.
+        // restact#221: an unknown top-level member is refused, never silently
+        // dropped (a `deny` list, a typo or the `rules` form would otherwise fail
+        // open on what the author meant). Known members still parse.
+        assert!(!object_policy_parseable(r#"{"inherit":true,"read":["owner"],"extra":"ignored"}"#));
+        assert!(!object_policy_parseable(r#"{"read":["public"],"deny":["sub:mallory"]}"#));
+        assert!(!object_policy_parseable(r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#));
+        assert!(object_policy_parseable(r#"{"inherit":true,"read":["owner"],"write":[],"delete":["owner"]}"#));
         let rec: ObjectPolicyRecord =
-            serde_json::from_str(r#"{"inherit":true,"read":["owner"],"extra":"ignored"}"#).unwrap();
+            serde_json::from_str(r#"{"inherit":true,"read":["owner"]}"#).unwrap();
         assert!(rec.inherit);
         assert_eq!(rec.read, vec!["owner".to_string()]);
 

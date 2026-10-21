@@ -159,6 +159,7 @@ pub(crate) fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
         mcp_enabled: false,
@@ -600,6 +601,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
@@ -3501,7 +3503,8 @@ async fn strict_binding_refuses_a_fresh_key_under_a_foreign_object() {
 #[tokio::test]
 async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    // `seed` is the host operator: a root-scope verb is operator-only on an auth host.
+    let st = with_reset_policy(auth_state_bound(crate::policy::ObjectBinding::Strict), &["sub:seed"]);
     let seed = mint(r#"{"sub":"seed","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
@@ -3545,13 +3548,13 @@ async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
         let (s, body) = upload_as(&st, route, &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{route}: {body}");
     }
-    // A LEADING wildcard owns no object at all -> refused outright (SEC-1), for
-    // the seed (root owner) as much as for bob.
-    for who in [&seed, &bob] {
-        let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", who, &demo).await;
-        assert_eq!(s, StatusCode::CONFLICT, "{body}");
-        assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
-    }
+    // A LEADING wildcard owns no object at all -> refused outright (SEC-1) even for
+    // the operator; a non-operator is refused earlier, by the root-scope rule.
+    let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", &seed, &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
+    let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 
     // The mechanism is USABLE, not just restrictive: bob creates his own
     // workspace and the seed's wildcard engine verb resolves + runs on it.
@@ -6476,6 +6479,60 @@ fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     assert_eq!(seen.len(), 5, "every object returned exactly once across capped pages");
     assert_eq!(seen[0], "scan/0");
     assert!(pages >= 3, "a cap of 2 over 5 objects forces multiple short pages");
+}
+
+/// RED (#458): the scan cap counts every row the store hands back, including the
+/// host-reserved `@shared/*` rows that are not addressable. Today those `continue`
+/// before the cap check, so a prefix scan over a store holding many of them walks the
+/// whole reserved range for free: a cap of 5 over 30 reserved rows returns the 3
+/// addressable rows behind them in one call. A correct cap is spent on the reserved
+/// rows, returns a short (here empty) page with a continuation cursor, and pagination
+/// still reaches every addressable object exactly once.
+#[test]
+fn query_scan_cap_counts_non_addressable_rows() {
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for i in 0..30 {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("n".to_string(), i.to_string());
+        store.put_attrs(&format!("@shared/def{i:02}"), &a).unwrap();
+    }
+    for i in 0..3 {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("n".to_string(), i.to_string());
+        store.put_attrs(&format!("zobj/{i}"), &a).unwrap();
+    }
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let anon = crate::auth::Principal::anonymous();
+
+    let (rows, next) = exec
+        .query_objects_capped("", None, false, None, 100, None, &anon, 5)
+        .expect("first page");
+    assert!(
+        rows.is_empty(),
+        "the 5-row cap is spent on the reserved @shared rows ahead of the addressable ones; got {:?}",
+        rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+    );
+    assert!(next.is_some(), "a cap hit before the data is exhausted must hand back a continuation cursor");
+
+    let mut seen = Vec::new();
+    let mut token: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let (rows, next) = exec
+            .query_objects_capped("", None, false, None, 100, token.as_deref(), &anon, 5)
+            .expect("a token this executor issued is accepted");
+        pages += 1;
+        seen.extend(rows.iter().map(|r| r.path.clone()));
+        match next {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+        assert!(pages < 40, "pagination should terminate");
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["zobj/0", "zobj/1", "zobj/2"], "every addressable object exactly once");
+    assert!(pages >= 7, "33 examined rows at a cap of 5 take at least 7 pages, got {pages}");
 }
 
 #[test]
@@ -10570,6 +10627,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
@@ -11353,7 +11411,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     let outer = r#"function invoke(i){ return compose("nest/x9:inner", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner&exec=public",
+        "verb=nestout:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner&exec=public",
         &alice,
         "text/javascript",
         outer,
@@ -11364,7 +11422,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     // the INNER frame (switches AGAIN, to charlie). The inner frame's own
     // subject is charlie (its own switch); its invoker is STILL bob — the
     // very first, outermost caller — never re-anchored to alice.
-    let (s, b) = get_as(&st, "/v1/:outer", &bob).await;
+    let (s, b) = get_as(&st, "/v1/nestout:outer", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
         b, r#"{"subj":"charlie","inv":"bob"}"#,
@@ -11432,14 +11490,14 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let ungranted_caller = r#"function invoke(i){ return compose("frm/x1:granted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted&exec=public",
+        "verb=frmu:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted&exec=public",
         &alice,
         "text/javascript",
         ungranted_caller,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = get_as(&st, "/v1/:ungrantedCaller", &bob).await;
+    let (s, b) = get_as(&st, "/v1/frmu:ungrantedCaller", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
         b, r#"{"subj":"dave","inv":"bob"}"#,
@@ -11460,14 +11518,14 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let granted_caller = r#"function invoke(i){ return compose("frm/x2:ungranted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
+        "verb=frmg:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
         &alice,
         "text/javascript",
         granted_caller,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (_, b) = get_as(&st, "/v1/:grantedCaller", &bob).await;
+    let (_, b) = get_as(&st, "/v1/frmg:grantedCaller", &bob).await;
     assert_eq!(
         b, r#"{"subj":"dave","inv":null}"#,
         "an ungranted callee reads none even under a granted caller"
@@ -12185,6 +12243,7 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         Default::default(),
         crate::policy::ObjectBinding::AutoCreate,
     );
+    let st = with_reset_policy(st, &["sub:ops"]);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
@@ -12200,9 +12259,13 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
     // Alice can add another verb to her own object.
     let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    // An unbound (service-root) verb has no owning object → not gated by ownership.
+    // An unbound (service-root) verb has no owning object to own; on an auth host
+    // it is operator-only instead.
     let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &bob, &demo).await;
-    assert_eq!(s, StatusCode::CREATED, "unbound verb is exempt: {b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a root verb is operator-only: {b}");
+    let ops = mint(r#"{"sub":"ops","exp":9999999999}"#);
+    let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &ops, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "the operator deploys the root verb: {b}");
 
     // The UPDATE paths are gated the same way — Bob cannot modify a verb on Alice's
     // object via the verb-property plane (the gate runs before the verb's own write
@@ -18144,16 +18207,18 @@ async fn reserved_accessor_bound_to_an_owned_object_still_works() {
     }
 }
 
-/// Pin: an UNRESERVED verb name at the service root is unaffected (still exempt
-/// from the ownership gate, any principal may deploy it), and a lifecycle-hook
-/// name is not an accessor name.
+/// Pin: an UNRESERVED verb name at the service root is operator-only on an auth
+/// host too; a lifecycle-hook name is not an accessor name.
 #[tokio::test]
-async fn unreserved_root_verb_deploy_is_unaffected() {
+async fn unreserved_root_verb_deploy_is_operator_only() {
     for backend in [RootBackend::Mem, RootBackend::Fs] {
         let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
-        let carol = tok("carol");
+        let (carol, ops) = (tok("carol"), tok("ops"));
         let (s, _, b) = deploy_root_js(&st, &carol, "rootping", "function").await;
-        assert_eq!(s, StatusCode::CREATED, "{backend:?}: unreserved root verb: {b}");
+        assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: non-operator root verb: {b}");
+        assert!(!root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
+        let (s, _, b) = deploy_root_js(&st, &ops, "rootping", "function").await;
+        assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator root verb: {b}");
         assert!(root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
     }
 }
@@ -18917,6 +18982,20 @@ async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
 
 const N1_WIDEN_PROPS: &str = r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#;
 
+/// The operator lets `carol` write the verb, so a later refusal is the root-scope rule
+/// and not the verb's own owner-only write policy.
+async fn n1_grant_write(st: &Arc<AppState>, ops: &str, route_uri: &str) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route_uri}/policy"))
+        .header(header::AUTHORIZATION, format!("Bearer {ops}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"write":["owner","sub:carol"]}"#))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    assert!(s.is_success(), "grant write on {route_uri}: {s} {}", String::from_utf8_lossy(&b));
+}
+
 async fn n1_put_props(st: &Arc<AppState>, token: &str, route_uri: &str, body: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .method("PUT")
@@ -18929,8 +19008,7 @@ async fn n1_put_props(st: &Arc<AppState>, token: &str, route_uri: &str, body: &s
     (s, String::from_utf8_lossy(&b).chars().take(80).collect())
 }
 
-/// (c) carol (non-operator, auth on) deploys an unreserved root verb (still
-/// allowed) and tries to declare a data property at root: 403. Bob's write of
+/// (c) the operator deploys an unreserved root verb and carol (non-operator, auth on) tries to declare a data property at root: 403. Bob's write of
 /// that property on alice's owner-only object (explicit `$policy`, and under a
 /// governed `inherit:true` anchor) stays 403 and the value is unchanged.
 #[tokio::test]
@@ -18959,11 +19037,13 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             let before = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
             assert_eq!(before, StatusCode::FORBIDDEN, "{ctx}: precondition: bob is refused before any declaration");
 
-            let (ds, db) = c1_deploy(&st, &carol, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
-            assert_eq!(ds, StatusCode::CREATED, "{ctx}: an unreserved root verb stays deployable: {db}");
+            let ops = tok("ops");
+            let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+            assert_eq!(ds, StatusCode::CREATED, "{ctx}: the operator deploys the root verb: {db}");
+            n1_grant_write(&st, &ops, ":rootprops").await;
             let (ps, pb) = n1_put_props(&st, &carol, ":rootprops", N1_WIDEN_PROPS).await;
-            if ps != StatusCode::FORBIDDEN {
-                fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 ({pb})"));
+            if ps != StatusCode::FORBIDDEN || !pb.contains("data properties may not be declared") {
+                fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
             }
             for (uri, expect) in [("/v1/alicepriv", "alice-priv"), ("/v1/app/doc1", "doc-secret")] {
                 let w = put_json_as(&st, uri, &bob, br#"{"secret":"bob-wrote"}"#).await;
@@ -18986,11 +19066,13 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
 async fn leading_wildcard_property_declaration_is_refused_for_a_non_operator_under_implicit() {
     for backend in [RootBackend::Mem, RootBackend::Fs] {
         let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
-        let carol = tok("carol");
-        let (ds, db) = c1_deploy(&st, &carol, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+        let (carol, ops) = (tok("carol"), tok("ops"));
+        let (ds, db) = c1_deploy(&st, &ops, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
         assert_eq!(ds, StatusCode::CREATED, "{backend:?}: {db}");
+        n1_grant_write(&st, &ops, "%7Bid%7D:wildprops").await;
         let (ps, pb) = n1_put_props(&st, &carol, "%7Bid%7D:wildprops", N1_WIDEN_PROPS).await;
         assert_eq!(ps, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT {{id}}:wildprops/props: {pb}");
+        assert!(pb.contains("data properties may not be declared"), "{backend:?}: refused by the root rule: {pb}");
     }
 }
 
@@ -20488,6 +20570,88 @@ async fn hb_byte_cap(atomic: bool, foreign: bool) {
         !store.get_attrs("capobj").unwrap().contains_key("k"),
         "the refused set stored nothing"
     );
+}
+
+/// Seed `@shared/capobj` (the component-private state of the verb deployed at `capobj`)
+/// with exactly `keys` members whose serialized size is `bytes`.
+fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
+    use crate::store::Store as _;
+    let mut attrs = std::collections::BTreeMap::new();
+    let mut used = 0usize;
+    // No `$owner` in shared state, so `keys` members means `keys` loop iterations.
+    for i in 0..keys {
+        let k = format!("k{i:04}");
+        used += k.len();
+        attrs.insert(k, String::new());
+    }
+    assert!(used <= bytes, "fixture: {used} > {bytes}");
+    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    store.put_attrs("@shared/capobj", &attrs).expect("seed @shared/capobj");
+}
+
+/// restact#450: a verb's `set` of a SHARED-scope declared property skips the per-object
+/// size caps that the bound object's own `set` runs. The shared state is a stored object
+/// like any other, so over either cap the write is refused in the bound object's shape
+/// (422 `object-too-large`) and nothing is stored.
+async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key: &str, refused: bool) {
+    let obj = read_artifact(OBJ).expect("obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    hb_seed_capped(&store, 4, 1024);
+    s450_seed_shared(&store, keys, bytes);
+    deploy_demo_as(&st, "verb=capobj:probe&kind=action&exec=public", &alice, &obj).await;
+    let declared = br#"[{"name":"newkey","scope":"shared"},{"name":"k0001","scope":"shared"},{"name":"k","scope":"shared"}]"#;
+    assert_eq!(put_json_as(&st, "/v1/capobj:probe/props", &alice, declared).await, StatusCode::NO_CONTENT);
+    let (s, b) = post_as(&st, "/v1/capobj:probe", &alice, cmd.as_bytes()).await;
+    use crate::store::Store as _;
+    let stored = store.get_attrs("@shared/capobj").unwrap();
+    if refused {
+        assert!(
+            s != StatusCode::OK && b.contains("object-too-large"),
+            "a shared-scope write over the cap must be refused with the cap error, got {s}: {b}"
+        );
+        assert!(!stored.contains_key(key), "the refused shared write stored nothing");
+    } else {
+        assert_eq!(s, StatusCode::OK, "control: a shared write exactly on the cap passes: {b}");
+        assert!(stored.contains_key(key), "control: the in-cap shared write is stored");
+    }
+}
+
+#[tokio::test]
+async fn s450_shared_set_key_cap_conditional() {
+    if read_artifact(OBJ).is_none() {
+        return crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+    }
+    s450_shared_cap(false, HB_CAP_KEYS - 1, 16384, "set newkey v", "newkey", false).await;
+    s450_shared_cap(false, HB_CAP_KEYS, 16384, "set newkey v", "newkey", true).await;
+}
+
+#[tokio::test]
+async fn s450_shared_set_key_cap_atomic_invocation() {
+    if read_artifact(OBJ).is_none() {
+        return crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+    }
+    s450_shared_cap(true, HB_CAP_KEYS - 1, 16384, "set newkey v", "newkey", false).await;
+    s450_shared_cap(true, HB_CAP_KEYS, 16384, "set newkey v", "newkey", true).await;
+}
+
+#[tokio::test]
+async fn s450_shared_set_byte_cap_conditional() {
+    if read_artifact(OBJ).is_none() {
+        return crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+    }
+    // `set k vvv` adds "k".len()+"vvv".len() == 4 bytes: cap-4 lands exactly on the cap.
+    s450_shared_cap(false, 8, HB_CAP_BYTES - 4, "set k vvv", "k", false).await;
+    s450_shared_cap(false, 8, HB_CAP_BYTES - 3, "set k vvv", "k", true).await;
+}
+
+#[tokio::test]
+async fn s450_shared_set_byte_cap_atomic_invocation() {
+    if read_artifact(OBJ).is_none() {
+        return crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
+    }
+    s450_shared_cap(true, 8, HB_CAP_BYTES - 4, "set k vvv", "k", false).await;
+    s450_shared_cap(true, 8, HB_CAP_BYTES - 3, "set k vvv", "k", true).await;
 }
 
 /// RED today: the conditional bound `set` never runs the caps.

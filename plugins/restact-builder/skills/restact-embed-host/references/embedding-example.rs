@@ -15,7 +15,7 @@
 //   serde_json   = "1"
 //
 // Run it exactly like the stock host — it inherits every RESTACT_* env var:
-//   RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev cargo run
+//   RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run
 //
 // Handlers here are CLOSURES passed to `Arc::new(...)`: the error type is inferred from the
 // `NativeHandler` alias and the `?` operator, which compiles against every restactd

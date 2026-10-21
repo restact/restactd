@@ -159,16 +159,17 @@ pub(crate) enum GateDecision {
     AutoCreate(String),
 }
 
-/// restact#279: a reserved representation accessor (`get`/`list`/`create`/
-/// `update`/`set`/`delete`) or lifecycle hook (`onCreate`/`onChange`/`onDelete`)
-/// bound at ROOT SCOPE (the unbound service root, or a leading-wildcard route
-/// such as `{id}:get`) answers every bare data-plane request that has no more
+/// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
+/// service root, or a leading-wildcard route such as `{id}:get`) is operator-only;
+/// the reserved names below are the sharpest case. A reserved representation
+/// accessor (`get`/`list`/`create`/`update`/`set`/`delete`) or lifecycle hook
+/// (`onCreate`/`onChange`/`onDelete`) bound there answers every bare data-plane request that has no more
 /// specific accessor (running with the CALLER's authority), or observes every
 /// creation's path and creator. The root is exempt from the object-binding ownership gate
 /// (there is no object to own), so without this check any authenticated principal
 /// could plant one and capture every read and write on the host. Whenever auth is
 /// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
-/// matcher, never a path-scoped sub-token) may create or replace one; with no
+/// matcher, never a path-scoped sub-token) may create or replace a verb there; with no
 /// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
 /// The detail names the reason without revealing the operator matcher.
@@ -223,26 +224,27 @@ fn root_scope_decision(
     route: &str,
 ) -> Option<GateDecision> {
     let (_object_path, verb) = crate::wasm_exec::split_route(route);
-    if !auth_configured
-        || !is_root_scope(route)
-        || !(crate::wasm_exec::accessor_required_kind(verb).is_some()
-            || crate::wasm_exec::is_lifecycle_hook(verb))
-    {
+    if !auth_configured || !is_root_scope(route) {
         return None;
     }
     if is_operator(operator, principal, delegated) {
         return None;
     }
-    Some(GateDecision::Reject {
-        status: StatusCode::FORBIDDEN,
-        code: "forbidden",
-        detail: format!(
+    let reserved = crate::wasm_exec::accessor_required_kind(verb).is_some() || crate::wasm_exec::is_lifecycle_hook(verb);
+    let detail = if reserved {
+        format!(
             "'{verb}' is a reserved accessor or lifecycle hook bound at root scope (the service \
              root or a leading wildcard): it would answer every request on this host that has \
              no more specific accessor, or observe every creation's path and creator; only the \
              host operator may bind it there (bind it to an object you own instead)"
-        ),
-    })
+        )
+    } else {
+        "a verb bound at root scope (the service root or a leading wildcard) is available on every \
+         object of this host; only the host operator may deploy one there (bind it to an object \
+         you own instead)"
+            .to_string()
+    };
+    Some(GateDecision::Reject { status: StatusCode::FORBIDDEN, code: "forbidden", detail })
 }
 
 /// restact#279 review N1 (root vector): a declared data property's ACL is
@@ -277,7 +279,8 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// bypassed through a verb-property update.
 ///
 /// A TRULY unbound (service-root) verb (`:verb`, empty object path) binds to root,
-/// not a user object, and is exempt. A WILDCARD-ROOTED verb (`{id}:verb`,
+/// not a user object, and is exempt here; on an auth host `root_scope_decision`
+/// makes it operator-only before this gate runs. A WILDCARD-ROOTED verb (`{id}:verb`,
 /// `{id}/x:verb`) binds to *every* entity and owns none — it MUST be refused, or it
 /// would inject behavior onto other principals' objects (SEC-1). `implicit` mode is
 /// exempt entirely. Existence + ownership come from a single `object_owner` read
@@ -1233,6 +1236,17 @@ fn property_op_locked(
     if non_canonical_object_path(route) {
         return non_canonical_problem(route);
     }
+    // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
+    // root deploy: operator-only on an auth host. Decided before the existence
+    // lookup so a not-yet-deployed root verb is refused, not 404. DELETE and
+    // policy/props writes are not code introduction and stay as they were.
+    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_gate(state, principal, deleg.is_some(), route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
     // The verb must exist; its policy governs property access.
     let policy = match state.exec.verb_policy(route) {
         Some(p) => p,
@@ -1281,16 +1295,6 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
-    // restact#279: creating or REPLACING code at the root (`PUT :get/code`, a
-    // rollback onto a root accessor) is the same hazard as a root deploy. DELETE
-    // and policy/props writes are not code introduction and stay as they were.
-    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_gate(state, principal, deleg.is_some(), route)
-        {
-            return problem(status, code, detail, route);
-        }
-    }
     // restact#279 review N1 (root vector): declaring data properties at root scope.
     if matches!((prop, method), ("props", &Method::PUT)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
@@ -2037,6 +2041,17 @@ enum PolicyBodyError {
 fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
+    // restact#221: an unknown top-level member is refused, never silently
+    // dropped (a `deny` list or a typo would otherwise be stored as nothing).
+    let Some(obj) = v.as_object() else {
+        return Err(PolicyBodyError::Invalid("a policy body must be a JSON object".into()));
+    };
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write")) {
+        let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
+        return Err(PolicyBodyError::Invalid(format!(
+            "unknown policy member '{esc}'; the members are owner, read, execute and write"
+        )));
+    }
     match v.get("owner") {
         None => {}
         Some(serde_json::Value::String(o)) if *o == current.owner => {}

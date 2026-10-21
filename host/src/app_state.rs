@@ -242,6 +242,10 @@ pub(crate) struct AppState {
     /// Per-principal mint rate limit for `POST /v1/tokens/sub` (ADR-0092 D2).
     /// In-process, fixed-window; see [`crate::sub_tokens::MintRateLimiter`].
     pub(crate) sub_token_mint_rate: crate::sub_tokens::MintRateLimiter,
+    /// The operator's `RESTACT_SUB_TOKENS` switch (restact#186): off leaves
+    /// `POST /v1/tokens/sub` unmounted and `path-scoped-tokens` unadvertised.
+    /// It gates minting only; verifying an issued sub-token is unaffected.
+    pub(crate) sub_tokens_enabled: bool,
     /// Is the optional remote MCP facet enabled (ADR-0093 D1, `RESTACT_MCP`)?
     /// Captured ONCE at construction from the SAME source `build_router`'s
     /// mount decision (`mcp_facet::mount`) reads, so the discovery `mcp-facet`
