@@ -29,6 +29,7 @@ B=127.0.0.1:$PORT_B
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 SECRET="restact-pg-test-secret-padding-to-32-bytes"
 PG_CONTAINER=""
+PHASE_C_DATA=""
 # The throwaway postgres:16 offers no TLS; the host now refuses a plaintext/downgradeable
 # DB connection unless this loopback/dev opt-out is set (review SEC-H1). Inherited by every
 # host the start_* helpers spawn.
@@ -135,6 +136,7 @@ stop_hosts() {
 
 cleanup() {
   stop_hosts
+  [ -n "$PHASE_C_DATA" ] && rm -rf "$PHASE_C_DATA"
   [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -337,14 +339,16 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me
 
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
-# A SINGLE node with RESTACT_ISOLATION=process and NO data dir: every invocation runs
+# A SINGLE node with RESTACT_ISOLATION=process and a (decoy) data dir: every invocation runs
 # in a worker subprocess that reaches the verbs through the SHARED database (inheriting
 # RESTACT_DATABASE_URL), so a worker's object-capability write commits to PG (advisory-
 # lock serialized) and is visible to the parent — the FsStore worker's per-process locks
 # are replaced by the cluster-wide ones for free.
-say "Phase C: process isolation on the PG backend (single node, no data dir; ADR-0050 Phase 8)"
+say "Phase C: process isolation on the PG backend (single node, a data dir set; ADR-0050 Phase 8)"
 truncate_all
-start_one RESTACT_ISOLATION=process || exit 2
+# The image sets RESTACT_DATA_DIR=/data: a data dir must NOT make the worker leave PG (restact#255).
+PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")"
+start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
 if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
@@ -434,17 +438,24 @@ say "Phase E: atomic-invocation over PG — whole write set commits/discards ato
 truncate_all
 start_two RESTACT_CONSISTENCY=atomic-invocation || exit 2
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript&$WALL"
-# Trap on A → NEITHER key exists on B (atomic discard of the whole set).
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
+setup_ok "Phase E setup: deploy bank:trade" || exit 2
+# Trap on A → NEITHER key exists on B (atomic discard of the whole set). The trap invoke is
+# EXPECTED to fail (the verb throws), so assert it did not succeed rather than that it is 2xx.
+hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
+# Require that the verb RAN and threw (script-error), not merely a non-2xx (000, 401, 429 ...).
+if [ "$HRC" != 0 ] || ! printf '%s' "$HBODY" | grep -q 'script-error'; then
+  bad "Phase E setup: trap invoke did not reach the verb: curl=$HRC HTTP $HCODE body='$(printf '%s' "$HBODY" | tr '\n\r' '  ' | cut -c1-300)'"; exit 2
+fi
 bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/bank")
 vcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
 { [ "$bcode" = "404" ] && [ "$vcode" = "404" ]; } \
   && ok "atomic discard on trap: B sees neither key (bank=$bcode vault=$vcode)" \
   || bad "atomic discard: bank=$bcode vault=$vcode (want 404/404)"
 # Success on A → BOTH keys visible TOGETHER on B (one transaction, no torn subset).
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/v1/bank:trade"
+hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/v1/bank:trade"
+setup_ok "Phase E setup: invoke bank:trade" || exit 2
 bankb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/bank")
 vaultb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
 if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep -q '"holder":"alice"'; then
@@ -467,13 +478,16 @@ say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
 TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
+setup_ok "Phase G setup: deploy sch:tick" || exit 2
 # The target is deployed on BOTH nodes before registering, so both could fire it (the dedup is real).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code" \
   || bad "schedule setup: sch:tick did not propagate to B (last HTTP '$POLL_GOT')"
-sreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules")
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules"
+setup_ok "Phase G setup: register schedule" || exit 2
+sreg=$HBODY
 sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
 # Tightened (review E): an 8s window at interval=1 fires ~8× single cluster-wide; per-node
 # double-firing would be ~16×. The bound [4,12] = below 1.5× the window, so it cleanly
