@@ -1103,8 +1103,16 @@ fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
     let path = host_dir().join("src").join("cli.rs");
     let src = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
-    let code = blank_comments_and_literals(&src);
-    for banned in [".exit()", ".print()", "::parse()", "get_matches("] {
+    // The try_ forms return the error instead of printing or exiting; drop them before matching.
+    let code = blank_comments_and_literals(&src)
+        .replace("try_parse_from(", "")
+        .replace("try_get_matches_from(", "")
+        .replace("try_get_matches(", "")
+        .replace("try_update_from(", "");
+    for banned in [
+        ".exit()", ".print()", "::parse()", "get_matches(", "parse_from(", "get_matches_from(",
+        "update_from(", "print_help(", "print_long_help(", "get_matches_mut(",
+    ] {
         assert!(!code.contains(banned), "host/src/cli.rs must not contain {banned}");
     }
 }

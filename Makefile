@@ -405,17 +405,21 @@ adr-index: ## Regenerate the ADR README index (spec/decisions/README.md)
 	python3 scripts/adr-index.py --write
 
 ##@ Docker
+# The commit `restactd --version` reports; the image build has no .git (restact#478).
+BUILD_COMMIT = $(shell c=$$(git rev-parse HEAD 2>/dev/null) && { git diff --quiet HEAD 2>/dev/null && echo $$c || echo $$c-dirty; })
+DOCKER_COMMIT_ARG := --build-arg RESTACT_BUILD_COMMIT=$(BUILD_COMMIT)
+
 .PHONY: docker-build
 docker-build: ## Build the image $(IMAGE):$(TAG) (both JS + Python tiers)
-	docker build -t $(IMAGE):$(TAG) .
+	docker build $(DOCKER_COMMIT_ARG) -t $(IMAGE):$(TAG) .
 
 .PHONY: docker-build-core
 docker-build-core: ## Build a lighter image with no scripting tiers (fast iteration)
-	docker build --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
+	docker build $(DOCKER_COMMIT_ARG) --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
 
 .PHONY: docker-build-pg
 docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-0050; tag -pg)
-	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
+	docker build $(DOCKER_COMMIT_ARG) --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site

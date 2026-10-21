@@ -71,13 +71,31 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: |
+            RESTACT_BUILD_COMMIT=${{ github.sha }}
           push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          load: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            ${{ !(github.event_name == 'push' && github.ref_type == 'tag') && 'restactd-check:default' || '' }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      # The image must report the commit it was built from (restact#478): the build has no
+      # .git, so a dropped build-arg would ship `commit=unknown`. Runs on the build-only
+      # path, where the image is loaded locally.
+      - name: Check the image reports its commit
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        run: |
+          line=$(docker run --rm restactd-check:default --version)
+          echo "$line"
+          case "$line" in
+            "restactd "*" commit=${GITHUB_SHA:0:12} "*) ;;
+            *) echo "expected commit=${GITHUB_SHA:0:12} in the --version line" >&2; exit 1 ;;
+          esac
+
       # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is
-      # built WITHOUT the `postgres` feature, so pointing it at RESTACT_DATABASE_URL
-      # silently falls back to a per-node store (split-brain). Publish a
+      # built WITHOUT the `postgres` feature, so it refuses to start when
+      # RESTACT_DATABASE_URL is set (restact#477). Publish a
       # `-pg`-suffixed image (v1.2.3-pg, latest-pg, …) built with WITH_PG=true.
       # Built second so it reuses every layer of the default build except the
       # final host-binary compile (the Dockerfile keeps WITH_PG last).
@@ -97,7 +115,22 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          build-args: WITH_PG=true
+          build-args: |
+            WITH_PG=true
+            RESTACT_BUILD_COMMIT=${{ github.sha }}
           push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-          tags: ${{ steps.meta-pg.outputs.tags }}
+          tags: |
+            ${{ steps.meta-pg.outputs.tags }}
+            ${{ !(github.event_name == 'push' && github.ref_type == 'tag') && 'restactd-check:pg' || '' }}
           labels: ${{ steps.meta-pg.outputs.labels }}
+          load: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+
+      - name: Check the PG image reports its commit and the postgres feature
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        run: |
+          line=$(docker run --rm restactd-check:pg --version)
+          echo "$line"
+          case "$line" in
+            "restactd "*" commit=${GITHUB_SHA:0:12} "*"postgres"*) ;;
+            *) echo "expected commit=${GITHUB_SHA:0:12} and the postgres feature in the --version line" >&2; exit 1 ;;
+          esac

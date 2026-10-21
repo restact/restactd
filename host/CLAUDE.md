@@ -10,7 +10,7 @@ Guidance for working under `host/` (the reference host crate). See the root
   `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
   and calls `restactd::run(builder)`), `run_worker`, the `build_router` route table, the
   `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
-  just calls `restactd::run_default()` (the stock extension set). The HTTP handlers are split into per-concern sibling modules over
+  just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,

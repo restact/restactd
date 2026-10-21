@@ -19,6 +19,8 @@ registrations, so every knob below applies unchanged.
 > verb**, and treat undeclared object data as world-writable. This is intentional for the local
 > `127.0.0.1` demo. **Never expose a host beyond localhost without `RESTACT_JWT_SECRET`.**
 
+`restactd --version` prints the build (version, commit, features) and exits; `restactd --help` lists the options. Settings come only from `RESTACT_*` variables, never from arguments.
+
 ## The config decision tree
 
 Six worked profiles, each a superset of the last. Pick the row that matches your exposure.

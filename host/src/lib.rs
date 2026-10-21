@@ -117,6 +117,7 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
 /// (D1): an embedder that prints its own boot diagnostics before calling
@@ -279,8 +280,7 @@ struct Backends {
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
 /// without it refuses to start, restact#477); else a data dir → durable filesystem; else
 /// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
-/// fatal — silently falling
-/// back to a per-node store would split a cluster's state. A data dir that fails to
+/// fatal — silently falling back to a per-node store would split a cluster's state. A data dir that fails to
 /// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
 /// asked for durability, and falling back to `MemStore` would silently lose every
@@ -1056,6 +1056,9 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
         drop(telemetry_guard);
         return result;
     }
+    // The build line: the first stdout line of a serving host (ADR-0100 D3 banner). After the
+    // worker branch so a worker's stdout carries only its response.
+    println!("{}", crate::cli::VERSION_LINE);
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;

@@ -51,6 +51,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
+                    cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
@@ -422,17 +423,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.bootstrap
             include restactd.host.budget
             include restactd.host.checkpoint
+            include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.data_plane
             include restactd.host.delegation
             include restactd.host.events
-            include restactd.host.grants
             include restactd.host.wasm_exec
             exclude r_bootstrap_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
+            include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.keyfile
             include restactd.host.llm
@@ -441,7 +443,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
-            include restactd.host.provenance
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -450,6 +451,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostSupport3" {
             include restactd.host.management
             include restactd.host.process_exec
+            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets

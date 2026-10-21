@@ -29,6 +29,8 @@ docker run -d --name restactd -p 8080:8080 -v restact-data:/data restactd:dev
 curl -s localhost:8080/healthz
 ```
 
+`docker run --rm restactd:dev --version` prints the version and the commit the image was built from, then exits. `make docker-build` passes the commit; a hand-run `docker build` needs `--build-arg RESTACT_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`, since the build context has no `.git`.
+
 The image sets these variables, so it works without any:
 
 | Variable | Value in the image | Why |

@@ -1,7 +1,4 @@
-//! restact#478 T-8, PENDING: the host-engineer creates `host/build/buildinfo.rs` with the
-//! four functions below, then moves this file to `host/tests/build_info_478.rs`
-//! (it lives in `pending/` because a test file that includes a missing module would break
-//! `cargo test -p restactd` for everyone). Signatures fixed here:
+//! restact#478 T-8: the pure build-info logic in `host/build/buildinfo.rs`. Signatures:
 //!
 //!   pub fn parse_override(raw: &str) -> Result<Option<String>, String>
 //!       "" -> Ok(None); valid -> Ok(Some(<=12 hex, "-dirty" kept)); invalid -> Err naming
@@ -43,6 +40,8 @@ fn override_rejects_bad_values_naming_the_variable() {
         "-dirty".to_string(),
         "2c46581a1b2c -dirty".to_string(),
         " 2c46581a1b2c".to_string(),
+        "2c46581a1b2c\n".to_string(),
+        "2c46581\na1b2c".to_string(),
     ];
     for b in bad {
         let e = buildinfo::parse_override(&b).expect_err(&format!("{b:?} must be rejected"));
@@ -56,6 +55,8 @@ fn vcs_info_gives_commit_with_and_without_dirty() {
     let clean = format!(r#"{{"git":{{"sha1":"{SHA}"}},"path_in_vcs":"host"}}"#);
     assert_eq!(buildinfo::parse_vcs_info(&dirty), Some(format!("{}-dirty", &SHA[..12])));
     assert_eq!(buildinfo::parse_vcs_info(&clean), Some(SHA[..12].to_string()));
+    let explicit_clean = format!(r#"{{"git":{{"sha1":"{SHA}","dirty":false}},"path_in_vcs":"host"}}"#);
+    assert_eq!(buildinfo::parse_vcs_info(&explicit_clean), Some(SHA[..12].to_string()));
 }
 
 #[test]

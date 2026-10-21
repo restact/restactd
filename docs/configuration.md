@@ -478,6 +478,14 @@ See [Observability](operate/observability.md).
 > `application/wasm`. An upload with `?lang=text/x-assemblyscript` returns `415`
 > (`unsupported-language`).
 
+## Build-time variables
+
+These are read by the build, never by the running server.
+
+| Variable | Effect |
+|---|---|
+| `RESTACT_BUILD_COMMIT` | The commit `restactd --version` and the first boot line report. 7 to 40 lowercase hex digits, optionally followed by `-dirty`; the build keeps the first 12 digits and fails on any other value. Set it when building where git history is not available, such as the Docker build (`make docker-build` passes it; by hand, `--build-arg RESTACT_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`). Unset, the build reads the commit from the crate's packaging data (`.cargo_vcs_info.json`, in any profile, as in a build from crates.io), and a release build falls back to git; a debug build from a git checkout reports `commit=unknown`. |
+
 ## Security
 
 > [!WARNING]

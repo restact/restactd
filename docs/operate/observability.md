@@ -8,11 +8,14 @@ Log events go to stderr, one event per line. The boot summary (the `store:`, `au
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
+restactd 0.0.0 commit=2c46581a1b2c target=x86_64-unknown-linux-gnu profile=release features=none
 store: filesystem (durable) at /var/lib/restact
 auth: HS256 bearer tokens
 …
 REST:ACT host on http://127.0.0.1:8080
 ```
+
+The first stdout line is the build: version, the commit it was built from (`unknown` when the build could not tell), target, profile and compiled features. `restactd --version` prints the same line and exits without starting anything, so quote it in bug reports.
 
 Read the boot summary after every deployment: it states the store, the authentication mode, the quotas (`quota: fuel=off calls=3 storage_bytes=off window=lifetime`) and which optional surfaces are on. A `warning:` line there means the host started with a feature disabled, such as a missing runner component.
 

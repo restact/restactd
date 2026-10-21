@@ -44,8 +44,9 @@ six concerns into one well-understood service available as a managed offering on
 
 Add an **optional, feature-gated PostgreSQL backend** (`postgres` Cargo feature; default build gains
 zero dependencies) selected at runtime by `RESTACT_DATABASE_URL`. When unset, behavior is
-**byte-identical** to today — this is a *secondary* backend, not a replacement. The smallest correct set of seams is **two new traits plus a `Store` impl**, each
-with an in-process default that reproduces today's behavior:
+**byte-identical** to today — this is a *secondary* backend, not a replacement. The smallest
+correct set of seams is **two new traits plus a `Store` impl**, each with an
+in-process default that reproduces today's behavior:
 
 ### Seam (A): `PgStore: Store`
 
