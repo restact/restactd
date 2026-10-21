@@ -120,9 +120,9 @@ fn rxs_builder_and_env_union() {
 #[test]
 fn rxs_boot_line_states_the_rules() {
     let on = rules("agent:", "").boot_line(true).unwrap();
-    assert!(on.contains("agent:") && on.contains("':' rule on") && on.contains("blank-space rule on"), "{on}");
+    assert!(on.contains("agent:") && on.contains("colon rule on") && on.contains("whitespace rule on"), "{on}");
     let relaxed = rules("agent:", "colon").boot_line(true).unwrap();
-    assert!(relaxed.contains("':' rule relaxed") && relaxed.contains("blank-space rule on"), "{relaxed}");
+    assert!(relaxed.contains("colon rule relaxed") && relaxed.contains("whitespace rule on"), "{relaxed}");
     assert!(rules("agent:", "").boot_line(false).unwrap().contains("inactive"));
     // A host that never uses the feature prints nothing.
     assert!(rules("", "").boot_line(false).is_none());
@@ -198,8 +198,10 @@ async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
             &json!({"sub": "agent:ws:slug", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "rxs/", "exp": now + 600}),
             crate::grants_tests::SECRET,
         );
+        let made = stock(&st, "PUT", "/v1/rxs/x", Some(&token("agent:ws:slug")), &[], Some(json!({"k": "v"}))).await;
+        assert_eq!(made.status, StatusCode::NO_CONTENT, "[{n}] hs256 create: {}", made.text);
         let r = stock(&st, "GET", "/v1/rxs/x", Some(&sub), &[], None).await;
-        assert_ne!(r.status, StatusCode::UNAUTHORIZED, "[{n}] sub-token: {}", r.text);
+        assert_eq!(r.status, StatusCode::OK, "[{n}] sub-token read: {}", r.text);
     }
 }
 
@@ -375,6 +377,13 @@ async fn rxs_exchange_actor_token_reserved_prefix() {
         let bad = xchg(&st, &gid, &key.token(actor), ACCESS_TYPE).await;
         assert_eq!(bad.status, StatusCode::UNAUTHORIZED, "[{n}] {}", bad.text);
         assert!(bad.text.contains("invalid_grant"), "[{n}] {}", bad.text);
+        // Byte-identical to a forged actor_token's refusal.
+        let mut forged = key.token(actor);
+        let last = forged.pop().unwrap();
+        forged.push(if last == 'A' { 'E' } else { 'A' });
+        let forged_r = xchg(&st, &gid, &forged, ACCESS_TYPE).await;
+        assert_eq!(forged_r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", forged_r.text);
+        assert_eq!(bad.text, forged_r.text, "[{n}] the reserved-subject refusal differs from a forged actor_token's");
         let ok = xchg(&st, &gid, &token(actor), ACCESS_TYPE).await;
         assert_eq!(ok.status, StatusCode::OK, "[{n}] hs256 actor: {}", ok.text);
     }
@@ -413,4 +422,30 @@ async fn rxs_refusal_log_names_class_not_subject() {
     let w = auth_warns(&layer);
     let last = w.last().unwrap();
     assert!(last.contains("format-character") && !last.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "{w:?}");
+}
+
+/// The format-character table is pinned: 170 code points, with the boundaries of each range
+/// in and the neighbours out. A change to the table must change this test.
+#[test]
+fn rxs_format_character_table_is_pinned() {
+    let n = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| auth::is_format_char(*c)).count();
+    assert_eq!(n, 170);
+    for (lo, hi) in [(0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xE0020, 0xE007F), (0x13430, 0x1343F)] {
+        assert!(auth::is_format_char(char::from_u32(lo).unwrap()) && auth::is_format_char(char::from_u32(hi).unwrap()), "{lo:#x}..{hi:#x}");
+        assert!(!auth::is_format_char(char::from_u32(lo - 1).unwrap()) && !auth::is_format_char(char::from_u32(hi + 1).unwrap()), "{lo:#x}..{hi:#x} neighbours");
+    }
+    for s in ["a", "\u{3a}", "\u{ff1a}", "\u{a0}", "\u{2065}"] {
+        assert!(!s.chars().any(auth::is_format_char), "{s:?}");
+    }
+}
+
+#[test]
+fn rxs_builder_entry_errors_name_the_builder_method() {
+    let e = auth::merge_reserved_prefixes(&[String::new()], vec![]).unwrap_err();
+    assert!(e.contains("HostBuilder::reserve_subject_prefix"), "{e}");
+    let e = auth::merge_reserved_prefixes(&["a b".to_string()], vec![]).unwrap_err();
+    assert!(e.contains("HostBuilder::reserve_subject_prefix"), "{e}");
+    let l = SubjectRules::refusal_log("oidc", SubjectRefusal::Colon);
+    assert!(l.contains("an oidc credential"), "{l}");
+    assert!(SubjectRules::refusal_log("trusted-header", SubjectRefusal::Colon).contains("a trusted-header credential"));
 }

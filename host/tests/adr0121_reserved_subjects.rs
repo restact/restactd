@@ -357,13 +357,13 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
     std::thread::sleep(Duration::from_millis(300));
     let log = h.stderr();
     let lines: Vec<&str> = log.lines().collect();
-    let find = |class: &str| lines.iter().find(|l| l.contains(class)).copied();
+    let find = |class: &str| lines.iter().find(|l| l.contains("refused") && l.contains(class)).copied();
     let rp = find("reserved-prefix").unwrap_or_else(|| panic!("no refusal line with class reserved-prefix:\n{log}"));
     assert!(rp.contains("trusted-header"), "the line names the mechanism: {rp}");
     assert!(!rp.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "the reserved-prefix line names no opt-out: {rp}");
-    let col = find("colon").filter(|l| l.contains("refused")).unwrap_or_else(|| panic!("no refusal line with class colon:\n{log}"));
+    let col = find("colon").unwrap_or_else(|| panic!("no refusal line with class colon:\n{log}"));
     assert!(col.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "the colon line names the opt-out: {col}");
-    let ws = find("whitespace").filter(|l| l.contains("refused")).unwrap_or_else(|| panic!("no refusal line with class whitespace:\n{log}"));
+    let ws = find("whitespace").unwrap_or_else(|| panic!("no refusal line with class whitespace:\n{log}"));
     assert!(ws.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "the whitespace line names the opt-out: {ws}");
     for secret in ["wsmarker", "slugmarker", "colonmarker", "whitemarker"] {
         assert!(!log.contains(secret), "a log line carries part of a refused subject ({secret}):\n{log}");

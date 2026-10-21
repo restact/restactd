@@ -579,7 +579,13 @@ pub(crate) fn parse_external_allow(raw: Option<&str>) -> Result<ExternalAllow, S
 /// error here, since an empty prefix would reserve every subject) plus the environment's.
 pub(crate) fn merge_reserved_prefixes(builder: &[String], env: Vec<String>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
-    for p in builder.iter().cloned().chain(env) {
+    for p in builder {
+        check_prefix(p).map_err(|e| format!("HostBuilder::reserve_subject_prefix: {e}"))?;
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    for p in env {
         check_prefix(&p)?;
         if !out.contains(&p) {
             out.push(p);
@@ -588,8 +594,10 @@ pub(crate) fn merge_reserved_prefixes(builder: &[String], env: Vec<String>) -> R
     Ok(out)
 }
 
-/// Is `c` a Unicode format character (general category Cf)?
-fn is_format_char(c: char) -> bool {
+/// Is `c` a Unicode format character (general category Cf)? The table has 170 code points,
+/// checked against the Unicode 15.1 database; a pinned test counts them, so a change to the
+/// table is deliberate.
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
@@ -638,14 +646,14 @@ impl SubjectRules {
             SubjectRefusal::Whitespace => " (relax with RESTACT_EXTERNAL_SUBJECT_ALLOW=whitespace)",
             _ => "",
         };
-        format!("auth: refused a {mechanism} credential, rule {}{hint}", class.as_str())
+        let article = if mechanism.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+        format!("auth: refused {article} {mechanism} credential, rule {}{hint}", class.as_str())
     }
 
     /// The one boot line: the reserved prefixes and which character rules are on, or that
     /// the external rules are inactive when no external source is configured. `None` when
     /// there is nothing to state (no prefix and no external source), so a host that never
-    /// uses the feature prints nothing new. The wording avoids the opt-out tokens so the
-    /// first line naming them is a refusal.
+    /// uses the feature prints nothing new.
     pub(crate) fn boot_line(&self, external_source: bool) -> Option<String> {
         if self.prefixes.is_empty() && !external_source {
             return None;
@@ -658,7 +666,7 @@ impl SubjectRules {
         let state = |relaxed: bool| if relaxed { "relaxed" } else { "on" };
         Some(if external_source {
             format!(
-                "auth: subject rules for external sources: reserved prefixes {prefixes}; ':' rule {}; blank-space rule {}",
+                "auth: subject rules for external sources: reserved prefixes {prefixes}; colon rule {}; whitespace rule {}",
                 state(self.allow.colon),
                 state(self.allow.whitespace)
             )

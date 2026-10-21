@@ -1407,11 +1407,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // prefixes plus `RESTACT_RESERVED_SUBJECT_PREFIXES`, and the operator's relaxations of
     // the colon and whitespace rules. A bad value is fatal, never silently ignored.
     let subject_rules = {
-        let rules = auth::parse_reserved_prefixes(env_opt("RESTACT_RESERVED_SUBJECT_PREFIXES").as_deref())
-            .map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
+        let rules = env_set("RESTACT_RESERVED_SUBJECT_PREFIXES")
+            .and_then(|raw| {
+                auth::parse_reserved_prefixes(raw.as_deref()).map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
+            })
             .and_then(|env| auth::merge_reserved_prefixes(&builder.reserved_prefixes, env))
             .and_then(|prefixes| {
-                auth::parse_external_allow(env_opt("RESTACT_EXTERNAL_SUBJECT_ALLOW").as_deref())
+                env_set("RESTACT_EXTERNAL_SUBJECT_ALLOW")
+                    .and_then(|raw| auth::parse_external_allow(raw.as_deref()))
                     .map(|allow| auth::SubjectRules { prefixes, allow })
             });
         match rules {
