@@ -1018,4 +1018,143 @@ mod tests {
             "an uploaded verb shadowing a native default must be reported as present"
         );
     }
+
+    // ---- definitions anchored at an object (coupled DELETE cascade) -------
+
+    #[test]
+    fn verbs_anchored_at_lists_every_definition_whose_concrete_ancestor_is_the_path() {
+        let r = Registry::new();
+        r.insert("x", "a", dv(VerbKind::Action)); // bound exactly to x
+        r.insert("x/{id}", "b", dv(VerbKind::Action)); // pattern anchored at x
+        r.insert("x/{name}/sub/{id}", "c", dv(VerbKind::Action)); // deeper pattern, still anchored at x
+        r.insert("x/lit", "d", dv(VerbKind::Action)); // anchored at x/lit, a different object
+        r.insert("x/lit/{id}", "e", dv(VerbKind::Action)); // anchored at x/lit
+        r.insert("xy", "f", dv(VerbKind::Action)); // a sibling sharing the prefix
+        r.insert("xy/{id}", "g", dv(VerbKind::Action));
+        r.insert("", "h", dv(VerbKind::Action)); // unbound: no anchor
+        r.insert("{id}", "i", dv(VerbKind::Action)); // leading wildcard: no anchor
+        let mut at_x = r.verbs_anchored_at("x");
+        at_x.sort();
+        assert_eq!(
+            at_x,
+            vec!["x/{id}/sub/{id}:c".to_string(), "x/{id}:b".to_string(), "x:a".to_string()],
+            "every definition anchored at x, rendered canonically, and no other"
+        );
+        let mut at_lit = r.verbs_anchored_at("x/lit");
+        at_lit.sort();
+        assert_eq!(at_lit, vec!["x/lit/{id}:e".to_string(), "x/lit:d".to_string()]);
+        assert_eq!(r.verbs_anchored_at("xy").len(), 2, "the sibling's own definitions");
+        assert!(r.verbs_anchored_at("x/none").is_empty());
+        assert!(r.verbs_anchored_at("").is_empty(), "unbound and leading-wildcard definitions have no anchor");
+    }
+
+    // ---- same-level precedence: the literal prefix decides ----------------
+
+    fn dv_named(kind: VerbKind, name: &str) -> DeployedVerb {
+        DeployedVerb { description: Some(name.to_string()), ..dv(kind) }
+    }
+
+    fn who(dv: Option<Arc<DeployedVerb>>) -> String {
+        dv.and_then(|d| d.description.clone()).unwrap_or_else(|| "<none>".to_string())
+    }
+
+    #[test]
+    fn same_level_crossed_pair_resolves_to_the_leftmost_literal_in_both_deploy_orders() {
+        // `ws/1/{id}` and `ws/{id}/p` both match `ws/1/p` at the same depth with the same
+        // literal count. The pattern whose literal comes first (left to right) wins, whichever
+        // was deployed first.
+        for left_first in [true, false] {
+            let r = Registry::new();
+            if left_first {
+                r.insert("ws/1/{id}", "x", dv_named(VerbKind::Function, "left"));
+                r.insert("ws/{id}/p", "x", dv_named(VerbKind::Action, "right"));
+            } else {
+                r.insert("ws/{id}/p", "x", dv_named(VerbKind::Action, "right"));
+                r.insert("ws/1/{id}", "x", dv_named(VerbKind::Function, "left"));
+            }
+            let tag = if left_first { "left deployed first" } else { "right deployed first" };
+            assert_eq!(who(r.resolve("ws/1/p", "x")), "left", "resolve ({tag})");
+            assert_eq!(r.resolve_def("ws/1/p", "x").unwrap().1, "ws/1/{id}", "resolve_def ({tag})");
+            assert_eq!(r.resolve_def_route("ws/1/p", "x").unwrap().2, "ws/1/{id}:x", "resolve_def_route ({tag})");
+            assert_eq!(r.info("ws/1/p", "x").unwrap().route, "ws/1/{id}:x", "info ({tag})");
+            // A redeploy of either side does not flip it.
+            r.insert("ws/{id}/p", "x", dv_named(VerbKind::Action, "right"));
+            assert_eq!(who(r.resolve("ws/1/p", "x")), "left", "after redeploying the loser ({tag})");
+            r.insert("ws/1/{id}", "x", dv_named(VerbKind::Function, "left"));
+            assert_eq!(who(r.resolve("ws/1/p", "x")), "left", "after redeploying the winner ({tag})");
+            // Each side still wins where only it matches.
+            assert_eq!(who(r.resolve("ws/2/p", "x")), "right");
+            assert_eq!(who(r.resolve("ws/1/q", "x")), "left");
+        }
+    }
+
+    #[test]
+    fn same_level_an_earlier_literal_beats_more_literals_further_right() {
+        // `a/b/{id}/{id}` has two literals, `a/{id}/c/d` has three. The first position where
+        // they differ is the second segment, where the first has the literal: it wins, in
+        // every deploy order. (Counting literals would pick the other one.)
+        let a = ("a/b/{id}/{id}", VerbKind::Function, "early");
+        let b = ("a/{id}/c/d", VerbKind::Action, "late");
+        for order in [[a, b], [b, a]] {
+            let r = Registry::new();
+            for (pat, kind, name) in order {
+                r.insert(pat, "x", dv_named(kind, name));
+            }
+            assert_eq!(who(r.resolve("a/b/c/d", "x")), "early", "deploy order {:?}", order.map(|o| o.2));
+        }
+    }
+
+    #[test]
+    fn same_level_three_way_pattern_set_picks_the_leftmost_literal_for_every_deploy_order() {
+        let pats = [("x/{id}/{id}", "first"), ("{id}/y/{id}", "second"), ("{id}/{id}/z", "third")];
+        let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for perm in perms {
+            let r = Registry::new();
+            for i in perm {
+                r.insert(pats[i].0, "x", dv_named(VerbKind::Action, pats[i].1));
+            }
+            assert_eq!(who(r.resolve("x/y/z", "x")), "first", "deploy order {perm:?}");
+        }
+    }
+
+    #[test]
+    fn same_level_crossed_data_property_declarations_resolve_to_the_leftmost_literal() {
+        // Declared-property resolution follows the same rule (two different verbs on the
+        // crossed patterns each declare `title`).
+        for left_first in [true, false] {
+            let r = Registry::new();
+            let l = |r: &Registry| r.insert("ws/1/{id}", "pl", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+            let rt = |r: &Registry| r.insert("ws/{id}/p", "pr", dv_with_props(VerbKind::Action, vec![pdef("title")]));
+            if left_first {
+                l(&r);
+                rt(&r);
+            } else {
+                rt(&r);
+                l(&r);
+            }
+            let (_, _, def_path) = r.resolve_property("ws/1/p", "title").expect("declared");
+            assert_eq!(def_path, "ws/1/{id}", "left_first={left_first}");
+            let eff = r.effective_properties("ws/1/p");
+            assert_eq!(eff.len(), 1);
+            assert_eq!(eff[0].2, "ws/1/{id}", "effective_properties agrees (left_first={left_first})");
+        }
+    }
+
+    #[test]
+    fn same_level_a_native_default_takes_part_in_the_same_order() {
+        // The "uploaded beats a native default" rule applies at the SAME pattern only. A native
+        // default on the leftmost-literal pattern still beats an upload on a crossed one.
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let native = DeployedVerb { description: Some("native-left".into()), ..dv_native(VerbKind::Function) };
+            if native_first {
+                r.insert("ws/1/{id}", "x", native);
+                r.insert("ws/{id}/p", "x", dv_named(VerbKind::Action, "upload-right"));
+            } else {
+                r.insert("ws/{id}/p", "x", dv_named(VerbKind::Action, "upload-right"));
+                r.insert("ws/1/{id}", "x", native);
+            }
+            assert_eq!(who(r.resolve("ws/1/p", "x")), "native-left", "native_first={native_first}");
+        }
+    }
 }

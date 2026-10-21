@@ -139,6 +139,10 @@ mod hook_read_gate_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]
+mod anchored_definitions_tests;
+#[cfg(test)]
+mod same_level_precedence_tests;
+#[cfg(test)]
 mod delegation_edge_tests;
 #[cfg(test)]
 mod delegation_stamp_tests;

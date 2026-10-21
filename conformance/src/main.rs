@@ -211,6 +211,12 @@ fn setup(c: &Client) {
     // pick the wildcard — the override only holds with the most-specific rule. Demo
     // `echo` gives an output (the echoed token) word-count never produces.
     deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
+    // CORE/RES-05 fixtures: crossed same-level pairs, each pair deployed in the opposite order.
+    // Both patterns match `conf/1/p`; demo `echo` marks the leftmost-literal one.
+    deploy("conf/1/%7Bid%7D:crossa&kind=function", &demo); // leftmost literal, deployed first
+    deploy("conf/%7Bid%7D/p:crossa&kind=function", &wc);
+    deploy("conf/%7Bid%7D/p:crossb&kind=function", &wc); // crossed one deployed first
+    deploy("conf/1/%7Bid%7D:crossb&kind=function", &demo);
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
     // Unbound at root. A server may reserve service-root deploys to its operator
     // (403 for this credential); CORE/RES-03 then skips instead of failing.
@@ -1170,6 +1176,51 @@ fn checks(r: &mut Runner, disc: &Resp) {
             let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
             status(&r, 200).and_then(|_| contains(&r.body, "root"))
         });
+    }
+    // Same-level precedence compares the patterns from the left: where one has a literal and the
+    // other a wildcard, the literal wins, whichever was deployed first. PENDING: the draft's
+    // §Resolution still says "the most literal segments wins", which does not decide a crossed
+    // pair (`conf/1/{id}` vs `conf/{id}/p`), so this check is held back until the draft text states
+    // the leftmost-literal rule. Run it against the reference host with
+    // RESTACT_CONFORMANCE_PENDING_RES05=1 (the case is written ahead of the spec change).
+    if std::env::var("RESTACT_CONFORMANCE_PENDING_RES05").as_deref() == Ok("1") {
+        r.run("CORE/RES-05", "§Resolution", Must, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            let wc = fixture("RESTACT_FIX_WC");
+            let wasm = &[("content-type", "application/wasm")];
+            let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
+                for i in 0..3 {
+                    let body = format!("echo LEFT{i}");
+                    let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                    status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
+                    contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
+                }
+                Ok(())
+            };
+            // Both deploy orders resolve to the leftmost-literal definition.
+            left_wins(c, "crossa", "(leftmost deployed first)")?;
+            left_wins(c, "crossb", "(leftmost deployed second)")?;
+            // And a redeploy of either side does not change the winner.
+            for (name, route_q, bytes) in [
+                ("crossa", "conf/%7Bid%7D/p:crossa", &wc),
+                ("crossa", "conf/1/%7Bid%7D:crossa", &demo),
+                ("crossb", "conf/1/%7Bid%7D:crossb", &demo),
+                ("crossb", "conf/%7Bid%7D/p:crossb", &wc),
+            ] {
+                let q = format!("/v1/modules?verb={route_q}&kind=function");
+                status(&c.send("POST", &q, wasm, Some(bytes))?, 201)?;
+                left_wins(c, name, &format!("(after redeploying {route_q})"))?;
+            }
+            // Each pattern still answers where only it matches.
+            let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        });
+    } else {
+        r.skip(
+            "CORE/RES-05",
+            "§Resolution",
+            "pending the draft stating the leftmost-literal rule (RESTACT_CONFORMANCE_PENDING_RES05=1 runs it)",
+        );
     }
     r.run("CORE/RES-04", "§Resolution", Must, |c| {
         // Most-specific match: a literal entity definition (`conf/7:item`, demo

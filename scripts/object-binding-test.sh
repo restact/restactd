@@ -55,8 +55,11 @@ trap cleanup EXIT
 start_host() {
   local mode="$1"; shift
   stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind.XXXXXX")"
+  if [ "${KEEP_DATA:-0}" = 1 ] && [ -n "$DATA" ]; then :   # a restart over the same store
+  else
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind.XXXXXX")"
+  fi
   local bind_env="RESTACT_OBJECT_BINDING=$mode"
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
   env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -161,6 +164,79 @@ fresh_key_gate() {
   stop_host
 }
 
+# anchored_definitions <label> [extra KEY=VAL env...] — a definition never outlives the object it
+# hangs from. A pattern definition (`x/{id}:v`, `x/{id}/sub/{id}:v`) is anchored at its leading
+# literal prefix `x`. In a coupled mode:
+#   * DELETE /v1/x removes every definition anchored at x (not only the verbs bound exactly to x),
+#     leaves the ones anchored at a sibling sharing the name prefix, and is all-or-nothing when
+#     one of them is not the caller's to remove;
+#   * the name created again by another principal inherits no dispatch from the old definitions
+#     (checked live, after a restart over the same store, and on the stored deployments);
+#   * a plain reown of x moves the definitions anchored at x.
+anchored_definitions() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] anchored definitions need openssl to mint JWTs"; return 0; }
+  local ALICE BOB CAROL OP AH BH CH OH
+  ALICE="$(mint alice)"; BOB="$(mint bob)"; CAROL="$(mint carol)"; OP="$(mint op)"
+  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"; CH="Authorization: Bearer $CAROL"; OH="Authorization: Bearer $OP"
+  start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  local DEP="$B/v1/modules"
+
+  # --- the sequence: bob defines under his object, deletes it, carol takes the name ----------
+  code "[$L] bob creates the anchor zzanc"                204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] bob creates the sibling zzancy"              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzancy"
+  code "[$L] bob: zzanc/{id}:x"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc/{id}/sub/{id}:y"                  201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc:own"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc:own&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzancy/{id}:x (anchored at the sibling)" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzancy/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob creates zzanc/0"                         204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/0"
+  # The control: the pattern verb dispatches under the anchor now, so a 404 below means it was removed.
+  body "[$L] control: bob's pattern verb runs for alice under zzanc" "hi" -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/0:x"
+  code "[$L] bob deletes the anchor"                      204 -H "$BH" -X DELETE "$B/v1/zzanc"
+  code "[$L] the anchor is gone"                          404 -H "$BH" -X GET "$B/v1/zzanc"
+  code "[$L] zzanc/{id}:x was removed with it"            404 -H "$BH" -X GET "$B/v1/zzanc/{id}:x/code"
+  code "[$L] zzanc/{id}/sub/{id}:y was removed with it"   404 -H "$BH" -X GET "$B/v1/zzanc/{id}/sub/{id}:y/code"
+  code "[$L] zzanc:own was removed with it"               404 -H "$BH" -X GET "$B/v1/zzanc:own/code"
+  code "[$L] the sibling's definition survives"           200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
+  code "[$L] carol takes the name"                        204 -H "$CH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] alice creates a child under it"              204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/1"
+  code "[$L] nothing of bob's dispatches there"           404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1:x"
+  code "[$L] nor at depth"                                404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1/sub/2:y"
+  code "[$L] carol has no stranger's definition to remove" 404 -H "$CH" -X DELETE "$B/v1/zzanc/{id}:x/code"
+  # The same after a restart over the same store.
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  code "[$L] after a restart: nothing dispatches"         404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1:x"
+  code "[$L] after a restart: the definition is gone"     404 -H "$BH" -X GET "$B/v1/zzanc/{id}:x/code"
+  code "[$L] after a restart: the sibling's survives"     200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
+
+  # --- all-or-nothing: one anchored definition is not the caller's -------------------------
+  code "[$L] bob creates zf"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zf"
+  code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
+  code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
+  # Move only the deep definition to carol: a reown scoped to the pattern path as written.
+  body "[$L] operator reowns zf/{id} (subtree) bob -> carol" '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"carol","path":"zf/{id}","subtree":true}' "$B/admin/reown"
+  code "[$L] bob's DELETE is refused (a definition is carol's)" 403 -H "$BH" -X DELETE "$B/v1/zf"
+  code "[$L] zf survived the refusal"                     200 -H "$BH" -X GET "$B/v1/zf"
+  code "[$L] bob's own definition survived the refusal"   200 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
+  code "[$L] carol's definition survived the refusal"     200 -H "$CH" -X GET "$B/v1/zf/{id}/sub/{id}:theirs/code"
+  body "[$L] operator hands the definition back to bob"   '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"carol","to":"bob","path":"zf/{id}","subtree":true}' "$B/admin/reown"
+  code "[$L] now bob's DELETE succeeds"                   204 -H "$BH" -X DELETE "$B/v1/zf"
+  code "[$L] and takes the rest with it"                  404 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
+
+  # --- a plain reown moves the definitions anchored at the path ----------------------------
+  code "[$L] bob creates zr"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr"
+  code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob creates zr/lit"                          204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr/lit"
+  code "[$L] bob: zr/lit:k (anchored at zr/lit)"          201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/lit:k&kind=action&exec=public&$WALL"
+  body "[$L] a plain reown lists the anchored definitions" '"route":"zr/{id}/sub/{id}:y"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"alice","path":"zr","subtree":false}' "$B/admin/reown"
+  code "[$L] bob can no longer manage zr/{id}:x"          403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}:x/policy"
+  code "[$L] bob can no longer manage zr/{id}/sub/{id}:y" 403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}/sub/{id}:y/policy"
+  code "[$L] alice manages zr/{id}:x"                     204 -H "$AH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}:x/policy"
+  code "[$L] a definition anchored at zr/lit stays bob's" 204 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/lit:k/policy"
+  stop_host
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -175,6 +251,9 @@ done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
+
+say "Definitions never outlive their anchor, three principals (restact#373)"
+anchored_definitions "strict/auth"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -237,6 +316,8 @@ done
 # the engine verb it authorizes still resolves + executes in a worker.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
+say "Anchored definitions under process isolation"
+anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

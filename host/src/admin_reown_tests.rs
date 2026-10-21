@@ -554,13 +554,16 @@ async fn reown_exact_path_moves_object_and_verbs_on_it() {
         assert_eq!(resp["subtree"], json!(false));
         assert_eq!(resp["dryRun"], json!(false));
         assert_eq!(resp["objects"], json!(1), "only the object itself: {resp}");
-        assert_eq!(routes(&resp), vec![fx.elev(), fx.v()], "only the verbs on the object, not the pattern hook: {resp}");
+        let mut want = vec![fx.hook(), fx.elev(), fx.v()];
+        want.sort();
+        assert_eq!(routes(&resp), want, "the verbs on the object and the definitions anchored at it: {resp}");
         assert_eq!(fx.obj_owner(&fx.acme).await, "alice");
         assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
         assert_eq!(fx.verb_owner("alice", &fx.elev()).await, "alice");
-        // Not selected with subtree:false.
+        assert_eq!(fx.verb_owner("alice", &fx.hook()).await, "alice", "the pattern hook is anchored at acme");
+        // Not selected with subtree:false: the descendant object, and a sibling's definitions.
         assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
-        assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &format!("{}:v", fx.acmex)).await, "bob");
     });
 }
 
