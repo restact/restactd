@@ -162,7 +162,7 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   after the first lands. A single `PUT` carrying both members already behaves like A4. The
   call-time check still admits the second `set` (restact#448).
 - A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
-- The change is host-side and channel-neutral. The HTTP API, the verbsmith bridge and the plugins
+- The change is host-side and channel-neutral. The HTTP API, the restact-mcp bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
 
 **Alternatives considered.**

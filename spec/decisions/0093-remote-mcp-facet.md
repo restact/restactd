@@ -12,7 +12,7 @@ summary: >-
 A REST:ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
 that wants to drive one has two options, both mediated:
 
-1. **The verbsmith stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
+1. **The restact-mcp stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
    process spawned by the agent harness (stdio transport), holding the host base URL and
    bearer in its own environment, translating MCP `tools/call` into HTTP. It works — the
    consumer's entire live-agent loop runs through it — but it is structurally
@@ -43,7 +43,7 @@ Two pieces of evidence shape the tool-surface decision (D4):
   evaluation found that present-but-miswired generated per-route tools captured model tool
   choice and collapsed task success, while the small generic set carried the baseline. A large,
   generated, per-route tool surface *dominates* model attention and is a reliability liability.
-- **The generic-tool surface is proven.** The verbsmith bridge's small built-in set —
+- **The generic-tool surface is proven.** The restact-mcp bridge's small built-in set —
   `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`mcp/src/tools.rs`)
   — carried a full agent baseline before any dynamic tool was callable.
 
@@ -105,7 +105,7 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 `tools/list` returns a **fixed, small set**, identical for every caller and every
 connection (the 2026-07-28 prohibition on per-connection tool lists makes anything else
 non-conformant; the evaluation evidence above makes anything else unwise). v1 set,
-mirroring the verbsmith bridge's proven built-ins (`mcp/src/tools.rs`) by name
+mirroring the restact-mcp bridge's proven built-ins (`mcp/src/tools.rs`) by name
 where a counterpart exists:
 
 - **`invoke_verb`** — invoke any verb by its **concrete** route (`route`, `input`):
@@ -133,7 +133,7 @@ deploy-class tools (`deploy_verb`/`delete_verb`). Mutation in a well-formed REST
 application flows through action verbs, which `invoke_verb` fully reaches under the
 caller's own execute grants; the raw write and deploy planes are the sharpest capabilities
 the host has, and the bridge itself exposes them behind client-side opt-out gates
-(`VERBSMITH_ALLOW_DATA_WRITES`, `VERBSMITH_ALLOW_DEPLOY`, both default to allowed). The facet has no facet-level connection or request ceiling beyond the principal's
+(`RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_DEPLOY`, both default to allowed). The facet has no facet-level connection or request ceiling beyond the principal's
 metering (D6.4), and an anonymous-open host gets the same posture as its HTTP plane
 (operator-gated at the perimeter). A later version MAY add them behind a server-side opt-in; starting without them keeps the new
 ingress's v1 blast radius at "what the caller's verbs already permit."
@@ -179,7 +179,7 @@ this token or contract-changing under a new one, per D5.
 - The host grows an optional dependency on rmcp 3.1.x behind the enable gate. Off by
   default, the facet contributes no listener behavior, no discovery token, and no attack
   surface.
-- The tool surface is deliberately duller than the verbsmith bridge's (no dynamic tools,
+- The tool surface is deliberately duller than the restact-mcp bridge's (no dynamic tools,
   no forge, no data writes in v1). The bridge remains the right vehicle for a *local*,
   trusted agent that wants those extras behind its own gates; the facet is the right
   vehicle for a *remote* caller. They are complements in v1, not substitutes — a later
@@ -195,14 +195,14 @@ this token or contract-changing under a new one, per D5.
 ## Alternatives considered
 
 - **A standalone MCP bridge sidecar** (a separate deployable terminating MCP and
-  forwarding HTTP — the verbsmith architecture, networked). Rejected: it duplicates the
+  forwarding HTTP — the restact-mcp architecture, networked). Rejected: it duplicates the
   host's authentication reasoning in a second process (bearer pass-through or, worse, a
   bridge-held credential acting as confused deputy for many callers), adds a second port
   and TLS story to every deployment, and must poll or re-implement discovery. In-host, the
   identity chain, the discovery document, and the dispatch internals are simply *there*.
-- **Evolving the verbsmith stdio bridge into the remote server.** Rejected: verbsmith is a
+- **Evolving the restact-mcp stdio bridge into the remote server.** Rejected: restact-mcp is a
   client-side component by design — it holds *its* operator's credential and multi-host
-  routing config in local env, and its write/deploy gates (`VERBSMITH_ALLOW_*`) are
+  routing config in local env, and its write/deploy gates (`RESTACT_MCP_ALLOW_*`) are
   client-side policy, meaningful only when the bridge and its operator are the same trust
   domain. Networking it inverts that model into exactly the confused-deputy sidecar above.
   The bridge stays what it is; a later *thinning* of its transport internals onto the

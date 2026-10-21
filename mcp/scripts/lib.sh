@@ -13,9 +13,8 @@ set -u
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restactd}"
-# restact-mcp is now a workspace member, so `cargo build -p restact-mcp` lands its binary in the
-# shared WORKSPACE target/ (repo root), not mcp/target/ — unlike the old standalone repo, where
-# the crate root and the build output shared one directory.
+# restact-mcp is a workspace member, so `cargo build -p restact-mcp` lands its binary in the
+# shared WORKSPACE target/ (repo root), not mcp/target/.
 VBIN="${VBIN:-$REPO_ROOT/target/debug/restact-mcp}"
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (shared with scripts/).
 . "$REPO_ROOT/scripts/lib/test-host.sh"

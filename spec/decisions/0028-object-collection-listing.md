@@ -120,7 +120,7 @@ The shared core already takes a prefix. `ExecCtx::query_objects` has a `prefix` 
 binds it (ADR-0071 amendment, A3). On the HTTP side this is a parameter, a validator and a feature
 token.
 
-Both MCP `list_objects` tools fake it today (verbsmith's `filter_objects_by_prefix`, the host
+Both MCP `list_objects` tools fake it today (restact-mcp's `filter_objects_by_prefix`, the host
 facet's `filter_by_prefix`): they drop non-matching entries from the page the host returned, so a
 caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
 
@@ -262,7 +262,7 @@ skip or repeat rows, as any change of order would.
 **L8. Discovery and the absent host.** A host that does not advertise `object-listing-prefix` may
 ignore `prefix`, as a host without `object-query` may ignore `filter`, so a client MUST NOT send it
 unless the token is advertised. That is the draft rule. A client that needs a subtree on such a host
-pages the whole listing and filters, which is what verbsmith does there (L10). The reference host
+pages the whole listing and filters, which is what restact-mcp does there (L10). The reference host
 advertises the token wherever it advertises `object-listing`.
 
 **L9. OpenAPI.** `openapi_doc.rs` needs no change: it generates operations only for deployed verbs,
@@ -282,11 +282,11 @@ tool error carrying the host's problem. A page token is bound to the head, so a 
 walk by repeating the same prefix.
 - The host facet passes the head into `list_objects_op` and keeps `filter_by_prefix` for the tail
   only.
-- verbsmith also talks to other hosts. When the head is non-empty it discovers first. On a host
+- restact-mcp also talks to other hosts. When the head is non-empty it discovers first. On a host
   advertising `object-listing-prefix` it sends the head as `prefix=` (form-encoded by the query
   builder, like `pageToken`) and filters bridge-side only by the tail. Elsewhere it sends no
   `prefix=` and filters by the whole prefix, as today (`filter_objects_by_prefix`). The rows are the
-  same either way. verbsmith keeps its stricter `route::data_path` check on the argument, and
+  same either way. restact-mcp keeps its stricter `route::data_path` check on the argument, and
   `mcp/SPEC-GAPS.md` (j) becomes shipped.
 
 **L11. Standard surfaces.** No `wit/` change. On restact-specs branch `feat/list-prefix`, the draft
@@ -362,7 +362,7 @@ approved all three on 2026-10-19.
 
 HTTP API: the new parameter and its two `400`s, and byte order on PostgreSQL. Host MCP facet:
 `list_objects` sends the prefix's head to the server, matches a tail locally, and returns the host's
-refusal as a tool error. verbsmith bridge: the same split where the token is advertised, the
+refusal as a tool error. restact-mcp bridge: the same split where the token is advertised, the
 bridge-side filter elsewhere, the same rows either way. `plugins/` skills: the `restact-data-plane`
 listing cheat-sheet (`references/listing-and-sse.md`) and its `SKILL.md` gain the parameter, the
 trailing-`/` rule and the gating rule; `docs/http-api.md` is their canonical source, so
@@ -390,11 +390,11 @@ diagnostics (L6). JS and Python runners: unchanged.
 - On Mem and Fs, a path that contains U+0000 cannot be reached by a prefix that includes the NUL,
   only under a shorter prefix.
 - A token from an unprefixed walk is refused if the client adds `prefix` part-way through; the client
-  restarts the walk. verbsmith can hit this once, when a host gains the token between two calls.
+  restarts the walk. restact-mcp can hit this once, when a host gains the token between two calls.
 
 ### References
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
 ADR-0092; draft §Object collection listing, §Collections, Security Considerations; restact#291,
-restact#378, restact#380, restact#456, restact#458; stackumi#690; verbsmith `mcp/SPEC-GAPS.md` (j);
+restact#378, restact#380, restact#456, restact#458; stackumi#690; restact-mcp `mcp/SPEC-GAPS.md` (j);
 research memo A (`spec/decisions/board/research-memo-A.md`).

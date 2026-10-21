@@ -38,7 +38,7 @@ grants section also requires a server that accepts cookie-borne sessions to appl
 **Shipped postures this must keep working.** The container image binds `0.0.0.0:8080` (port
 publishing needs it), `make docker-run` publishes it on `127.0.0.1`, and the image `HEALTHCHECK`
 curls `http://127.0.0.1:8080/healthz`. Kubernetes probes address the pod by IP. The black-box suites,
-the conformance runner, the verbsmith bridge and the plugin scripts reach the host as `localhost` and
+the conformance runner, the restact-mcp bridge and the plugin scripts reach the host as `localhost` and
 send no `Origin`.
 
 ## Decisions
@@ -190,7 +190,7 @@ Operator-visible changes, all intentional:
   request under `*`, or any request from a listed origin, is unaffected.
 - `/mcp` refuses a present `Origin` that is neither same-origin nor listed. With CORS off it used to
   check nothing.
-- Unchanged: curl, the SDKs, the verbsmith bridge, the conformance runner, the plugin scripts and the
+- Unchanged: curl, the SDKs, the restact-mcp bridge, the conformance runner, the plugin scripts and the
   black-box suites (no `Origin`, no `Sec-Fetch-Site`, `Host: localhost`).
 
 Record changes:
@@ -205,7 +205,7 @@ Record changes:
 - **HTTP API:** both guards apply to every route. Same-origin browser clients (the bundled site and
   playground, a web UI served from the host's origin) are unaffected. Cross-origin browser clients need
   a listed origin, or a preflighted request under `*`.
-- **Verbsmith bridge (`mcp/`):** a non-browser client; it sends no `Origin`. A host it reaches by a
+- **restact-mcp bridge (`mcp/`):** a non-browser client; it sends no `Origin`. A host it reaches by a
   non-loopback name must list that name, the same name its browser users need.
 - **`plugins/` skills:** the client scripts use curl against `RESTACT_URL`, so the same applies. The
   cheat-sheets that list error responses or environment variables gain the `403` and

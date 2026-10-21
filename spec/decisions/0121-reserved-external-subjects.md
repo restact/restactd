@@ -417,7 +417,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
   A handler that reads identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
   host-resolved principal (`RouteContext.principal` is `pub(crate)`, read only by `mediated_call`), so
   such a handler has to apply the same rules itself.
-- **Verbsmith bridge (`mcp/`):** forwards the caller's bearer, so it sees an ordinary `401`. No change.
+- **restact-mcp bridge (`mcp/`):** forwards the caller's bearer, so it sees an ordinary `401`. No change.
 - **Remote `/mcp` facet:** D2.
 - **`plugins/` skills:** the config cheat-sheet gains the two variables; the client scripts are
   unchanged.

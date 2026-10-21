@@ -109,7 +109,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     operator-log line says the REOWN subject was refused because the signal was absent. The signal
     is a reference-host mechanism: not a draft requirement (the draft's exemption is a MAY, and a
     host that exempts in fewer cases stays conformant) and not registered. It is named so that no
-    bridge or SDK sends it by default, is kept out of verbsmith's forwarded header set
+    bridge or SDK sends it by default, is kept out of restact-mcp's forwarded header set
     (`mcp/src/host.rs:555-568`), and is documented beside `RESTACT_ADMIN_REOWN`.
   - **How the result travels.** It reaches the one creation-admission function (D2) as the origin
     enum `Request { operator_exempt }` versus `VerbFrame`, and `VerbFrame` carries no exempt field.
@@ -323,7 +323,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     `object-binding` row does not hold on an authenticated `implicit` host without inheritance.
   - **Older servers.** A client that needs the guarantee from a server that does not advertise
     `ancestor-creation-guard` can check each ancestor's creator through `?meta=provenance` where
-    `object-provenance` is advertised. This is advice, not a requirement. verbsmith's
+    `object-provenance` is advertised. This is advice, not a requirement. restact-mcp's
     `host_features` result and its startup log flag a host that lacks the token while its
     `service.objectBinding` is `auto-create` or `strict`, or while it advertises
     `object-policy-inheritance`. The flag is never keyed on the `object-binding` token. There is no
@@ -418,7 +418,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     hook is part of the cell, because data-plane hooks resolve in the parent.
   - **Corrections in the same change.** ADR-0029's "No genuine ties" paragraph, the
     `registry.rs:585-592` and `:597-600` comments, and restact-specs `concepts.md:91`. Natives
-    registered through `HostBuilder` are included in the audit. verbsmith's `kind_for_route` adopts
+    registered through `HostBuilder` are included in the audit. restact-mcp's `kind_for_route` adopts
     the D8 order.
 
 - **D9 — The shadowing rule (answers #213).** An object's owner may shadow an inherited
@@ -739,7 +739,7 @@ advertise `ancestor-creation-guard`; without that companion the server predates 
 
 ## Channel reach
 
-Host-side, and the same refusal on every channel: the HTTP API, the verbsmith bridge (Problem
+Host-side, and the same refusal on every channel: the HTTP API, the restact-mcp bridge (Problem
 Details pass through) and the `plugins/` skills all see the same 409 and detail. Edits:
 - `docs/http-api.md`: split the 409 row by `restact_code`.
 - `docs/configuration.md`: the "Who may define a verb where" section (its "create every collection
@@ -767,7 +767,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   children and to prefer server-unique ids for children.
 - H6's sentence goes in `plugins/restact-client/skills/restact-auth-tokens/SKILL.md` and
   `plugins/README.md`.
-- verbsmith: the `host_features` flag (D5), `kind_for_route` in D8 order, the operator signal kept
+- restact-mcp: the `host_features` flag (D5), `kind_for_route` in D8 order, the operator signal kept
   out of its forwarded header set (D1), and an error hint for `ancestor-claim` if the bridge maps
   codes to hints. One assertion in `mcp/scripts/m7-data-tools.sh`: `put_object` above a foreign
   object returns a tool result with `isError: true`, never a JSON-RPC error, and both its first
@@ -814,7 +814,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - **H5, the confused deputy through shadows (D9).** Phase 1 leaves it open. A shadow action can
   spend a visitor's model budget; a read-only delegated grant prevents it, and is the visitor's
   mitigation (D9). The client definition pin (S5) is a follow-up issue (#390); it names the
-  verbsmith dynamic tools and the facet's `invoke_verb` as first consumers, and the draft's
+  restact-mcp dynamic tools and the facet's `invoke_verb` as first consumers, and the draft's
   defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is
   accepted, would let class owners close it per verb.
 - **H5b, service-root verbs.** Any authenticated principal may deploy an unbound root verb
@@ -938,7 +938,7 @@ this ADR links it (stackumi/stackumi#681).
 ### Independent implementations and tools
 
 - Independent implementations now need an ordered descendant probe on the object store.
-- Verbsmith: an optional hint only.
+- restact-mcp: an optional hint only.
 - This repo: `scripts/object-binding-test.sh` encodes flow 1 as the canonical refusal cell.
 
 ## Implementation plan (dispatchable briefs; each starts with a failing-tests step)
@@ -955,7 +955,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
    guard merges.
 1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders × {in-process, isolation,
    after restart, including PG} with the left-to-right winner, CORE/RES-05, and the parity cell
-   with a hook. Corrects ADR-0029, the `registry.rs` comments and verbsmith's `kind_for_route`.
+   with a hook. Corrects ADR-0029, the `registry.rs` comments and restact-mcp's `kind_for_route`.
 2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem/Fs default
    and the PG override, and the bench that sets K. No behaviour change. Tests: Mem and Fs probe
    tests, D3's `pg_a_ancestry_*` collation, ownerless and plan-shape tests, and rows visited ≤ K on

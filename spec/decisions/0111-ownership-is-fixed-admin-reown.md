@@ -454,7 +454,7 @@ The item numbers are cited by code and tests; they are stable labels.
   path with no `$policy`, now admits only the first creator's later writes: the first invoker's
   bound `set` creates the object and owns it, and a second invoker is refused `403`. Before, the
   object stayed ownerless and every caller could write it.
-- **verbsmith (`mcp/`)** never sent `owner`; `put_object` passes a body through, so the host's refusal reaches the model unchanged.
+- **restact-mcp (`mcp/`)** never sent `owner`; `put_object` passes a body through, so the host's refusal reaches the model unchanged.
 - `RESTACT_ADMIN_REOWN` is documented in `docs/configuration.md` and the route in `docs/http-api.md`.
 
 ## Channel reach

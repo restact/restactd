@@ -184,7 +184,7 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant; Chris accep
 ## Channel reach
 
 Host-side and channel-neutral. It changes how the host loads its own compiled code, not any request or
-response. The HTTP API, the verbsmith bridge and the plugins see only boot and first-request latency.
+response. The HTTP API, the restact-mcp bridge and the plugins see only boot and first-request latency.
 
 ## Residual risk
 

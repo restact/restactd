@@ -111,7 +111,7 @@ Withdrawn (Engineer, engineer-r1:485): eng-3, "into A-architect-2/3. Its test ce
 | ai-r1-4 | H6 sentence; exempt-create log; verb-frame cells (revises ai-2) | A (pred) | A (pred) | A | A (pred) | A (pred) | A | 6 | passes (pred) |
 | ai-r1-5 | Explicit request header on the reference host (AI: "recommended, not a condition") (revises ai-3) | A (pred) | A (pred, "recommended, not a condition") | A | A (pred, registered beside {{admin-reown}}) | A (pred, "as a recommendation") | A ("required on the reference host via sec-r1-4") | 6 | passes (pred); required-vs-recommended noted in §4.3 |
 | ai-r1-6 | Security Considerations bullet: read-only delegated grant; sub-token host fact (merges ai-6, sec-8) | A (pred) | A (pred) | A | AwC(ra-r1-9) (pred) | A (pred) | A | 5 +1 cond met | passes (pred) |
-| ai-r1-7 | D5 client sentence non-normative; verbsmith flag (revises ai-9) | A (pred) | A (pred) | A | A (pred) | A (pred) | A | 6 | passes (pred) |
+| ai-r1-7 | D5 client sentence non-normative; restact-mcp flag (revises ai-9) | A (pred) | A (pred) | A | A (pred) | A (pred) | A | 6 | passes (pred) |
 | ai-r1-8 | M12 issue before acceptance; trigger; cases; interim guidance (revises ai-11) | AwC(arch-r1-11) (pred) | A (pred) | A | A (pred) | A (pred) | A | 5 +1 open | passes (pred) |
 | ai-r1-9 | D8 parity cell (new) | — | — | A | — | — | A | 2 | under-voted (AI's and Se's M8 condition) |
 
@@ -405,9 +405,9 @@ client handling 409. They diverge on flow 6:
 
 | From | Finding | Proposed disposition |
 |---|---|---|
-| AI (ai-r1:512-521) | verbsmith: omit `structuredContent` on `isError` results (VS Code fallback, Cursor `outputSchema` bug) | File a restactd bridge issue. Not filed: a search of stackumi/restactd for "structuredContent" returned nothing |
+| AI (ai-r1:512-521) | restact-mcp: omit `structuredContent` on `isError` results (VS Code fallback, Cursor `outputSchema` bug) | File a restactd bridge issue. Not filed: a search of stackumi/restactd for "structuredContent" returned nothing |
 | AI (ai-r1:523-524) | Mark `ancestor-claim`, `object-binding`, `delegation-bound` non-retryable when MCP gains the field (SEP-2643) | Note in the same bridge issue |
-| AI (ai-r1:525-526) | verbsmith `kind_for_route` adopts the D8 order | Add to the D8 plan step, or file beside #370 |
+| AI (ai-r1:525-526) | restact-mcp `kind_for_route` adopts the D8 order | Add to the D8 plan step, or file beside #370 |
 | AI (ai-r1:527-531) | Optional agent-behaviour eval, not a CI gate | File as an enhancement, or drop |
 | Security (security-r1:560-568) | M12: in-band consent primitive (a `create` grant from the descendants' owner) | M12 issue content. It conflicts with arch-r1-11's "only a `create` grant from the owners already above" (architect-r1:446-447); record both in the issue |
 | Security (security-r1:569-573) | Covering index `((attrs->>'$owner'), object_path text_pattern_ops)` | Engineer's bench input; needed for Form 2 (item 3) |

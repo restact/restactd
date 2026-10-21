@@ -1,6 +1,6 @@
 ---
-slug: verbsmith-bridge
-name: verbsmith-bridge
+slug: mcp-bridge
+name: mcp-bridge
 type: concept
 sources:
   - path: mcp/src/main.rs
@@ -10,4 +10,4 @@ links:
     relation: relates
 ---
 
-# verbsmith-bridge
+# mcp-bridge

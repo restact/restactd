@@ -221,7 +221,7 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 | `examples/` | example verbs and the JavaScript and Python runner components |
 | `site/` | the built-in static site and playground |
 | `conformance/` | the black-box conformance suite |
-| `mcp/` | the verbsmith MCP bridge |
+| `mcp/` | the restact-mcp bridge |
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |
 | `openapi/` | the `x-restact` OpenAPI extension schema and examples |
 | `spec/` | maintainer design notes |

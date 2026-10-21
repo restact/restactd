@@ -82,7 +82,7 @@ test('context: persons and externals appear when their sources exist', () => {
   assert.match(dsl, /restactd\.host -> origins\b/);
   assert.match(dsl, /restactd\.host -> otel\b/);
   assert.match(dsl, /restactd\.host -> secrets\b/);
-  assert.match(dsl, /agent -> verbsmith\.bridge\b/);
+  assert.match(dsl, /agent -> restact-mcp\.bridge\b/);
 });
 
 test('context: externals and agent vanish when their source is absent', () => {
@@ -91,10 +91,10 @@ test('context: externals and agent vanish when their source is absent', () => {
     rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml'); rm(r, 'mcp');
   });
   const dsl = gen(d);
-  for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'verbsmith']) {
+  for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'restact-mcp']) {
     assert.doesNotMatch(dsl, new RegExp(`^\\s*${id} = `, 'm'), id);
   }
-  assert.doesNotMatch(dsl, /VerbsmithComponents/);
+  assert.doesNotMatch(dsl, /BridgeComponents/);
   assert.match(dsl, /^\s*client = person/m);
   assert.match(dsl, /^\s*author = person/m);
 });
@@ -187,8 +187,8 @@ test('edges: --min-calls only decides which edges the overview HostComponents hi
   const dsl = gen(FULL);
   assert.match(viewBody(dsl, 'HostComponents'), /exclude "relationship\.tag==Minor"/);
   assert.doesNotMatch(viewBody(dsl, 'HostHttpSurface'), /Minor/);
-  assert.match(viewBody(dsl, 'VerbsmithComponents'), /exclude "relationship\.tag==Minor"/);
-  assert.doesNotMatch(gen(FULL, 1), /verbsmith\.bridge\.tools -> verbsmith\.bridge\.client .*Minor/);
+  assert.match(viewBody(dsl, 'BridgeComponents'), /exclude "relationship\.tag==Minor"/);
+  assert.doesNotMatch(gen(FULL, 1), /restact-mcp\.bridge\.tools -> restact-mcp\.bridge\.client .*Minor/);
 });
 
 const INTERNAL = [/\bADR-?\d/i, /#\d+/, /spec\/decisions/, /\bD\d+\b/, /\bM\d+\b/, /\bT\d+[a-z]?\.\d+/, /SEC-\w+/, /DESIGN\.md|CLAUDE\.md/, /\bPhase \d/, /[Mm]ilestone/, /amendment §/, /\bspike\b/i];
@@ -263,14 +263,14 @@ test('edges naming a module that is not on disk are ignored', () => {
 test('views: exact key set', () => {
   assert.deepEqual(viewKeys(gen(FULL)).sort(), [
     'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
-    'HostExecutionEngine', 'HostExecutorBackends', 'HostHttpSurface', 'HostSupport', 'SystemContext', 'VerbsmithComponents',
+    'HostExecutionEngine', 'HostExecutorBackends', 'HostHttpSurface', 'HostSupport', 'SystemContext', 'BridgeComponents',
   ]);
 });
 
 test('views: every view has autoLayout; non-group views use include *', () => {
   const dsl = gen(FULL);
   for (const k of viewKeys(dsl)) assert.match(viewBody(dsl, k), /autoLayout/, k);
-  for (const k of ['SystemContext', 'Containers', 'VerbsmithComponents']) assert.match(viewBody(dsl, k), /include \*/, k);
+  for (const k of ['SystemContext', 'Containers', 'BridgeComponents']) assert.match(viewBody(dsl, k), /include \*/, k);
 });
 
 const inc = (dsl, k) => [...viewBody(dsl, k).matchAll(/include\s+restactd\.host\.(\w+)/g)].map((m) => m[1]).sort();
@@ -310,13 +310,13 @@ test('a group over 12 members splits into numbered views by sorted module name',
   assert.ok(!viewKeys(dsl).includes('HostSupport'));
 });
 
-test('verbsmith components come from mcp/src', () => {
+test('restact-mcp components come from mcp/src', () => {
   const dsl = gen(FULL);
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();
   assert.deepEqual(names, ['client', 'main', 'tools']);
-  assert.match(dsl, /verbsmith\.bridge\.main -> verbsmith\.bridge\.tools "uses"(?: "" "Minor")?$/m);
-  assert.match(dsl, /verbsmith\.bridge\.tools -> verbsmith\.bridge\.client "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /restact-mcp\.bridge\.main -> restact-mcp\.bridge\.tools "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /restact-mcp\.bridge\.tools -> restact-mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
 });
 
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
@@ -330,7 +330,7 @@ test('minimal repo generates (no mcp, no externals, no deployment)', () => {
   const dsl = generate({ root: MINIMAL, wiringPath: path.join(MINIMAL, 'wiring.json'), themePath: THEME });
   assert.match(dsl, /HostComponents/);
   assert.deepEqual(groups(containerBlock(dsl, 'host')), { 'HTTP surface': ['lib'] });
-  assert.ok(!viewKeys(dsl).includes('VerbsmithComponents'));
+  assert.ok(!viewKeys(dsl).includes('BridgeComponents'));
 });
 
 test('deterministic and sorted', () => {

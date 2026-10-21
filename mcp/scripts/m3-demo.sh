@@ -22,10 +22,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-# -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here (was the
-# standalone repo's scripts/seed-demo.sh, dropped on this crate's move into the restact
-# workspace at mcp/ — it also backed a human-runnable DEMO.md walkthrough that doesn't
-# apply in-repo; both live on in the archived standalone restact-mcp repo's git history).
+# -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here.
 # 8 `library/book/<n>` objects, each `{title, pages}` (pages as a numeric STRING —
 # REST:ACT property values are strings; the forged JS verb below does the
 # `Number(...)` parse, the same idiom as every other JS verb in this repo, e.g.
