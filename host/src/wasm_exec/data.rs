@@ -2446,10 +2446,10 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &str) -> InvokeError {
-        tracing::warn!(
-            "policy anchor walk failed closed for '{}': {e}",
-            crate::egress::escape_field(object_path)
-        );
+        emit_fault_record((
+            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
+            e.to_string(),
+        ));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -2487,10 +2487,10 @@ impl ExecCtx {
                 // restact#205: an unreadable or malformed ancestor record is
                 // "cannot tell who governs", which denies; it never resolves to the
                 // public default.
-                tracing::warn!(
-                    "policy anchor walk failed closed for '{}': {e}",
-                    crate::egress::escape_field(object_path)
-                );
+                emit_fault_record((
+                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
+                    e.to_string(),
+                ));
                 EffectivePolicy::unresolvable(own_attrs)
             }
         }
@@ -7242,6 +7242,68 @@ mod tests {
             let _ = store_fault("after/panic", "write", &io_err("later fault"));
         });
         assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
+    }
+
+    /// restact#395: a fault recorded INSIDE the capture before the closure panics is still
+    /// logged (once) when the guard drops, not only cleared. The test above pins the clearing.
+    #[test]
+    fn capture_store_fault_logs_a_fault_recorded_before_the_closure_panics() {
+        let text = logged(|| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                capture_store_fault(|| -> () {
+                    let _ = store_fault("before/panic", "write", &io_err("fault before the boom"));
+                    panic!("native hook boom")
+                })
+            }));
+            assert!(r.is_err());
+        });
+        assert_eq!(records_for(&text, "before/panic"), 1, "log was:\n{text}");
+        assert!(text.contains("fault before the boom"), "the io cause must be in the record:\n{text}");
+    }
+
+    fn anchor_walk_records(text: &str, path: &str) -> usize {
+        text.lines()
+            .filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'")))
+            .count()
+    }
+
+    /// restact#395: a gate that refuses on an unreadable ancestor, outside any capture, writes
+    /// ONE record carrying the object path.
+    #[test]
+    fn anchor_walk_refusal_outside_a_capture_logs_its_path_record_once() {
+        let (exec, fs) = exec_inherit_faulty();
+        fs.fail_get_attrs("ws");
+        let text = logged(|| {
+            let r = exec.ctx.check_creation_gate("ws/new1", &BTreeMap::new(), &alice(), false);
+            assert!(r.is_err(), "an unreadable ancestor must refuse, got {r:?}");
+        });
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+        assert_eq!(anchor_walk_records(&text, "ws/new1"), 1, "log was:\n{text}");
+    }
+
+    /// restact#395: a FAILED auto-create (the deploy path wraps `object_put` in
+    /// `capture_store_fault` and writes its own one record carrying the path) must not also
+    /// leave the anchor-walk record behind: the cause rides the caller's record instead. RED
+    /// today: `anchor_walk_refusal` logs straight through `tracing::warn!`, so the capture
+    /// neither absorbs it nor hands back a cause, and the path is logged twice.
+    #[test]
+    fn a_failed_auto_create_over_an_unreadable_ancestor_leaves_one_path_record() {
+        let (exec, fs) = exec_inherit_faulty();
+        fs.fail_get_attrs("ws");
+        let text = logged(|| {
+            let (put, cause) = capture_store_fault(|| exec.object_put("ws/new1", &alice(), BTreeMap::new(), None));
+            assert!(put.is_err(), "the create under an unreadable anchor must be refused, got {put:?}");
+            assert!(
+                cause.is_some(),
+                "the anchor-walk fault must come back as the cause for the caller's one record"
+            );
+        });
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+        assert_eq!(
+            anchor_walk_records(&text, "ws/new1"),
+            0,
+            "the capture must absorb the anchor-walk record (the caller logs the one record); log was:\n{text}"
+        );
     }
 
     // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited

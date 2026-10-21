@@ -172,6 +172,11 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	done
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
+.PHONY: check-wit-contract
+check-wit-contract: ## Fail on any wit/ declaration change (comments and blank lines are free); re-bless an approved additive change with scripts/check-wit-contract.sh --update (restact#374)
+	./scripts/check-wit-contract-selftest.sh
+	./scripts/check-wit-contract.sh
+
 .PHONY: check-bindings
 check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift from the canonical wit/ (regenerates into a throwaway tree; needs cargo-component)
 	./scripts/check-bindings.sh
@@ -188,7 +193,7 @@ ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work d
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)

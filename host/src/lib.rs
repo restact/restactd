@@ -2781,7 +2781,8 @@ fn build_worker_executor(
 fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
-    let mut buf = Vec::new();
+    // The request carries the compile-cache key, so the raw stdin bytes are wiped on drop too.
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     std::io::stdin().read_to_end(&mut buf)?;
     let req: process_exec::WireRequest = serde_json::from_slice(&buf)?;
 
@@ -2798,7 +2799,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _worker_root = telemetry::enter_worker_root();
         // ADR-0119 D3: root and key come from the parent's request, never from the environment.
         let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key),
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
             _ => None,
         };
         let exec = build_worker_executor(compile_cache)?;
