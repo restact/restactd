@@ -79,7 +79,7 @@ test: ## Unit tests (workspace)
 
 .PHONY: test-members
 test-members: ## Unit tests for the workspace members other than restactd (CI's lint-test); restactd's own suite is `make host-tests`
-	umask 022 && cargo test --workspace --exclude restactd
+	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
 host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's host-tests job; ~10 min warm, scripts/ci/host-tests.sh)

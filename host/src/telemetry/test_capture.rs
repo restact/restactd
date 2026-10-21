@@ -89,8 +89,48 @@ impl Visit for FieldVisitor {
     }
 }
 
+/// Why spans vanished from a capture (restact#339); called by every `CaptureLayer::new()`: `tracing-core` keeps a `has_just_one`
+/// flag that `register_dispatch` recomputes as "at most one LIVE dispatcher". While it is
+/// set, a callsite's FIRST hit takes its interest from the hitting thread's own current
+/// dispatcher, not from the registry. So with a single capture live, a thread with no scoped
+/// dispatcher (another test's, or a pool thread) that is first to reach `restact.invoke` or
+/// `http.server` caches `Interest::never` for the whole process, and the capture sees nothing.
+/// Dropping other tests' guards pushes the count back to one, which is why it only bites
+/// under load.
+///
+/// Two never-dropped dispatchers keep the count at two or more for the life of the process,
+/// so a first hit always combines every live dispatcher. They answer `sometimes` to every
+/// callsite (never `never`), `false` to `enabled`, and an `OFF` max-level hint, so they
+/// record nothing and do not raise the static level.
+fn keep_callsite_registry_in_many_mode() {
+    use tracing::subscriber::Interest;
+    struct Keep;
+    impl tracing::Subscriber for Keep {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::OFF)
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static KEEP: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| [tracing::Dispatch::new(Keep), tracing::Dispatch::new(Keep)]);
+}
+
 impl CaptureLayer {
     pub(crate) fn new() -> Self {
+        keep_callsite_registry_in_many_mode();
         Self::default()
     }
 

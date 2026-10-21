@@ -646,7 +646,7 @@ async fn reown_skips_and_counts_secret_slots() {
     let tag = new_tag();
     let ws = format!("ws/s{tag}");
     let slot = format!("{ws}/secrets/key");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = crate::secrets::test_dirs::private_tempdir();
     let backend = crate::secrets::FileSecretsBackend::open(dir.path().join("secrets.json")).expect("secrets backend");
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");

@@ -618,6 +618,19 @@ const FORGED_PATH_ESC: &str = "things/x\\x0afatal\\x20c7sforged";
 /// spelled with the escaped value; `exact` demands full-line equality
 /// (sites whose line carries no `{e}`). Masks os-error digits only.
 fn assert_one_escaped_record(stderr: &str, head: &str, exact: bool) {
+    assert_escaped_records(stderr, head, exact, false);
+}
+
+/// The same property for a site that can legitimately fire more than once while
+/// the test waits (a 1 s schedule; restact#437): at least one record, and EVERY
+/// line carrying the marker is a whole escaped record. A forged line or a record
+/// split across two lines still fails, because the split half starts with
+/// neither `head` nor the stem.
+fn assert_escaped_records_repeating(stderr: &str, head: &str, exact: bool) {
+    assert_escaped_records(stderr, head, exact, true);
+}
+
+fn assert_escaped_records(stderr: &str, head: &str, exact: bool, repeats_ok: bool) {
     let carrying: Vec<String> = stderr
         .lines()
         .filter(|l| l.contains(MARK))
@@ -628,24 +641,32 @@ fn assert_one_escaped_record(stderr: &str, head: &str, exact: bool) {
         "P-1: a caller/guest/deployer-chosen value forged a stderr line starting {FORGED_PREFIX:?}; \
          full stderr:\n{stderr}"
     );
-    assert_eq!(
-        carrying.len(),
-        1,
-        "P-1: exactly ONE stderr line may carry the forged value ({MARK:?}) -- one real record, \
-         never split into two; carrying lines: {carrying:#?}\nfull stderr:\n{stderr}"
-    );
-    let line = &carrying[0];
-    if exact {
-        assert_eq!(
-            line, head,
-            "P-1: the record must carry the value escaped (\\x0a, \\x20); full stderr:\n{stderr}"
+    if repeats_ok {
+        assert!(
+            !carrying.is_empty(),
+            "P-1: at least one record must carry the value ({MARK:?}); full stderr:\n{stderr}"
         );
     } else {
-        assert!(
-            line.starts_with(head),
-            "P-1: the record must start with {head:?} (the value escaped: \\x0a, \\x20); got \
-             {line:?}\nfull stderr:\n{stderr}"
+        assert_eq!(
+            carrying.len(),
+            1,
+            "P-1: exactly ONE stderr line may carry the forged value ({MARK:?}) -- one real record, \
+             never split into two; carrying lines: {carrying:#?}\nfull stderr:\n{stderr}"
         );
+    }
+    for line in &carrying {
+        if exact {
+            assert_eq!(
+                line, head,
+                "P-1: the record must carry the value escaped (\\x0a, \\x20); full stderr:\n{stderr}"
+            );
+        } else {
+            assert!(
+                line.starts_with(head),
+                "P-1: the record must start with {head:?} (the value escaped: \\x0a, \\x20); got \
+                 {line:?}\nfull stderr:\n{stderr}"
+            );
+        }
     }
 }
 
@@ -1243,7 +1264,9 @@ fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
     let stderr = host.stderr_when(|s| s.contains(MARK));
-    assert_one_escaped_record(
+    // intervalSeconds=1 can fire again before the snapshot lands on a slow runner
+    // (restact#437): every marker line must be a whole escaped record, at least one.
+    assert_escaped_records_repeating(
         &stderr,
         &format!(
             "[schedule {id} -> c7ssched:go] firing failed: script-error: Error: x\\x0afatal c7sforged"
