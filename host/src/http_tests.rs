@@ -21892,3 +21892,45 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
     );
 }
+
+/// ureq 3 dials `http::Uri`'s host, not `url::Url`'s. The boot gate therefore
+/// hands the client the `url::Url` canonical serialization, so the checked host
+/// and the dialed host agree by construction (restact#502). Each raw form here
+/// is loopback under `url` but a different string to `http::Uri`.
+#[test]
+fn oidc_jwks_url_is_canonicalized_for_the_client() {
+    use crate::secure_jwks_url as canon;
+    assert_eq!(canon("http://127.1:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("http://0x7f.1:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("http://LOCALHOST:9/jwks").as_deref(), Some("http://localhost:9/jwks"));
+    assert_eq!(canon("http://%6cocalhost:9/jwks").as_deref(), Some("http://localhost:9/jwks"));
+    assert_eq!(canon("http://127.0.0.1.:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("HTTPS://Issuer.Example.com/jwks").as_deref(), Some("https://issuer.example.com/jwks"));
+    // A refused URL yields nothing to dial.
+    assert!(canon("http://evil.test/jwks").is_none());
+    // The smuggled host stays in the fragment, where no client dials it.
+    assert_eq!(canon("http://127.0.0.1#@evil.test/").as_deref(), Some("http://127.0.0.1/#@evil.test/"));
+}
+
+/// End to end: the string the gate returns is the one the provider dials, so a
+/// non-canonical loopback spelling reaches the real loopback listener.
+#[test]
+fn oidc_jwks_canonical_url_is_what_the_provider_dials() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let t = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"{"keys":[]}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    let url = crate::secure_jwks_url(&format!("http://127.1:{port}/jwks")).expect("loopback");
+    assert_eq!(url, format!("http://127.0.0.1:{port}/jwks"));
+    let p = crate::oidc::HttpJwksProvider::new(url, crate::oidc::DEFAULT_JWKS_TTL_SECS);
+    use crate::oidc::JwksProvider;
+    assert!(p.jwk_for_kid("none", 1_000_000).is_ok());
+    let _ = t.join();
+}

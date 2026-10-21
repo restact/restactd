@@ -2698,6 +2698,11 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
 /// not consult. `docs/dependency-majors-2026-09.md` O3 plans a ureq 3 bump;
 /// this function MUST be re-derived (a fresh differential re-check against
 /// whatever `http::Uri` accepts) at that bump, not assumed to still agree.
+#[cfg(test)]
+fn secure_jwks_url(raw: &str) -> Option<String> {
+    jwks_url_is_secure(raw).then(|| raw.to_string())
+}
+
 fn jwks_url_is_secure(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false; // unparseable → refused (fail-closed)
