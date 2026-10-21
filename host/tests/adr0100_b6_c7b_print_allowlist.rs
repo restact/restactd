@@ -134,6 +134,8 @@ type Entry = (&'static str, &'static str, &'static str);
 
 const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprint!("{}", e.render())"#, "clap usage error, before any subscriber exists"),
+    ("src/cli.rs", r#"eprintln!("restactd healthcheck: {msg}")"#, "healthcheck failure line (restact#505), a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd token mint: {msg}")"#, "token mint refusal line (restact#505), a one-shot subcommand with no subscriber"),
     (
         "src/lib.rs",
         r#"eprintln!("fatal: telemetry initialization failed: {e}")"#,
@@ -296,6 +298,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/lib.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
     ("src/lib.rs", r#"println!("{}", crate::cli::VERSION_LINE)"#, "D3 residual: the build line, first stdout line of a serving host"),
     ("src/cli.rs", r#"print!("{}", e.render())"#, "clap help and version output"),
+    ("src/cli.rs", r#"println!("{token}")"#, "token mint output: the token alone on stdout (restact#505)"),
+    ("src/cli.rs", r#"println!("{json}")"#, "token mint --json output (restact#505)"),
     ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
     ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];
