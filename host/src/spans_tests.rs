@@ -264,7 +264,7 @@ pub(crate) fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGu
     let filtered = layer.clone().with_filter(crate::telemetry::export_filter());
     let subscriber = tracing_subscriber::registry().with(filtered);
     let guard = tracing::subscriber::set_default(subscriber);
-    // Parallel tests' scoped subscribers race the global callsite interest cache; recompute it now.
+    // Recompute the interest of every callsite registered so far against the live dispatchers.
     tracing::callsite::rebuild_interest_cache();
     (layer, guard)
 }
@@ -2139,7 +2139,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     let (layer, _guard) = install_capture();
 
     let dir = std::env::temp_dir().join(format!("restact-spans-battery-secret-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    crate::secrets::test_dirs::create_private_dir(&dir);
     let file = dir.join("secrets.json");
     let _ = std::fs::remove_file(&file);
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");

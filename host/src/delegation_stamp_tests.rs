@@ -3643,7 +3643,7 @@ async fn m4_the_delegated_label_does_not_leak_onto_a_schedule_firing() {
 }
 
 /// Minor 2 / G11: a composition hop of a delegated request is `delegated` too.
-// Current-thread keeps the capture on one thread; the flake (restact#339) loses spans process-wide, so `install_capture` also rebuilds tracing's callsite interest cache (a mitigation).
+// restact#339: spans vanished because tracing-core cached `never` for a callsite first hit on a dispatcher-less thread; `install_capture` now keeps the registry in many-dispatcher mode.
 #[tokio::test]
 async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());

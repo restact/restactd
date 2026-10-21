@@ -1123,8 +1123,14 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
     }
 }
 
-/// D8: the code lives at most 120 s. At 119 s it still redeems; at 121 s it does
+/// D8: the code lives at most 120 s. At 90 s it still redeems; at 121 s it does
 /// not, and having been tried it stays dead even if the clock goes back.
+///
+/// restact#277: the clock is `now + CODE_CLOCK_SKEW_SECS`, so real time elapsed between
+/// mint and redeem eats into the skewed budget. At 119 s that left a 1 s window, which a
+/// loaded box overruns. 90 s leaves 30 s of real slack; the expiry side (121 s) cannot
+/// flake, since elapsed real time only pushes it further past the TTL. The product has
+/// no injectable clock beyond this skew, so the margin is widened instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_code_expires_after_120_seconds() {
     let _g = client_lock().await;
@@ -1135,7 +1141,7 @@ async fn deleg_client_code_expires_after_120_seconds() {
     let at = token(&uniq("alice"));
 
     let (g, v) = client_grant(&st, &at, json!({})).await;
-    crate::grants::CODE_CLOCK_SKEW_SECS.store(119, Ordering::SeqCst);
+    crate::grants::CODE_CLOCK_SKEW_SECS.store(90, Ordering::SeqCst);
     ok(redeem(&st, g["code"].as_str().unwrap(), &v).await);
 
     crate::grants::CODE_CLOCK_SKEW_SECS.store(0, Ordering::SeqCst);

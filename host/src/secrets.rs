@@ -927,12 +927,41 @@ pub(crate) mod conformance {
     }
 }
 
+/// Test fixtures for the secrets-file tests (restact#333). The file backend
+/// correctly refuses a group- or world-writable containing directory, and
+/// `tempdir()` / `create_dir_all` give `0777 & ~umask`, which is 0775 under the
+/// common umask 002. These make the directory 0700 so a test no longer depends
+/// on the shell's umask.
+#[cfg(test)]
+pub(crate) mod test_dirs {
+    use std::path::Path;
+
+    /// Restrict `dir` to its owner (0700).
+    pub(crate) fn make_private(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+
+    /// A fresh 0700 temp directory, whatever the umask.
+    pub(crate) fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        make_private(dir.path());
+        dir
+    }
+
+    /// `create_dir_all(dir)` then 0700 on `dir` itself.
+    pub(crate) fn create_private_dir(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("temp dir");
+        make_private(dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn scratch_path() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = super::test_dirs::private_tempdir();
         let path = dir.path().join("secrets.json");
         (dir, path)
     }
