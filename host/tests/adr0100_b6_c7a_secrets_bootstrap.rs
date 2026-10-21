@@ -1683,6 +1683,9 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
+        // The space in the header value is the point of this test; an external subject
+        // with whitespace is refused by default (restact#325).
+        ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
 
     // review-B6-c7a.md round 2's live probe: a caller-supplied `X-User`

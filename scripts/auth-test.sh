@@ -326,6 +326,68 @@ code "forwarded bob + bearer alice -> 403"   403 "${FUB[@]}" "${AH[@]}" -X POST 
 body "forwarded alice sees subject"          "alice" "${FU[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 stop_host
 
+# ---- Reserved external subjects (restact#325) -----------------------------------
+# A subject from the trusted header may not carry a reserved prefix, a colon or
+# interior whitespace; HS256 may mint any of those; a control character is refused
+# everywhere; a bad value of either variable stops the host at boot. Run in-process
+# and under process isolation.
+start_host_rxs() { # start_host_rxs <extra VAR=val ...>
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+    RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" "$@" \
+    ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
+  return 1
+}
+rxs_put() { # rxs_put <path> <curl-args...> -> HTTP status
+  local p="$1"; shift
+  curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$@" "$B/v1/$p"
+}
+rxs_block() { # rxs_block <label> <extra VAR=val ...>
+  local lbl="$1"; shift
+  say "Reserved external subjects ($lbl): trusted header, prefix agent:"
+  start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" "$@" || { echo "host did not start for the reserved-subject block; see $LOG"; exit 2; }
+  grep -qE 'reserved.*agent:|agent:.*reserved' "$LOG" && ok "$lbl: boot line states the reserved prefix" || bad "$lbl: no boot line naming the reserved prefix"
+  [ "$(rxs_put rxs/alice -H 'X-Forwarded-User: alice')" = 204 ] && ok "$lbl: ordinary header subject is served" || bad "$lbl: ordinary header subject refused"
+  for v in 'agent:ws:slug' 'repo:o/r:x' 'alice smith'; do
+    c="$(rxs_put rxs/refused -H "X-Forwarded-User: $v")"
+    [ "$c" = 401 ] && ok "$lbl: header '$v' -> 401" || bad "$lbl: header '$v' wanted 401, got $c"
+  done
+  code "$lbl: a refused header created nothing" 404 -H "Authorization: Bearer $(mint reader)" "$B/v1/rxs/refused"
+  c="$(rxs_put rxs/agent -H "Authorization: Bearer $(mint agent:ws:slug)")"
+  [ "$c" = 204 ] && ok "$lbl: HS256 may mint the reserved namespace" || bad "$lbl: HS256 agent:ws:slug wanted 204, got $c"
+  body "$lbl: provenance shows the HS256 agent subject" '"agent:ws:slug"' -H "Authorization: Bearer $(mint agent:ws:slug)" "$B/v1/rxs/agent?meta=provenance"
+  c="$(rxs_put rxs/spaced -H "Authorization: Bearer $(mint 'alice smith')")"
+  [ "$c" = 204 ] && ok "$lbl: HS256 is exempt from the whitespace rule" || bad "$lbl: HS256 'alice smith' wanted 204, got $c"
+  c="$(rxs_put rxs/ctl -H "Authorization: Bearer $(mint 'al\u0000ice')")"
+  [ "$c" = 401 ] && ok "$lbl: HS256 control character -> 401" || bad "$lbl: HS256 NUL subject wanted 401, got $c"
+  grep -q 'reserved-prefix' "$LOG" && ok "$lbl: refusal log names the rule class" || bad "$lbl: no refusal log line with the rule class"
+  ! grep -q 'ws:slug' "$LOG" && ok "$lbl: the log never holds the subject" || bad "$lbl: the log holds part of a refused subject"
+  stop_host
+
+  say "Reserved external subjects ($lbl): RESTACT_EXTERNAL_SUBJECT_ALLOW=colon"
+  start_host_rxs RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon "$@" || { echo "host did not start (allow=colon); see $LOG"; exit 2; }
+  c="$(rxs_put rxs/repo -H 'X-Forwarded-User: repo:o/r:x')"
+  [ "$c" = 204 ] && ok "$lbl: allow=colon admits a colon subject" || bad "$lbl: allow=colon, repo:o/r:x wanted 204, got $c"
+  c="$(rxs_put rxs/refused2 -H 'X-Forwarded-User: agent:ws:slug')"
+  [ "$c" = 401 ] && ok "$lbl: allow=colon keeps the reserved prefix" || bad "$lbl: allow=colon, agent:ws:slug wanted 401, got $c"
+  c="$(rxs_put rxs/refused3 -H 'X-Forwarded-User: alice smith')"
+  [ "$c" = 401 ] && ok "$lbl: allow=colon keeps the whitespace rule" || bad "$lbl: allow=colon, 'alice smith' wanted 401, got $c"
+  stop_host
+}
+rxs_block "in-process"
+rxs_block "process isolation" RESTACT_ISOLATION=process
+
+say "Reserved external subjects: a bad value stops the host at boot"
+for bad_env in 'RESTACT_RESERVED_SUBJECT_PREFIXES=agent :' 'RESTACT_EXTERNAL_SUBJECT_ALLOW=colons'; do
+  if start_host_rxs "$bad_env"; then
+    bad "$bad_env: the host booted"; stop_host
+  else
+    wait "$HOST" 2>/dev/null; HOST=
+    grep -q 'fatal:' "$LOG" && ok "$bad_env: boot refused with a fatal line" || bad "$bad_env: exited without a fatal line"
+  fi
+done
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -30,6 +30,7 @@ SERVE_JS="$(mktemp "${TMPDIR:-/tmp}/restact-oidc-serve.XXXXXX.js")"
 JWKS_PORT=   # chosen by the OS (node listens on :0) and reported back via $TOK_FILE
 OIDC_ISS="https://issuer.oidc.test/"
 OIDC_AUD="restact-oidc-test"
+HS_SECRET="test-secret-$$-padding-to-32-bytes"
 PASS=0; FAIL=0; HOST=; NODE=
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -63,6 +64,11 @@ function sign(claims, kid, key) {
   const sig = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), key);
   return `${h}.${p}.${b64(sig)}`;
 }
+function hs256(claims) {
+  const h = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const p = b64(JSON.stringify(claims));
+  return `${h}.${p}.${b64(crypto.createHmac('sha256', process.env.HS_SECRET).update(`${h}.${p}`).digest())}`;
+}
 const now = Math.floor(Date.now() / 1000);
 const base = (sub) => ({ sub, iss: ISS, aud: AUD, iat: now - 10, nbf: now - 10,
                          scope: 'read write', roles: ['editor', 'admin'], dept: 'eng' });
@@ -72,6 +78,13 @@ const tokens = {
   EXPIRED:    sign({ ...base('alice@corp.example'), exp: now - 10 },   'oidc-rsa-1', rsa.privateKey),
   WRONGAUD:   sign({ ...base('alice@corp.example'), aud: 'someone-else', exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
   BADSIG:     sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'oidc-rsa-1', attacker.privateKey),
+  // restact#325: subjects the reserved-subject rules refuse from an external source.
+  AGENT:      sign({ ...base('agent:ws:slug'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  COLON:      sign({ ...base('repo:o/r:ref:refs/heads/main'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  SPACE:      sign({ ...base('alice smith'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  ZWSP:       sign({ ...base('al\u200Bice'), exp: now + 3600 }, 'oidc-rsa-1', rsa.privateKey),
+  // An HS256 bearer minted with the host secret for the reserved namespace (restact#325: exempt).
+  HS_AGENT:   hs256({ sub: 'agent:ws:slug', exp: now + 3600 }),
   UNKNOWNKID: sign({ ...base('alice@corp.example'), exp: now + 3600 }, 'no-such-kid', rsa.privateKey),
 };
 const server = http.createServer((req, res) => {
@@ -91,7 +104,7 @@ NODE_EOF
 
 start_jwks() {
   : >"$TOK_FILE"   # truncate; node rewrites it atomically once it has bound a port
-  OIDC_ISS="$OIDC_ISS" OIDC_AUD="$OIDC_AUD" TOK_FILE="$TOK_FILE" \
+  OIDC_ISS="$OIDC_ISS" OIDC_AUD="$OIDC_AUD" TOK_FILE="$TOK_FILE" HS_SECRET="$HS_SECRET" \
     node "$SERVE_JS" >"$NODELOG" 2>&1 &
   NODE=$!
   # Wait for node to publish the port + tokens (it writes the file only after bind).
@@ -104,18 +117,20 @@ start_jwks() {
   done
   return 1
 }
-start_host() {
+start_host() { # start_host [VAR=val ...] — extra environment for the host
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  RESTACT_OBJECT_BINDING=implicit \
+  env RESTACT_OBJECT_BINDING=implicit \
   RESTACT_OIDC_ISSUER="$OIDC_ISS" \
   RESTACT_OIDC_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" \
   RESTACT_OIDC_AUDIENCE="$OIDC_AUD" \
-  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
+
+stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
 # code <desc> <want> <curl-args...>
 code() {
@@ -168,6 +183,37 @@ code "wrong-audience -> 401"     401 -H "Authorization: Bearer $WRONGAUD"   -X P
 code "bad-signature -> 401"      401 -H "Authorization: Bearer $BADSIG"     -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "unknown-kid -> 401"        401 -H "Authorization: Bearer $UNKNOWNKID" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "garbage bearer -> 401"     401 -H "Authorization: Bearer not.a.jwt"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
+
+say "Reserved external subjects (restact#325): OIDC, prefix agent:"
+stop_host
+start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" || { echo "host did not restart; see $LOG"; exit 2; }
+for t in AGENT COLON SPACE ZWSP; do
+  tok="${!t}"
+  code "$t who:me -> 401"  401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
+  code "$t PUT -> 401"     401 -H "Authorization: Bearer $tok" -H 'Content-Type: application/json' -X PUT --data-binary '{"k":"v"}' "$B/v1/rxs/$t"
+done
+body "VALID still works beside the reservation" "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
+# One refusal body for every rule: the same as a damaged-signature token.
+want="$(curl -gs -H "Authorization: Bearer $BADSIG" -X POST --data-binary whoami "$B/v1/who:me")"
+for t in AGENT COLON SPACE ZWSP; do
+  tok="${!t}"; got="$(curl -gs -H "Authorization: Bearer $tok" -X POST --data-binary whoami "$B/v1/who:me")"
+  [ "$got" = "$want" ] && ok "$t refusal body equals the invalid-token body" || bad "$t refusal body differs: $got"
+done
+
+say "RESTACT_EXTERNAL_SUBJECT_ALLOW=colon admits only the colon rule"
+stop_host
+start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_EXTERNAL_SUBJECT_ALLOW=colon || { echo "host did not restart; see $LOG"; exit 2; }
+body "COLON who:me returns the workload subject" "repo:o/r:ref:refs/heads/main" -H "Authorization: Bearer $COLON" -X POST --data-binary 'whoami' "$B/v1/who:me"
+for t in AGENT SPACE ZWSP; do
+  tok="${!t}"
+  code "$t still refused under allow=colon" 401 -H "Authorization: Bearer $tok" -X POST --data-binary 'whoami' "$B/v1/who:me"
+done
+
+say "HS256 beside OIDC: the reserved namespace is served on the same header"
+stop_host
+start_host RESTACT_RESERVED_SUBJECT_PREFIXES="agent:" RESTACT_JWT_SECRET="$HS_SECRET" || { echo "host did not restart; see $LOG"; exit 2; }
+body "HS256 agent:ws:slug is served" "agent:ws:slug" -H "Authorization: Bearer $HS_AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
+code "OIDC AGENT is still refused" 401 -H "Authorization: Bearer $AGENT" -X POST --data-binary 'whoami' "$B/v1/who:me"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

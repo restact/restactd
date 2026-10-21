@@ -45,7 +45,7 @@ async fn raw(router: axum::Router, req: Request<Body>) -> Resp {
 }
 
 /// A request through `router` with an optional bearer, extra headers and a typed body.
-async fn rq(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], ct: Option<&str>, body: &str) -> Resp {
+pub(crate) async fn rq(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], ct: Option<&str>, body: &str) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -271,13 +271,13 @@ async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
 
 /// An ES256 key minted at RUNTIME (nothing committed): its JWKS and a signer for tokens
 /// (issuer `https://issuer.test/`, audience `restact-test`, `kid` `sp-ec-1`).
-struct OidcKey {
-    jwks: String,
+pub(crate) struct OidcKey {
+    pub(crate) jwks: String,
     enc: jsonwebtoken::EncodingKey,
 }
 
 impl OidcKey {
-    fn generate() -> Self {
+    pub(crate) fn generate() -> Self {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
         let raw = rcgen::PublicKeyData::der_bytes(&kp).to_vec(); // 0x04 || x || y
         assert_eq!(raw.len(), 65, "uncompressed P-256 point");
@@ -289,7 +289,7 @@ impl OidcKey {
         OidcKey { jwks, enc }
     }
 
-    fn token(&self, sub: &str) -> String {
+    pub(crate) fn token(&self, sub: &str) -> String {
         let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         h.kid = Some("sp-ec-1".into());
         let now = crate::store::now_unix();
@@ -299,17 +299,17 @@ impl OidcKey {
 }
 
 #[derive(Default)]
-struct Cfg {
-    oidc: Option<String>,
+pub(crate) struct Cfg {
+    pub(crate) oidc: Option<String>,
     /// `RESTACT_DELEGATION=off`: the `client:` reservation is NOT live; `anonymous` still is.
-    off: bool,
+    pub(crate) off: bool,
     /// No JWT secret configured (a trusted-header-only host).
-    no_secret: bool,
-    trusted: crate::auth::TrustedHeaders,
-    mcp: bool,
+    pub(crate) no_secret: bool,
+    pub(crate) trusted: crate::auth::TrustedHeaders,
+    pub(crate) mcp: bool,
 }
 
-fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
+pub(crate) fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let secret = (!cfg.no_secret).then(|| SECRET.to_vec());
     let st = crate::http_tests::mk_state(Arc::new(exec), secret, cfg.trusted);
@@ -332,11 +332,11 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     Arc::new(st)
 }
 
-fn trusted_x_user() -> crate::auth::TrustedHeaders {
+pub(crate) fn trusted_x_user() -> crate::auth::TrustedHeaders {
     crate::auth::TrustedHeaders { subject_header: Some("X-Forwarded-User".into()), ..Default::default() }
 }
 
-async fn stock(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], body: Option<Value>) -> Resp {
+pub(crate) async fn stock(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], body: Option<Value>) -> Resp {
     let (ct, body) = match body {
         Some(v) => (Some("application/json"), v.to_string()),
         None => (None, String::new()),
