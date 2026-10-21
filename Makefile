@@ -20,8 +20,8 @@ CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
-# The verbsmith MCP bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
-# landed milestone — mirrors the old standalone repo's Makefile SUITES list).
+# The restact-mcp bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
+# landed milestone).
 MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance
 
 .DEFAULT_GOAL := help
@@ -161,9 +161,12 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name verbsmith) reappears (scripts/rebrand)
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --set bridge --check
-	@! git ls-files | rg -i verbsmith | sed 's/^/old bridge name in a tracked path: /' | grep .
+	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
+	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -344,8 +347,8 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
-	cargo build -p verbsmith
+mcp-black-box: build ## restact-mcp bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
+	cargo build -p restact-mcp
 	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)

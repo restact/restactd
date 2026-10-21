@@ -15,21 +15,21 @@
 # is the author of that series' FIRST row in the TSV). All property values are
 # JSON STRINGS, including `pages` — the REST:ACT data-plane idiom (object
 # properties round-trip as strings; a consuming verb does its own `Number(...)`
-# parse, the same idiom scripts/seed-docs.sh and the archived verbsmith demo's
+# parse, the same idiom scripts/seed-docs.sh and the archived restact-mcp demo's
 # seeder used).
 #
 # `PUT /v1/<path>` is an upsert (draft's data-plane semantics), so re-running this
 # against an already-seeded host just rewrites the same values rather than
 # erroring — safe to call more than once, including back to back.
 #
-# BASE/VERBSMITH_HOST_URL both work as the target-host override: BASE matches this
-# repo's own scripts' convention, VERBSMITH_HOST_URL matches the MCP bridge's env
+# BASE/RESTACT_MCP_HOST_URL both work as the target-host override: BASE matches this
+# repo's own scripts' convention, RESTACT_MCP_HOST_URL matches the MCP bridge's env
 # var (see DEMO.md) for a human copy-pasting who already has that name in mind.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TSV="$SCRIPT_DIR/seed-demo-data.tsv"
-BASE="${VERBSMITH_HOST_URL:-${BASE:-http://127.0.0.1:${RESTACT_TEST_PORT:-8080}}}"
+BASE="${RESTACT_MCP_HOST_URL:-${BASE:-http://127.0.0.1:${RESTACT_TEST_PORT:-8080}}}"
 MAX_TIME="${SEED_DEMO_MAX_TIME:-10}"
 
 if [ ! -f "$TSV" ]; then

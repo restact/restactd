@@ -51,7 +51,7 @@ run_anonymous_round() {
 
   # -- initialize handshake ---------------------------------------------------------------------
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
     ok "initialize: serverInfo.name == restact-mcp"
   else
@@ -174,7 +174,7 @@ run_auth_round() {
     bad "PUT demo:greet/policy ($RC): $BODY"
   fi
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$WIZ_JWT"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
   mcp_req tools/call '{"name":"demo__greet","arguments":{"name":"forge"}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -q "hello forge"; then
@@ -184,7 +184,7 @@ run_auth_round() {
   fi
   mcp_stop
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/call '{"name":"demo__greet","arguments":{"name":"forge"}}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then

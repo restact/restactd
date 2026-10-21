@@ -55,7 +55,7 @@ run_invoke_loop_round() {
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- tools/list: invoke_verb present with a REAL schema, before anything is deployed -----------
   mcp_req tools/list '{}'
@@ -153,7 +153,7 @@ run_gated_bridge_round() {
   deploy_js "demo:shout" function "" "" "$SHOUT_JS"
   is_2xx || bad "curl seed of demo:shout failed (RC=$RC BODY=$BODY)"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DEPLOY=false VERBSMITH_ALLOW_DATA_WRITES=false
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=false RESTACT_MCP_ALLOW_DATA_WRITES=false
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
@@ -169,7 +169,7 @@ run_gated_bridge_round() {
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true and .result.structuredContent.shout == "GATED!"
     ' >/dev/null 2>&1; then
-    ok "invoke_verb still invokes under VERBSMITH_ALLOW_DEPLOY=false + VERBSMITH_ALLOW_DATA_WRITES=false"
+    ok "invoke_verb still invokes under RESTACT_MCP_ALLOW_DEPLOY=false + RESTACT_MCP_ALLOW_DATA_WRITES=false"
   else
     bad "invoke_verb under both gates ($MCP_ERR / $BODY)"
   fi

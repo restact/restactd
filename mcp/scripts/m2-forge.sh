@@ -2,7 +2,7 @@
 # M2 — the forge. Built-in `deploy_verb`/`delete_verb` MCP tools bridging the host's management
 # plane (`POST /v1/modules` for a brand-new route, `PUT /v1/{route}/code` to redeploy an existing
 # one, `DELETE /v1/{route}/code`), plus `notifications/tools/list_changed` firing on the SAME
-# session so a forged verb is usable without the client guessing to re-list. `VERBSMITH_ALLOW_DEPLOY`
+# session so a forged verb is usable without the client guessing to re-list. `RESTACT_MCP_ALLOW_DEPLOY`
 # gates both tools out of discovery AND out of the call layer. This suite deploys JS verbs, so
 # (unlike m1-resources.sh) it requires the js-runner, same as m0-bridge.sh.
 set -u
@@ -42,11 +42,11 @@ SHOUT_JS_V2='function invoke(input) {
 BROKEN_JS='function invoke( { return'
 
 run_gated_round() {
-  say "M2 — VERBSMITH_ALLOW_DEPLOY=false: deploy_verb/delete_verb hidden from discovery AND rejected at the call layer"
+  say "M2 — RESTACT_MCP_ALLOW_DEPLOY=false: deploy_verb/delete_verb hidden from discovery AND rejected at the call layer"
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DEPLOY=false
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=false
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
@@ -79,7 +79,7 @@ run_forge_loop_round() {
 
   # One coproc session spans the whole loop — the mid-session notification observation
   # (deploy -> list_changed -> the SAME session sees the new tool) is the point of the design.
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- tools/list: deploy_verb/delete_verb present with a REAL object schema ---------------------
   mcp_req tools/list '{}'

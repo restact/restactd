@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M9 task 4 — put_blob / get_blob (DESIGN.md D26): a PNG round-trips byte-identically with its
-# Content-Type and ETag, VERBSMITH_MAX_BLOB_BYTES refuses an oversize file locally, the host's own
+# Content-Type and ETag, RESTACT_MCP_MAX_BLOB_BYTES refuses an oversize file locally, the host's own
 # 413 surfaces as a tool error, file-root escapes and facet paths are refused before anything
 # reaches the host, get_blob never overwrites or creates directories, and with the root unset both
 # tools are absent. Written BEFORE the implementation (TDD): every round below is red until it lands.
@@ -42,14 +42,14 @@ run_roundtrip_round() {
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
   make_png "$FILE_ROOT/logo.png" 5000
   mkdir "$FILE_ROOT/dl"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_FILE_ROOT="$FILE_ROOT" VERBSMITH_ALLOW_DATA_WRITES=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[].name] | index("put_blob")) != null and ([.result.tools[].name] | index("get_blob")) != null
       and ((.result.tools[] | select(.name=="get_blob") | .inputSchema.properties) | has("inline") and has("overwrite"))
     ' >/dev/null 2>&1; then
-    ok "with VERBSMITH_FILE_ROOT set, put_blob and get_blob are listed (get_blob offers inline and overwrite)"
+    ok "with RESTACT_MCP_FILE_ROOT set, put_blob and get_blob are listed (get_blob offers inline and overwrite)"
   else
     bad "blob tools missing or incomplete in tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
@@ -144,26 +144,26 @@ run_roundtrip_round() {
 }
 
 run_cap_round() {
-  say "M9 task 4 — VERBSMITH_MAX_BLOB_BYTES refuses locally; the host's 413 surfaces"
+  say "M9 task 4 — RESTACT_MCP_MAX_BLOB_BYTES refuses locally; the host's 413 surfaces"
   FILE_ROOT=$(mktemp -d)
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
   head -c 500 /dev/urandom >"$FILE_ROOT/ok.bin"
   head -c 2000 /dev/urandom >"$FILE_ROOT/over.bin"
   head -c $((HOST_CAP * 2)) /dev/urandom >"$FILE_ROOT/huge.bin"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_FILE_ROOT="$FILE_ROOT" VERBSMITH_MAX_BLOB_BYTES=1000
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_MAX_BLOB_BYTES=1000
   call put_blob '{"path":"art/ok","file":"ok.bin","content_type":"application/octet-stream"}'
-  tool_ok && ok "a file under VERBSMITH_MAX_BLOB_BYTES uploads" || bad "an under-cap file was refused: $BODY"
+  tool_ok && ok "a file under RESTACT_MCP_MAX_BLOB_BYTES uploads" || bad "an under-cap file was refused: $BODY"
   call put_blob '{"path":"art/over","file":"over.bin","content_type":"application/octet-stream"}'
-  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("VERBSMITH_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
-    ok "a 2000-byte file over VERBSMITH_MAX_BLOB_BYTES=1000 is refused, naming the knob"
+  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
+    ok "a 2000-byte file over RESTACT_MCP_MAX_BLOB_BYTES=1000 is refused, naming the knob"
   else
     bad "an over-cap file must be refused naming the knob: $BODY"
   fi
   [ "$(status_of art/over)" = "404" ] && ok "the refused file never reached the host" || bad "art/over exists on the host"
   mcp_stop
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_FILE_ROOT="$FILE_ROOT"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT"
   call put_blob '{"path":"art/huge","file":"huge.bin","content_type":"application/octet-stream"}'
   if printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 413' >/dev/null 2>&1; then
     ok "a file over the HOST's blob cap (default local cap lets it through) is the host's 413 as a tool error"
@@ -186,7 +186,7 @@ run_confinement_round() {
   ln -s "$OUTSIDE/secret.txt" "$FILE_ROOT/leak.txt"
   ln -s "$OUTSIDE" "$FILE_ROOT/portal"
   ln -s "$OUTSIDE/planted.png" "$FILE_ROOT/dangling.png"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_FILE_ROOT="$FILE_ROOT" VERBSMITH_ALLOW_DATA_WRITES=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
 
   call put_blob '{"path":"art/ok","file":"logo.png","content_type":"image/png"}'
   tool_ok && ok "control: a file inside the root uploads" || bad "control upload failed: $BODY"
@@ -227,10 +227,10 @@ run_gating_round() {
   say "M9 task 4 — gates: no root means no blob tools; data writes off means no put_blob"
   FILE_ROOT=$(mktemp -d)
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("put_blob") == null) and (index("get_blob") == null)' >/dev/null 2>&1; then
-    ok "with VERBSMITH_FILE_ROOT unset, put_blob and get_blob are both absent"
+    ok "with RESTACT_MCP_FILE_ROOT unset, put_blob and get_blob are both absent"
   else
     bad "blob tools listed with no file root: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
@@ -240,12 +240,12 @@ run_gating_round() {
   printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1 && ok "calling get_blob anyway is invalid_params" || bad "get_blob without a root should be -32602: $BODY"
   mcp_stop
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_FILE_ROOT="$FILE_ROOT" VERBSMITH_ALLOW_DATA_WRITES=false
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=false
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("put_blob") == null) and (index("get_blob") != null)' >/dev/null 2>&1; then
     ok "with data writes off, get_blob is listed and put_blob is not"
   else
-    bad "VERBSMITH_ALLOW_DATA_WRITES=false should hide only put_blob: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+    bad "RESTACT_MCP_ALLOW_DATA_WRITES=false should hide only put_blob: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
   mcp_stop
   stop_host

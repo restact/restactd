@@ -1,4 +1,4 @@
-//! verbsmith entry point: config → host clients → the bridge → stdio or Streamable
+//! restact-mcp entry point: config → host clients → the bridge → stdio or Streamable
 //! HTTP MCP transport. On stdio, stdout is the MCP wire and every diagnostic goes to
 //! stderr instead (see `main` below) — on Streamable HTTP the wire is the `/mcp` HTTP
 //! endpoint itself, so stdout is free, but diagnostics stay on stderr regardless for
@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
     for host_config in &config.hosts {
-        // Each host's OWN resolved bearer (`VERBSMITH_BEARER_<NAME>` or the global
+        // Each host's OWN resolved bearer (`RESTACT_MCP_BEARER_<NAME>` or the global
         // fallback — see `config::HostConfig::bearer`'s doc comment), not the raw
         // global `config.bearer` uniformly: that would ignore per-host overrides in
         // multi-host mode.
@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
     // which `bridge.rs`'s lazy re-resolution then retries on the first successful
     // `tools/list`. Each `LoadedDoc` carries both the derived `SchemaIndex` (M5's
     // `tools/list` enrichment) and the raw text + sniffed format (M5-R2's
-    // `verbsmith:spec/openapi[/name]` resource).
+    // `restact-mcp:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
         let doc =
@@ -87,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     eprintln!(
-        "verbsmith: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
+        "restact-mcp: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
          registrations {}, file root {}, multi-host {})",
         if config.allow_deploy {
             "allowed"
@@ -123,18 +123,18 @@ async fn main() -> anyhow::Result<()> {
         .map(|(name, _)| name.as_str())
         .collect();
     if hosts_with_docs.is_empty() {
-        eprintln!("verbsmith: no OpenAPI-derived schemas configured");
+        eprintln!("restact-mcp: no OpenAPI-derived schemas configured");
     } else {
         eprintln!(
-            "verbsmith: OpenAPI-derived schemas loaded for host(s): {}",
+            "restact-mcp: OpenAPI-derived schemas loaded for host(s): {}",
             hosts_with_docs.join(", ")
         );
     }
 
     match config.listen {
         None => {
-            eprintln!("verbsmith: serving MCP over stdio");
-            let server = bridge::VerbsmithServer::new(
+            eprintln!("restact-mcp: serving MCP over stdio");
+            let server = bridge::BridgeServer::new(
                 hosts,
                 host_names,
                 config.multi_host,
@@ -169,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
                     config::ALLOW_NONLOOPBACK_VAR
                 );
             }
-            eprintln!("verbsmith: serving MCP over Streamable HTTP at http://{addr}/mcp");
+            eprintln!("restact-mcp: serving MCP over Streamable HTTP at http://{addr}/mcp");
             transport::serve(
                 addr,
                 hosts,

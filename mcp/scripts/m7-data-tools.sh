@@ -23,7 +23,7 @@ run_data_tools_round() {
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- (a) the four tools appear in tools/list with their annotations ---------------------------
 
@@ -184,13 +184,13 @@ run_data_tools_round() {
 }
 
 run_write_gate_round() {
-  say "M7 — VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
+  say "M7 — RESTACT_MCP_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DATA_WRITES=0
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DATA_WRITES=0
 
-  # -- (e) with VERBSMITH_ALLOW_DATA_WRITES=0 the write tools are ABSENT and reads still work ------
+  # -- (e) with RESTACT_MCP_ALLOW_DATA_WRITES=0 the write tools are ABSENT and reads still work ------
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
@@ -199,7 +199,7 @@ run_write_gate_round() {
       and ([.result.tools[].name] | index("put_object")) == null
       and ([.result.tools[].name] | index("delete_object")) == null
     ' >/dev/null 2>&1; then
-    ok "VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object absent, list_objects/get_object still present"
+    ok "RESTACT_MCP_ALLOW_DATA_WRITES=0: put_object/delete_object absent, list_objects/get_object still present"
   else
     bad "tools/list should hide only put_object/delete_object ($BODY)"
   fi
@@ -216,7 +216,7 @@ run_write_gate_round() {
   # Reads still work: list_objects (against whatever's already stored, e.g. nothing) succeeds.
   mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
-    ok "list_objects still works with VERBSMITH_ALLOW_DATA_WRITES=0"
+    ok "list_objects still works with RESTACT_MCP_ALLOW_DATA_WRITES=0"
   else
     bad "list_objects should still work when only writes are disallowed ($BODY)"
   fi
@@ -230,7 +230,7 @@ run_instructions_round() {
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- (f) the initialize instructions mention the spec resource and list_objects -----------------
 

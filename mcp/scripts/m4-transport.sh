@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # M4 — transport, auth passthrough, multi-host. Round 1 proves stdio is untouched by M4 (the
-# existing coproc client, no VERBSMITH_LISTEN). Rounds 2-3 drive the bridge's NEW Streamable HTTP
+# existing coproc client, no RESTACT_MCP_LISTEN). Rounds 2-3 drive the bridge's NEW Streamable HTTP
 # transport directly with curl (there is no coproc client for it — see the http_* helpers below,
 # additive to lib.sh, not replacing it): initialize -> `mcp-session-id` response header -> further
 # POSTs carry that header -> per-request `Authorization: Bearer` passthrough overrides env bearers,
 # proven on the SAME session per the m4-spike PoC transcript (m4-spike-report.md). Round 4 is
-# multi-host (VERBSMITH_HOSTS): tool-name prefixing, per-host call routing, resources/list merging,
+# multi-host (RESTACT_MCP_HOSTS): tool-name prefixing, per-host call routing, resources/list merging,
 # and the deploy_verb `host` arg — all transport-orthogonal, so it runs over the existing stdio
 # coproc client rather than HTTP.
 set -u
@@ -159,7 +159,7 @@ INIT_BODY=""
 http_mcp_init() {
   local url="$1" bearer="${2:-}"
   http_post "$url" \
-    '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verbsmith-blackbox","version":"0.0.0"}}}' \
+    '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}' \
     "$bearer"
   INIT_RC="$RC"
   INIT_BODY="$BODY"
@@ -186,14 +186,14 @@ wait_http_listening() {
 BRIDGE_PID=""
 BRIDGE_LOG=""
 
-# start_http_bridge <port> [ENV=VAL ...] -> launches verbsmith with VERBSMITH_LISTEN=127.0.0.1:
+# start_http_bridge <port> [ENV=VAL ...] -> launches restact-mcp with RESTACT_MCP_LISTEN=127.0.0.1:
 # <port> in the background and waits for the listener to come up.
 start_http_bridge() {
   local port="$1"
   shift
-  test_host_kill_port "$port" 'verbsmith*'   # a stale bridge would satisfy wait_http_listening
+  test_host_kill_port "$port" 'restact-mcp*'   # a stale bridge would satisfy wait_http_listening
   BRIDGE_LOG=$(mktemp)
-  env VERBSMITH_LISTEN="127.0.0.1:$port" "$@" "$VBIN" >"$BRIDGE_LOG" 2>&1 &
+  env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!
   if wait_http_listening "127.0.0.1:$port"; then
     return 0
@@ -238,18 +238,18 @@ stop_http_bridge() {
 trap 'stop_http_bridge; stop_host2; mcp_stop; stop_host' EXIT
 
 # =================================================================================================
-# Round 1 — stdio regression: a bridge started WITHOUT VERBSMITH_LISTEN still answers a stdio
+# Round 1 — stdio regression: a bridge started WITHOUT RESTACT_MCP_LISTEN still answers a stdio
 # initialize exactly as M0-M3 (the existing coproc helpers are the whole proof; no new behavior).
 # =================================================================================================
 
 run_stdio_round() {
-  say "M4 — stdio unchanged: no VERBSMITH_LISTEN -> bridge still answers a stdio initialize"
+  say "M4 — stdio unchanged: no RESTACT_MCP_LISTEN -> bridge still answers a stdio initialize"
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
-    ok "stdio initialize unaffected by M4: serverInfo.name == restact-mcp with no VERBSMITH_LISTEN set"
+    ok "stdio initialize unaffected by M4: serverInfo.name == restact-mcp with no RESTACT_MCP_LISTEN set"
   else
     bad "stdio initialize regression ($BODY)"
   fi
@@ -277,7 +277,7 @@ run_http_basic_round() {
   deploy_js "demo:httpgreet" function "" "" "$greet_js"
   if [ "$RC" = 201 ]; then ok "seed demo:httpgreet (201)"; else bad "seed demo:httpgreet ($RC): $BODY"; fi
 
-  if ! start_http_bridge "$HTTP_PORT" VERBSMITH_HOST_URL="$BASE"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE"; then
     bad "HTTP bridge failed to start on 127.0.0.1:$HTTP_PORT (round 2's remaining asserts skipped)"
     stop_http_bridge
     stop_host
@@ -344,7 +344,7 @@ run_http_auth_round() {
 
   # The bridge itself gets NO env bearer here — the whole point of this round is that the HTTP
   # caller's own header is what authorizes each call, not something the operator configured.
-  if ! start_http_bridge "$HTTP_PORT" VERBSMITH_HOST_URL="$BASE"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE"; then
     bad "HTTP bridge failed to start on 127.0.0.1:$HTTP_PORT (round 3's remaining asserts skipped)"
     stop_http_bridge
     stop_host
@@ -395,12 +395,12 @@ run_http_auth_round() {
   # header-overrides-env precedence AND with a buggy env-before-header resolution that just
   # never had an env value to prefer — the two are indistinguishable without a case where a
   # configured env bearer would itself be denied. Restart the bridge WITH
-  # VERBSMITH_BEARER=<rival> (a bearer demo:secret's policy denies, per assert 7's 403 above) and
+  # RESTACT_MCP_BEARER=<rival> (a bearer demo:secret's policy denies, per assert 7's 403 above) and
   # prove the caller's OWN wiz header still succeeds — that only happens if per-request
   # Authorization genuinely overrides the configured env bearer, mirroring the bearer resolution
-  # order in DESIGN.md (header, step 1, beats VERBSMITH_BEARER, step 3).
+  # order in DESIGN.md (header, step 1, beats RESTACT_MCP_BEARER, step 3).
   stop_http_bridge
-  if ! start_http_bridge "$HTTP_PORT" VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$RIVAL_JWT"; then
+  if ! start_http_bridge "$HTTP_PORT" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$RIVAL_JWT"; then
     bad "HTTP bridge (configured env bearer=rival) failed to start on 127.0.0.1:$HTTP_PORT (override-precedence asserts skipped)"
     stop_http_bridge
     stop_host
@@ -464,7 +464,7 @@ run_multihost_anonymous_round() {
   req PUT "$BASE2/v1/data/betaObj" '{"marker":"beta-data"}'
   if [ "$RC" = 204 ]; then ok "seed data/betaObj on host B (204)"; else bad "seed data/betaObj host B ($RC): $BODY"; fi
 
-  mcp_start VERBSMITH_HOSTS="alpha=$BASE,beta=$BASE2"
+  mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2"
 
   # -- assert 8: tools/list shows both alpha--/beta-- prefixed sets; built-ins stay unprefixed --
   mcp_req tools/list '{}'
@@ -544,7 +544,7 @@ run_multihost_anonymous_round() {
 }
 
 run_multihost_bearer_round() {
-  say "M4 — multi-host: per-host bearer env resolution (VERBSMITH_BEARER_ALPHA, no global VERBSMITH_BEARER)"
+  say "M4 — multi-host: per-host bearer env resolution (RESTACT_MCP_BEARER_ALPHA, no global RESTACT_MCP_BEARER)"
 
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
   start_host2 RESTACT_JWT_SECRET="$SECRET" || exit 1
@@ -567,22 +567,22 @@ run_multihost_bearer_round() {
   req PUT "$BASE2/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"
   if is_2xx; then ok "restrict mh:thing execute to sub:wiz on host B ($RC)"; else bad "PUT mh:thing/policy host B ($RC): $BODY"; fi
 
-  # No global VERBSMITH_BEARER: only alpha gets an env bearer, via the per-host override.
-  mcp_start VERBSMITH_HOSTS="alpha=$BASE,beta=$BASE2" VERBSMITH_BEARER_ALPHA="$WIZ_JWT"
+  # No global RESTACT_MCP_BEARER: only alpha gets an env bearer, via the per-host override.
+  mcp_start RESTACT_MCP_HOSTS="alpha=$BASE,beta=$BASE2" RESTACT_MCP_BEARER_ALPHA="$WIZ_JWT"
 
-  # -- assert 12a: VERBSMITH_BEARER_ALPHA supplies the owner bearer for host alpha --
+  # -- assert 12a: RESTACT_MCP_BEARER_ALPHA supplies the owner bearer for host alpha --
   mcp_req tools/call '{"name":"alpha--mh__thing","arguments":{}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
-    ok "alpha--mh__thing succeeds: VERBSMITH_BEARER_ALPHA supplies host alpha's bearer"
+    ok "alpha--mh__thing succeeds: RESTACT_MCP_BEARER_ALPHA supplies host alpha's bearer"
   else
-    bad "alpha--mh__thing with VERBSMITH_BEARER_ALPHA ($BODY)"
+    bad "alpha--mh__thing with RESTACT_MCP_BEARER_ALPHA ($BODY)"
   fi
 
-  # -- assert 12b: the alpha-only override does NOT leak to beta (no global VERBSMITH_BEARER) --
+  # -- assert 12b: the alpha-only override does NOT leak to beta (no global RESTACT_MCP_BEARER) --
   mcp_req tools/call '{"name":"beta--mh__thing","arguments":{}}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -qiE '401|unauthorized'; then
-    ok "beta--mh__thing denied anonymous: VERBSMITH_BEARER_ALPHA does not leak to host beta"
+    ok "beta--mh__thing denied anonymous: RESTACT_MCP_BEARER_ALPHA does not leak to host beta"
   else
     bad "beta--mh__thing should be denied anonymous ($BODY)"
   fi

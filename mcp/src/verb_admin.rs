@@ -17,14 +17,14 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bridge::VerbsmithServer;
+use crate::bridge::BridgeServer;
 use crate::discovery::DiscoveryDoc;
 use crate::forge::{canonical_route, deserialize_args};
 use crate::host::{CodeReply, HostClient, Invocation, RequestOptions};
 use crate::problem::Problem;
 use crate::tools::{self, json_success_result};
 
-/// The default `VERBSMITH_MAX_SOURCE_BYTES`: the largest source `get_verb` returns.
+/// The default `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest source `get_verb` returns.
 pub(crate) const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 /// The feature token `get_policy` needs.
@@ -98,7 +98,7 @@ async fn resolve_route(
     verb: &str,
 ) -> Result<Result<String, CallToolResult>, McpError> {
     let route = crate::route::verb_route(object, verb)?;
-    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+    let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
@@ -114,7 +114,7 @@ async fn resolve_route_conditional(
     verb: &str,
 ) -> Result<Result<(String, bool), CallToolResult>, McpError> {
     let route = crate::route::verb_route(object, verb)?;
-    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+    let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
     };
@@ -155,7 +155,7 @@ fn problem_result(problem: Problem) -> CallToolResult {
 /// Dispatch one verb-admin tool. The caller has already refused a closed gate and an
 /// `if_match` the host does not honour; `options` are the request options the write sends.
 pub(crate) async fn call(
-    server: &VerbsmithServer,
+    server: &BridgeServer,
     name: &str,
     arguments: Option<JsonObject>,
     host: &HostClient,
@@ -312,7 +312,7 @@ pub(crate) async fn call(
             let args: GetPolicyArgs = deserialize_args(arguments, name)?;
             crate::forge::require_non_empty("path", &args.path)?;
             crate::route::data_path("path", &args.path)?;
-            let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+            let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
             };
@@ -340,7 +340,7 @@ pub(crate) async fn call(
             let args: PathArgs = deserialize_args(arguments, name)?;
             crate::forge::require_non_empty("path", &args.path)?;
             crate::route::data_path("path", &args.path)?;
-            let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+            let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
             };
@@ -450,8 +450,8 @@ async fn get_verb(
                     "source too large",
                     &format!(
                         "the source of '{route}' is larger than {max_source_bytes} bytes \
-                         (VERBSMITH_MAX_SOURCE_BYTES), so it was not returned; raise \
-                         VERBSMITH_MAX_SOURCE_BYTES to read it"
+                         (RESTACT_MCP_MAX_SOURCE_BYTES), so it was not returned; raise \
+                         RESTACT_MCP_MAX_SOURCE_BYTES to read it"
                     ),
                 ));
             }

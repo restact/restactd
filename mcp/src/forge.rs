@@ -1397,7 +1397,7 @@ mod m9_deploy_tests {
     }
 
     /// The fake host's state. `post_resets_policy` models a host that resets the policy on
-    /// an owner replacement; `false` models one that preserves it (ADR-0108 D3): verbsmith
+    /// an owner replacement; `false` models one that preserves it (ADR-0108 D3): restact-mcp
     /// must be correct against both.
     struct World {
         descriptor: Option<Value>,
