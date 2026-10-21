@@ -1175,6 +1175,42 @@ mod tests {
         assert!(!hint_text(&result).contains(crate::guide::GUIDE_URI));
     }
 
+    #[tokio::test]
+    async fn deploy_503_unavailable_gets_no_guide_hint_and_says_retry() {
+        // restact#491: a validation TIMEOUT is 503 `unavailable` -- not a verdict on the
+        // source, so the "rewrite your code" authoring-guide hint must not fire; the
+        // agent should be told to retry.
+        let problem_body: &'static [u8] =
+            br#"{"status":503,"restact_code":"unavailable","detail":"source validation timed out"}"#;
+        let (url, _handle) = mock_sequence(vec![
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY_EMPTY.as_bytes(),
+            ),
+            (
+                503,
+                "content-type: application/problem+json\r\nretry-after: 2\r\n".to_string(),
+                problem_body,
+            ),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+
+        let (result, changed) = deploy_impl(
+            &host.with_bearer(None),
+            deploy_args_for_hint_tests(),
+            "default",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!changed, "a 503 stores nothing");
+        let text = hint_text(&result);
+        assert!(!text.contains(crate::guide::GUIDE_URI), "503 must not point at the authoring guide: {text}");
+        assert!(text.to_lowercase().contains("retry"), "503 text must tell the caller to retry: {text}");
+    }
+
     // --- M5 D9: structured_content host key only when meaningful -----------------------
 
     #[test]

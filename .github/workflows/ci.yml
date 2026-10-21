@@ -374,6 +374,11 @@ jobs:
       # of `make suites`.
       - name: governed creation gate (ADR-0085)
         run: bash scripts/governed-creation-test.sh
+      # Deploy-time source validation budget (restact#491): ~250 KiB valid JS/Python
+      # deploys, a validation timeout is 503 + Retry-After (nothing stored), a bad
+      # RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot; both backends.
+      - name: source validation budget (restact#491)
+        run: bash scripts/source-validate-test.sh
       # Native (host-implemented) verbs + register_route custom routes (ADR-0052):
       # discovery, native dispatch + accessor dispatch, native object WRITES (incl.
       # worker→shared-store persistence under isolation), the ordered sys:query verb,

@@ -45,6 +45,20 @@ pub(crate) fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// restact#491: the validation fuel budget derives from the source cap, so a valid
+    /// source up to `MAX_SOURCE_BYTES` is never rejected for CPU (JS failed above ~50 KiB
+    /// and Python above ~18 KiB under the old fixed 50M). 5500 fuel/byte is 2x Python's
+    /// measured ~2700.
+    #[test]
+    fn validate_fuel_covers_a_max_size_source() {
+        assert!(
+            VALIDATE_LIMITS.fuel >= MAX_SOURCE_BYTES as u64 * 5500,
+            "validation fuel {} must be >= MAX_SOURCE_BYTES x 5500 = {}",
+            VALIDATE_LIMITS.fuel,
+            MAX_SOURCE_BYTES as u64 * 5500
+        );
+    }
+
     /// Pin the host side of the cross-crate frame contract (ADR-0024). The runner
     /// has the mirror `parse_frame` unit test; this asserts the exact bytes the
     /// host emits and that a parser built from that layout recovers the parts —

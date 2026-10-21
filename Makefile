@@ -266,6 +266,10 @@ policy-inheritance-test: build ## Prefix-inherited object policy (marked anchors
 governed-creation-test: build ## Governed creation gate (an ungoverned create needs a $policy of its own), both backends + gate-off parity + the boot interlock (ADR-0085)
 	./scripts/governed-creation-test.sh
 
+.PHONY: source-validate-test
+source-validate-test: build ## Deploy-time source validation budget: a ~250 KiB valid JS/Python source deploys, a timeout is 503 + Retry-After, a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot, both backends (restact#491)
+	./scripts/source-validate-test.sh
+
 .PHONY: lifecycle-test
 lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
 	./scripts/lifecycle-test.sh
@@ -325,6 +329,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
 	./scripts/governed-creation-test.sh
+	./scripts/source-validate-test.sh
 	./scripts/native-test.sh
 	./scripts/binary-test.sh
 	./scripts/lifecycle-test.sh
