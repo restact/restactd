@@ -96,14 +96,14 @@ test('CLI: clean tree exits 0', () => {
 test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; css and js are not scanned', () => {
   const d = dist({
     'index.html': '<p>ok</p>', 'deep/page/index.html': '<p>see #195</p>', 'robots.txt': 'pathfinder',
-    'sitemap.xml': '<a>restact#407</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #195', 'x.css': 'tailscale',
+    'sitemap.xml': '<a>restact#419</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #195', 'x.css': 'tailscale',
   });
   const r = cli('--dir', d);
   assert.equal(r.status, 1);
   const o = r.stdout + r.stderr;
   assert.match(o, /deep\/page\/index\.html: #195/);
   assert.match(o, /robots\.txt: pathfinder/);
-  assert.match(o, /sitemap\.xml: restact#407/);
+  assert.match(o, /sitemap\.xml: restact#419/);
   assert.match(o, /pagefind\/meta\.json: residual risk/);
   assert.doesNotMatch(o, /app\.js|x\.css/);
 });
