@@ -1,0 +1,39 @@
+name: Bug report
+description: Something behaves differently from the documentation or the specification.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report security problems here. Use private vulnerability reporting (see [SECURITY.md](https://github.com/stackumi/restactd/blob/main/SECURITY.md)).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The request you sent, the response you got, and the response you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps, configuration (RESTACT_* variables) and verb source that shows it.
+    validations:
+      required: true
+  - type: textarea
+    id: discovery
+    attributes:
+      label: Discovery document
+      description: Output of GET /.well-known/restact from the host.
+      render: json
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `restactd --version`. On an older build, the release tag or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Operating system and architecture, and which executor backend (in-process or process isolation).

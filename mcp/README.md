@@ -263,6 +263,4 @@ behavior. Record non-obvious design decisions the way the parent repos do.
 
 ## License
 
-Provisionally `Apache-2.0 OR MIT` (to be confirmed before public release) — matching
-[restact](https://github.com/stackumi/restactd) and
-[sigilverse](https://github.com/cognitivegears/sigilverse).
+TODO(#471): the licence is undecided.

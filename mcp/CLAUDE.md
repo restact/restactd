@@ -23,7 +23,7 @@ forwards (runs-as-caller end to end). The mapping it implements:
 
 restact-mcp exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The spec (draft, concepts, registries) is [stackumi/restact-specs](https://github.com/stackumi/restact-specs/); in this repo:
 
-- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) — **the normative protocol** (Internet-Draft source): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
+- Spec: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) — **the normative protocol** (written as an Internet-Draft, not yet submitted to the IETF): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
 - Spec: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) — the conceptual model and rationale; start here for the "why".
 - Spec: [`registries/`](https://github.com/stackumi/restact-specs/tree/main/registries/) — IANA-style registries (verb property names, capability interfaces, source languages).
 - `spec/decisions/` — ADRs recording the hard-to-reverse choices.
@@ -58,4 +58,4 @@ Bridge config is env-only: `RESTACT_MCP_HOST_URL` (default `http://127.0.0.1:808
 - Pure Rust, no wasm target: agent-authored verbs run on the host's interpreted JS/Python tiers, so the bridge never builds components.
 - Tests are the source of truth: any change to observable behavior should extend the black-box milestone suites (`mcp/scripts/m<N>-*.sh`, one per milestone). Suites start a REST:ACT host plus the bridge and assert over MCP.
 - Record non-obvious design decisions in comments, the way the rest of this workspace does (see the existing comments in `mcp/Cargo.toml` for the style).
-- License is provisionally `Apache-2.0 OR MIT`, matching the workspace; confirm before any public release.
+- The licence is undecided (TODO(#471)); keep `mcp/Cargo.toml`'s `license` field equal to the workspace's.
