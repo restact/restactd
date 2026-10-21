@@ -778,6 +778,12 @@ check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-kn
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
+# Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
+check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
+check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_json "pv:homeView tagged role view" \
+  "any(v['route']=='pv:homeView' and v['verb'].get('role')=='view' for v in d['verbs'])" \
+  "$B/.well-known/restact"
 # identity.invoker() (ADR-0084): the frame-originator accessor, deny-by-default
 # behind a deploy-time grant. Just the discovery token here — the full grant
 # matrix (unswitched-equals-subject, non-re-anchor, ungranted -> none, per-frame

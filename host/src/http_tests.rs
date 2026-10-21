@@ -21811,3 +21811,84 @@ async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
     let (_, d) = get_as(&st, "/v1/nw/1", &alice).await;
     assert!(d.contains("orig") && !d.contains("\"x\""), "the value is untouched: {d}");
 }
+
+// ---- presentation verbs (ADR-0056): discovery token, `role: "view"`, wire headers ----
+
+#[tokio::test]
+async fn presentation_verbs_token_and_view_role_in_discovery() {
+    let st = fresh_state();
+    let view_q = "&kind=function&produces=application%2Fvnd.restact.ui%2Bjson";
+    let wasm = component_with_no_imports();
+    deploy_demo(&st, &format!("verb=pv/home:homeView{view_q}"), &wasm).await;
+    // Negative: a reserved accessor name with the same `produces` keeps its accessor role.
+    deploy_demo(&st, &format!("verb=pv/{{id}}:get{view_q}"), &wasm).await;
+    // Negative: a function that declares no `produces` carries no role.
+    deploy_demo(&st, "verb=pv/plain:fn&kind=function", &wasm).await;
+
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let feats = v["service"]["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "presentation-verbs"), "feature advertised: {feats:?}");
+
+    let verb = |route: &str| {
+        v["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["route"] == route)
+            .unwrap_or_else(|| panic!("{route} in discovery"))["verb"]
+            .clone()
+    };
+    let view = verb("pv/home:homeView");
+    assert_eq!(view["role"], "view");
+    assert_eq!(view["produces"], "application/vnd.restact.ui+json");
+
+    let accessor = verb("pv/{id}:get");
+    assert_eq!(accessor["role"], "accessor", "a reserved name is not retagged as a view");
+    assert_eq!(accessor["produces"], "application/vnd.restact.ui+json");
+
+    let plain = verb("pv/plain:fn");
+    assert!(plain.get("role").is_none(), "no produces, no role: {plain}");
+}
+
+#[tokio::test]
+async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|_ctx| Ok(br#"{"type":"page"}"#.to_vec()));
+    register_probe(
+        &exec,
+        "probe:uiview",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        handler.clone(),
+    );
+    register_probe(
+        &exec,
+        "probe:plainjson",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        None,
+        handler,
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+
+    let (s, h) = get_headers(&st, "/v1/probe:uiview").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
+    );
+    assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
+
+    // A verb that declares no `produces` is not served as the UI media type.
+    let (s, h) = get_headers(&st, "/v1/probe:plainjson").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(
+        h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
+    );
+}
