@@ -22,10 +22,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-# -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here (was the
-# standalone repo's scripts/seed-demo.sh, dropped on this crate's move into the restact
-# workspace at mcp/ — it also backed a human-runnable DEMO.md walkthrough that doesn't
-# apply in-repo; both live on in the archived standalone verbsmith repo's git history).
+# -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here.
 # 8 `library/book/<n>` objects, each `{title, pages}` (pages as a numeric STRING —
 # REST:ACT property values are strings; the forged JS verb below does the
 # `Number(...)` parse, the same idiom as every other JS verb in this repo, e.g.
@@ -148,7 +145,7 @@ run_forge_loop_demo() {
   # One coproc session spans the whole loop — the point of the demo is a SINGLE agent
   # session noticing the gap, forging the fix, and using it, same as m2-forge.sh's
   # deploy/list_changed/call sequence.
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- the gap: no tool answers the aggregate question yet -----------------------------
   mcp_req tools/list '{}'
@@ -167,14 +164,14 @@ run_forge_loop_demo() {
     [1,2,3,4,5,6,7,8]
     | map({uri: "\($base)/v1/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
     | sort_by(.uri)')
-  # M5 adds a bridge-defined `verbsmith:guide/authoring` resource, listed alongside every
+  # M5 adds a bridge-defined `restact-mcp:guide/authoring` resource, listed alongside every
   # host's objects on the first page (DESIGN.md M5, D6) — filter it out so this exact-list
   # assert stays a check on the 8 seeded HOST objects specifically, not a claim that the guide
-  # doesn't exist. `startswith("verbsmith:")` safely discriminates it from a host object's uri,
+  # doesn't exist. `startswith("restact-mcp:")` safely discriminates it from a host object's uri,
   # which is always an http(s) URL under $BASE (M1's "the URI is the object's real URL" design)
-  # and never the bridge's own `verbsmith:` scheme.
+  # and never the bridge's own `restact-mcp:` scheme.
   if [ -z "$MCP_ERR" ] && [ "$(printf '%s' "$BODY" | jq -c '
-      [.result.resources[]? | select(.uri | startswith("verbsmith:") | not) | {uri, name, mimeType}]
+      [.result.resources[]? | select(.uri | startswith("restact-mcp:") | not) | {uri, name, mimeType}]
       | sort_by(.uri)' 2>/dev/null)" = "$expected" ]; then
     ok "resources/list: exactly the 8 seeded library/book/<n> resources"
   else

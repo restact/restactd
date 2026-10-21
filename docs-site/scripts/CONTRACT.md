@@ -41,11 +41,11 @@ Layout (tests parse this with regexes, so keep it):
 - Externals `<id> = softwareSystem ...`: `idp` iff `host/src/oidc.rs` or `host/src/oidc/`; `postgres` iff
   `host/src/pg/`; `origins` iff `host/src/egress.rs`; `otel` iff `host/src/telemetry/`; `secrets` iff
   `docker-compose.openbao.yml`; `conformance` iff `conformance/Cargo.toml`.
-- `verbsmith = softwareSystem` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
+- `mcp = softwareSystem "restact-mcp"` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
   the modules of `mcp/src` (same module rule as the host, no groups).
 - Relationships, after all declarations, fully qualified: `client|author -> restactd.host`,
   `restactd.host -> <ext>` for each present external, `restactd.host -> restactd.jsRunner|pyRunner`,
-  `conformance -> restactd.host`, `agent -> verbsmith.bridge`, `verbsmith.bridge -> restactd.host`.
+  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> restactd.host`.
 - Host components: modules of `host/src`: each `*.rs` file (stem) or each subdirectory (collapsed to one
   module named after the dir). Excluded: `*_tests.rs`, directories `tests/` and `bin/`. Line form
   `<name> = component "<name>" "<desc>" "Rust module"` inside the `host` container, wrapped in
@@ -59,20 +59,20 @@ Layout (tests parse this with regexes, so keep it):
   Priority (first wins) and display names: http-surface "HTTP surface", restact-execution-engine
   "Execution engine", capability-confinement "Capability confinement", executor-backends "Executor
   backends", discovery-gated-features "Discovery". Ungrouped: "Support". Groups are emitted in that order
-  (Support last), only when non-empty; components sorted by name within a group. `verbsmith-bridge` is ignored.
+  (Support last), only when non-empty; components sorted by name within a group. `mcp-bridge` is ignored.
 - Edges: the SET is graft `imports` + `extracted` edges between two different included modules (node id is
   `path#symbol` or a bare path; the module is derived from the path, `host/src/<x>.rs` or
   `host/src/<x>/...` -> `<x>`). Edges whose either end is not an included host module (tests, bin, off-disk,
   other crates) and same-module edges are ignored. The weight is the count of `calls` edges (any confidence)
   for the same ordered pair; inferred calls alone never make an edge. Every label is plain `uses`; the weight only decides which edges are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
   `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-calls` (default 8). Bridge
-  edges: `verbsmith.bridge.<a> -> verbsmith.bridge.<b> "<label>"`, Minor likewise.
+  edges: `mcp.bridge.<a> -> mcp.bridge.<b> "<label>"`, Minor likewise.
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so
   `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`
   (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,
   `HostComponents` (one `include restactd.host.<mod>` per module joined by a non-Minor edge, or `include *` when there is none, and `exclude "relationship.tag==Minor"`), `Host<Group>` per non-empty group
   (`HostHttpSurface`, `HostExecutionEngine`, `HostCapabilityConfinement`, `HostExecutorBackends`,
-  `HostDiscovery`, `HostSupport`), `VerbsmithComponents` (iff mcp; `include *`, excludes Minor), `DockerDeployment`
+  `HostDiscovery`, `HostSupport`), `BridgeComponents` (iff mcp; `include *`, excludes Minor), `DockerDeployment`
   (iff `Dockerfile` exists).
   A `Host<Group>` view does not use `include *`: it includes the group's members plus the neighbours joined to a
   member by a non-Minor edge, and `exclude r_<a>_<b>` for each Minor edge whose endpoints are both in the view

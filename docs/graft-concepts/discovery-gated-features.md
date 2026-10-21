@@ -14,7 +14,7 @@ sources:
 links:
   - to: http-surface
     relation: relates
-  - to: verbsmith-bridge
+  - to: mcp-bridge
     relation: relates
 ---
 
@@ -37,5 +37,5 @@ new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
 advertised features (an unadvertised optional feature is skipped, not failed;
 `RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
-never reveals more than unauthenticated discovery. Downstream, verbsmith (`mcp/src/discovery.rs`)
+never reveals more than unauthenticated discovery. Downstream, restact-mcp (`mcp/src/discovery.rs`)
 treats unadvertised features as absent too.

@@ -62,7 +62,7 @@ default port fails its preflight (exit 2, naming the process that holds the port
    targets, so leaving it up is the default).
 
 Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd
-(or, for m4, a verbsmith) listening on a port it owns, never a host elsewhere on the machine, and
+(or, for m4, a restact-mcp) listening on a port it owns, never a host elsewhere on the machine, and
 never anything that is not a restactd (restact#300). Two sessions still must not run suites on
 the same port at the same time.
 

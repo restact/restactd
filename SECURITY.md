@@ -28,7 +28,7 @@ In scope:
 
 - The restactd host (`host/`): the HTTP surface, authentication and authorization, the sandbox and capability confinement, resource metering, the stores and process isolation.
 - The trusted runner components for the JavaScript and Python tiers (`examples/js-runner/`, `examples/py-runner/`).
-- verbsmith, the MCP bridge (`mcp/`).
+- restact-mcp, the MCP bridge (`mcp/`).
 - The Rust SDK (`sdk/`) and the agent plugins (`plugins/`).
 
 Out of scope:

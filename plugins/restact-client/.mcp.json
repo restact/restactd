@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "restact": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/mcp/verbsmith-bootstrap.sh"
+      "command": "${CLAUDE_PLUGIN_ROOT}/mcp/restact-mcp-bootstrap.sh"
     }
   }
 }

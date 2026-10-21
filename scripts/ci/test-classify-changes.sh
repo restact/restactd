@@ -17,10 +17,12 @@ check false docs/x/a.md README.md spec/decisions/0001-x.md
 check false docs/design/restact-brand-board.html docs/images/restact-mark.svg docs/notes/x.md
 check false spec/decisions/0114-x.md LICENSE.txt
 check false 'docs/design/café.md'
-check true  docs/http-api.md
-check true  docs/README.md
-check true  docs/architecture.md
-check true  spec/decisions/README.md
+check false docs/http-api.md
+check false docs/README.md
+check false docs/architecture.md
+check false spec/decisions/README.md
+check true  docs/data.json
+check true  docs/x.mdx
 check true  spec/decisions/0100-observability-tracing-otlp.md
 check true  spec/decisions/sub/0001-x.md
 check true  spec/other.md
@@ -47,8 +49,8 @@ check true  Cargo.lock
 check true  LICENSEfoo/src/x.rs
 check true  somedir/README.md
 check true  docs.md/x.rs
-check true  docs/x.md
-check true  docs
+check false docs/x.md
+check true  docs     # a bare path named docs is not a doc page, so it stays heavy
 check true                       # empty change set
 check true  ''                   # a blank line
 check true  ''  docs/x/a.md

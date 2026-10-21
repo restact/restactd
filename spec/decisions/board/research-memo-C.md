@@ -232,7 +232,7 @@ The C1(c) cases therefore have no in-band recovery on a stock stackumi deploy.
 > and the OpenAI Agents SDK?
 
 **What the bridge sends.**
-- verbsmith's `into_tool_error` builds `CallToolResult::structured_error(raw)`, then inserts a
+- restact-mcp's `into_tool_error` builds `CallToolResult::structured_error(raw)`, then inserts a
   human-readable first line at `content[0]` (`restact/mcp/src/problem.rs:104-131`).
 - rmcp 3.4.1's `structured_error` already puts the serialized JSON in a text block and sets
   `structured_content` and `is_error: true`
@@ -652,7 +652,7 @@ is restactd's own request-path jitter, which nobody has measured.
    - It requires a `resultType` on every result. rmcp 3.4.1 already sets
      `result_type: COMPLETE` (`model.rs:4080`).
    - The bridge's docs may cite the older revision.
-9. **Cursor can fail a verbsmith error result before the model sees it.** Its open validation bug
-   (C3) bites if verbsmith emits error `structuredContent` that does not match a tool's declared
+9. **Cursor can fail a restact-mcp error result before the model sees it.** Its open validation bug
+   (C3) bites if restact-mcp emits error `structuredContent` that does not match a tool's declared
    `outputSchema`. The bridge sets `output_schema` from route schemas
    (`restact/mcp/src/tools.rs:558`), and Problem Details JSON will not match a success schema.

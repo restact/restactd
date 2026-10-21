@@ -111,8 +111,8 @@ pub(crate) const DELETE_VERB_TOOL_NAME: &str = "delete_verb";
 /// The bridge's four data-plane built-in tool names (M7) — bridging the object data
 /// plane's `GET`/`PUT`/`DELETE /v1/<path>` and its `GET /v1` collection listing. Reads
 /// (`list_objects`/`get_object`) are always in the catalog; the two writes
-/// (`put_object`/`delete_object`) are gated by `VERBSMITH_ALLOW_DATA_WRITES`, mirroring
-/// `DEPLOY_VERB_TOOL_NAME`/`DELETE_VERB_TOOL_NAME`'s own `VERBSMITH_ALLOW_DEPLOY` gate —
+/// (`put_object`/`delete_object`) are gated by `RESTACT_MCP_ALLOW_DATA_WRITES`, mirroring
+/// `DEPLOY_VERB_TOOL_NAME`/`DELETE_VERB_TOOL_NAME`'s own `RESTACT_MCP_ALLOW_DEPLOY` gate —
 /// see `build_catalog`'s doc comment.
 pub(crate) const LIST_OBJECTS_TOOL_NAME: &str = "list_objects";
 pub(crate) const GET_OBJECT_TOOL_NAME: &str = "get_object";
@@ -172,7 +172,7 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// across segments (`ws/{id}/tables/{id}`), which per-name properties can't represent
 /// unambiguously, and it mirrors `invoke_verb`'s own `route`/`input` split — the caller
 /// supplies the concrete address and the verb's own JSON body separately. Bridge-only:
-/// stripped from `arguments` in `bridge::VerbsmithServer::call_dynamic_verb_impl`
+/// stripped from `arguments` in `bridge::BridgeServer::call_dynamic_verb_impl`
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
@@ -285,7 +285,7 @@ fn route_matches_template(concrete: &str, candidate: &str) -> bool {
 /// least one `{param}` object segment (see [`is_param_segment`]) — as opposed to an
 /// exact, already-concrete route. Used both to decide whether a dynamic tool's schema
 /// needs [`PATH_PARAM_ARG_NAME`] (`build_catalog`, below) and whether its dispatch needs
-/// to substitute one (`bridge::VerbsmithServer::call_dynamic_verb_impl`).
+/// to substitute one (`bridge::BridgeServer::call_dynamic_verb_impl`).
 pub(crate) fn route_is_templated(route: &str) -> bool {
     let (segments, _) = route_segments(route);
     segments.iter().any(|s| is_param_segment(s))
@@ -425,7 +425,7 @@ fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
         .is_some_and(|props| props.contains_key(PATH_PARAM_ARG_NAME));
     if collides {
         eprintln!(
-            "verbsmith: route '{route}''s OpenAPI-derived input schema already declares a \
+            "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
              '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
              name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
              consumed for routing and stripped, never reaching the verb as input"
@@ -450,7 +450,7 @@ pub struct HostDiscovery<'a> {
 /// Build the full tool catalog from every host's current discovery document (plus,
 /// M5, its OpenAPI-derived schemas — see `HostDiscovery`).
 ///
-/// `docs` has one entry per configured host in `VERBSMITH_HOSTS` declaration order (or
+/// `docs` has one entry per configured host in `RESTACT_MCP_HOSTS` declaration order (or
 /// the single "default" entry outside multi-host mode) — the host name feeds into tool
 /// descriptions and (in multi-host mode) name prefixes and the built-ins' `host`
 /// argument default. `allow_deploy` gates whether `deploy_verb`/`delete_verb` (M2's
@@ -576,7 +576,7 @@ pub fn build_catalog_with_gates(
 
     // `host_names` is every configured host, in declaration order (`docs` always has one
     // entry per configured host, even a host with zero verbs — see
-    // `bridge::VerbsmithServer::refresh_catalog`) — every built-in's `host` schema
+    // `bridge::BridgeServer::refresh_catalog`) — every built-in's `host` schema
     // property (multi-host only) defaults to `host_names[0]`. Shared by the forge tools
     // below AND the M7 data-plane tools, so it's computed once regardless of which gates
     // are open.
@@ -638,7 +638,7 @@ pub fn build_catalog_with_gates(
 }
 
 /// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
-/// "`VERBSMITH_FILE_ROOT` is set"; the path itself never reaches the catalog.
+/// "`RESTACT_MCP_FILE_ROOT` is set"; the path itself never reaches the catalog.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gates {
     pub allow_deploy: bool,
@@ -676,7 +676,7 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
 }
 
 /// A host call that failed before an HTTP answer. A deadline overrun
-/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
+/// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
@@ -726,7 +726,7 @@ pub(crate) fn exact_schema(
 
 /// Insert the multi-host-only `host` property (see `deploy_verb_tool`/
 /// `delete_verb_tool`): an optional string, `enum`-constrained to the configured host
-/// names, defaulting to the first one in `VERBSMITH_HOSTS` declaration order. Never
+/// names, defaulting to the first one in `RESTACT_MCP_HOSTS` declaration order. Never
 /// added in single-host mode — that keeps the M2 schema shape byte-identical there
 /// (no client that only ever ran against one host should see a new property appear).
 pub(crate) fn insert_host_property(
@@ -877,7 +877,7 @@ fn deploy_verb_tool(
         );
     }
     // D22: the arguments that change who a verb runs as or who may run it exist ONLY
-    // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
+    // under RESTACT_MCP_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
     // call time, `admin_tools::check_deploy_args`).
     if allow_verb_admin {
         properties.insert(
@@ -1036,7 +1036,7 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
 // Bridging the object data plane (draft §Addressing "the noun"; `docs/http-api.md` "Data
 // plane"/"Object collection") the same way the forge tools above bridge the management
 // plane: a real (not permissive) input schema per tool, the shared `host` property in
-// multi-host mode, and a description that names the `verbsmith:spec/openapi[/name]`
+// multi-host mode, and a description that names the `restact-mcp:spec/openapi[/name]`
 // resource (`SPEC_URI_BASE`) so a cold-start agent reads the object landscape's field
 // schemas BEFORE guessing at a path — the field-feedback motivating this whole milestone
 // (demo feedback: agents were curling the data plane and never reading the spec). Their
@@ -1478,7 +1478,7 @@ fn dedupe_name(
         let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
         if used_names.insert(candidate.clone()) {
             eprintln!(
-                "verbsmith: tool name collision for route '{route}': '{base_name}' taken, using '{candidate}'"
+                "restact-mcp: tool name collision for route '{route}': '{base_name}' taken, using '{candidate}'"
             );
             return candidate;
         }
@@ -2302,7 +2302,7 @@ mod tests {
     }
 
     /// Single-host M2 compat: with `schemas: None` on every host (the M0–M4 shape,
-    /// unchanged in M5 unless an operator opts into `VERBSMITH_OPENAPI`), a discovered
+    /// unchanged in M5 unless an operator opts into `RESTACT_MCP_OPENAPI`), a discovered
     /// tool's `input_schema`/`output_schema` are byte-identical to pre-M5 behavior
     /// (permissive schema, no `output_schema`) — the ONLY M5 additions visible here
     /// are the new annotations (functions) and the extended `deploy_verb` description,
@@ -2359,7 +2359,7 @@ mod tests {
         }
     }
 
-    /// `VERBSMITH_ALLOW_DATA_WRITES=false` (layer one — see `build_catalog`'s doc
+    /// `RESTACT_MCP_ALLOW_DATA_WRITES=false` (layer one — see `build_catalog`'s doc
     /// comment): `put_object`/`delete_object` are omitted from the catalog entirely, but
     /// the two reads stay present — independent of `allow_deploy`.
     #[test]

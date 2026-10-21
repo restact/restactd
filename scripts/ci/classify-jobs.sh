@@ -25,7 +25,7 @@
 #            delegation_provenance_tests.rs and delegation_actor_tests.rs, their backends() helper
 #            in grants_tests.rs), provenance.rs (code under the prov_ tests), postgres-test.sh,
 #            and examples/js-runner/** (the job builds and deploys it).
-#   plugins_e2e  plugins/**, .claude-plugin/**, mcp/**, verbsmith-pins.env, scripts/plugins-e2e.sh,
+#   plugins_e2e  plugins/**, .claude-plugin/**, mcp/**, restact-mcp-pins.env, scripts/plugins-e2e.sh,
 #            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
 #   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
 #   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
@@ -54,7 +54,7 @@ while IFS= read -r p || [ -n "$p" ]; do
     host/src/shared_state.rs) postgres=true ;;
     host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh) postgres=true ;;
     examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
-    plugins/*|.claude-plugin/*|verbsmith-pins.env|scripts/plugins-e2e.sh) plugins=true ;;
+    plugins/*|.claude-plugin/*|restact-mcp-pins.env|scripts/plugins-e2e.sh) plugins=true ;;
     mcp/*) plugins=true; mcp=true ;;
   esac
   if [ -f "$p" ]; then

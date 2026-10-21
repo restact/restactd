@@ -213,7 +213,7 @@ verb, accessor, hook or declaration anywhere (draft:2367-2370; ADR-0079 Context)
 would add a probe for no protection. The OR with `object-policy-inheritance` is necessary,
 because an anchor squat governs policy-less descendants absolutely (draft:611-612).
 
-**F10. Downstream burden on stackumi and verbsmith is understated.**
+**F10. Downstream burden on stackumi and restact-mcp is understated.**
 - "Stackumi already pre-creates its roots" (ADR-0118:363) has no citation.
 - Stackumi runs `strict`, inheritance and governed creation (stackumi
   `deploy/compose.yaml:58-60`; `src/object_binding.rs:60-67`). It inherits the guard with no
@@ -224,7 +224,7 @@ because an anchor squat governs policy-less descendants absolutely (draft:611-61
   - handle `409 ancestor-claim` in its client UX;
   - weigh H3: page ids are sequential (`p<n>`, `docs_pageCreate.js:168-169`), so plant-denial
     is practical for any writer the anchor admits.
-- Verbsmith passes Problem Details through (`mcp/src/problem.rs`), so the bridge needs only a
+- restact-mcp passes Problem Details through (`mcp/src/problem.rs`), so the bridge needs only a
   hint.
 
 **F11. D10 (sealing) is ahead of implementation, and its text has interop holes.**

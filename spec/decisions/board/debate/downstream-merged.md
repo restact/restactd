@@ -113,7 +113,7 @@ here before the guard merges. <!-- dx-r1-8 -->
 
 - Independent implementations now need an ordered descendant probe on the object store.
   <!-- ra-r1-3, dx-r1-4 (keeps ra-9's requirement) -->
-- Verbsmith: an optional hint only. <!-- ra-r1-3 -->
+- restact-mcp: an optional hint only. <!-- ra-r1-3 -->
 - This repo: `scripts/object-binding-test.sh` encodes flow 1 as the canonical refusal cell.
   <!-- eng-r1-7 -->
 

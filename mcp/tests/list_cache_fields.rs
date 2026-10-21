@@ -1,4 +1,4 @@
-//! SEP-2549 pins: every list/read result verbsmith returns to a `2026-07-28` peer carries a
+//! SEP-2549 pins: every list/read result restact-mcp returns to a `2026-07-28` peer carries a
 //! numeric `ttlMs` and a `cacheScope`. rmcp models both as optional (older protocol
 //! versions lack them) and `with_all_items`/`ReadResourceResult::new` leave them unset, so
 //! a strict `2026-07-28` client (Claude Code 2.1.294) rejected `tools/list` and
@@ -55,19 +55,19 @@ fn stub_host() -> String {
     url
 }
 
-/// Spawns verbsmith on stdio; `exchange` is a list of `(id, request)` pairs sent in order
+/// Spawns restact-mcp on stdio; `exchange` is a list of `(id, request)` pairs sent in order
 /// after the handshake closure runs. Returns the responses keyed by request id.
 fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     let host = stub_host();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_verbsmith"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restact-mcp"))
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("VERBSMITH_HOST_URL", host)
+        .env("RESTACT_MCP_HOST_URL", host)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn verbsmith");
+        .expect("spawn restact-mcp");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
@@ -154,7 +154,7 @@ fn a_2026_07_28_peer_gets_ttl_and_scope_on_every_list_and_read() {
             req_2026(
                 4,
                 "resources/read",
-                json!({"uri": "verbsmith:guide/authoring"}),
+                json!({"uri": "restact-mcp:guide/authoring"}),
             ),
         ],
     );

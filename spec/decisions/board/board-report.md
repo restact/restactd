@@ -507,7 +507,7 @@ non-normative:
 - "A client that needs the guarantee from a server that does not advertise
   `ancestor-creation-guard` can check each ancestor's creator through `?meta=provenance` where
   `object-provenance` is advertised."
-- verbsmith's `host_features` result and its startup log flag a host that lacks the token while
+- restact-mcp's `host_features` result and its startup log flag a host that lacks the token while
   either:
   - its `service.objectBinding` is `auto-create` or `strict`; or
   - it advertises `object-policy-inheritance`.
@@ -646,7 +646,7 @@ The fact-check adds two notes that were not voted:
 - Data-plane-triggered hooks are resolved and run in the parent (`wasm_exec.rs:531-543`). A hook
   belongs in the parity cell.
 
-9.5 **verbsmith `kind_for_route`** adopts the D8 order, as part of the D8 plan step
+9.5 **restact-mcp `kind_for_route`** adopts the D8 order, as part of the D8 plan step
 (ai-r1:525-526; out of motion, with no objection on record).
 
 ### 10. D9, shadowing (0118:176-184)
@@ -829,7 +829,7 @@ B7a-1.
 - Add "a shadow action can spend a visitor's model budget; a read-only delegated grant prevents it"
   (ai-8).
 - Cite the S5 issue, the client definition pin (ai-7, pos/ai-expert:240-243; r1 6). The issue
-  names the verbsmith dynamic tools and the facet's `invoke_verb` as first consumers, and notes the
+  names the restact-mcp dynamic tools and the facet's `invoke_verb` as first consumers, and notes the
   draft's defining-object header on `:verb/code` as the read-side precedent.
 - Replace the path-scoped-token mitigation with the delegated grant (item 10.1).
 
@@ -1131,12 +1131,12 @@ F2 makes the current text false.
 - **Recommendations:**
   - Ar: keep it a reference-host mechanism, and register it only if interoperability needs it.
   - En: no preference.
-  - AI: name it so that no bridge or SDK sends it by default, and keep verbsmith's header set closed
+  - AI: name it so that no bridge or SDK sends it by default, and keep restact-mcp's header set closed
     to it.
   - RA: if it is a header, register it beside {{admin-reown}}.
   - DX: document it beside `RESTACT_ADMIN_REOWN`, and have the operator log say when a REOWN subject
     is refused because it lacks the signal.
-  - Se: keep it out of verbsmith's forwarded header set (`mcp/src/host.rs:555-568`).
+  - Se: keep it out of restact-mcp's forwarded header set (`mcp/src/host.rs:555-568`).
 
 **C8. REOWN `sub:`-only as the exemption source.** All six confirm it.
 
@@ -1238,8 +1238,8 @@ disposition; none was voted.
 | S5, the client definition pin (ai-7) | File; cite it in H5. Adopted (r1 6); not found filed |
 | X4 divergence (C6) | File, per Chris's C6 ruling |
 | `secret_mount_put` `$owner` stamping of a legacy ownerless slot, against ADR-0111 D1 (`data.rs:585`/`:669`; arch-r1-2, A-ar-r2-1) | File separately, as A-ar-r2-1 says. Not found filed |
-| verbsmith: omit `structuredContent` on `isError` results; mark `ancestor-claim`, `object-binding` and `delegation-bound` non-retryable when MCP gains the field (SEP-2643) (ai-r1:512-524) | One bridge issue. Not found filed |
-| verbsmith `kind_for_route` adopts the D8 order (ai-r1:525-526) | D8 plan step (item 9.5) |
+| restact-mcp: omit `structuredContent` on `isError` results; mark `ancestor-claim`, `object-binding` and `delegation-bound` non-retryable when MCP gains the field (SEP-2643) (ai-r1:512-524) | One bridge issue. Not found filed |
+| restact-mcp `kind_for_route` adopts the D8 order (ai-r1:525-526) | D8 plan step (item 9.5) |
 | Optional agent-behaviour eval (ai-r1:527-531) | File as an enhancement, or drop |
 | Per-principal object-count quota (engineer-r1:645-646) | File. It bears on Se's amplification case, which the bound now caps |
 | restactd argv surface: `restactd audit`, `restactd reown` (engineer-r1:647-649) | File as an enhancement |

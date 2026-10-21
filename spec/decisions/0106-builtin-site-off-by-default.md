@@ -166,7 +166,7 @@ nothing, and `Clone` carries the field.
 
 - **Opt-in.** `make run`, `make run-release`, `make docker-run` and `scripts/demo.sh` set `RESTACT_BUILTIN_SITE=1`.
 - **Follows the default.** The `Dockerfile` does not bake the variable, so the published image serves no site unless run with `-e RESTACT_BUILTIN_SITE=1`. The docs that describe the site (`README.md`, `docs/`, the lock-pinned cheat-sheets) say how to turn it on.
-- **Needs no change.** Router and integration tests, the MCP facet (mounted independently of the switch), the verbsmith bridge, the example-verb bootstrap, and the compose healthchecks request no site or repo-doc path.
+- **Needs no change.** Router and integration tests, the MCP facet (mounted independently of the switch), the restact-mcp bridge, the example-verb bootstrap, and the compose healthchecks request no site or repo-doc path.
 
 ## Alternatives rejected
 

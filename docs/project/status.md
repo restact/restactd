@@ -22,7 +22,7 @@ REST:ACT is specified as an Internet-Draft, `draft-byrd-restact-protocol-00`, in
 
 ## Releases and versioning
 
-There is no tagged release yet. The release workflows run on tags that start with `v`: one publishes prebuilt `verbsmith` bridge binaries to a GitHub Release, and one builds and pushes the container image. Until a tag exists, build from source; see [Install](../start/install.md).
+There is no tagged release yet. The release workflows run on tags that start with `v`: one publishes prebuilt `restact-mcp` bridge binaries to a GitHub Release, and one builds and pushes the container image. Until a tag exists, build from source; see [Install](../start/install.md).
 
 ## Roadmap
 

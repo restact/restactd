@@ -5,14 +5,14 @@
 #
 # Drives ONLY shipped plugin scripts (discover/verify/mint/deploy/invoke/preflight)
 # plus the Codex/Cursor installer's lock semantics, plus (M5) the restact-client
-# plugin's bundled MCP bridge: builds `verbsmith`, runs
-# plugins/restact-client/mcp/verbsmith-bootstrap.sh with VERBSMITH_BOOTSTRAP_BIN
+# plugin's bundled MCP bridge: builds `restact-mcp`, runs
+# plugins/restact-client/mcp/restact-mcp-bootstrap.sh with RESTACT_MCP_BOOTSTRAP_BIN
 # pointing at it (the same short-circuit a dev checkout or CI would use — no
 # network download in this suite), and drives it as an MCP client over stdio.
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
-# Prereqs: the host + verbsmith build (cargo), the JS runner TCB exists
+# Prereqs: the host + restact-mcp build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
 # jq is on PATH for the MCP JSON-RPC assertions.
 set -u
@@ -44,7 +44,7 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p verbsmith || exit 1
+cargo build -p restactd -p restact-mcp || exit 1
 DATA_DIR="$(mktemp -d)"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
@@ -146,32 +146,32 @@ two="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
 case "$one" in *'"count":1'*) ok "first POST -> $one" ;; *) bad "first POST -> $one" ;; esac
 case "$two" in *'"count":2'*) ok "second POST -> $two" ;; *) bad "second POST -> $two" ;; esac
 
-say "restact MCP bridge (verbsmith): bootstrap script + stdio JSON-RPC round-trip"
-VERBSMITH_BIN="$ROOT/target/debug/verbsmith"
-BOOTSTRAP="$ROOT/plugins/restact-client/mcp/verbsmith-bootstrap.sh"
+say "restact MCP bridge (restact-mcp): bootstrap script + stdio JSON-RPC round-trip"
+MCP_BIN="$ROOT/target/debug/restact-mcp"
+BOOTSTRAP="$ROOT/plugins/restact-client/mcp/restact-mcp-bootstrap.sh"
 MCP_STDERR_LOG="$DATA_DIR/mcp-stderr.log"
 
-if [ -x "$VERBSMITH_BIN" ]; then
-  ok "verbsmith built at $VERBSMITH_BIN"
+if [ -x "$MCP_BIN" ]; then
+  ok "restact-mcp built at $MCP_BIN"
 else
-  bad "verbsmith not built at $VERBSMITH_BIN"
+  bad "restact-mcp not built at $MCP_BIN"
 fi
 
-# VERBSMITH_BOOTSTRAP_BIN short-circuits the bootstrap straight to our locally
+# RESTACT_MCP_BOOTSTRAP_BIN short-circuits the bootstrap straight to our locally
 # built binary — no GitHub download, no cargo fallback — the same override a
 # dev checkout or CI would use. The bootstrap `exec`s it, so this coproc's
-# stdout is verbsmith's OWN stdout: any stray banner text from the bootstrap
+# stdout is restact-mcp's OWN stdout: any stray banner text from the bootstrap
 # script itself before the exec would show up as the first (non-JSON-RPC)
 # line here.
 coproc MCP {
-  env VERBSMITH_BOOTSTRAP_BIN="$VERBSMITH_BIN" \
-      VERBSMITH_HOST_URL="$B" \
-      VERBSMITH_BEARER="$TOKEN" \
+  env RESTACT_MCP_BOOTSTRAP_BIN="$MCP_BIN" \
+      RESTACT_MCP_HOST_URL="$B" \
+      RESTACT_MCP_BEARER="$TOKEN" \
       "$BOOTSTRAP" 2>"$MCP_STDERR_LOG"
 }
 # bash's coproc machinery owns MCP_PID and UNSETS it when the coprocess
 # terminates — under `set -u` a bare "$MCP_PID" in teardown then aborts the
-# whole suite (seen in CI when verbsmith exited during the idle purity read).
+# whole suite (seen in CI when restact-mcp exited during the idle purity read).
 # Keep our own copy that survives the coprocess.
 MCP_SRV_PID=$!
 
@@ -181,7 +181,7 @@ printf '%s\n' \
 
 if read -r -t 10 -u "${MCP[0]}" init_line; then
   if printf '%s' "$init_line" | jq -e '.jsonrpc == "2.0" and .id == 0 and has("result")' >/dev/null 2>&1; then
-    ok "bootstrap: initialize round-trips via the VERBSMITH_BOOTSTRAP_BIN short-circuit"
+    ok "bootstrap: initialize round-trips via the RESTACT_MCP_BOOTSTRAP_BIN short-circuit"
   else
     bad "bootstrap: initialize response is not clean JSON-RPC (stdout purity or protocol violation): $init_line"
   fi
@@ -198,14 +198,14 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
     bad "bootstrap: tools/list response is not clean JSON-RPC: $tools_line"
   fi
   # The route deployed above (e2e:hello, a text/javascript function) must show
-  # up as an MCP tool named by verbsmith's `:` -> `__` route encoding.
+  # up as an MCP tool named by restact-mcp's `:` -> `__` route encoding.
   if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="e2e__hello")' >/dev/null 2>&1; then
     ok "bootstrap: deployed verb e2e:hello appears as MCP tool e2e__hello"
   else
     bad "bootstrap: e2e__hello missing from tools/list: $tools_line"
   fi
   # Enrichment sourced from the host's own discovery-advertised /openapi.json
-  # (ADR-0054, M6, no VERBSMITH_OPENAPI override here) rather than the bare
+  # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
   # unenriched fallback: build_catalog only ever sets outputSchema when SOME
   # document described a response for the route at all (see
   # mcp/scripts/m6-advertised-openapi.sh for the same reasoning against a live
@@ -216,7 +216,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
     bad "bootstrap: e2e__hello should be enriched from /openapi.json (permissive fallback has no outputSchema): $tools_line"
   fi
   # M7: the data-plane built-in tools (list_objects/get_object/put_object/
-  # delete_object) are always in the catalog by default (VERBSMITH_ALLOW_DATA_WRITES
+  # delete_object) are always in the catalog by default (RESTACT_MCP_ALLOW_DATA_WRITES
   # unset here) — assert the two reads appear, mirroring this phase's existing
   # e2e__hello presence check.
   if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="list_objects")' >/dev/null 2>&1; then

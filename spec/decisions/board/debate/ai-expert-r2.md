@@ -220,7 +220,7 @@ clause.
 - **B5:** B5-C, or A-ai-expert-r2-1 if B3b-1 passes.
 - **B6:** B6-B. The token is read by clients and agents as a guarantee about other principals.
   On a host with no authentication there are no other principals, so advertising it overstates.
-  B6-B also keeps ai-r1-7's verbsmith flag truthful.
+  B6-B also keeps ai-r1-7's restact-mcp flag truthful.
 - **B7(a):** B7a-1, weighed lightly. One mode, with exit codes that automation can gate on.
 - **B7(b):** B7b-1, weighed lightly. It matches the `ancestry-audit:` line prefix that dx-r1-3
   fixes.
@@ -255,7 +255,7 @@ clause.
     security-r1:260.
   - The repair is the author's to make: refuse while any definition is anchored at X, the
     deleter's own included. The deleter can remove its own first, because X still exists.
-- **B27:** approve. This is a stance change from "recommended" (ai-r1:217-219). verbsmith's
+- **B27:** approve. This is a stance change from "recommended" (ai-r1:217-219). restact-mcp's
   header set is closed (`mcp/src/host.rs:555-568`). So requiring the signal takes the exemption
   away from every agent session through the bridge, even one that holds the operator's bearer.
   That is my H6 concern (ai-r1-4).
@@ -316,5 +316,5 @@ clause.
     client sentence and ra-r1-6(h).
 - **C6:** file X4 as its own issue (weighed lightly).
 - **C7:** name the signal so that no bridge or SDK sends it by default (the memo B, B6 caveat), and
-  keep verbsmith's header set closed to it.
+  keep restact-mcp's header set closed to it.
 - **C8:** confirm REOWN `sub:`-only.

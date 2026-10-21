@@ -153,6 +153,23 @@ if ! curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1; then
 fi
 
 B=localhost:$RESTACT_TEST_PORT
+
+# restact#478: --version prints one build line and exits 0 without booting; the host prints the
+# identical line first on stdout (the log merges stderr, whose `telemetry:` line precedes it).
+VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
+case "$VER_LINE" in
+  "restactd dev commit="[0-9a-f]*" target="*) [ "$VER_RC" = 0 ] && ok "restactd --version exits 0 with a build line ($VER_LINE)" || bad "restactd --version exit $VER_RC" ;;
+  *) bad "restactd --version printed no 'restactd dev commit=<hex> target=' build line (rc=$VER_RC, got '$VER_LINE')" ;;
+esac
+BOOT1=$(sed -n 1p "$LOG"); BOOT2=$(sed -n 2p "$LOG")
+case "$BOOT1" in
+  "telemetry:"*) if [ -n "$VER_LINE" ] && [ "$BOOT2" = "$VER_LINE" ]; then
+      ok "boot log: telemetry line, then the --version line"
+    else
+      bad "boot log line 2 should equal the --version line '$VER_LINE', got '$BOOT2'"
+    fi ;;
+  *) bad "boot log line 1 should start with 'telemetry:', got '$BOOT1'" ;;
+esac
 WALL=wall_ms=30000   # incidental deploys; slow:op keeps its own 500 ms and the js/py loop probes the 2 s default, which they assert (restact#342)
 # MOD-T8: the JSON content-type header used across the data-plane/object sections.
 # Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the
@@ -761,6 +778,12 @@ check_body "discovery advertises caller-identity" "caller-identity" "$B/.well-kn
 # identity.groups() (ADR-0027 addendum): advertised as its own token so a client
 # can probe before depending on it; anonymous has no groups -> empty list.
 check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/restact"
+# Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
+check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
+check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_json "pv:homeView tagged role view" \
+  "any(v['route']=='pv:homeView' and v['verb'].get('role')=='view' for v in d['verbs'])" \
+  "$B/.well-known/restact"
 # identity.invoker() (ADR-0084): the frame-originator accessor, deny-by-default
 # behind a deploy-time grant. Just the discovery token here — the full grant
 # matrix (unswitched-equals-subject, non-re-anchor, ungranted -> none, per-frame
@@ -775,21 +798,26 @@ check_body "discovery advertises prop-matchers" "prop-matchers" "$B/.well-known/
 check_body "discovery advertises compose-patterns" "compose-patterns" "$B/.well-known/restact"
 check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/restact"
 
-say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
-if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then
-  check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/architecture:renderHTML"
-  check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/architecture:renderHTML"
+say "Docs render (object capability + data plane + produces; bootstrap_docs deploys docs:renderHTML/renderPDF)"
+# Renders a committed fixture of fixed size, never a live docs/*.md page, so a prose edit
+# can neither change this verdict nor push the render past the verb deadline (restact#372).
+RENDER_FIXTURE=scripts/fixtures/docs/render-sample.md
+if curl -gs "$B/.well-known/restact" | grep -q 'docs:renderHTML' && [ -f "$RENDER_FIXTURE" ]; then
+  RENDER_DOC=$(python3 -c "import json,sys; print(json.dumps({'document': open(sys.argv[1]).read()}))" "$RENDER_FIXTURE")
+  check_code "seed render fixture -> 204" 204 -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample"
+  check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
+  check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/render-sample:renderHTML"
   # Review H-sec2: hardening headers + URL-scheme sanitization on rendered HTML.
-  check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/architecture:renderHTML"
-  check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/architecture:renderHTML"
+  check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/render-sample:renderHTML"
+  check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/render-sample:renderHTML"
   check_code "seed XSS doc -> 204"             204 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
   check_body "dangerous URL schemes neutralized to #" 'href="#"' -X GET "$B/v1/docs/xss:renderHTML"
   check_body "no live javascript: scheme in output" 'src="#"' -X GET "$B/v1/docs/xss:renderHTML"
   # renderPDF: a second accessor on `docs` producing a different media type.
-  check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/architecture:renderPDF"
-  check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/architecture:renderPDF"
+  check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/render-sample:renderPDF"
+  check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/render-sample:renderPDF"
 else
-  echo "  (skip) docs not seeded — render-html wasm or docs/ unavailable"
+  echo "  (skip) docs renderer unavailable — docs:renderHTML not advertised (render-html wasm not built)"
 fi
 
 say "Discovery & OPTIONS"

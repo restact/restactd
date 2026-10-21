@@ -1,8 +1,8 @@
-# Authoring REST:ACT verbs through verbsmith
+# Authoring REST:ACT verbs through restact-mcp
 
 This bridge turns a REST:ACT host's verbs into MCP tools: every tool you can call
 (`tools/list`) is a REST:ACT verb at some `<object>:<verb>` route, and the JSON object
-you pass as a tool's arguments becomes that verb's input. verbsmith itself holds no
+you pass as a tool's arguments becomes that verb's input. restact-mcp itself holds no
 authority of its own — every call runs as you, forwarding whatever bearer token you
 were given, end to end.
 
@@ -28,7 +28,7 @@ clean up afterward.
 A verb cannot discover the object landscape from the inside by walking the tree down
 from the root — learn it from OUTSIDE, before you write one line of source.
 `resources/list` enumerates every object the caller can currently see, and — when the
-operator has configured one — the `verbsmith:spec/openapi` resource (read it with
+operator has configured one — the `restact-mcp:spec/openapi` resource (read it with
 `resources/read`) is a service-authored OpenAPI document describing the data
 landscape, often naming concrete example paths and shapes.
 

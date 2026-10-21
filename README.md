@@ -220,7 +220,7 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
-[`verbsmith`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
+[`restact-mcp`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
 it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
 [Configuration](docs/configuration.md#environment-variables).
@@ -228,10 +228,7 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 ## Demos
 
 [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
-library. `make tabularasa` starts a demo host with a generic client at `/app`, and `make tabularasa-seed`
-deploys a book library and its presentation verbs, which return UI documents the client renders;
-see [`demo/tabularasa/README.md`](demo/tabularasa/README.md). Hosted
-demos and projects are listed in the
+library. Hosted demos and projects are listed in the
 [specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
 
 ## Embedding restactd

@@ -1,26 +1,26 @@
 //! Bridge configuration — env-only (see CLAUDE.md "Configuration surface"). No
 //! server-side config lives here: host knobs keep their `RESTACT_*` names and live in
-//! the host, not in verbsmith.
+//! the host, not in restact-mcp.
 
-/// One REST:ACT host the bridge talks to. Single-host (`VERBSMITH_HOST_URL`, one entry
-/// named `"default"`) is the M0–M3 shape; M4's `VERBSMITH_HOSTS` populates real
+/// One REST:ACT host the bridge talks to. Single-host (`RESTACT_MCP_HOST_URL`, one entry
+/// named `"default"`) is the M0–M3 shape; M4's `RESTACT_MCP_HOSTS` populates real
 /// multiple named entries — the field was already `Vec` so `tools::build_catalog`
 /// didn't need to change shape when M4 landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostConfig {
     pub name: String,
     pub url: String,
-    // This host's env-resolved bearer at startup: `VERBSMITH_BEARER_<NAME>` if set,
-    // else the global `VERBSMITH_BEARER` fallback, else anonymous. This is the
+    // This host's env-resolved bearer at startup: `RESTACT_MCP_BEARER_<NAME>` if set,
+    // else the global `RESTACT_MCP_BEARER` fallback, else anonymous. This is the
     // "default" `HostClient::new` is built with — the per-request HTTP
     // `Authorization` override (see `host::HostClient::with_bearer`) still wins over
     // this at call time; this field only matters when that override is absent
     // (always true on stdio, sometimes true on Streamable HTTP).
     pub bearer: Option<String>,
-    // M5: this host's OpenAPI document location, if configured — `VERBSMITH_OPENAPI`
-    // in single-host mode, `VERBSMITH_OPENAPI_<NAME>` per host in multi-host mode.
+    // M5: this host's OpenAPI document location, if configured — `RESTACT_MCP_OPENAPI`
+    // in single-host mode, `RESTACT_MCP_OPENAPI_<NAME>` per host in multi-host mode.
     // Deliberately NO global fallback the way `bearer` has one: one OpenAPI document
-    // describes one service, so a multi-host `VERBSMITH_OPENAPI` set globally would
+    // describes one service, so a multi-host `RESTACT_MCP_OPENAPI` set globally would
     // wrongly attribute one host's schemas to every other host — every named host
     // must name its own document or go without. Interpretation (file path vs. URL,
     // JSON vs. YAML, schema extraction) all happens in `openapi.rs`; this field is
@@ -49,10 +49,10 @@ pub struct Config {
     // `Some` => serve Streamable HTTP at `/mcp` on this address (M4); `None` => stdio,
     // exactly the M0–M3 default. See `transport.rs`.
     pub listen: Option<std::net::SocketAddr>,
-    // True iff `VERBSMITH_HOSTS` supplied at least one named host — even a single
+    // True iff `RESTACT_MCP_HOSTS` supplied at least one named host — even a single
     // named entry turns on multi-host naming (tool name prefixing, resource name
     // prefixing, the built-ins' `host` argument). Kept as an explicit flag rather than
-    // derived from `hosts.len() > 1`: a single `VERBSMITH_HOSTS` entry is deliberately
+    // derived from `hosts.len() > 1`: a single `RESTACT_MCP_HOSTS` entry is deliberately
     // still "multi-host mode" per the M4 brief, even though there's only one host.
     pub multi_host: bool,
     // M9 (DESIGN.md D22): the opt-in flags. Unlike `allow_deploy`/`allow_data_writes`
@@ -62,16 +62,16 @@ pub struct Config {
     // `create_schedule`/`create_subscription`/`delete_registration`.
     pub allow_verb_admin: bool,
     pub allow_registrations: bool,
-    // `VERBSMITH_FILE_ROOT`: the directory `put_blob`/`get_blob` are confined to. Unset
+    // `RESTACT_MCP_FILE_ROOT`: the directory `put_blob`/`get_blob` are confined to. Unset
     // or empty => those tools are absent.
     pub file_root: Option<std::path::PathBuf>,
-    // `VERBSMITH_MAX_BLOB_BYTES`: the largest file `put_blob` sends (default 25 MiB,
+    // `RESTACT_MCP_MAX_BLOB_BYTES`: the largest file `put_blob` sends (default 25 MiB,
     // `blobs::DEFAULT_MAX_BLOB_BYTES`).
     pub max_blob_bytes: usize,
-    // `VERBSMITH_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
+    // `RESTACT_MCP_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
     // client's built-in default.
     pub request_timeout_secs: Option<u64>,
-    // `VERBSMITH_MAX_SOURCE_BYTES`: the largest source `get_verb` returns (default 256 KiB;
+    // `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest source `get_verb` returns (default 256 KiB;
     // over it is a tool error, never a truncation).
     pub max_source_bytes: usize,
 }
@@ -83,12 +83,12 @@ pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
-/// The `VERBSMITH_LISTEN` acknowledgement variable (a presence flag).
-pub const ALLOW_NONLOOPBACK_VAR: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+/// The `RESTACT_MCP_LISTEN` acknowledgement variable (a presence flag).
+pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
-/// `VERBSMITH_HOSTS` host names must match this alphabet/length (hand-rolled rather
+/// `RESTACT_MCP_HOSTS` host names must match this alphabet/length (hand-rolled rather
 /// than pulling in the `regex` crate for one check — same posture as `tools.rs`'s MCP
 /// tool-name alphabet check).
 fn is_valid_host_name(name: &str) -> bool {
@@ -108,21 +108,21 @@ impl Config {
     /// Read configuration from an injectable lookup function, so unit tests can supply
     /// fake env vars without mutating (and racing on) real process env.
     pub fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
-        let bearer = get("VERBSMITH_BEARER");
+        let bearer = get("RESTACT_MCP_BEARER");
 
-        let (hosts, multi_host) = match get("VERBSMITH_HOSTS") {
-            // `VERBSMITH_HOSTS` REPLACES `VERBSMITH_HOST_URL` entirely when set to a
+        let (hosts, multi_host) = match get("RESTACT_MCP_HOSTS") {
+            // `RESTACT_MCP_HOSTS` REPLACES `RESTACT_MCP_HOST_URL` entirely when set to a
             // non-empty value — single-host configs (the common case) never even look
             // at this branch, so their behavior can't drift from M0–M3.
             Some(raw) if !raw.trim().is_empty() => (parse_hosts(&raw, get, &bearer)?, true),
             _ => {
-                let url = get("VERBSMITH_HOST_URL").unwrap_or_else(|| DEFAULT_HOST_URL.to_string());
+                let url = get("RESTACT_MCP_HOST_URL").unwrap_or_else(|| DEFAULT_HOST_URL.to_string());
                 (
                     vec![HostConfig {
                         name: "default".to_string(),
                         url,
                         bearer: bearer.clone(),
-                        openapi: get("VERBSMITH_OPENAPI"),
+                        openapi: get("RESTACT_MCP_OPENAPI"),
                     }],
                     false,
                 )
@@ -132,13 +132,13 @@ impl Config {
         // Only "false"/"0" (case-insensitive) turn deploy off; anything else — including
         // unset, "true", "TRUE", or garbage — leaves the default (allowed) in place. This
         // matches the host's own boolean-env convention (permissive parse, not strict).
-        let allow_deploy = match get("VERBSMITH_ALLOW_DEPLOY") {
+        let allow_deploy = match get("RESTACT_MCP_ALLOW_DEPLOY") {
             None => true,
             Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
         };
         // M7: same permissive-boolean parse as `allow_deploy` above, on its own
         // independent env var.
-        let allow_data_writes = match get("VERBSMITH_ALLOW_DATA_WRITES") {
+        let allow_data_writes = match get("RESTACT_MCP_ALLOW_DATA_WRITES") {
             None => true,
             Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
         };
@@ -147,70 +147,70 @@ impl Config {
             get(key)
                 .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
         };
-        let allow_verb_admin = opt_in("VERBSMITH_ALLOW_VERB_ADMIN");
-        let allow_registrations = opt_in("VERBSMITH_ALLOW_REGISTRATIONS");
-        let file_root = get("VERBSMITH_FILE_ROOT")
+        let allow_verb_admin = opt_in("RESTACT_MCP_ALLOW_VERB_ADMIN");
+        let allow_registrations = opt_in("RESTACT_MCP_ALLOW_REGISTRATIONS");
+        let file_root = get("RESTACT_MCP_FILE_ROOT")
             .filter(|raw| !raw.trim().is_empty())
             .map(std::path::PathBuf::from);
-        let request_timeout_secs = match get("VERBSMITH_REQUEST_TIMEOUT_SECS") {
+        let request_timeout_secs = match get("RESTACT_MCP_REQUEST_TIMEOUT_SECS") {
             None => None,
             Some(raw) if raw.is_empty() => None,
             Some(raw) => match raw.parse::<u64>() {
                 Ok(secs) if secs > 0 => Some(secs),
                 _ => anyhow::bail!(
-                    "VERBSMITH_REQUEST_TIMEOUT_SECS must be a positive integer, got '{raw}'"
+                    "RESTACT_MCP_REQUEST_TIMEOUT_SECS must be a positive integer, got '{raw}'"
                 ),
             },
         };
-        let max_source_bytes = match get("VERBSMITH_MAX_SOURCE_BYTES") {
+        let max_source_bytes = match get("RESTACT_MCP_MAX_SOURCE_BYTES") {
             None => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             Some(raw) if raw.is_empty() => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
                 _ => anyhow::bail!(
-                    "VERBSMITH_MAX_SOURCE_BYTES must be a positive integer, got '{raw}'"
+                    "RESTACT_MCP_MAX_SOURCE_BYTES must be a positive integer, got '{raw}'"
                 ),
             },
         };
-        let max_blob_bytes = match get("VERBSMITH_MAX_BLOB_BYTES") {
+        let max_blob_bytes = match get("RESTACT_MCP_MAX_BLOB_BYTES") {
             None => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
             Some(raw) if raw.is_empty() => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
                 _ => anyhow::bail!(
-                    "VERBSMITH_MAX_BLOB_BYTES must be a positive integer, got '{raw}'"
+                    "RESTACT_MCP_MAX_BLOB_BYTES must be a positive integer, got '{raw}'"
                 ),
             },
         };
         // Unset or empty => host default (None). Anything else must be a positive
         // integer; garbage or 0 fails startup rather than silently falling back — a
         // config error here is a startup error, matching the rest of this module.
-        let page_size = match get("VERBSMITH_PAGE_SIZE") {
+        let page_size = match get("RESTACT_MCP_PAGE_SIZE") {
             None => None,
             Some(raw) if raw.is_empty() => None,
             Some(raw) => {
                 let size: u32 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("VERBSMITH_PAGE_SIZE must be a positive integer, got '{raw}'")
+                    anyhow::anyhow!("RESTACT_MCP_PAGE_SIZE must be a positive integer, got '{raw}'")
                 })?;
                 if size == 0 {
-                    anyhow::bail!("VERBSMITH_PAGE_SIZE must be a positive integer, got '0'");
+                    anyhow::bail!("RESTACT_MCP_PAGE_SIZE must be a positive integer, got '0'");
                 }
                 Some(size)
             }
         };
-        let listen = match get("VERBSMITH_LISTEN") {
+        let listen = match get("RESTACT_MCP_LISTEN") {
             None => None,
             Some(raw) if raw.trim().is_empty() => None,
             Some(raw) => {
                 let addr: std::net::SocketAddr = raw.parse().map_err(|_| {
                     anyhow::anyhow!(
-                        "VERBSMITH_LISTEN must be a host:port socket address, got '{raw}'"
+                        "RESTACT_MCP_LISTEN must be a host:port socket address, got '{raw}'"
                     )
                 })?;
                 if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
                     anyhow::bail!(
-                        "VERBSMITH_LISTEN '{raw}' is off loopback: the bridge has no \
-                         authentication of its own, so VERBSMITH_BEARER becomes the identity \
+                        "RESTACT_MCP_LISTEN '{raw}' is off loopback: the bridge has no \
+                         authentication of its own, so RESTACT_MCP_BEARER becomes the identity \
                          of anyone who can reach the port; set {ALLOW_NONLOOPBACK_VAR} \
                          (any value) to acknowledge serving beyond this machine"
                     );
@@ -237,9 +237,9 @@ impl Config {
     }
 }
 
-/// Parse `VERBSMITH_HOSTS=alpha=http://a:8080,beta=http://b:8080` into ordered,
-/// validated `HostConfig`s. `global_bearer` is the already-read `VERBSMITH_BEARER`
-/// fallback for hosts with no `VERBSMITH_BEARER_<NAME>` override of their own.
+/// Parse `RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` into ordered,
+/// validated `HostConfig`s. `global_bearer` is the already-read `RESTACT_MCP_BEARER`
+/// fallback for hosts with no `RESTACT_MCP_BEARER_<NAME>` override of their own.
 fn parse_hosts(
     raw: &str,
     get: &dyn Fn(&str) -> Option<String>,
@@ -251,33 +251,33 @@ fn parse_hosts(
     for entry in raw.split(',') {
         let entry = entry.trim();
         let (name, url) = entry.split_once('=').ok_or_else(|| {
-            anyhow::anyhow!("VERBSMITH_HOSTS entry '{entry}' must be in 'name=url' form")
+            anyhow::anyhow!("RESTACT_MCP_HOSTS entry '{entry}' must be in 'name=url' form")
         })?;
         let name = name.trim();
         let url = url.trim();
 
         if name.is_empty() {
-            anyhow::bail!("VERBSMITH_HOSTS entry '{entry}' has an empty host name");
+            anyhow::bail!("RESTACT_MCP_HOSTS entry '{entry}' has an empty host name");
         }
         if !is_valid_host_name(name) {
-            anyhow::bail!("VERBSMITH_HOSTS host name '{name}' must match ^[a-zA-Z0-9_-]{{1,32}}$");
+            anyhow::bail!("RESTACT_MCP_HOSTS host name '{name}' must match ^[a-zA-Z0-9_-]{{1,32}}$");
         }
         if url.is_empty() {
-            anyhow::bail!("VERBSMITH_HOSTS host '{name}' has an empty url");
+            anyhow::bail!("RESTACT_MCP_HOSTS host '{name}' has an empty url");
         }
-        // Case-insensitive: names feed `VERBSMITH_BEARER_<NAME>` via `to_ascii_uppercase`
-        // below, so "alpha" and "Alpha" would silently share one `VERBSMITH_BEARER_ALPHA`
+        // Case-insensitive: names feed `RESTACT_MCP_BEARER_<NAME>` via `to_ascii_uppercase`
+        // below, so "alpha" and "Alpha" would silently share one `RESTACT_MCP_BEARER_ALPHA`
         // override — a clash worth failing startup over even though the two names are
         // technically distinct strings.
         if !seen_names.insert(name.to_ascii_lowercase()) {
-            anyhow::bail!("VERBSMITH_HOSTS has a duplicate host name (case-insensitive): '{name}'");
+            anyhow::bail!("RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'");
         }
 
-        let bearer_key = format!("VERBSMITH_BEARER_{}", name.to_ascii_uppercase());
+        let bearer_key = format!("RESTACT_MCP_BEARER_{}", name.to_ascii_uppercase());
         let bearer = get(&bearer_key).or_else(|| global_bearer.clone());
-        // Deliberately NOT `.or_else(|| get("VERBSMITH_OPENAPI"))` — see `HostConfig::
+        // Deliberately NOT `.or_else(|| get("RESTACT_MCP_OPENAPI"))` — see `HostConfig::
         // openapi`'s doc comment: no global fallback, one doc describes one service.
-        let openapi_key = format!("VERBSMITH_OPENAPI_{}", name.to_ascii_uppercase());
+        let openapi_key = format!("RESTACT_MCP_OPENAPI_{}", name.to_ascii_uppercase());
         let openapi = get(&openapi_key);
         hosts.push(HostConfig {
             name: name.to_string(),
@@ -288,7 +288,7 @@ fn parse_hosts(
     }
 
     if hosts.is_empty() {
-        anyhow::bail!("VERBSMITH_HOSTS must contain at least one 'name=url' entry");
+        anyhow::bail!("RESTACT_MCP_HOSTS must contain at least one 'name=url' entry");
     }
     Ok(hosts)
 }
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn custom_host_url() {
         let config = Config::from_vars(&vars(&[(
-            "VERBSMITH_HOST_URL",
+            "RESTACT_MCP_HOST_URL",
             "https://host.example:9090",
         )]))
         .unwrap();
@@ -335,19 +335,19 @@ mod tests {
 
     #[test]
     fn bearer_set_when_present() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_BEARER", "secret-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "secret-token")])).unwrap();
         assert_eq!(config.bearer, Some("secret-token".to_string()));
     }
 
     #[test]
     fn allow_deploy_false_disables() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "false")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DEPLOY", "false")])).unwrap();
         assert!(!config.allow_deploy);
     }
 
     #[test]
     fn allow_deploy_zero_disables() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "0")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DEPLOY", "0")])).unwrap();
         assert!(!config.allow_deploy);
     }
 
@@ -359,27 +359,27 @@ mod tests {
 
     #[test]
     fn allow_deploy_true_stays_true() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "true")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DEPLOY", "true")])).unwrap();
         assert!(config.allow_deploy);
     }
 
     #[test]
     fn allow_deploy_uppercase_true_stays_true() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DEPLOY", "TRUE")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DEPLOY", "TRUE")])).unwrap();
         assert!(config.allow_deploy);
     }
 
-    // --- M7: VERBSMITH_ALLOW_DATA_WRITES ----------------------------------------------
+    // --- M7: RESTACT_MCP_ALLOW_DATA_WRITES ----------------------------------------------
 
     #[test]
     fn allow_data_writes_false_disables() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "false")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DATA_WRITES", "false")])).unwrap();
         assert!(!config.allow_data_writes);
     }
 
     #[test]
     fn allow_data_writes_zero_disables() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "0")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DATA_WRITES", "0")])).unwrap();
         assert!(!config.allow_data_writes);
     }
 
@@ -391,13 +391,13 @@ mod tests {
 
     #[test]
     fn allow_data_writes_true_stays_true() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "true")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DATA_WRITES", "true")])).unwrap();
         assert!(config.allow_data_writes);
     }
 
     #[test]
     fn allow_data_writes_uppercase_true_stays_true() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "TRUE")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DATA_WRITES", "TRUE")])).unwrap();
         assert!(config.allow_data_writes);
     }
 
@@ -406,16 +406,16 @@ mod tests {
     #[test]
     fn allow_deploy_and_allow_data_writes_are_independent_knobs() {
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_ALLOW_DEPLOY", "false"),
-            ("VERBSMITH_ALLOW_DATA_WRITES", "true"),
+            ("RESTACT_MCP_ALLOW_DEPLOY", "false"),
+            ("RESTACT_MCP_ALLOW_DATA_WRITES", "true"),
         ]))
         .unwrap();
         assert!(!config.allow_deploy);
         assert!(config.allow_data_writes);
 
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_ALLOW_DEPLOY", "true"),
-            ("VERBSMITH_ALLOW_DATA_WRITES", "false"),
+            ("RESTACT_MCP_ALLOW_DEPLOY", "true"),
+            ("RESTACT_MCP_ALLOW_DATA_WRITES", "false"),
         ]))
         .unwrap();
         assert!(config.allow_deploy);
@@ -430,34 +430,34 @@ mod tests {
 
     #[test]
     fn page_size_empty_is_none() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_PAGE_SIZE", "")])).unwrap();
         assert_eq!(config.page_size, None);
     }
 
     #[test]
     fn page_size_valid_positive_integer() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "2")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_PAGE_SIZE", "2")])).unwrap();
         assert_eq!(config.page_size, Some(2));
     }
 
     #[test]
     fn page_size_zero_is_a_startup_error() {
-        let err = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "0")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_PAGE_SIZE"));
+        let err = Config::from_vars(&vars(&[("RESTACT_MCP_PAGE_SIZE", "0")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_PAGE_SIZE"));
     }
 
     #[test]
     fn page_size_non_numeric_is_a_startup_error() {
-        let err = Config::from_vars(&vars(&[("VERBSMITH_PAGE_SIZE", "x")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_PAGE_SIZE"));
+        let err = Config::from_vars(&vars(&[("RESTACT_MCP_PAGE_SIZE", "x")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_PAGE_SIZE"));
     }
 
-    // --- M4: VERBSMITH_HOSTS / multi-host --------------------------------------------
+    // --- M4: RESTACT_MCP_HOSTS / multi-host --------------------------------------------
 
     #[test]
     fn hosts_env_parses_two_hosts_in_declaration_order() {
         let config = Config::from_vars(&vars(&[(
-            "VERBSMITH_HOSTS",
+            "RESTACT_MCP_HOSTS",
             "alpha=http://a:8080,beta=http://b:8080",
         )]))
         .unwrap();
@@ -472,8 +472,8 @@ mod tests {
     #[test]
     fn hosts_env_replaces_host_url_entirely() {
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_HOST_URL", "http://ignored:1"),
-            ("VERBSMITH_HOSTS", "alpha=http://a:8080"),
+            ("RESTACT_MCP_HOST_URL", "http://ignored:1"),
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
         ]))
         .unwrap();
         assert_eq!(config.hosts.len(), 1);
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn single_named_host_still_enables_multi_host_naming() {
         let config =
-            Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "alpha=http://a:8080")])).unwrap();
+            Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "alpha=http://a:8080")])).unwrap();
         assert_eq!(config.hosts.len(), 1);
         assert!(config.multi_host);
     }
@@ -499,8 +499,8 @@ mod tests {
     #[test]
     fn hosts_env_invalid_name_chars_is_a_startup_error() {
         let err =
-            Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "al pha=http://a:8080")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+            Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "al pha=http://a:8080")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
     #[test]
@@ -508,14 +508,14 @@ mod tests {
         let long_name = "a".repeat(33);
         let raw = format!("{long_name}=http://a:8080");
         let err =
-            Config::from_vars(&vars_owned(vec![("VERBSMITH_HOSTS".to_string(), raw)])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+            Config::from_vars(&vars_owned(vec![("RESTACT_MCP_HOSTS".to_string(), raw)])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
     #[test]
     fn hosts_env_duplicate_name_is_a_startup_error() {
         let err = Config::from_vars(&vars(&[(
-            "VERBSMITH_HOSTS",
+            "RESTACT_MCP_HOSTS",
             "alpha=http://a:8080,alpha=http://b:8080",
         )]))
         .unwrap_err();
@@ -525,10 +525,10 @@ mod tests {
     #[test]
     fn hosts_env_duplicate_name_differing_only_in_case_is_a_startup_error() {
         // "alpha" and "Alpha" would otherwise silently share one
-        // VERBSMITH_BEARER_ALPHA override (both upper-case to the same env key) — the
+        // RESTACT_MCP_BEARER_ALPHA override (both upper-case to the same env key) — the
         // duplicate check must catch this, not just byte-for-byte-identical names.
         let err = Config::from_vars(&vars(&[(
-            "VERBSMITH_HOSTS",
+            "RESTACT_MCP_HOSTS",
             "alpha=http://a:8080,Alpha=http://b:8080",
         )]))
         .unwrap_err();
@@ -538,22 +538,22 @@ mod tests {
 
     #[test]
     fn hosts_env_empty_url_is_a_startup_error() {
-        let err = Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "alpha=")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+        let err = Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "alpha=")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
     #[test]
     fn hosts_env_empty_name_is_a_startup_error() {
-        let err = Config::from_vars(&vars(&[("VERBSMITH_HOSTS", "=http://a:8080")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_HOSTS"));
+        let err = Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "=http://a:8080")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_HOSTS"));
     }
 
     #[test]
     fn bearer_per_host_override_beats_global_and_falls_back_when_absent() {
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
-            ("VERBSMITH_BEARER_ALPHA", "alpha-token"),
-            ("VERBSMITH_BEARER", "global-token"),
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
+            ("RESTACT_MCP_BEARER", "global-token"),
         ]))
         .unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("alpha-token"));
@@ -562,11 +562,11 @@ mod tests {
 
     #[test]
     fn single_host_bearer_still_uses_global_fallback() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_BEARER", "global-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "global-token")])).unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
     }
 
-    // --- M4: VERBSMITH_LISTEN ---------------------------------------------------------
+    // --- M4: RESTACT_MCP_LISTEN ---------------------------------------------------------
 
     #[test]
     fn listen_unset_is_none() {
@@ -576,29 +576,29 @@ mod tests {
 
     #[test]
     fn listen_valid_socket_addr_parses() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_LISTEN", "127.0.0.1:9310")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_LISTEN", "127.0.0.1:9310")])).unwrap();
         assert_eq!(config.listen, Some("127.0.0.1:9310".parse().unwrap()));
     }
 
     #[test]
     fn listen_invalid_socket_addr_is_a_startup_error() {
         let err =
-            Config::from_vars(&vars(&[("VERBSMITH_LISTEN", "not-a-socket-addr")])).unwrap_err();
-        assert!(err.to_string().contains("VERBSMITH_LISTEN"));
+            Config::from_vars(&vars(&[("RESTACT_MCP_LISTEN", "not-a-socket-addr")])).unwrap_err();
+        assert!(err.to_string().contains("RESTACT_MCP_LISTEN"));
     }
 
-    // --- Network-mode lock: VERBSMITH_LISTEN off loopback needs an acknowledgement ----
+    // --- Network-mode lock: RESTACT_MCP_LISTEN off loopback needs an acknowledgement ----
     //
     // Hardening item 1 (Chris, 2026-09-23). Loopback = 127.0.0.0/8 and ::1, decided by
     // PARSING the address (never a "localhost" string match). Everything else refuses
-    // unless `VERBSMITH_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
+    // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
     // `STACKUMI_ALLOW_NONLOOPBACK`). The `warning:` line on boot is pinned at process
     // level in `mcp/tests/listen_guard.rs`.
 
-    const ACK: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+    const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
     fn listen_result(addr: &str, ack: bool) -> anyhow::Result<Option<std::net::SocketAddr>> {
-        let mut pairs = vec![("VERBSMITH_LISTEN".to_string(), addr.to_string())];
+        let mut pairs = vec![("RESTACT_MCP_LISTEN".to_string(), addr.to_string())];
         if ack {
             pairs.push((ACK.to_string(), "1".to_string()));
         }
@@ -621,7 +621,7 @@ mod tests {
             let err = listen_result(addr, false)
                 .expect_err(&format!("{addr} is off loopback and must be refused"));
             let msg = err.to_string();
-            assert!(msg.contains("VERBSMITH_LISTEN"), "{addr}: {msg}");
+            assert!(msg.contains("RESTACT_MCP_LISTEN"), "{addr}: {msg}");
             assert!(
                 msg.contains(ACK),
                 "{addr}: refusal must name the ack var: {msg}"
@@ -664,7 +664,7 @@ mod tests {
         // SocketAddr parse — pinned so a "friendlier" resolver never relaxes it.)
         for ack in [false, true] {
             let err = listen_result("localhost:9310", ack).unwrap_err();
-            assert!(err.to_string().contains("VERBSMITH_LISTEN"));
+            assert!(err.to_string().contains("RESTACT_MCP_LISTEN"));
         }
     }
 
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(listen_result("   ", false).unwrap(), None);
     }
 
-    // --- M5: VERBSMITH_OPENAPI / VERBSMITH_OPENAPI_<NAME> ----------------------------
+    // --- M5: RESTACT_MCP_OPENAPI / RESTACT_MCP_OPENAPI_<NAME> ----------------------------
 
     #[test]
     fn openapi_unset_is_none_single_host() {
@@ -687,22 +687,22 @@ mod tests {
 
     #[test]
     fn openapi_single_host_reads_the_global_var() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_OPENAPI", "./openapi.yaml")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_OPENAPI", "./openapi.yaml")])).unwrap();
         assert_eq!(config.hosts[0].openapi.as_deref(), Some("./openapi.yaml"));
     }
 
     #[test]
     fn openapi_multi_host_reads_the_per_name_var() {
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
-            ("VERBSMITH_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
         ]))
         .unwrap();
         assert_eq!(
             config.hosts[0].openapi.as_deref(),
             Some("./alpha.openapi.yaml")
         );
-        // beta has no VERBSMITH_OPENAPI_BETA of its own — stays None (see the
+        // beta has no RESTACT_MCP_OPENAPI_BETA of its own — stays None (see the
         // no-fallback proof below for why it must NOT pick up a global value either).
         assert_eq!(config.hosts[1].openapi, None);
     }
@@ -710,9 +710,9 @@ mod tests {
     #[test]
     fn openapi_multi_host_two_named_hosts_each_with_their_own_doc() {
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
-            ("VERBSMITH_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
-            ("VERBSMITH_OPENAPI_BETA", "./beta.openapi.json"),
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080,beta=http://b:8080"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
+            ("RESTACT_MCP_OPENAPI_BETA", "./beta.openapi.json"),
         ]))
         .unwrap();
         assert_eq!(
@@ -727,13 +727,13 @@ mod tests {
 
     #[test]
     fn openapi_multi_host_has_no_global_fallback() {
-        // Unlike `VERBSMITH_BEARER`, a global `VERBSMITH_OPENAPI` must NOT leak into a
+        // Unlike `RESTACT_MCP_BEARER`, a global `RESTACT_MCP_OPENAPI` must NOT leak into a
         // named host's resolved value in multi-host mode — one OpenAPI document
         // describes one service, so falling back here would silently attribute one
         // host's schemas to every other host that didn't name its own document.
         let config = Config::from_vars(&vars(&[
-            ("VERBSMITH_HOSTS", "alpha=http://a:8080"),
-            ("VERBSMITH_OPENAPI", "./global.openapi.yaml"),
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
+            ("RESTACT_MCP_OPENAPI", "./global.openapi.yaml"),
         ]))
         .unwrap();
         assert_eq!(config.hosts[0].openapi, None);
@@ -757,8 +757,8 @@ mod tests {
     fn m9_flags_stay_closed_for_zero_false_and_empty() {
         for raw in ["0", "false", "FALSE", ""] {
             let config = Config::from_vars(&vars_owned(vec![
-                ("VERBSMITH_ALLOW_VERB_ADMIN".into(), raw.into()),
-                ("VERBSMITH_ALLOW_REGISTRATIONS".into(), raw.into()),
+                ("RESTACT_MCP_ALLOW_VERB_ADMIN".into(), raw.into()),
+                ("RESTACT_MCP_ALLOW_REGISTRATIONS".into(), raw.into()),
             ]))
             .unwrap();
             assert!(
@@ -776,8 +776,8 @@ mod tests {
     fn m9_flags_open_for_one_and_true_any_case() {
         for raw in ["1", "true", "TRUE", "True"] {
             let config = Config::from_vars(&vars_owned(vec![
-                ("VERBSMITH_ALLOW_VERB_ADMIN".into(), raw.into()),
-                ("VERBSMITH_ALLOW_REGISTRATIONS".into(), raw.into()),
+                ("RESTACT_MCP_ALLOW_VERB_ADMIN".into(), raw.into()),
+                ("RESTACT_MCP_ALLOW_REGISTRATIONS".into(), raw.into()),
             ]))
             .unwrap();
             assert!(
@@ -793,25 +793,25 @@ mod tests {
 
     #[test]
     fn m9_flags_are_independent_of_each_other_and_of_deploy() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_VERB_ADMIN", "1")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_VERB_ADMIN", "1")])).unwrap();
         assert!(config.allow_verb_admin);
         assert!(!config.allow_registrations);
         assert!(config.allow_deploy, "existing default must be untouched");
 
         let config =
-            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_REGISTRATIONS", "true")])).unwrap();
+            Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_REGISTRATIONS", "true")])).unwrap();
         assert!(config.allow_registrations);
         assert!(!config.allow_verb_admin);
     }
 
     #[test]
     fn file_root_set_is_carried_and_empty_is_unset() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "/srv/blobs")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_FILE_ROOT", "/srv/blobs")])).unwrap();
         assert_eq!(
             config.file_root,
             Some(std::path::PathBuf::from("/srv/blobs"))
         );
-        let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_FILE_ROOT", "")])).unwrap();
         assert_eq!(config.file_root, None);
     }
 
@@ -819,18 +819,18 @@ mod tests {
     fn max_blob_bytes_defaults_parses_and_rejects_garbage() {
         let config = Config::from_vars(&vars(&[])).unwrap();
         assert_eq!(config.max_blob_bytes, 25 * 1024 * 1024);
-        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_BLOB_BYTES", "")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_BLOB_BYTES", "")])).unwrap();
         assert_eq!(config.max_blob_bytes, 25 * 1024 * 1024);
-        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_BLOB_BYTES", "2048")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_BLOB_BYTES", "2048")])).unwrap();
         assert_eq!(config.max_blob_bytes, 2048);
         for bad in ["0", "-1", "lots", "1.5"] {
             let get = vars_owned(vec![(
-                "VERBSMITH_MAX_BLOB_BYTES".to_string(),
+                "RESTACT_MCP_MAX_BLOB_BYTES".to_string(),
                 bad.to_string(),
             )]);
             let err = Config::from_vars(&get).expect_err(bad);
             assert!(
-                err.to_string().contains("VERBSMITH_MAX_BLOB_BYTES"),
+                err.to_string().contains("RESTACT_MCP_MAX_BLOB_BYTES"),
                 "{bad}: {err}"
             );
         }
@@ -840,15 +840,15 @@ mod tests {
     fn max_source_bytes_defaults_parses_and_rejects_garbage() {
         let config = Config::from_vars(&vars(&[])).unwrap();
         assert_eq!(config.max_source_bytes, 256 * 1024);
-        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "64")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_SOURCE_BYTES", "64")])).unwrap();
         assert_eq!(config.max_source_bytes, 64);
-        let zero = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "0")]));
-        let negative = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "-1")]));
-        let garbage = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "lots")]));
+        let zero = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_SOURCE_BYTES", "0")]));
+        let negative = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_SOURCE_BYTES", "-1")]));
+        let garbage = Config::from_vars(&vars(&[("RESTACT_MCP_MAX_SOURCE_BYTES", "lots")]));
         for err in [zero, negative, garbage] {
             let err = err.unwrap_err();
             assert!(
-                err.to_string().contains("VERBSMITH_MAX_SOURCE_BYTES"),
+                err.to_string().contains("RESTACT_MCP_MAX_SOURCE_BYTES"),
                 "{err}"
             );
         }
@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn request_timeout_secs_parses_a_positive_integer() {
-        let config = Config::from_vars(&vars(&[("VERBSMITH_REQUEST_TIMEOUT_SECS", "7")])).unwrap();
+        let config = Config::from_vars(&vars(&[("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "7")])).unwrap();
         assert_eq!(config.request_timeout_secs, Some(7));
     }
 
@@ -864,12 +864,12 @@ mod tests {
     fn request_timeout_secs_zero_or_garbage_is_a_startup_error_naming_the_var() {
         for raw in ["0", "x", "-3", "1.5"] {
             let err = Config::from_vars(&vars_owned(vec![(
-                "VERBSMITH_REQUEST_TIMEOUT_SECS".into(),
+                "RESTACT_MCP_REQUEST_TIMEOUT_SECS".into(),
                 raw.into(),
             )]))
             .unwrap_err();
             assert!(
-                err.to_string().contains("VERBSMITH_REQUEST_TIMEOUT_SECS"),
+                err.to_string().contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
                 "{raw:?}: {err}"
             );
         }

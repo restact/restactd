@@ -212,10 +212,10 @@ test('CLI: a link to a nonexistent file fails the run naming source and target',
 
 // ---- site:omit markers
 test('viewLabel and orderViews: human headings, numbered splits, context to deployment', () => {
-  const keys = ['DockerDeployment', 'HostSupport2', 'VerbsmithComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostComponents', 'Containers', 'SystemContext'];
+  const keys = ['DockerDeployment', 'HostSupport2', 'BridgeComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostComponents', 'Containers', 'SystemContext'];
   const ordered = orderViews(keys);
-  assert.deepEqual(ordered, ['SystemContext', 'Containers', 'HostComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostSupport2', 'VerbsmithComponents', 'DockerDeployment']);
-  assert.deepEqual(ordered.map((k) => viewLabel(k, ordered)), ['System context', 'Containers', 'Host components', 'Host: capability confinement', 'Host: support (1 of 2)', 'Host: support (2 of 2)', 'Verbsmith components', 'Deployment']);
+  assert.deepEqual(ordered, ['SystemContext', 'Containers', 'HostComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostSupport2', 'BridgeComponents', 'DockerDeployment']);
+  assert.deepEqual(ordered.map((k) => viewLabel(k, ordered)), ['System context', 'Containers', 'Host components', 'Host: capability confinement', 'Host: support (1 of 2)', 'Host: support (2 of 2)', 'restact-mcp components', 'Deployment']);
 });
 
 test('stripOmitted: removes the region and both marker lines', () => {
