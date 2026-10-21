@@ -151,10 +151,13 @@ enum Mode {
     LosesItOnCodePut,
 }
 
+/// Deployed verbs: route and optional description.
+type Verbs = Vec<(String, Option<String>)>;
+
 /// A stub that remembers deployed verbs and reports them (with the description handled per `mode`)
 /// in discovery.
 fn description_server(mode: Mode) -> stub::Stub {
-    let verbs: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let verbs: Arc<Mutex<Verbs>> = Arc::new(Mutex::new(Vec::new()));
     serve(move |req: &Req| {
         let mut verbs = verbs.lock().unwrap();
         match (req.method.as_str(), req.path()) {
