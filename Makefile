@@ -156,6 +156,11 @@ check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm;
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 
+.PHONY: check-cargo-manifests
+check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git, restactd#520)
+	./scripts/check-cargo-manifests-selftest.sh
+	python3 scripts/check-cargo-manifests.py
+
 .PHONY: check-bin-name
 check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
@@ -193,7 +198,7 @@ ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work d
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-cargo-manifests check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
