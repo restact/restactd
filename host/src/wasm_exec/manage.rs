@@ -161,8 +161,11 @@ impl WasmtimeExecutor {
                 Ok(Some(b)) => b,
                 _ => return Some(Err(DeployError::Io("source blob missing".into()))),
             };
+            // Bound to the runner this verb's record already names, so a verb on a
+            // withdrawn tier stays manageable.
+            let bound = ScriptRuntime { sha256: dv.sha256.clone(), imports: dv.imports.clone() };
             return Some(
-                self.deploy_source(
+                self.deploy_source_bound(
                     route,
                     &source,
                     DeployOptions {
@@ -183,6 +186,7 @@ impl WasmtimeExecutor {
                         deployed_by,
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
+                    Some(bound),
                 )
                 .map(|_| ()),
             );

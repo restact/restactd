@@ -462,6 +462,20 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
+        self.deploy_source_bound(route, source, opts, None)
+    }
+
+    /// `deploy_source`, optionally bound to the runner a verb's own record already names
+    /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
+    /// running verb passes it: the source is unchanged and already validated, and the verb
+    /// must stay manageable on a tier that has been withdrawn.
+    pub(super) fn deploy_source_bound(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+        bound: Option<ScriptRuntime>,
+    ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
             kind,
             limits,
@@ -501,10 +515,14 @@ impl WasmtimeExecutor {
         // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
         // verb class, and belt-and-braces for a wasm-component verb (already
         // refused at deploy by `validate_function_llm_purity`).
-        let runtime = self
-            .ctx
-            .script_runtime(&source_media_type)
-            .ok_or_else(|| DeployError::UnsupportedLanguage(source_media_type.clone()))?;
+        let revalidate = bound.is_none();
+        let runtime = match bound {
+            Some(r) => r,
+            None => self
+                .ctx
+                .script_runtime(&source_media_type)
+                .ok_or_else(|| DeployError::UnsupportedLanguage(source_media_type.clone()))?,
+        };
 
         // Bound the source a runtime ever parses (sec-F1): far below the 10 MiB
         // wasm cap, since a single verb script is small.
@@ -520,12 +538,14 @@ impl WasmtimeExecutor {
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
         // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
         // Runtime errors still surface at invoke.
-        match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
-            Ok(_) => {}
-            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
-            // A trap / limit hit while *parsing* means the source is rejected, not
-            // a clean syntax diagnostic — still 422, with the engine's detail.
-            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+        if revalidate {
+            match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
+                Ok(_) => {}
+                Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
+                // A trap / limit hit while *parsing* means the source is rejected, not
+                // a clean syntax diagnostic — still 422, with the engine's detail.
+                Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+            }
         }
 
         // Store the source (content-addressed); the executable is the shared
@@ -644,10 +664,6 @@ impl WasmtimeExecutor {
         Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
     }
 
-    /// Register the shared interpreter runtime for a source media type
-    /// (ADR-0024): validate it is an import-allow-listed component, store it
-    /// (content-addressed), warm its pre-instantiation, and record it so
-    /// `deploy_source` can bind script verbs to it. Returns the runner hash.
     /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
     /// already deployed keep the runner component their record names.
     pub fn withdraw_script_runtime(&self, media_type: &str) {
@@ -655,6 +671,10 @@ impl WasmtimeExecutor {
         self.ctx.script_runners.lock_safe().remove(media_type);
     }
 
+    /// Register the shared interpreter runtime for a source media type
+    /// (ADR-0024): validate it is an import-allow-listed component, store it
+    /// (content-addressed), warm its pre-instantiation, and record it so
+    /// `deploy_source` can bind script verbs to it. Returns the runner hash.
     pub fn register_script_runtime(
         &self,
         media_type: &str,

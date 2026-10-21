@@ -121,6 +121,7 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
             // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
             // this runner", and a runner re-registered from a stored verb is not it.
             if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
+                println!("JavaScript runner file {path} not found and RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn");
                 state.exec.withdraw_script_runtime(MEDIA_JS);
             }
             return;
@@ -147,10 +148,17 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
     }
     match state.exec.register_script_runtime(MEDIA_JS, &bytes) {
         Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => tracing::warn!(
-            target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: could not register JS runtime from {path}: {e}"
-        ),
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: could not register JS runtime from {path}: {e}"
+            );
+            // Pinned and not registered from the file: the tier is withdrawn, so a runner
+            // reloaded from the store does not stand in for it.
+            if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
+                state.exec.withdraw_script_runtime(MEDIA_JS);
+            }
+        }
     }
 }
 
@@ -165,6 +173,7 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
             // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
             // this runner", and a runner re-registered from a stored verb is not it.
             if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
+                println!("Python runner file {path} not found and RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn");
                 state.exec.withdraw_script_runtime(MEDIA_PY);
             }
             return;
@@ -188,10 +197,17 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
     }
     match state.exec.register_script_runtime(MEDIA_PY, &bytes) {
         Ok(sha) => println!("registered Python runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => tracing::warn!(
-            target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: could not register Python runtime from {path}: {e}"
-        ),
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: could not register Python runtime from {path}: {e}"
+            );
+            // Pinned and not registered from the file: the tier is withdrawn, so a runner
+            // reloaded from the store does not stand in for it.
+            if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
+                state.exec.withdraw_script_runtime(MEDIA_PY);
+            }
+        }
     }
 }
 
