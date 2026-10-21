@@ -158,6 +158,8 @@ mod origin_guard_tests;
 mod ownership_tests;
 #[cfg(test)]
 mod sec_principal_tests;
+#[cfg(test)]
+mod reserved_external_subject_tests;
 // restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
 #[cfg(test)]
 mod custom_route_credential_tests;
@@ -653,6 +655,9 @@ pub struct HostBuilder {
     // when it's set, and `serve()` reads it via `builtin_site()` before building the
     // router.
     builtin_site: bool,
+    // Subject prefixes the embedder reserves against external identity sources
+    // (restact#325); validated and merged with the environment's in `serve()`.
+    reserved_prefixes: Vec<String>,
 }
 
 impl HostBuilder {
@@ -666,6 +671,17 @@ impl HostBuilder {
     /// the default, so nothing needs to turn the site off again.
     pub fn with_builtin_site(mut self) -> Self {
         self.builtin_site = true;
+        self
+    }
+
+    /// Reserve a subject prefix (restact#325): a subject from OIDC or the trusted identity
+    /// header that starts with `prefix` is refused `401`. An HS256 bearer is exempt, which
+    /// is how an embedder's own principals in that namespace authenticate. Chainable and
+    /// consuming. The entry is validated in `serve()`, with the environment's: an empty
+    /// prefix, or one holding whitespace or a control character, stops the host at boot.
+    /// End the prefix with its separator (`agent:`, not `agent`).
+    pub fn reserve_subject_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.reserved_prefixes.push(prefix.into());
         self
     }
 
@@ -1387,6 +1403,28 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             "auth: WARNING — RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."
         );
     }
+    // Reserved subjects from external identity sources (restact#325): the builder's
+    // prefixes plus `RESTACT_RESERVED_SUBJECT_PREFIXES`, and the operator's relaxations of
+    // the colon and whitespace rules. A bad value is fatal, never silently ignored.
+    let subject_rules = {
+        let rules = auth::parse_reserved_prefixes(env_opt("RESTACT_RESERVED_SUBJECT_PREFIXES").as_deref())
+            .map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
+            .and_then(|env| auth::merge_reserved_prefixes(&builder.reserved_prefixes, env))
+            .and_then(|prefixes| {
+                auth::parse_external_allow(env_opt("RESTACT_EXTERNAL_SUBJECT_ALLOW").as_deref())
+                    .map(|allow| auth::SubjectRules { prefixes, allow })
+            });
+        match rules {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    if let Some(line) = subject_rules.boot_line(oidc.is_some() || trusted_headers.subject_header.is_some()) {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
+    }
     // The optional remote MCP facet (ADR-0093 D1): off by default, a single env
     // gate mounts `/mcp` (`mcp_facet::mount`, called from `build_router` below)
     // and advertises the `mcp-facet` discovery token (`discovery.rs`) — both
@@ -1557,6 +1595,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         exec,
         jwt_secret,
         trusted_headers,
+        subject_rules,
         oidc,
         // HTTP-layer shared state (idempotency + async ops) behind the SharedState
         // seam (ADR-0050) — the PG-backed `shared` when clustered, else in-process.
@@ -3013,7 +3052,7 @@ async fn authenticate_request_inner(
                 "",
             ));
         }
-        return reserve_subject(p, D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
+        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -3022,7 +3061,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return reserve_subject(p, D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
+                Ok(Ok(p)) => return reserve_subject(state, p, "oidc", D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -3070,7 +3109,7 @@ async fn authenticate_request_inner(
         }
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => reserve_subject(p, D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
+        Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -3080,45 +3119,25 @@ async fn authenticate_request_inner(
     }
 }
 
-/// The subject reservations, applied to every ORDINARY authentication path. Two:
-/// the exact subject `anonymous` (restact#276, always) and, per ADR-0109 D8, "On a
-/// server advertising this token, no ordinary credential whose
-/// subject begins with `client:` authenticates (`401`)", so that no principal can
-/// pose as a client actor in `actor()` and provenance. Applied to the principal of
-/// every ORDINARY authentication path (trusted header, OIDC, HS256 bearer including
-/// the path-scoped sub-token). The `client:` prefix is never applied to the delegated
-/// principal, whose subject is the grant's and whose client actor is carried beside it;
-/// `anonymous` is (see `delegated_principal`). "Advertising" is
-/// [`client_subjects_reserved`]: the router's recognition is the same predicate
-/// (`grants::delegation_live`) that advertises `delegated-client-actors`. The refusal
-/// is the ordinary unauthenticated problem and does not say why, so the reserved
-/// prefix is not an oracle.
+/// The subject rules, applied to every ORDINARY authentication path (trusted header,
+/// OIDC, HS256 bearer including the path-scoped sub-token). Host rules apply on every
+/// path: the exact subject `anonymous` (restact#276), the `client:` prefix while
+/// delegation is live ([`client_subjects_reserved`], ADR-0109 D8) and any control
+/// character. The external rules (a reserved prefix, a format character, `:`, whitespace)
+/// apply only to the trusted header and OIDC; see [`auth::SubjectRules::classify`]. The
+/// `client:` prefix is never applied to the delegated principal, whose subject is the
+/// grant's; `anonymous` is (see `delegated_principal`). A refusal is the ordinary
+/// invalid-credential problem and does not say why, so no rule is an oracle.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn reserve_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
+fn reserve_subject(state: &AppState, p: Principal, mechanism: &'static str, detail: &str) -> Result<Principal, Response> {
     let Some(sub) = p.subject.as_deref() else { return Ok(p) };
-    if reserved_subject_refused(sub) {
-        // One operator-visible line (like the OIDC rejection above); it names neither the
-        // subject nor any token byte, so the log is no oracle either.
-        tracing::warn!(
-            target: telemetry::facade::TARGET_AUTH,
-            "auth: refused a credential whose subject is reserved (ADR-0109 D8)"
-        );
+    if let Some(class) = state.subject_rules.classify(sub, mechanism, client_subjects_reserved()) {
+        // One operator-visible line naming the mechanism and the rule class, never the
+        // subject, the matched prefix or a token byte, so the log is no oracle either.
+        tracing::warn!(target: telemetry::facade::TARGET_AUTH, "{}", auth::SubjectRules::refusal_log(mechanism, class));
         return Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", detail.into(), ""));
     }
     Ok(p)
-}
-
-/// The reserved-subject predicate behind [`reserve_subject`]. Two reservations:
-/// * the exact, untrimmed, case-sensitive subject `anonymous` (restact#276), always:
-///   an absent `$owner` resolves to `"anonymous"` and `Subject::Owner` would match a
-///   named subject of that spelling, so it would own every ownerless object and pass M3;
-///   it is not conditional on delegation or on the router task-local;
-/// * the `client:` prefix (ADR-0109 D8), only where the host advertises
-///   `delegated-client-actors` ([`client_subjects_reserved`]).
-///
-/// A later reserved prefix (restact#325) joins here.
-fn reserved_subject_refused(sub: &str) -> bool {
-    sub == ANONYMOUS_SUBJECT || (client_subjects_reserved() && sub.starts_with("client:"))
 }
 
 /// The host's encoding of the anonymous identity, which no credential may carry.

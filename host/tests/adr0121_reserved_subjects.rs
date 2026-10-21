@@ -244,8 +244,9 @@ fn rxs_hs256_refuses_a_control_character_subject() {
         assert_eq!(forged, 204, "[{m}] control: a well-formed subject is served");
         let reference = {
             let mut t = mint_hs256("alice");
-            t.pop();
-            t.push('x');
+            let last = t.pop().unwrap();
+            // 'A' and 'E' are canonical final base64url characters of a 32-byte signature.
+            t.push(if last == 'A' { 'E' } else { 'A' });
             h.req("GET", "/v1/rxs/ctl-ok", Some(&t), &[], None)
         };
         assert_eq!(reference.0, 401, "[{m}] reference: a damaged signature is 401");
@@ -257,8 +258,8 @@ fn rxs_hs256_refuses_a_control_character_subject() {
         let (g, _) = h.req("GET", "/v1/rxs/ctl-refused", Some(&mint_hs256("alice")), &[], None);
         assert_eq!(g, 404, "[{m}] a refused write created nothing");
         // Not control characters: still ordinary on HS256.
-        for sub in ["al\u{200B}ice", "alice smith", "a:b"] {
-            let (s, b) = h.put("/v1/rxs/ctl-other", Some(&mint_hs256(sub)), &[]);
+        for (i, sub) in ["al\u{200B}ice", "alice smith", "a:b"].into_iter().enumerate() {
+            let (s, b) = h.put(&format!("/v1/rxs/ctl-other{i}"), Some(&mint_hs256(sub)), &[]);
             assert_eq!(s, 204, "[{m}] HS256 {sub:?} stays served: {b}");
         }
     }
@@ -389,8 +390,9 @@ fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
     }
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
     }
+    // Reap on every path (also satisfies clippy::zombie_processes).
+    let _ = child.wait();
     std::thread::sleep(Duration::from_millis(100));
     let (e, o) = (text(&err), text(&out));
     let st = status.unwrap_or_else(|| panic!("{env:?}: the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
@@ -505,14 +507,14 @@ fn rxs_oidc_external_rules() {
         assert_eq!(s, 204, "[{m}] HS256 agent: beside OIDC must be served: {b}");
         drop(h);
 
-        let h = Host::start(iso, &oidc_env(&j, &[pre, ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon")]));
+        let h = Host::start(iso, &oidc_env(&j, &[pre, ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon"), ("RESTACT_JWT_SECRET", SECRET)]));
         serve(&h, "repo:o/r:ref:main", "colon allowed");
         refuse(&h, "agent:ws:slug", "prefix survives colon allow");
         refuse(&h, "alice smith", "whitespace survives colon allow");
         refuse(&h, "al\u{200B}ice", "format survives allow");
         drop(h);
 
-        let h = Host::start(iso, &oidc_env(&j, &[("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,whitespace")]));
+        let h = Host::start(iso, &oidc_env(&j, &[("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,whitespace"), ("RESTACT_JWT_SECRET", SECRET)]));
         serve(&h, "alice smith", "whitespace allowed");
         refuse(&h, "al\u{200B}ice", "format never relaxed");
         refuse(&h, "al\u{0}ice", "control never relaxed");

@@ -307,6 +307,9 @@ pub(crate) struct Cfg {
     pub(crate) no_secret: bool,
     pub(crate) trusted: crate::auth::TrustedHeaders,
     pub(crate) mcp: bool,
+    /// `RESTACT_RESERVED_SUBJECT_PREFIXES` and `RESTACT_EXTERNAL_SUBJECT_ALLOW`, fed through the real parsers.
+    pub(crate) reserved_prefixes: &'static str,
+    pub(crate) external_allow: &'static str,
 }
 
 pub(crate) fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
@@ -329,6 +332,10 @@ pub(crate) fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     st.store = store;
     st.delegation_enabled = !cfg.off;
     st.mcp_enabled = cfg.mcp;
+    st.subject_rules = crate::auth::SubjectRules {
+        prefixes: crate::auth::parse_reserved_prefixes(Some(cfg.reserved_prefixes)).expect("prefixes"),
+        allow: crate::auth::parse_external_allow(Some(cfg.external_allow)).expect("allow"),
+    };
     Arc::new(st)
 }
 
@@ -346,13 +353,13 @@ pub(crate) async fn stock(st: &Arc<AppState>, method: &str, uri: &str, tok: Opti
 
 /// `true` when the grants API is mounted (delegation live): the `GET /v1/tokens/grants`
 /// probe only exists then.
-fn grants_mounted(st: &Arc<AppState>) -> bool {
+pub(crate) fn grants_mounted(st: &Arc<AppState>) -> bool {
     st.delegation_enabled && st.jwt_secret.is_some()
 }
 
 /// The three requests a posing principal makes (as in the `client:` suite): each must be
 /// `401`, and none may have any effect.
-async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], what: &str) {
+pub(crate) async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], what: &str) {
     let obj = uniq("probe");
     if grants_mounted(st) {
         let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;
@@ -365,7 +372,7 @@ async fn assert_probe_refused(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str
 }
 
 /// The control: the same requests as an ordinary subject all succeed.
-async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], subject: &str, what: &str) {
+pub(crate) async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, hs: &[(&str, &str)], subject: &str, what: &str) {
     let obj = uniq("probe");
     if grants_mounted(st) {
         let g = stock(st, "GET", "/v1/tokens/grants", tok, hs, None).await;

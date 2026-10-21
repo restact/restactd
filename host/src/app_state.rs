@@ -121,6 +121,8 @@ pub(crate) struct AppState {
     /// consulted ahead of the bearer path. Off unless `subject_header` is set
     /// (ADR-0026 Phase 1).
     pub(crate) trusted_headers: crate::auth::TrustedHeaders,
+    /// The reserved external subjects and character rules (restact#325), parsed once at boot.
+    pub(crate) subject_rules: crate::auth::SubjectRules,
     /// Generic OIDC / JWKS verifier (ADR-0026 Phase 2): cryptographically
     /// verifies a forwarded RS256/ES256 bearer JWT against the issuer's JWKS.
     /// Consulted between the trusted header and the HS256 path. `None` unless

@@ -114,6 +114,7 @@ pub(crate) fn mk_state_bound(
         exec,
         jwt_secret: jwt,
         trusted_headers,
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -566,6 +567,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: None,
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -10592,6 +10594,7 @@ fn oidc_state() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: Some(verifier),
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
