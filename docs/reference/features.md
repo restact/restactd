@@ -83,8 +83,8 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `lifecycle-hooks` | A committed `PUT` or `DELETE` runs the object's `onCreate`, `onChange` or `onDelete` verb. | **default**; off with `RESTACT_LIFECYCLE_HOOKS=off` | [Lifecycle hooks](../guides/lifecycle-hooks.md) |
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
-| `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
-| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
+| `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
+| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets

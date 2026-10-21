@@ -33,6 +33,14 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
+        } else if req.path() == "/v1/nocolon" {
+            Reply::json(400, json!({"title": "bad request"}))
+        } else if req.path().starts_with("/v1/") && req.path().contains(':') {
+            Reply {
+                status: 404,
+                content_type: "application/problem+json",
+                body: json!({"title": "not found", "restact_code": "not-found", "restact_verb": "x"}).to_string(),
+            }
         } else {
             Reply::json(404, json!({"title": "not found"}))
         }
@@ -81,22 +89,29 @@ fn disc_03_still_fails_a_document_without_a_verbs_array() {
 #[test]
 fn disc_03_still_fails_a_malformed_verb_entry() {
     let dir = tempfile::tempdir().unwrap();
-    for bad in [json!([{"verb": {"kind": "function"}}]), json!([{"route": "a:b"}])] {
+    for bad in [json!([{"verb": {"name": "b", "kind": "function"}}]), json!([{"route": "a:b"}]), json!([{"route": "a:b", "verb": {"kind": "function"}}])] {
         let srv = bare_server(discovery_doc(bad.clone()));
         let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
-        assert_eq!(rep.tag("CORE/DISC-03"), "FAIL", "an entry without route/verb.kind is malformed ({bad}): {}", rep.dump());
+        assert_eq!(rep.tag("CORE/DISC-03"), "FAIL", "an entry without route/verb.name/verb.kind is malformed ({bad}): {}", rep.dump());
     }
 }
 
 #[test]
 fn disc_03_passes_a_well_formed_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = bare_server(discovery_doc(json!([{"route": "a:b", "verb": {"kind": "function"}}])));
+    let srv = bare_server(discovery_doc(json!([{"route": "a:b", "verb": {"name": "b", "kind": "function"}}])));
     let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
     assert_eq!(rep.tag("CORE/DISC-03"), "PASS", "{}", rep.dump());
 }
 
 // ---- restact#241 ----------------------------------------------------------------------------
+
+/// With the wasm fixtures unavailable, a check that needs the `conf:*` verbs setup would have
+/// deployed SKIPs; none FAILs.
+fn assert_no_fail(rep: &stub::Report) {
+    let failed: Vec<String> = rep.verdicts.iter().filter(|(_, (t, _))| t == "FAIL").map(|(id, _)| id.clone()).collect();
+    assert!(failed.is_empty(), "checks that cannot run without the fixtures must SKIP, not FAIL: {failed:?}\n{}", rep.dump());
+}
 
 #[test]
 fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
@@ -116,6 +131,7 @@ fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
         rep.dump()
     );
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
+    assert_no_fail(&rep);
 }
 
 #[test]
@@ -129,6 +145,7 @@ fn an_unreadable_fixture_path_skips_its_checks_instead_of_exiting_2() {
     assert_ne!(rep.code, Some(2), "an unreadable fixture must not abort the run: {}", rep.dump());
     assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "{}", rep.dump());
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "{}", rep.dump());
+    assert_no_fail(&rep);
 }
 
 // ---- restact#240 ----------------------------------------------------------------------------
@@ -165,7 +182,7 @@ fn description_server(mode: Mode) -> stub::Stub {
                 let entries: Vec<Value> = verbs
                     .iter()
                     .map(|(route, d)| {
-                        let mut verb = json!({"kind": "function"});
+                        let mut verb = json!({"name": "v", "kind": "function"});
                         if let (Some(d), true) = (d, mode != Mode::Omits) {
                             let shown = match mode {
                                 Mode::EscapesMarkup => d.replace('<', "&lt;").replace('>', "&gt;"),

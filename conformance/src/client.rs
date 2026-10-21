@@ -4,10 +4,20 @@
 
 use std::time::Duration;
 
+/// Marks a check error as "this server cannot run the check", not "the server failed it".
+pub const UNAVAILABLE: &str = "unavailable: ";
+
+/// Routes the fixture setup deploys. With setup skipped (a fixture was unavailable) they do not
+/// exist, so a request to one cannot say anything about the server.
+fn is_setup_route(path: &str) -> bool {
+    ["/v1/conf:", "/v1/conf/", "/v1/:rootping", "/v1/dp-default"].iter().any(|p| path.starts_with(p))
+}
+
 pub struct Client {
     agent: ureq::Agent,
     base: String,
     token: Option<String>,
+    setup_skipped: Option<String>,
 }
 
 pub struct Resp {
@@ -30,7 +40,14 @@ impl Client {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .build();
-        Self { agent, base, token }
+        Self { agent, base, token, setup_skipped: None }
+    }
+
+    /// Record that fixture setup was skipped, naming why; later requests to a route that setup
+    /// would have deployed answer `UNAVAILABLE` so the check SKIPs instead of failing.
+    pub fn with_setup_skipped(mut self, why: String) -> Client {
+        self.setup_skipped = Some(why);
+        self
     }
 
     /// A clone of this client with NO bearer token — for asserting the anonymous
@@ -39,7 +56,7 @@ impl Client {
     /// authenticates), in which case it would otherwise carry its token on every
     /// request and mask the anonymous denial.
     pub fn anonymous(&self) -> Client {
-        Client::new(self.base.clone(), None)
+        Client { setup_skipped: self.setup_skipped.clone(), ..Client::new(self.base.clone(), None) }
     }
 
     /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
@@ -51,6 +68,9 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<Resp, String> {
+        if let Some(why) = self.setup_skipped.as_deref().filter(|_| is_setup_route(path)) {
+            return Err(format!("{UNAVAILABLE}{why}"));
+        }
         let url = if path.starts_with("http") {
             path.to_string()
         } else {

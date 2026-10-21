@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 mod client;
-use client::{Client, Resp};
+use client::{Client, Resp, UNAVAILABLE};
 
 #[derive(Clone, Copy)]
 enum Level {
@@ -185,9 +185,6 @@ fn truncate(s: &str) -> String {
     }
 }
 
-/// Marks a check error as "this server cannot run the check", not "the server failed it".
-const UNAVAILABLE: &str = "unavailable: ";
-
 /// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
@@ -220,14 +217,16 @@ static ROOT_DEPLOY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Deploy the conformance fixtures via the management plane (our host's upload
 /// shim). A minimal server without it should pre-deploy them and run with
 /// RESTACT_CONFORMANCE_NO_SETUP=1.
-fn setup(c: &Client) {
+/// Returns why setup was skipped when a fixture it needs is unavailable.
+fn setup(c: &Client) -> Option<String> {
     let (demo, wc) = match (fixture("RESTACT_FIX_DEMO"), fixture("RESTACT_FIX_WC")) {
         (Ok(d), Ok(w)) => (d, w),
         (d, w) => {
-            for why in [d.err(), w.err()].into_iter().flatten() {
-                eprintln!("note: skipping fixture setup, {}", why.trim_start_matches(UNAVAILABLE));
-            }
-            return;
+            let why: Vec<String> =
+                [d.err(), w.err()].into_iter().flatten().map(|e| e.trim_start_matches(UNAVAILABLE).to_string()).collect();
+            let why = why.join("; ");
+            eprintln!("note: skipping fixture setup, {why}");
+            return Some(why);
         }
     };
     let deploy = |q: &str, bytes: &[u8]| {
@@ -310,6 +309,7 @@ fn setup(c: &Client) {
         };
         deploy(&q, &demo);
     }
+    None
 }
 
 fn main() {
@@ -329,9 +329,14 @@ fn main() {
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
 
-    if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
-        setup(&c);
-    }
+    let c = if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
+        match setup(&c) {
+            Some(why) => c.with_setup_skipped(why),
+            None => c,
+        }
+    } else {
+        c
+    };
 
     let mut r = Runner { c, features, records: Vec::new() };
     checks(&mut r, &disc);
@@ -1099,7 +1104,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // An empty `verbs[]` is compliant (nothing deployed yet); every entry that exists is checked.
         for entry in verbs {
             entry.get("route").ok_or("verb entry without route")?;
-            entry.get("verb").and_then(|d| d.get("kind")).ok_or("verb descriptor without kind")?;
+            let desc = entry.get("verb");
+            desc.and_then(|d| d.get("kind")).ok_or("verb descriptor without kind")?;
+            desc.and_then(|d| d.get("name")).ok_or("verb descriptor without name")?;
         }
         Ok(())
     });
@@ -1238,8 +1245,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
     {
         let mode = binding_mode.clone();
-        if mode == "implicit" {
-            r.run("OPT/OBJBIND-IMPLICIT-DELETE", "§Object binding", Must, |c| {
+        if mode == "implicit" && r.features.contains("code-management") {
+            r.run("CORE/OBJBIND-IMPLICIT-DELETE", "§Object binding", Must, |c| {
                 let wc = fixture("RESTACT_FIX_WC")?;
                 let ct = [("content-type", "application/wasm")];
                 status(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
@@ -1253,7 +1260,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     .map_err(|e| format!("under implicit the verb survives the object DELETE: {e}"))
             });
         } else {
-            r.skip("OPT/OBJBIND-IMPLICIT-DELETE", "§Object binding", "objectBinding is not implicit");
+            r.skip("CORE/OBJBIND-IMPLICIT-DELETE", "§Object binding", "objectBinding is not implicit, or code-management is not advertised");
         }
     }
 
@@ -1735,7 +1742,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let run = c.send("POST", "/v1/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
         status(&run, 200).and_then(|_| contains(&run.body, "mine"))
     });
-    if binding_mode == "implicit" {
+    if binding_mode == "implicit" && r.features.contains("code-management") {
         r.run("AUTHZ/REDEPLOY-GRANTEE", "§Verb declaration (Replacement)", Must, |c| {
             let demo = fixture("RESTACT_FIX_DEMO")?;
             let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -1789,7 +1796,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         });
     } else {
         for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
-            r.skip(id, "§Verb declaration (Replacement)", "written for objectBinding implicit; a coupled mode gates a non-owner on the object first");
+            r.skip(id, "§Verb declaration (Replacement)", "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
         }
     }
     // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
