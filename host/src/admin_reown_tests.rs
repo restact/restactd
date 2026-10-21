@@ -209,6 +209,17 @@ impl Fx {
         self.deploy_ok("carol", &format!("{}:cv", self.acme), &marker(&self.tag, "c", 1), "").await;
     }
 
+    /// Hand the pattern hook `acme/{id}:onCreate` to carol, so an exact-path reown of `acme`
+    /// selects only the verbs bound to `acme` itself (the pattern hook is anchored there too, and
+    /// sorts first, which would otherwise be the verb a store fault stops on).
+    fn park_hook(&self) {
+        let route = self.hook();
+        let mut rec = self.st.store.deployment(&route).expect("store read").expect("hook record");
+        rec.owner = "carol".to_string();
+        self.st.store.put_deployment(&rec).expect("store write");
+        self.st.exec.reload_route(&route);
+    }
+
     async fn reown(&self, tok: Option<&str>, body: &Value) -> Resp {
         raw(&self.st, "POST", "/admin/reown", tok, Some("application/json"), &body.to_string()).await
     }
@@ -1475,6 +1486,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let ps = ProbeStore::new(b.store.clone());
         let fx = Fx::on(ps.clone(), &runner, None);
         fx.seed().await;
+    fx.park_hook();
         let elev = fx.elev();
 
         ps.fail_blob.store(true, Ordering::SeqCst);
@@ -1763,6 +1775,7 @@ async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     coord.clear();
     ps.put_dep_fault.store(1, Ordering::SeqCst);
     let r = fx.op_reown(&fx.acme, false, false).await;
@@ -1782,6 +1795,7 @@ async fn reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves() 
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     coord.clear();
     ps.put_dep_fault.store(2, Ordering::SeqCst);
     let r = fx.op_reown(&fx.acme, false, false).await;
@@ -1804,6 +1818,7 @@ async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     let elev = fx.elev();
     coord.clear();
 
@@ -1846,6 +1861,7 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     let elev = fx.elev();
     coord.clear();
     ps.legacy_next.store(true, Ordering::SeqCst);

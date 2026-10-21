@@ -446,7 +446,7 @@ impl WasmtimeExecutor {
             // it is removed — the same instant a `GET` would have read.
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
-                let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+                let routes = self.ctx.registry.verbs_anchored_at(object_path);
                 // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
                 // the deleted object actually binds a verb here (a coupled-mode
                 // cascade) — the same `routes` check that drives the cascade itself,
@@ -458,11 +458,12 @@ impl WasmtimeExecutor {
                     None
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
-                // Fail-closed precheck: every bound verb must be the caller's to delete.
+                // Fail-closed precheck: every definition anchored at the object (bound
+                // to it, or a pattern beneath it) must be the caller's to delete.
                 let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for route in &routes {
                     let (op, v) = split_route(route);
-                    if let Some(dv) = self.ctx.registry.resolve(op, v) {
+                    if let Some(dv) = self.ctx.registry.resolve_exact(op, v) {
                         if !dv
                             .policy
                             .allows(crate::policy::Action::Write, principal, readers_resolver)
@@ -474,8 +475,8 @@ impl WasmtimeExecutor {
                         }
                     }
                 }
-                // Authorized: a verb bound to a concrete object has that object AS its
-                // definition path, so the only shared-state key to prune is `@shared/<object>`.
+                // Authorized: the shared-state keys to prune are `@shared/<definition path>`
+                // of each removed definition (the object itself, and each pattern beneath it).
                 // I-1 (review-F2.md): the store write happens FIRST and its error
                 // propagates (500 `store-error`, matching the deploy-management
                 // plane's own `DeployError::Io` handling) — the registry entry
@@ -507,6 +508,9 @@ impl WasmtimeExecutor {
                         self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                         self.ctx.coordinator.notify_registry_change(&store_route);
+                        let def_path = crate::registry::canonical_route(route);
+                        let def_path = split_route(&def_path).0.to_string();
+                        let _ = self.ctx.store.delete_attrs(&format!("@shared/{def_path}"));
                     }
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));

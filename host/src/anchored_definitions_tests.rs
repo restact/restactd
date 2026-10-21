@@ -132,7 +132,7 @@ impl Node {
     /// A path unique to this run: `p("zz/{id}")` is `zz<tag>/{id}`.
     pub(crate) fn p(&self, tail: &str) -> String {
         // The tag goes after the first path segment (the object, or the object part of a route).
-        match tail.find(|c| c == '/' || c == ':') {
+        match tail.find(['/', ':']) {
             Some(i) => format!("{}{}{}", &tail[..i], self.tag, &tail[i..]),
             None => format!("{tail}{}", self.tag),
         }

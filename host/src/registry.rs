@@ -223,9 +223,9 @@ impl Registry {
         // Deepest path (full path) first, down to the root (empty prefix).
         for anc_len in (0..=concrete.len()).rev() {
             let anc = &concrete[..anc_len];
-            // Within a level, a literal segment beats a `{id}` wildcard, so
-            // `counters/2` overrides `counters/{id}` — independent of insertion
-            // order (see `specificity`).
+            // Within a level, the leftmost literal-versus-wildcard difference
+            // decides, so `counters/2` overrides `counters/{id}` — independent of
+            // insertion order (see `rank`).
             if let Some(e) = most_specific(r.iter().filter(|e| e.verb == verb), anc) {
                 return Some(e.dv.clone());
             }
@@ -380,26 +380,38 @@ impl Registry {
             .map(|e| e.dv.clone())
     }
 
-    /// Every verb defined EXACTLY on `object_path` (its pattern equals
-    /// `parse_pattern(object_path)`), as full route ids. Unlike `resolve`, this is
-    /// not an ancestor walk and does NOT include verbs inherited from an ancestor
-    /// or a `{id}` pattern — only those bound to this precise path. Drives the
-    /// object-DELETE cascade in a coupled object-binding mode (ADR-0030): deleting
-    /// a concrete object removes the verbs bound to it, never the shared `{id}`
-    /// definition (which would orphan its sibling instances).
-    pub fn verbs_on_exact_path(&self, object_path: &str) -> Vec<String> {
-        let pattern = parse_pattern(object_path);
+    /// Every definition ANCHORED at `object_path`, as full route ids: those whose
+    /// concrete ancestor (the leading run of literal segments, see
+    /// [`concrete_ancestor`]) is exactly `object_path`. Includes the verbs bound
+    /// to the path itself and every `{id}` pattern beneath it. Drives the coupled
+    /// object-DELETE cascade: a definition never outlives its anchor. Unbound and
+    /// leading-wildcard definitions have no anchor and are never listed.
+    pub fn verbs_anchored_at(&self, object_path: &str) -> Vec<String> {
+        let want = split_segments(object_path).join("/");
+        if want.is_empty() {
+            return Vec::new();
+        }
         self.inner
             .read_safe()
             .iter()
-            .filter(|e| e.path == pattern)
+            .filter(|e| {
+                let lead: Vec<&str> = e
+                    .path
+                    .iter()
+                    .map_while(|s| match s {
+                        Seg::Lit(l) => Some(l.as_str()),
+                        Seg::Wild => None,
+                    })
+                    .collect();
+                !lead.is_empty() && lead.join("/") == want
+            })
             .map(|e| render_route(&e.path, &e.verb))
             .collect()
     }
 
     /// Distinct verb names invokable on the concrete `object_path` — every verb
     /// whose definition resolves up the path ancestry (`{id}` patterns and literal
-    /// ancestors), as bare verb tails, sorted. Unlike `verbs_on_exact_path` this is
+    /// ancestors), as bare verb tails, sorted. This is
     /// the ancestor/wildcard walk `resolve` performs, so an entity instance
     /// (`things/1`) sees the verbs bound to its `things/{id}` pattern. Drives the
     /// `verbs` axis of `object.shape` (ADR-0033). Listed regardless of execute
@@ -582,33 +594,33 @@ fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
         })
 }
 
-/// How specific a definition pattern is: its count of literal segments. Among
-/// equal-length patterns that match the same concrete path, MORE literals = more
-/// specific, so a literal beats a `{id}` wildcard (e.g. `counters/2` overrides
-/// `counters/{id}`). A genuine tie at one level is impossible: two distinct
-/// patterns of equal length that match the same concrete path and have the same
-/// literal count must differ only in literal positions whose values are pinned by
-/// the concrete path — i.e. they would be the same pattern (and `insert` dedups
-/// identical patterns).
-fn specificity(pattern: &[Seg]) -> usize {
-    pattern.iter().filter(|s| matches!(s, Seg::Lit(_))).count()
+/// The same-level rank of a definition pattern: one flag per segment, `true` for a
+/// literal. Among equal-length patterns that match the same concrete path, the
+/// ranks compare segment by segment from the left, so at the first segment where
+/// one pattern has a literal and the other a wildcard, the literal wins
+/// (`counters/2` overrides `counters/{id}`, and `ws/1/{id}/{id}` overrides
+/// `ws/{id}/pages/{id}`). Two distinct same-length patterns that match one path
+/// differ in a literal-versus-wildcard position somewhere (the literals they
+/// share are pinned by the path), so the order is total and never depends on
+/// registry order.
+fn rank(pattern: &[Seg]) -> Vec<bool> {
+    pattern.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
 }
 
 /// The most-specific entry whose path matches `concrete`, or `None` if none do.
-/// Picking by specificity (not iteration order) makes resolution deterministic
-/// even though the registry is rebuilt from the store's HashMap-ordered manifest
-/// on every process-isolation worker (`FsStore::deployments`).
+/// Picking by rank (not iteration order) makes resolution deterministic even
+/// though the registry is rebuilt from the store's HashMap-ordered manifest on
+/// every process-isolation worker (`FsStore::deployments`).
 fn most_specific<'a>(
     entries: impl Iterator<Item = &'a Entry>,
     concrete: &[&str],
 ) -> Option<&'a Entry> {
     entries
         .filter(|e| pattern_matches(&e.path, concrete))
-        // Rank by (specificity, is-uploaded): a literal still beats a `{id}` wildcard
-        // (specificity dominates), and at the SAME pattern an UPLOADED verb outranks a
-        // native default (ADR-0052) — order-independent, since it depends only on the
-        // entries' properties, not insertion order.
-        .max_by_key(|e| (specificity(&e.path), usize::from(!e.is_native)))
+        // Rank by (leftmost-literal order, is-uploaded): the literal prefix decides,
+        // and at the SAME pattern an UPLOADED verb outranks a native default
+        // (ADR-0052). Order-independent: it depends only on the entries' properties.
+        .max_by_key(|e| (rank(&e.path), usize::from(!e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -820,24 +832,6 @@ mod tests {
         assert_eq!(concrete_ancestor("{id}:v"), None);
         // A bare verb with no colon is unbound (whole string is the verb name).
         assert_eq!(concrete_ancestor("noColon"), None);
-    }
-
-    #[test]
-    fn verbs_on_exact_path_excludes_inherited_and_pattern_verbs() {
-        let r = Registry::new();
-        r.insert("counters", "list", dv(VerbKind::Function)); // on the collection
-        r.insert("counters/{id}", "increment", dv(VerbKind::Action)); // on the pattern
-        r.insert("counters/2", "reset", dv(VerbKind::Action)); // on a concrete entity
-        // Exact match on the collection: only its own verb, not the pattern/entity.
-        assert_eq!(r.verbs_on_exact_path("counters"), vec!["counters:list".to_string()]);
-        // Exact match on the concrete entity `counters/2`: only `reset` — NOT the
-        // inherited `counters/{id}:increment` (deleting `counters/2` must not nuke
-        // the shared pattern that every sibling instance relies on).
-        assert_eq!(r.verbs_on_exact_path("counters/2"), vec!["counters/2:reset".to_string()]);
-        // The pattern path itself matches the pattern verb.
-        assert_eq!(r.verbs_on_exact_path("counters/{id}"), vec!["counters/{id}:increment".to_string()]);
-        // A path with nothing bound exactly returns empty.
-        assert!(r.verbs_on_exact_path("counters/9").is_empty());
     }
 
     #[test]
