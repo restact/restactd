@@ -50,15 +50,16 @@ fn version_flag_prints_the_build_line() {
         let toks: Vec<&str> = stdout.trim_end().split(' ').collect();
         assert_eq!(toks.len(), 6, "{flag}: six space-separated tokens: {stdout:?}");
         assert_eq!(toks[0], "restactd", "{flag}: {stdout:?}");
-        assert_eq!(toks[1], env!("CARGO_PKG_VERSION"), "{flag}: {stdout:?}");
+        assert_eq!(toks[1], "dev", "{flag}: a source build reports dev, not the package version: {stdout:?}");
 
         let commit = toks[2].strip_prefix("commit=").unwrap_or_else(|| panic!("commit= in {stdout:?}"));
         let hex = commit.strip_suffix("-dirty").unwrap_or(commit);
-        assert!(
-            commit == "unknown"
-                || (hex.len() == 12 && hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))),
-            "{flag}: commit is 12 lowercase hex (+ -dirty) or unknown: {commit:?}"
-        );
+        if in_git_checkout() {
+            assert!(
+                (7..=12).contains(&hex.len()) && hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{flag}: commit is lowercase hex (+ -dirty), never unknown, in a git checkout: {commit:?}"
+            );
+        }
         let target = toks[3].strip_prefix("target=").unwrap_or_else(|| panic!("target= in {stdout:?}"));
         assert!(target.contains('-'), "{flag}: target triple: {target:?}");
         let profile = toks[4].strip_prefix("profile=").unwrap_or_else(|| panic!("profile= in {stdout:?}"));
@@ -76,6 +77,27 @@ fn version_flag_prints_the_build_line() {
         ] {
             assert_eq!(listed.contains(&name), on, "{flag}: feature {name} listed iff enabled: {feats:?}");
         }
+    }
+}
+
+/// A source tarball has no `.git`; the commit may legitimately be `unknown` there.
+fn in_git_checkout() -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// A plain (non-release) build prints `restactd dev commit=<hex>`; git is read in every profile.
+#[test]
+fn source_build_prints_dev_and_a_real_commit() {
+    let line = version_line_of_binary();
+    assert!(line.starts_with("restactd dev commit="), "dev token and commit first: {line:?}");
+    if in_git_checkout() {
+        assert!(!line.contains("commit=unknown"), "built from a git checkout, the commit is known: {line:?}");
     }
 }
 

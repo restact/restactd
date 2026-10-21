@@ -158,8 +158,8 @@ B=localhost:$RESTACT_TEST_PORT
 # identical line first on stdout (the log merges stderr, whose `telemetry:` line precedes it).
 VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
 case "$VER_LINE" in
-  "restactd "*) [ "$VER_RC" = 0 ] && ok "restactd --version exits 0 with a build line ($VER_LINE)" || bad "restactd --version exit $VER_RC" ;;
-  *) bad "restactd --version printed no 'restactd ' build line (rc=$VER_RC, got '$VER_LINE')" ;;
+  "restactd dev commit="[0-9a-f]*" target="*) [ "$VER_RC" = 0 ] && ok "restactd --version exits 0 with a build line ($VER_LINE)" || bad "restactd --version exit $VER_RC" ;;
+  *) bad "restactd --version printed no 'restactd dev commit=<hex> target=' build line (rc=$VER_RC, got '$VER_LINE')" ;;
 esac
 BOOT1=$(sed -n 1p "$LOG"); BOOT2=$(sed -n 2p "$LOG")
 case "$BOOT1" in
