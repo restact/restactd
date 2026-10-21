@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  The MCP bridge crate and binary are renamed from verbsmith to restact-mcp: env prefix
+  The MCP bridge crate and binary are renamed to restact-mcp: env prefix
   RESTACT_MCP_*, serverInfo name and resource URI scheme restact-mcp, release assets restact-mcp-*.
   The bridge is later absorbed into the restact CLI as `restact mcp`; restact-mcp is then removed.
 ---
