@@ -43,7 +43,34 @@ struct Runner {
 }
 
 impl Runner {
+    /// `RESTACT_CONFORMANCE_ONLY=a,b` keeps only the checks whose id starts with one of the
+    /// prefixes (used by the coupled-binding legs, whose host cannot take the shared fixtures).
+    fn selected(id: &str) -> bool {
+        match std::env::var("RESTACT_CONFORMANCE_ONLY") {
+            Ok(v) if !v.trim().is_empty() => v.split(',').map(str::trim).any(|p| !p.is_empty() && id.starts_with(p)),
+            _ => true,
+        }
+    }
+
+    /// A check that is neither feature-gated nor always applicable: `Ok(Some(reason))` skips it,
+    /// `Ok(None)` passes it. Used where the server's own answer decides whether the behaviour
+    /// is offered at all (e.g. a verb description a server is free to decline).
+    fn run_cond(&mut self, id: &'static str, draft: &'static str, f: impl FnOnce(&Client) -> Result<Option<String>, String>) {
+        if !Self::selected(id) {
+            return;
+        }
+        let outcome = match f(&self.c) {
+            Ok(None) => Outcome::Pass,
+            Ok(Some(why)) => Outcome::Skip(why),
+            Err(e) => Outcome::Fail(e),
+        };
+        self.records.push(Record { id, draft, outcome });
+    }
+
     fn run(&mut self, id: &'static str, draft: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
+        if !Self::selected(id) {
+            return;
+        }
         let outcome = match level {
             Level::Optional(tok) if !self.features.contains(tok) => {
                 // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
@@ -68,10 +95,16 @@ impl Runner {
     }
 
     fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        if !Self::selected(id) {
+            return;
+        }
         self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()) });
     }
 
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        if !Self::selected(id) {
+            return;
+        }
         self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
     }
 }
@@ -1106,15 +1139,209 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.skip("CONS/ATOMIC-DISCARD", "§Consistency", "server advertises a weaker level");
         }
     }
-    // Object-binding mode advert. Draft §Object binding (ADR-0030). A server that
-    // advertises the `object-binding` feature MUST carry a valid `service.objectBinding`.
-    r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), |_c| {
-        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
-        let mode =
-            v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).unwrap_or("");
-        match mode {
-            "implicit" | "auto-create" | "strict" => Ok(()),
-            other => Err(format!("invalid objectBinding mode '{other}'")),
+    // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
+    // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
+    // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
+        .unwrap_or_default();
+    let binding_token = r.features.contains("object-binding");
+    {
+        let mode = binding_mode.clone();
+        r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), move |_c| match mode.as_str() {
+            "auto-create" | "strict" => Ok(()),
+            other => Err(format!("object-binding is advertised but objectBinding is '{other}', not a coupled mode")),
+        });
+    }
+    {
+        let mode = binding_mode.clone();
+        r.run("CORE/OBJBIND-TOKEN", "§Object binding", Must, move |_c| {
+            let coupled = matches!(mode.as_str(), "auto-create" | "strict");
+            match (coupled, binding_token) {
+                (true, false) => Err(format!("objectBinding '{mode}' is coupled but the object-binding token is not advertised")),
+                (false, true) => Err(format!("the object-binding token is advertised under objectBinding '{mode}'")),
+                _ => Ok(()),
+            }
+        });
+    }
+    // The deploy gate: under `strict` a verb on an absent object is refused 409 and creates nothing;
+    // under `auto-create` the deploy creates the (empty, caller-owned) object.
+    {
+        let mode = binding_mode.clone();
+        r.run("OPT/OBJBIND-GATE", "§Object binding", Optional("object-binding"), move |c| {
+            let wc = fixture("RESTACT_FIX_WC");
+            let ct = [("content-type", "application/wasm")];
+            let dep = c.send("POST", "/v1/modules?verb=objgate-absent:v&kind=function", &ct, Some(&wc))?;
+            let obj = c.send("GET", "/v1/objgate-absent", &[], None)?;
+            match mode.as_str() {
+                "strict" => status(&dep, 409).and_then(|_| status(&obj, 404)),
+                "auto-create" => status(&dep, 201).and_then(|_| status(&obj, 200)),
+                other => Err(format!("unexpected coupled mode '{other}'")),
+            }
+        });
+    }
+    // A verb whose binding path BEGINS with a wildcard has no concrete ancestor: a coupled server
+    // refuses it rather than treating it as exempt.
+    r.run("OPT/OBJBIND-LEADING-WILDCARD", "§Object binding", Optional("object-binding"), |c| {
+        let wc = fixture("RESTACT_FIX_WC");
+        let ct = [("content-type", "application/wasm")];
+        let dep = c.send("POST", "/v1/modules?verb=%7Bid%7D:objlead&kind=function", &ct, Some(&wc))?;
+        if (400..500).contains(&dep.status) {
+            Ok(())
+        } else {
+            Err(format!("a leading-wildcard verb must be refused under a coupled mode, got {}; body={}", dep.status, truncate(&dep.body)))
+        }
+    });
+    // DELETE of an object removes the verbs bound EXACTLY to it, not those matched through an `{id}`
+    // pattern, and leaves every other object's verbs alone.
+    r.run("OPT/OBJBIND-CASCADE", "§Object binding", Optional("object-binding"), |c| {
+        let wc = fixture("RESTACT_FIX_WC");
+        let ct = [("content-type", "application/wasm")];
+        let j = [("content-type", "application/json")];
+        for obj in ["objcas", "objcas2"] {
+            status(&c.send("PUT", &format!("/v1/{obj}"), &j, Some(br#"{"k":"v"}"#))?, 204)?;
+        }
+        status(&c.send("POST", "/v1/modules?verb=objcas:v&kind=function", &ct, Some(&wc))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=objcas/%7Bid%7D:w&kind=function", &ct, Some(&wc))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=objcas2:v&kind=function", &ct, Some(&wc))?, 201)?;
+        let del = c.send("DELETE", "/v1/objcas", &[], None)?;
+        if !(200..300).contains(&del.status) {
+            return Err(format!("DELETE of an object the caller owns, with verbs the caller owns: {} {}", del.status, truncate(&del.body)));
+        }
+        status(&c.send("GET", "/v1/objcas", &[], None)?, 404)?;
+        status(&c.send("GET", "/v1/objcas:v/meta", &[], None)?, 404)
+            .map_err(|e| format!("the verb bound exactly to the deleted object must be gone: {e}"))?;
+        status(&c.send("GET", "/v1/objcas/%7Bid%7D:w/meta", &[], None)?, 200)
+            .map_err(|e| format!("a verb matched only through an {{id}} pattern is not removed: {e}"))?;
+        status(&c.send("GET", "/v1/objcas2:v/meta", &[], None)?, 200)
+            .map_err(|e| format!("another object's verb is untouched: {e}"))
+    });
+    // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
+    {
+        let mode = binding_mode.clone();
+        if mode == "implicit" {
+            r.run("OPT/OBJBIND-IMPLICIT-DELETE", "§Object binding", Must, |c| {
+                let wc = fixture("RESTACT_FIX_WC");
+                let ct = [("content-type", "application/wasm")];
+                status(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+                status(&c.send("POST", "/v1/modules?verb=objimp:v&kind=function", &ct, Some(&wc))?, 201)?;
+                let del = c.send("DELETE", "/v1/objimp", &[], None)?;
+                if !(200..300).contains(&del.status) {
+                    return Err(format!("DELETE objimp: {}", del.status));
+                }
+                status(&c.send("GET", "/v1/objimp", &[], None)?, 404)?;
+                status(&c.send("GET", "/v1/objimp:v/meta", &[], None)?, 200)
+                    .map_err(|e| format!("under implicit the verb survives the object DELETE: {e}"))
+            });
+        } else {
+            r.skip("OPT/OBJBIND-IMPLICIT-DELETE", "§Object binding", "objectBinding is not implicit");
+        }
+    }
+
+    // Accessor-verb dispatch (draft §Active Properties). Gated on the dispatch feature AND the
+    // advertised `accessorDispatch` flag: a server that keeps stored representations by default
+    // is exempt from the dispatch checks.
+    let dispatches = serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("accessorDispatch")).and_then(|f| f.as_bool()))
+        .unwrap_or(false);
+    let ct_wasm = [("content-type", "application/wasm")];
+    if dispatches {
+        r.run("OPT/ACCESSOR-GET", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let wc = fixture("RESTACT_FIX_WC");
+            status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
+            let r = c.send("GET", "/v1/cacc/1", &[], Some(b"alpha beta gamma"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        });
+        r.run("OPT/ACCESSOR-CREATE", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:create&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("POST", "/v1/cacc/1", &[], Some(b"echo created"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "created"))
+        });
+        // No accessor for the method: the stored representation is served unchanged.
+        r.run("OPT/ACCESSOR-FALLBACK", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            let j = [("content-type", "application/json")];
+            status(&c.send("PUT", "/v1/cfb/1", &j, Some(br#"{"stored":"yes"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/modules?verb=cfb/%7Bid%7D:create&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("GET", "/v1/cfb/1", &[], None)?;
+            status(&r, 200).and_then(|_| contains(&r.body, "\"stored\":\"yes\""))
+        });
+        r.run("OPT/ACCESSOR-LIST", "§Active Properties", Optional("set-list-accessors"), |c| {
+            let wc = fixture("RESTACT_FIX_WC");
+            status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
+            let r = c.send("GET", "/v1/clst/1", &[], Some(b"alpha beta gamma"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        });
+        // PATCH falls back from `set` to `update`.
+        r.run("OPT/ACCESSOR-PATCH-FALLTHROUGH", "§Active Properties", Optional("set-list-accessors"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            status(&c.send("POST", "/v1/modules?verb=cpat/%7Bid%7D:update&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("PATCH", "/v1/cpat/1", &[], Some(b"echo patched"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "patched"))
+        });
+    } else {
+        for id in ["OPT/ACCESSOR-GET", "OPT/ACCESSOR-CREATE", "OPT/ACCESSOR-FALLBACK", "OPT/ACCESSOR-LIST", "OPT/ACCESSOR-PATCH-FALLTHROUGH"] {
+            r.skip(id, "§Active Properties", "the server does not advertise accessorDispatch");
+        }
+    }
+    // A server that implements accessors MUST reject one deployed with an inconsistent kind.
+    r.run("OPT/ACCESSOR-KIND", "§Active Properties", Optional("active-properties"), |c| {
+        let wc = fixture("RESTACT_FIX_WC");
+        let demo = fixture("RESTACT_FIX_DEMO");
+        // Binding-aware: the object exists first, so a coupled server's 409 cannot stand in for the kind refusal.
+        status(&c.send("PUT", "/v1/cacck", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        for (route, kind, bytes) in [
+            ("cacck:get", "action", &demo),
+            ("cacck:list", "action", &demo),
+            ("cacck:create", "function", &wc),
+            ("cacck:update", "function", &wc),
+            ("cacck:set", "function", &wc),
+            ("cacck:delete", "function", &wc),
+        ] {
+            let dep = c.send("POST", &format!("/v1/modules?verb={route}&kind={kind}"), &ct_wasm, Some(bytes))?;
+            if !(400..500).contains(&dep.status) {
+                return Err(format!("accessor {route} deployed as {kind} must be rejected, got {}", dep.status));
+            }
+        }
+        Ok(())
+    });
+
+    // Verb description (ADR-0102): a server MAY accept one; when its own discovery entry then carries
+    // a description, it MUST be reflected verbatim and survive a code-only replacement. A server that
+    // omits the key is exempt, never failed.
+    r.run_cond("OPT/VERB-DESCRIPTION", "§Verb declaration", |c| {
+        let wc = fixture("RESTACT_FIX_WC");
+        let ct = [("content-type", "application/wasm")];
+        // Multibyte UTF-8, a literal `+`, an embedded newline, angle brackets and an ampersand.
+        let sent = "Zählt Wörter \u{2014} 日本語\nsecond line: a+b <b>bold</b> & \"q\"";
+        let path = format!("/v1/modules?verb=confdesc:v&kind=function&description={}", form_enc(sent));
+        status(&c.send("POST", &path, &ct, Some(&wc))?, 201)?;
+        let described = |c: &Client| -> Result<Option<String>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some("confdesc:v")))
+                .ok_or("the deployed verb is missing from discovery")?;
+            Ok(entry.get("verb").and_then(|d| d.get("description")).and_then(|d| d.as_str()).map(String::from))
+        };
+        match described(c)? {
+            None => Ok(Some("the server omits verb descriptions".to_string())),
+            Some(got) if got != sent => Err(format!("description not reflected verbatim: sent {sent:?}, got {got:?}")),
+            Some(_) => {
+                let put = c.send("PUT", "/v1/confdesc:v/code", &ct, Some(&wc))?;
+                if !(200..300).contains(&put.status) {
+                    return Err(format!("PUT :code returned {}", put.status));
+                }
+                match described(c)? {
+                    Some(after) if after == sent => Ok(None),
+                    other => Err(format!("a code-only replacement must preserve the description, got {other:?}")),
+                }
+            }
         }
     });
 
@@ -1436,9 +1663,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
+        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1447,7 +1674,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64, binding_mode: &str) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -1473,6 +1700,118 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // Redeploying an existing verb is authorized against that verb's `write` action (draft
+    // §Verb declaration, "Replacement"): a stranger is refused, a write-grantee may replace the code
+    // without changing the owner or the policy, and neither `policy` nor deleting the verb is
+    // reachable through `write` (both are `manage`). Under a coupled binding mode the object's own
+    // ownership gates a non-owner first, so the grantee cases are written for `implicit`.
+    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", "§Verb declaration (Replacement)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/confrd1", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
+        // The refusal replaced nothing: alice still owns and runs it.
+        let run = c.send("POST", "/v1/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
+        status(&run, 200).and_then(|_| contains(&run.body, "mine"))
+    });
+    if binding_mode == "implicit" {
+        r.run("AUTHZ/REDEPLOY-GRANTEE", "§Verb declaration (Replacement)", Must, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_only = [("authorization", ah.as_str())];
+            status(&c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &aw, Some(&demo))?, 201)?;
+            // alice opens `write` to bob, keeping every other action as it is.
+            let cur = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&cur, 200)?;
+            let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
+            pol["write"] = serde_json::json!(["owner", "sub:bob"]);
+            status(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            let before = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&before, 200)?;
+            let rep = c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
+            if !(200..300).contains(&rep.status) {
+                return Err(format!("a write-grantee's replacement is authorized, got {}; body={}", rep.status, truncate(&rep.body)));
+            }
+            // Owner and policy are preserved: a code grant is not an ownership transfer.
+            let after = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&after, 200)?;
+            if after.body != before.body {
+                return Err(format!("the grantee's replacement changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+            }
+            contains(&after.body, "\"owner\":\"alice\"")
+        });
+        r.run("AUTHZ/REDEPLOY-MANAGE-403", "§Verb declaration (Replacement)", Must, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO");
+            let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let a_only = [("authorization", ah.as_str())];
+            let b_only = [("authorization", bh.as_str())];
+            status(&c.send("POST", "/v1/modules?verb=confrd3:v&kind=action", &aw, Some(&demo))?, 201)?;
+            let cur = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            status(&cur, 200)?;
+            let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
+            pol["write"] = serde_json::json!(["owner", "sub:bob"]);
+            status(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            let before = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            // `write` reaches neither the policy nor the verb's existence.
+            status(&c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)?;
+            status(&c.send("DELETE", "/v1/confrd3:v/code", &b_only, None)?, 403)?;
+            let after = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            if after.body != before.body {
+                return Err(format!("a refused policy write changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+            }
+            let still = c.send("POST", "/v1/confrd3:v", &a_only, Some(b"echo alive"))?;
+            status(&still, 200).and_then(|_| contains(&still.body, "alive"))
+        });
+    } else {
+        for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
+            r.skip(id, "§Verb declaration (Replacement)", "written for objectBinding implicit; a coupled mode gates a non-owner on the object first");
+        }
+    }
+    // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
+    // and the object DELETE cascade is fail-closed.
+    r.run("AUTHZ/FRESHKEY-OTHER-403", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/fkobj", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkobj:a&kind=action", &aw, Some(&demo))?, 201)?;
+        // A fresh key on alice's object, by bob.
+        status(&c.send("POST", "/v1/modules?verb=fkobj:b&kind=action", &bw, Some(&demo))?, 403)?;
+        // Nothing was defined: the route does not resolve for anyone.
+        status(&c.send("GET", "/v1/fkobj:b/meta", &[("authorization", ah.as_str())], None)?, 404)
+    });
+    r.run("AUTHZ/FRESHKEY-WILDCARD-403", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/fkroot", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?, 201)?;
+        // A wildcard verb under a root bob does not own.
+        status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
+    });
+    r.run("AUTHZ/CASCADE-FAILCLOSED", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        // alice opens `delete` on her object to everyone, then binds a verb only she can remove.
+        status(&c.send("PUT", "/v1/fkdel", &aj, Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkdel:v&kind=action", &aw, Some(&demo))?, 201)?;
+        // bob may delete the object but not the verb: the cascade is refused and nothing is removed.
+        let del = c.send("DELETE", "/v1/fkdel", &[("authorization", bh.as_str())], None)?;
+        if !matches!(del.status, 401 | 403) {
+            return Err(format!("the cascade must be refused for a caller who cannot delete every verb, got {}", del.status));
+        }
+        status(&c.send("GET", "/v1/fkdel", &[("authorization", ah.as_str())], None)?, 200)
+            .map_err(|e| format!("the object survives a refused cascade: {e}"))?;
+        status(&c.send("GET", "/v1/fkdel:v/meta", &[("authorization", ah.as_str())], None)?, 200)
+            .map_err(|e| format!("the verb survives a refused cascade: {e}"))
     });
     // restact#407 (ADR-0112 amendment): an inherited value is gated at the HOLDING
     // ancestor. Bob owns the child `cinh/1`, yet must not read alice's owner-only value

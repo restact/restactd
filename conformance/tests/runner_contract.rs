@@ -1,0 +1,242 @@
+//! The conformance runner judges a server only on draft-normative behaviour. These tests run the
+//! real `restact-conformance` binary against a stub server and pin how the runner reports:
+//!
+//! * restact#362: an empty `verbs[]` is a compliant discovery document (CORE/DISC-03 passes);
+//!   the check still fails a document with no `verbs` array or a malformed entry.
+//! * restact#241: an unset or unreadable wasm fixture skips the checks that need it (exit is not 2)
+//!   and the rest of the suite still runs.
+//! * restact#240: the conditional verb-description check (OPT/VERB-DESCRIPTION) passes on a server
+//!   that echoes the description verbatim and keeps it across `PUT :code`, skips on a server that
+//!   omits the key, and fails on each mangling (mutation-checked).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "support/stub.rs"]
+mod stub;
+
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use stub::{dummy_fixture, run_conformance, serve, Reply, Req};
+
+fn discovery_doc(verbs: Value) -> Value {
+    json!({
+        "service": {
+            "version": "0.1",
+            "consistency": "conditional",
+            "defaultCapabilities": {},
+            "features": []
+        },
+        "verbs": verbs
+    })
+}
+
+fn bare_server(doc: Value) -> stub::Stub {
+    serve(move |req: &Req| {
+        if req.path() == "/.well-known/restact" {
+            Reply::json(200, doc.clone())
+        } else {
+            Reply::json(404, json!({"title": "not found"}))
+        }
+    })
+}
+
+/// Every fixture env set to a throwaway file, so an unrelated fixture exit cannot hide the verdict.
+fn with_all_fixtures(dir: &std::path::Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("RESTACT_FIX_DEMO", dummy_fixture(dir, "demo.wasm")),
+        ("RESTACT_FIX_WC", dummy_fixture(dir, "wc.wasm")),
+        ("RESTACT_FIX_NET", dummy_fixture(dir, "net.wasm")),
+        ("RESTACT_CONFORMANCE_NO_SETUP", "1".to_string()),
+    ]
+}
+
+fn as_env<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    v.iter().map(|(k, s)| (*k, s.as_str())).collect()
+}
+
+// ---- restact#362 ----------------------------------------------------------------------------
+
+#[test]
+fn disc_03_passes_a_compliant_server_with_no_verbs_deployed() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([])));
+    let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+    assert_eq!(
+        rep.tag("CORE/DISC-03"),
+        "PASS",
+        "an empty verbs[] is allowed by the draft's Discovery minimum: {}",
+        rep.dump()
+    );
+}
+
+#[test]
+fn disc_03_still_fails_a_document_without_a_verbs_array() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = discovery_doc(json!([]));
+    doc.as_object_mut().unwrap().remove("verbs");
+    let srv = bare_server(doc);
+    let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+    assert_eq!(rep.tag("CORE/DISC-03"), "FAIL", "verbs[] is required: {}", rep.dump());
+}
+
+#[test]
+fn disc_03_still_fails_a_malformed_verb_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [json!([{"verb": {"kind": "function"}}]), json!([{"route": "a:b"}])] {
+        let srv = bare_server(discovery_doc(bad.clone()));
+        let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+        assert_eq!(rep.tag("CORE/DISC-03"), "FAIL", "an entry without route/verb.kind is malformed ({bad}): {}", rep.dump());
+    }
+}
+
+#[test]
+fn disc_03_passes_a_well_formed_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = bare_server(discovery_doc(json!([{"route": "a:b", "verb": {"kind": "function"}}])));
+    let rep = run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())));
+    assert_eq!(rep.tag("CORE/DISC-03"), "PASS", "{}", rep.dump());
+}
+
+// ---- restact#241 ----------------------------------------------------------------------------
+
+#[test]
+fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
+    let srv = bare_server(discovery_doc(json!([])));
+    // No fixture env at all, and setup NOT disabled: a server without the wasm tier.
+    let rep = run_conformance(&srv.base, &[]);
+    assert_ne!(rep.code, Some(2), "a missing fixture must not abort the run: {}", rep.dump());
+    assert_eq!(
+        rep.tag("CORE/METH-05"),
+        "SKIP",
+        "a check that needs the demo fixture reports SKIP: {}",
+        rep.dump()
+    );
+    assert!(
+        rep.detail("CORE/METH-05").contains("RESTACT_FIX_DEMO"),
+        "the skip names the missing fixture variable: {}",
+        rep.dump()
+    );
+    assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
+}
+
+#[test]
+fn an_unreadable_fixture_path_skips_its_checks_instead_of_exiting_2() {
+    let srv = bare_server(discovery_doc(json!([])));
+    let missing = "/nonexistent/restact-conformance/demo.wasm";
+    let rep = run_conformance(
+        &srv.base,
+        &[("RESTACT_FIX_DEMO", missing), ("RESTACT_FIX_WC", missing), ("RESTACT_FIX_NET", missing)],
+    );
+    assert_ne!(rep.code, Some(2), "an unreadable fixture must not abort the run: {}", rep.dump());
+    assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "{}", rep.dump());
+    assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "{}", rep.dump());
+}
+
+// ---- restact#240 ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// Echoes the description byte for byte and keeps it across PUT :code.
+    Faithful,
+    /// Never emits the key (a server that declines descriptions).
+    Omits,
+    /// HTML-escapes angle brackets.
+    EscapesMarkup,
+    /// Folds a literal `+` to a space.
+    FoldsPlus,
+    /// Normalizes the embedded newline away.
+    FlattensNewline,
+    /// Drops every non-ASCII character.
+    DropsMultibyte,
+    /// Faithful at deploy, but a code-only PUT drops it.
+    LosesItOnCodePut,
+}
+
+/// A stub that remembers deployed verbs and reports them (with the description handled per `mode`)
+/// in discovery.
+fn description_server(mode: Mode) -> stub::Stub {
+    let verbs: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    serve(move |req: &Req| {
+        let mut verbs = verbs.lock().unwrap();
+        match (req.method.as_str(), req.path()) {
+            ("GET", "/.well-known/restact") => {
+                let entries: Vec<Value> = verbs
+                    .iter()
+                    .map(|(route, d)| {
+                        let mut verb = json!({"kind": "function"});
+                        if let (Some(d), true) = (d, mode != Mode::Omits) {
+                            let shown = match mode {
+                                Mode::EscapesMarkup => d.replace('<', "&lt;").replace('>', "&gt;"),
+                                Mode::FoldsPlus => d.replace('+', " "),
+                                Mode::FlattensNewline => d.replace('\n', " "),
+                                Mode::DropsMultibyte => d.chars().filter(char::is_ascii).collect(),
+                                _ => d.clone(),
+                            };
+                            verb["description"] = json!(shown);
+                        }
+                        json!({"route": route, "verb": verb})
+                    })
+                    .collect();
+                Reply::json(200, discovery_doc(Value::Array(entries)))
+            }
+            ("POST", "/v1/modules") => {
+                let route = req.query("verb").unwrap_or_default();
+                let desc = req.query("description").filter(|d| !d.is_empty());
+                verbs.retain(|(r, _)| *r != route);
+                verbs.push((route, desc));
+                Reply::empty(201)
+            }
+            ("PUT", p) if p.ends_with("/code") => {
+                let route = p.trim_start_matches("/v1/").trim_end_matches("/code").to_string();
+                if mode == Mode::LosesItOnCodePut {
+                    for v in verbs.iter_mut().filter(|(r, _)| *r == route) {
+                        v.1 = None;
+                    }
+                }
+                Reply::empty(204)
+            }
+            _ => Reply::json(404, json!({"title": "not found"})),
+        }
+    })
+}
+
+fn description_verdict(mode: Mode) -> stub::Report {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = description_server(mode);
+    run_conformance(&srv.base, &as_env(&with_all_fixtures(dir.path())))
+}
+
+#[test]
+fn verb_description_check_passes_a_faithful_server() {
+    let rep = description_verdict(Mode::Faithful);
+    assert_eq!(rep.tag("OPT/VERB-DESCRIPTION"), "PASS", "{}", rep.dump());
+}
+
+#[test]
+fn verb_description_check_skips_a_server_that_omits_the_key() {
+    let rep = description_verdict(Mode::Omits);
+    assert_eq!(
+        rep.tag("OPT/VERB-DESCRIPTION"),
+        "SKIP",
+        "a server that declines descriptions is exempt, never failed: {}",
+        rep.dump()
+    );
+}
+
+#[test]
+fn verb_description_check_fails_each_mangling() {
+    for mode in [
+        Mode::EscapesMarkup,
+        Mode::FoldsPlus,
+        Mode::FlattensNewline,
+        Mode::DropsMultibyte,
+        Mode::LosesItOnCodePut,
+    ] {
+        let rep = description_verdict(mode);
+        assert_eq!(
+            rep.tag("OPT/VERB-DESCRIPTION"),
+            "FAIL",
+            "{mode:?} must be caught (mutation check): {}",
+            rep.dump()
+        );
+    }
+}

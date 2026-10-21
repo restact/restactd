@@ -31,6 +31,7 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
 # HS256 minting for the two-principal section (ADR-0079). Skipped wholesale if
@@ -71,7 +72,12 @@ start_host() {
 gate_checks() {
   local m="$1"
   body "[$m] discovery advertises objectBinding=$m" "\"objectBinding\":\"$m\"" -X GET "$B/.well-known/restact"
-  body "[$m] discovery advertises object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  # restact#388: the token names a COUPLED mode, so only auto-create/strict advertise it.
+  if [ "$m" = implicit ]; then
+    nbody "[$m] discovery omits the object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  else
+    body "[$m] discovery advertises object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  fi
   case "$m" in
     implicit)
       code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"

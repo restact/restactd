@@ -12053,7 +12053,8 @@ async fn py_caller_identity() {
 
 #[tokio::test]
 async fn object_binding_advertised_in_discovery() {
-    // Default is implicit; the mode + feature token are advertised.
+    // Default is implicit: the mode is reported, but the `object-binding` token names a
+    // COUPLED mode, so an implicit host does not advertise it (restact#388).
     let st = fresh_state();
     let (s, body) = get(&st, "/.well-known/restact").await;
     assert_eq!(s, StatusCode::OK);
@@ -12061,15 +12062,22 @@ async fn object_binding_advertised_in_discovery() {
     assert_eq!(v["service"]["objectBinding"], "implicit");
     let feats = v["service"]["features"].as_array().unwrap();
     assert!(
-        feats.iter().any(|f| f == "object-binding"),
-        "feature token missing: {body}"
+        !feats.iter().any(|f| f == "object-binding"),
+        "an implicit host must not advertise object-binding: {body}"
     );
 
-    // A coupled server advertises its mode.
-    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-    let (_, body) = get(&st, "/.well-known/restact").await;
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["service"]["objectBinding"], "strict");
+    // A coupled server advertises its mode and the token.
+    for (mode, name) in [
+        (crate::policy::ObjectBinding::Strict, "strict"),
+        (crate::policy::ObjectBinding::AutoCreate, "auto-create"),
+    ] {
+        let st = fresh_state_bound(mode);
+        let (_, body) = get(&st, "/.well-known/restact").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["service"]["objectBinding"], name);
+        let feats = v["service"]["features"].as_array().unwrap();
+        assert!(feats.iter().any(|f| f == "object-binding"), "{name} must advertise object-binding: {body}");
+    }
 }
 
 #[tokio::test]

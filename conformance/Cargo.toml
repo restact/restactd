@@ -15,6 +15,10 @@ workspace = true
 ureq = { version = "2", default-features = false }
 serde_json = "1"
 
+[dev-dependencies]
+# Scratch fixture files for the stub-server runner tests.
+tempfile = "3"
+
 [[bin]]
 name = "restact-conformance"
 path = "src/main.rs"
