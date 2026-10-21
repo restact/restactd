@@ -9,7 +9,7 @@ const EXT = new Set(['.html', '.txt', '.xml', '.json', '.svg', '.md', '.mmd']);
 
 /**
  * denylist: array of regex sources, compiled with flags gi. Returns hits ordered by index.
- * allow: [{ file, text, max? }]; with `rel`, a hit is skipped only when it lies inside one of the first
+ * allow: [{ file, text, max?, why }]; with `rel`, a hit is skipped only when it lies inside one of the first
  * `max` (default all) occurrences of an entry's exact, case-sensitive text and rel matches ^(?:file)$.
  */
 export function scan(text, denylist, allow = [], rel = '') {
@@ -37,6 +37,7 @@ export function checkAllow(allow) {
     if (!a || typeof a.file !== 'string' || a.file === '') return `allow[${i}].file must be a non-empty string`;
     if (typeof a.text !== 'string' || a.text === '') return `allow[${i}].text must be a non-empty string`;
     if (a.max !== undefined && !(Number.isInteger(a.max) && a.max > 0)) return `allow[${i}].max must be a positive integer`;
+    if (typeof a.why !== 'string' || a.why === '') return `allow[${i}].why must be a non-empty string`;
     try { new RegExp(a.file); } catch { return `allow[${i}].file is not a valid regex`; }
   }
   return null;
@@ -65,13 +66,21 @@ function main(argv) {
   const bad0 = checkAllow(allow);
   if (bad0) { console.error(`check-public-leaks: ${bad0}`); return 2; }
   let bad = 0;
+  const used = new Set();
   for (const f of walk(opt.dir)) {
     const rel = path.relative(opt.dir, f).split(path.sep).join('/');
-    for (const h of scan(fs.readFileSync(f, 'utf8'), patterns, allow, rel)) {
+    const text = fs.readFileSync(f, 'utf8');
+    allow.forEach((a, i) => { if (text.includes(a.text) && new RegExp('^(?:' + a.file + ')$').test(rel)) used.add(i); });
+    for (const h of scan(text, patterns, allow, rel)) {
       console.log(`${rel}: ${h.match}`);
       bad++;
     }
   }
+  allow.forEach((a, i) => {
+    if (used.has(i)) return;
+    console.error(`check-public-leaks: allow entry ${JSON.stringify(a.text)} matched nothing in ${a.file}; remove it`);
+    bad++;
+  });
   if (bad) console.error(`check-public-leaks: ${bad} embargoed string(s) found`);
   return bad ? 1 : 0;
 }
