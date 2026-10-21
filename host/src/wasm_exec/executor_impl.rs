@@ -27,6 +27,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
     }
+    fn withdraw_script_runtime(&self, media_type: &str) {
+        WasmtimeExecutor::withdraw_script_runtime(self, media_type)
+    }
     fn register_script_runtime(
         &self,
         media_type: &str,

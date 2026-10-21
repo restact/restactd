@@ -135,6 +135,7 @@ pub(crate) fn mk_state_bound(
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
         // registration records; tests drive sweeps/delivery via the test seams
         // (`fire_due_schedules`/`deliver_event`) — no loops are spawned here.
@@ -585,6 +586,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
             true,
@@ -10611,6 +10613,7 @@ fn oidc_state() -> Arc<AppState> {
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
             true,

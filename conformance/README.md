@@ -65,7 +65,14 @@ the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delega
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
-checks); without them they SKIP. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
+checks); without them they SKIP.
+A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
+makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
+discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
+id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
+coupled-binding items are `CORE/OBJBIND-TOKEN`, `OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`,
+`AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
+description item is `OPT/VERB-DESCRIPTION`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
 secrets mount for the secret-value check.
 
 ## Status

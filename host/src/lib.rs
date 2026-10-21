@@ -1177,6 +1177,12 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // RESTACT_DISABLE_EVENTS is read through `events_enabled()` everywhere; a value that is
+    // not a boolean switch refuses boot, like every other switch.
+    if let Err(e) = env_switch("RESTACT_DISABLE_EVENTS") {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        std::process::exit(1);
+    }
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -1295,7 +1301,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let isolate = std::env::var("RESTACT_ISOLATION")
         .map(|v| v == "process")
         .unwrap_or(false);
-    let exec: Arc<dyn Executor> = if isolate && (data_dir.is_some() || pg_active) {
+    let process_isolation = isolate && (data_dir.is_some() || pg_active);
+    let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process (ADR-0019){}",
             if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
@@ -1589,6 +1596,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         accessor_dispatch,
         lifecycle_hooks,
         events_enabled: events_enabled(),
+        process_isolation,
         // Prefix-inherited object policy (ADR-0062): the discovery advert, from the
         // same env source the engine's resolver reads, so they can't disagree.
         policy_inheritance: crate::wasm_exec::policy_inheritance_from_env(),
@@ -2369,8 +2377,10 @@ fn env_bool(key: &str) -> bool {
 /// Is eventing enabled? The SAME flag (`RESTACT_DISABLE_EVENTS`) that suppresses the
 /// discovery `event-subscriptions` token and host auto-publish; when disabled the
 /// SSE endpoint is inert too (M5 — a complete kill-switch).
-fn events_enabled() -> bool {
-    !env_bool("RESTACT_DISABLE_EVENTS")
+pub(crate) fn events_enabled() -> bool {
+    // Boot refuses a value `parse_switch` rejects, so the fallback is never reached on a
+    // serving host; every reader of this switch goes through here.
+    !env_switch("RESTACT_DISABLE_EVENTS").unwrap_or(false)
 }
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object

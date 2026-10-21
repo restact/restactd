@@ -648,6 +648,13 @@ impl WasmtimeExecutor {
     /// (ADR-0024): validate it is an import-allow-listed component, store it
     /// (content-addressed), warm its pre-instantiation, and record it so
     /// `deploy_source` can bind script verbs to it. Returns the runner hash.
+    /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
+    /// already deployed keep the runner component their record names.
+    pub fn withdraw_script_runtime(&self, media_type: &str) {
+        self.ctx.withdrawn_runtimes.lock_safe().insert(media_type.to_string());
+        self.ctx.script_runners.lock_safe().remove(media_type);
+    }
+
     pub fn register_script_runtime(
         &self,
         media_type: &str,

@@ -157,6 +157,9 @@ pub(crate) struct ExecCtx {
     /// interpreter component. Populated at bootstrap and rebuilt from the store
     /// on restart; consulted by `deploy_source`.
     script_runners: Arc<Mutex<HashMap<String, ScriptRuntime>>>,
+    /// Source media types whose runtime the operator withdrew at boot (a runner pin the
+    /// file did not match). A reload of a stored verb must not re-register one.
+    withdrawn_runtimes: Arc<Mutex<HashSet<String>>>,
     /// In-memory cache of source blobs (content-addressed, immutable) so a hot
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.

@@ -106,6 +106,10 @@ pub trait Executor: Send + Sync {
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
         -> Result<String, DeployError>;
 
+    /// Withdraw a source media type's interpreter tier from new deploys and discovery
+    /// (a runner pin the file did not match). Verbs already deployed keep their runner.
+    fn withdraw_script_runtime(&self, media_type: &str);
+
     /// Invoke a verb as a request root for `principal` (enforces method/kind,
     /// authorization, attenuation, limits, and the per-tenant quota).
     fn invoke(

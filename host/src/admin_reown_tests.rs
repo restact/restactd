@@ -1374,6 +1374,7 @@ struct ConflictExec {
 impl Executor for ConflictExec {
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
+    fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
     fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)

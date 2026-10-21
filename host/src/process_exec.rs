@@ -631,6 +631,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy_source(route, source, opts)
     }
+    fn withdraw_script_runtime(&self, media_type: &str) {
+        self.inner.withdraw_script_runtime(media_type)
+    }
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
         self.inner.register_script_runtime(media_type, wasm)
     }

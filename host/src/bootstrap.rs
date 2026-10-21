@@ -105,6 +105,11 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Is a runner pin (`RESTACT_{JS,PY}_RUNNER_SHA`) set to a non-empty value?
+fn runner_pin_set(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+}
+
 /// Register the shared embedded-QuickJS JavaScript runtime (ADR-0024) if its
 /// component is present (built by `scripts/build-js-runner.sh`). Absent is fine:
 /// the host then starts without the JavaScript tier (PUT `text/javascript` →
@@ -112,7 +117,14 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
 pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(_) => {
+            // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
+            // this runner", and a runner re-registered from a stored verb is not it.
+            if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
+                state.exec.withdraw_script_runtime(MEDIA_JS);
+            }
+            return;
+        }
     };
     // Integrity gate (review 4B-F3 / security-S1): this runner is the untrusted-JS
     // TCB. If RESTACT_JS_RUNNER_SHA is set it is a pin — the file's sha256 MUST
@@ -127,8 +139,9 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"
+                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register; JavaScript tier withdrawn from new deploys and discovery"
             );
+            state.exec.withdraw_script_runtime(MEDIA_JS);
             return;
         }
     }
@@ -148,7 +161,14 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
 pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(_) => return,
+        Err(_) => {
+            // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
+            // this runner", and a runner re-registered from a stored verb is not it.
+            if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
+                state.exec.withdraw_script_runtime(MEDIA_PY);
+            }
+            return;
+        }
     };
     // Integrity gate (security-S1): this runner is the untrusted-Python TCB. If
     // RESTACT_PY_RUNNER_SHA is set it is a pin — the file's sha256 MUST match
@@ -160,8 +180,9 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"
+                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register; Python tier withdrawn from new deploys and discovery"
             );
+            state.exec.withdraw_script_runtime(MEDIA_PY);
             return;
         }
     }

@@ -183,6 +183,10 @@ pub(crate) struct AppState {
     /// complete kill-switch gates the SSE endpoint, host auto-publish, the guest
     /// `event.publish`, and the discovery token on the same flag (M5).
     pub(crate) events_enabled: bool,
+    /// Does this host run every invocation in a worker subprocess
+    /// (`RESTACT_ISOLATION=process` actually in effect)? The worker's reads never reach
+    /// the parent's request read-set, so discovery withholds `targeted-invalidation`.
+    pub(crate) process_isolation: bool,
     /// Prefix-inherited object policy (ADR-0062, `RESTACT_POLICY_INHERITANCE`).
     /// Captured ONCE at construction (mirrors the executor's own
     /// `ExecCtx::policy_inheritance`, from the same env source) so discovery's

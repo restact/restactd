@@ -186,6 +186,7 @@ impl WasmtimeExecutor {
             coordinator,
             tick_ms,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
+            withdrawn_runtimes: Arc::new(Mutex::new(HashSet::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas,
             // ADR-0100 D6: `RESTACT_GUEST_LOG_CEILING_PER_SEC` /
@@ -230,9 +231,7 @@ impl WasmtimeExecutor {
                 })
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
-            events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
-                .map(|v| v == "1" || v == "true")
-                .unwrap_or(false),
+            events_enabled: crate::events_enabled(),
             // Atomic-invocation consistency (ADR-0046): opt-in via
             // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
             // is not stripped at spawn), so both backends commit identically.
@@ -481,7 +480,9 @@ impl WasmtimeExecutor {
         // from the record (idempotent) so a reload is self-contained (a process-isolation
         // worker never runs bootstrap; a restart whose runner file is gone still has the
         // runner blob in the store).
-        if rec.source_sha256.is_some() {
+        if rec.source_sha256.is_some()
+            && !self.ctx.withdrawn_runtimes.lock_safe().contains(&rec.source_media_type)
+        {
             self.ctx
                 .script_runners
                 .lock_safe()
