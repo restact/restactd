@@ -7,12 +7,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXT = new Set(['.html', '.txt', '.xml', '.json', '.svg', '.md', '.mmd']);
 
-/** denylist: array of regex sources, compiled with flags gi. Returns hits ordered by index. */
-export function scan(text, denylist) {
+/**
+ * denylist: array of regex sources, compiled with flags gi. Returns hits ordered by index.
+ * allow: [{ file: regex on the dist-relative path, text: exact context }]; with `rel`, a hit is skipped
+ * only when it lies inside an occurrence of an entry's text and rel matches that entry's file.
+ */
+export function scan(text, denylist, allow = [], rel = '') {
+  const spans = [];
+  for (const a of allow) {
+    if (!new RegExp(a.file).test(rel)) continue;
+    for (let i = text.indexOf(a.text); i >= 0; i = text.indexOf(a.text, i + 1)) spans.push([i, i + a.text.length]);
+  }
   const hits = [];
   for (const src of denylist) {
     for (const m of text.matchAll(new RegExp(src, 'gi'))) {
       if (m[0] === '') continue;
+      if (spans.some(([a, b]) => m.index >= a && m.index + m[0].length <= b)) continue;
       hits.push({ match: m[0], index: m.index });
     }
   }
@@ -37,11 +47,13 @@ function main(argv) {
     console.error(`check-public-leaks: directory not found: ${opt.dir}`);
     return 2;
   }
-  const patterns = JSON.parse(fs.readFileSync(opt.denylist ?? path.join(HERE, 'embargo.json'), 'utf8')).patterns;
+  const list = JSON.parse(fs.readFileSync(opt.denylist ?? path.join(HERE, 'embargo.json'), 'utf8'));
+  const patterns = list.patterns, allow = list.allow ?? [];
   let bad = 0;
   for (const f of walk(opt.dir)) {
-    for (const h of scan(fs.readFileSync(f, 'utf8'), patterns)) {
-      console.log(`${path.relative(opt.dir, f).split(path.sep).join('/')}: ${h.match}`);
+    const rel = path.relative(opt.dir, f).split(path.sep).join('/');
+    for (const h of scan(fs.readFileSync(f, 'utf8'), patterns, allow, rel)) {
+      console.log(`${rel}: ${h.match}`);
       bad++;
     }
   }

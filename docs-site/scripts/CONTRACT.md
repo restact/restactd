@@ -151,7 +151,10 @@ flags `gi`; results from all patterns, ordered by index. CLI `node check-public-
 [--denylist FILE]` (FILE = `{ "patterns": [...] }`, default `embargo.json` beside the script): scans
 `.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1 printing `<path relative to DIST>: <match>` per
 hit, exit 2 for a missing dir. `embargo.json` is the embargo list (tests pin its behaviour and derive their
-inputs from it). "discovery" is only denied as a host (`ssh ... discovery`,
+inputs from it). Any design-record id (`ADR` + 2-4 digits, any case, `-`/space/none) is a leak.
+`scan(text, denylist, allow, rel)` skips a hit only inside an occurrence of an `allow` entry's `text` when
+`rel` matches its `file` regex (`embargo.json` `allow`: the quoted server messages on the troubleshooting
+page, each with a `why` naming #425). "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
 
 ## CI

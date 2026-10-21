@@ -34,7 +34,7 @@ test('embargo: issue references in every form, word-bounded', () => {
 
 test('embargo: ADR-0120 and ADR-0121, as names and filename prefixes', () => {
   for (const t of ['ADR-0120', 'see ADR-0121 for', 'spec/decisions/0120-foo.md', '0121-bar.md']) assert.ok(hits(t).length > 0, t);
-  for (const t of ['ADR-0122', 'ADR-01200', '10120-x', 'ADR-0094', '0119-x.md']) assert.deepEqual(hits(t), [], t);
+  for (const t of ['ADR-01200', '10120-x', '0119-x.md']) assert.deepEqual(hits(t), [], t);
 });
 
 test('embargo: any spec/decisions/ path is a leak', () => {
@@ -47,7 +47,7 @@ test('embargo: cross-repository references and ADR spellings', () => {
     'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121', 'the known gaps', 'a known gap']) {
     assert.ok(hits(t).length > 0, t);
   }
-  for (const t of ['restact-specs#130', 'restact-specs/issues/130', 'stackumi#6870', 'ADR-0012', 'ADR 1200', 'HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
+  for (const t of ['restact-specs#130', 'restact-specs/issues/130', 'stackumi#6870', 'HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
     assert.deepEqual(hits(t), [], t);
   }
 });
@@ -76,6 +76,50 @@ test('embargo: the protocol word "discovery" is not banned', () => {
   for (const t of ['GET /.well-known/restact discovery document', 'Discovery: the document lists features', 'the discovery document', 'H50 and H85', 'logo@2x.png', '@astrojs/starlight', 'npm i @scope/pkg']) {
     assert.deepEqual(hits(t), [], t);
   }
+});
+
+test('embargo: design-record ids are refused in every spelling', () => {
+  for (const t of ['ADR-0071', 'see ADR 0071.', 'ADR0071', 'adr-0071', 'Adr 118', 'ADR-71', '(ADR-0094 D8)', '[ADR-0071](/x)', 'href="#adr-0071-the-thing"', '{"t":"ADR-0117"}', 'ADR-0012', 'ADR 1200']) {
+    assert.ok(hits(t).length > 0, t);
+  }
+  for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'ADR-7', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
+});
+
+const SHIPPED_ALLOW = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
+const TROUBLE = 'operate/troubleshooting/index.html';
+const scanFile = (rel, text) => scan(text, EMBARGO, SHIPPED_ALLOW, rel);
+
+test('allow: the three quoted server messages pass on the troubleshooting page only', () => {
+  const quoted = [
+    'or * to accept any Host (ADR-0117)</span>',
+    'is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset',
+    'set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)&#x22;,',
+  ];
+  for (const q of quoted) {
+    assert.deepEqual(scanFile(TROUBLE, q), [], q);
+    assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
+  }
+  assert.ok(SHIPPED_ALLOW.length <= 4 && SHIPPED_ALLOW.every((a) => /#425/.test(a.why)));
+});
+
+test('allow: the same id in other text fails, even on the troubleshooting page', () => {
+  for (const t of ['<p>This is documented in (ADR-0117) as well.</p>', 'accept any Host (ADR-0118)', 'see ADR-0117', 'to accept any Host (ADR-0117) and ADR-0071', 'a misconfiguration (ADR-0071)']) {
+    assert.ok(scanFile(TROUBLE, t).length > 0, t);
+  }
+  assert.equal(scanFile(TROUBLE, 'to accept any Host (ADR-0117) then see (ADR-0117)').length, 1);
+  assert.equal(scanFile('a/' + TROUBLE, 'to accept any Host (ADR-0117)').length, 1);
+});
+
+test('CLI: ids fail the gate; the troubleshooting contexts pass only at their own path', () => {
+  const ok = dist({ [TROUBLE]: '<p>or * to accept any Host (ADR-0117)</p>', 'index.html': '<p>ADRs and ADR</p>' });
+  assert.equal(cli('--dir', ok).status, 0);
+  const bad1 = dist({ [TROUBLE]: '<p>or * to accept any Host (ADR-0117)</p><p>see ADR-0117</p>' });
+  assert.equal(cli('--dir', bad1).status, 1);
+  const bad2 = dist({ 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
+  const r = cli('--dir', bad2);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /http-api\/index\.html: ADR-0071/);
+  assert.match(r.stdout, /x\/y\.json: ADR-0117/);
 });
 
 function dist(files) {

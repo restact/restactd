@@ -3,7 +3,7 @@
     "(?<![\\w&:])#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?![\\w-])",
     "\\brestactd?#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\w)",
     "\\b(?:issues|pull)/(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\d)",
-    "\\bADR[\\s-]?0?12[01]\\b",
+    "\\bADR[\\s-]?\\d{2,4}\\b",
     "(?<![0-9])012[01]-[a-z]",
     "residual risk",
     "\\borderValue\\b",
@@ -22,5 +22,11 @@
     "\\brestact-specs/(?:issues|pull)/13(?!\\d)",
     "\\bstackumi/(?:[\\w.-]+/)?(?:issues|pull)/687(?!\\d)",
     "\\b(?:restact-specs|stackumi)\\s*#\\s*(?:13|687)\\b"
+  ],
+  "allow": [
+    { "file": "^operate/troubleshooting/index\\.html$", "text": "to accept any Host (ADR-0117)", "why": "server message quoted verbatim; remove when #425 lands" },
+    { "file": "^operate/troubleshooting/index\\.html$", "text": "a misconfiguration (ADR-0094 D8)", "why": "server message quoted verbatim; remove when #425 lands" },
+    { "file": "^operate/troubleshooting/index\\.html$", "text": "RESTACT_SECRETS_MOUNT (ADR-0087 D3)", "why": "server message quoted verbatim; remove when #425 lands" },
+    { "file": "^operate/troubleshooting/index\\.html$", "text": "the host names clients use (ADR-0117)", "why": "server message quoted verbatim; remove when #425 lands" }
   ]
 }
