@@ -1204,6 +1204,19 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// levels are *observable* guarantees — durability/crash atomicity stay
 /// implementation-defined (no journal; recorded in ADR-0046). Lifecycle
 /// reactions fire per changed OBJECT after all locks are released.
+/// An atomic commit that would leave an object past its size limits: log it once and refuse
+/// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
+fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
+    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key`.
+    let key_esc = crate::egress::escape_field(key);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
+        key_esc
+    );
+    InvokeError::Trap("atomic-invocation over size caps".into())
+}
+
 fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     struct Pending<'a> {
         key: String,
@@ -1364,14 +1377,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
-                    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key`.
-                    let key_esc = crate::egress::escape_field(&p.key);
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
-                        key_esc
-                    );
-                    return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
+                    return Err(atomic_over_caps(&p.key, &e));
                 }
                 // ADR-0109 D10: committed with the batch below, in the same map.
                 crate::provenance::stamp(
@@ -1387,13 +1393,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 // restact#450: the component-private `@shared/<def>` state is
                 // size-capped like every other object.
                 if let Err(e) = data::check_object_size(&merged) {
-                    let key_esc = crate::egress::escape_field(&p.key);
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
-                        key_esc
-                    );
-                    return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
+                    return Err(atomic_over_caps(&p.key, &e));
                 }
             }
             staged.push((merged, created));
