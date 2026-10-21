@@ -1486,7 +1486,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let ps = ProbeStore::new(b.store.clone());
         let fx = Fx::on(ps.clone(), &runner, None);
         fx.seed().await;
-    fx.park_hook();
+        fx.park_hook();
         let elev = fx.elev();
 
         ps.fail_blob.store(true, Ordering::SeqCst);

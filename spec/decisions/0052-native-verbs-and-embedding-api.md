@@ -60,7 +60,7 @@ It participates in *everything* a verb does, through the **same** machinery:
 
 - **Resolution** — registered in `registry.rs` at a `(path-pattern, verb)` key with a `Binding`
   (Entity `{id}` / Collection / Unbound), resolved by the same ancestor walk, with precedence key
-  `(specificity, is_uploaded)`; carries a `Policy`
+  `(leftmost-literal order, is_uploaded)`; carries a `Policy`
   (execute/read/write), an `$owner` (the platform), `produces`/consumes, and declared properties.
 - **Invocation** — `invoke_core` branches on the implementation: native → call the host fn; else the
   wasm/source path. The **execute-policy check, run-as-caller principal, quota debit, and shared

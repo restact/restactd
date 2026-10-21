@@ -352,20 +352,39 @@ impl WasmtimeExecutor {
         Some((owner, record, source))
     }
 
+    /// Remove the shared state stored against definition path `def_path`. The
+    /// definitions are already gone when this runs, so a failure cannot be retried
+    /// through the cascade: it is logged once (the route is the deployer's own
+    /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
+    /// otherwise succeeded.
+    fn prune_shared(&self, def_path: &str) {
+        if let Err(e) = self.ctx.store.delete_attrs(&format!("@shared/{def_path}")) {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
+            );
+        }
+    }
+
     /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
     /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
-    /// entity that owns its verbs, so also remove every verb bound EXACTLY to this
-    /// concrete path (never an inherited `{id}`/ancestor verb — that would orphan
-    /// sibling instances) and the shared state those verbs declared.
+    /// entity that owns its verbs, so also remove every uploaded definition ANCHORED
+    /// at this concrete path (`Registry::verbs_anchored_at`: the verbs bound to it
+    /// and the `{id}` patterns beneath it, never a native default and never an
+    /// ancestor's pattern, which would orphan sibling instances) and the shared state
+    /// those definitions declared.
     ///
     /// **Fail-closed (SEC-2):** the cascade is NOT an authority escalation. Before
-    /// removing anything it verifies `principal` may delete EVERY exactly-bound verb
+    /// removing anything it verifies `principal` may delete EVERY anchored definition
     /// — the same `write` authority a direct `DELETE :verb/code` requires — and
     /// refuses the whole delete (`Forbidden`) if any verb is not the caller's to
     /// remove. So an object owner cannot cascade away a foreign-owned verb that the
     /// per-verb policy would otherwise protect. The check + the cascade + the data
     /// delete all run under the object's per-key lock, so the decision can't race a
-    /// concurrent deploy/mutation (SEC-6 / TOCTOU).
+    /// concurrent mutation (SEC-6 / TOCTOU). A deploy of a definition anchored at this
+    /// object takes the same object lock (`management.rs`, before its verb key), so a
+    /// deploy and this delete serialize: the definition is either listed here or
+    /// refused for want of the object.
     pub fn object_delete(
         &self,
         object_path: &str,
@@ -508,12 +527,11 @@ impl WasmtimeExecutor {
                         self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                         self.ctx.coordinator.notify_registry_change(&store_route);
-                        let def_path = crate::registry::canonical_route(route);
-                        let def_path = split_route(&def_path).0.to_string();
-                        let _ = self.ctx.store.delete_attrs(&format!("@shared/{def_path}"));
+                        let def_path = split_route(&store_route).0.to_string();
+                        self.prune_shared(&def_path);
                     }
                 }
-                let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
+                self.prune_shared(object_path);
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).

@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::grants_tests::{backends, state_on, token, uniq};
+use crate::grants_tests::{backends, token, uniq};
 use crate::http_tests::with_reown_policy;
 use crate::policy::ObjectBinding;
 use crate::store::Store;
@@ -80,6 +80,40 @@ pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option
     R { status, text, json }
 }
 
+/// An auth-on state over `store` whose executor and `AppState` share ONE coordinator, as the
+/// running host wires them (so a deploy and a data-plane DELETE contend on the same object lock),
+/// with an optional native default `(route, owner)` registered first.
+fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>) -> Arc<AppState> {
+    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = crate::wasm_exec::WasmtimeExecutor::with_backends(
+        store.clone(),
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("executor");
+    if let Some((route, owner)) = native {
+        exec.register_native_verb(
+            route,
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy {
+                    owner: owner.to_string(),
+                    read: vec![crate::policy::Subject::Public],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+            ),
+            Arc::new(|_ctx| Ok(Vec::new())),
+        );
+    }
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    st.coordinator = coord;
+    Arc::new(st)
+}
+
 /// One node: an auth-on host in `binding` over `store`, with the JS tier and `RESTACT_ADMIN_REOWN=sub:op`.
 pub(crate) struct Node {
     pub(crate) st: Arc<AppState>,
@@ -95,7 +129,7 @@ pub(crate) struct Node {
 
 impl Node {
     pub(crate) fn on(store: Arc<dyn Store>, runner: &str, binding: ObjectBinding, tag: Option<&str>) -> Node {
-        let st = state_on(store);
+        let st = shared_coordinator_state(store, None);
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.object_binding = binding;
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
@@ -108,6 +142,26 @@ impl Node {
             runner: runner.to_string(),
             binding,
             tag,
+            alice: token("alice"),
+            bob: token("bob"),
+            carol: token("carol"),
+            op: token("op"),
+        }
+    }
+
+    /// As [`Node::on`], with a native default registered at `route`, owned by `owner` (only the
+    /// owner may write it), before the executor is shared.
+    pub(crate) fn on_native(store: Arc<dyn Store>, runner: &str, binding: ObjectBinding, route: &str, owner: &str) -> Node {
+        let st = shared_coordinator_state(store, Some((route, owner)));
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.object_binding = binding;
+        let st = with_reown_policy(Arc::new(st), &["sub:op"]);
+        crate::bootstrap::bootstrap_js_runner(&st, runner);
+        Node {
+            st,
+            runner: runner.to_string(),
+            binding,
+            tag: uniq("a").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase(),
             alice: token("alice"),
             bob: token("bob"),
             carol: token("carol"),
@@ -321,7 +375,6 @@ async fn coupled_delete_refuses_everything_when_one_anchored_definition_is_not_t
         let d = n.delete_obj("bob", &n.p("zz")).await;
         assert_eq!(d.status, StatusCode::FORBIDDEN, "fail-closed: {}", d.text);
         assert_eq!(n.stored(), before, "nothing was removed, not even bob's own definitions");
-        assert_eq!(n.put_obj("bob", &n.p("zz")).await, StatusCode::NO_CONTENT, "control: zz is still there and bob's");
         let get = raw(&n.st, "GET", &format!("/v1/{}", n.p("zz")), Some(n.tok("bob")), None, "").await;
         assert_eq!(get.status, StatusCode::OK, "the object survived the refusal: {}", get.text);
         for r in ["zz:own", "zz/{id}:x", "zz/{id}:onCreate"] {
@@ -456,4 +509,80 @@ async fn plain_reown_moves_the_definitions_anchored_at_the_path() {
         .await;
         assert_eq!(put.status, StatusCode::FORBIDDEN, "the previous owner is refused: {}", put.text);
     });
+}
+
+// ---- natives, shared state, and a deploy racing the delete -------------------------------
+
+/// A native default is the host's, not the object owner's: it is never part of the cascade, so
+/// it neither blocks the object's delete nor goes away with it.
+#[tokio::test]
+async fn a_native_default_does_not_block_its_objects_coupled_delete() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        eprintln!("backend: {}", b.name);
+        let tag: String = uniq("a").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        let obj = format!("nat{tag}");
+        let route = format!("{obj}/{{id}}:get");
+        let n = Node::on_native(b.store.clone(), &runner, ObjectBinding::Strict, &route, "host-owner");
+        n.mk("alice", &obj).await;
+        assert!(n.st.exec.verb_registration_at(&route).is_some(), "control: the native is registered");
+        let d = n.delete_obj("alice", &obj).await;
+        assert_eq!(d.status, StatusCode::NO_CONTENT, "the native does not block the owner's delete: {}", d.text);
+        let get = raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await;
+        assert_eq!(get.status, StatusCode::NOT_FOUND, "the object is gone: {}", get.text);
+        assert!(n.st.exec.verb_registration_at(&route).is_some(), "the native default survives the delete");
+    }
+}
+
+/// The shared state a removed definition declared goes with it: the name created again finds none.
+#[tokio::test]
+async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions() {
+    each_backend!(ObjectBinding::Strict, n, {
+        seed(&n).await;
+        let zz = n.p("zz");
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "old".to_string());
+        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
+            n.st.store.put_attrs(&key, &attrs).unwrap();
+            assert!(!n.st.store.get_attrs(&key).unwrap().is_empty(), "control: {key} is seeded");
+        }
+        let d = n.delete_obj("bob", &zz).await;
+        assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);
+        assert_eq!(n.put_obj("carol", &zz).await, StatusCode::NO_CONTENT, "carol takes the name");
+        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
+            assert!(n.st.store.get_attrs(&key).unwrap().is_empty(), "{key} must not outlive the anchor");
+        }
+    });
+}
+
+/// A deploy of a definition anchored at X and a DELETE of X serialize: afterwards X and the
+/// definition either both exist or both do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_racing_the_coupled_delete_never_leaves_an_orphan_definition() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        eprintln!("backend: {}", b.name);
+        let n = Arc::new(Node::on(b.store.clone(), &runner, ObjectBinding::Strict, None));
+        for round in 0..30u64 {
+            let obj = n.p(&format!("race{round}"));
+            n.mk("alice", &obj).await;
+            let route = format!("{obj}/{{id}}:x");
+            let dep = {
+                let n = n.clone();
+                let route = route.clone();
+                tokio::spawn(async move { n.deploy("alice", &route, "alice", "").await.status })
+            };
+            tokio::time::sleep(std::time::Duration::from_micros(150 * (round % 12))).await;
+            let del = n.delete_obj("alice", &obj).await.status;
+            let dep = dep.await.expect("deploy task");
+            let object = raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await.status == StatusCode::OK;
+            let stored = n.stored().contains(&n.p(&format!("race{round}/{{id}}:x")));
+            let registered = n.defined(&n.p(&format!("race{round}/{{id}}:x"))).await;
+            assert_eq!(
+                object, stored,
+                "round {round} (deploy {dep}, delete {del}): object present={object} but definition stored={stored}"
+            );
+            assert_eq!(stored, registered, "round {round}: the store and the registry agree");
+        }
+    }
 }

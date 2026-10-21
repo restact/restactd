@@ -382,8 +382,8 @@ impl Registry {
 
     /// Every definition ANCHORED at `object_path`, as full route ids: those whose
     /// concrete ancestor (the leading run of literal segments, see
-    /// [`concrete_ancestor`]) is exactly `object_path`. Includes the verbs bound
-    /// to the path itself and every `{id}` pattern beneath it. Drives the coupled
+    /// [`concrete_ancestor`]) is exactly `object_path`. Includes the uploaded verbs
+    /// bound to the path itself and every `{id}` pattern beneath it; native defaults are excluded. Drives the coupled
     /// object-DELETE cascade: a definition never outlives its anchor. Unbound and
     /// leading-wildcard definitions have no anchor and are never listed.
     pub fn verbs_anchored_at(&self, object_path: &str) -> Vec<String> {
@@ -394,18 +394,11 @@ impl Registry {
         self.inner
             .read_safe()
             .iter()
-            .filter(|e| {
-                let lead: Vec<&str> = e
-                    .path
-                    .iter()
-                    .map_while(|s| match s {
-                        Seg::Lit(l) => Some(l.as_str()),
-                        Seg::Wild => None,
-                    })
-                    .collect();
-                !lead.is_empty() && lead.join("/") == want
-            })
+            // Uploaded definitions only: a native default is the host's, never the object
+            // owner's to remove, and it outlives the object it is mounted under.
+            .filter(|e| !e.is_native)
             .map(|e| render_route(&e.path, &e.verb))
+            .filter(|route| concrete_ancestor(route).as_deref() == Some(want.as_str()))
             .collect()
     }
 

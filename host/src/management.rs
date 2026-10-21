@@ -847,6 +847,7 @@ async fn upload_module_inner(
     let who = principal.clone();
     let tenant = principal.label().to_string();
     let binding = state.object_binding;
+    let coordinator = state.coordinator.clone();
     // restact#279: the root-accessor check needs the operator matcher, which lives
     // on `AppState`; capture the decision inputs before the blocking hop.
     let root_gate_auth = state.auth_configured();
@@ -867,7 +868,12 @@ async fn upload_module_inner(
         let _entered = carry_span.enter();
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
         // inside the verb's critical section, in both the owner and non-owner branches.
-        with_verb_key(&verb, || {
+        // A definition is anchored at the object its route hangs from. Its deploy takes that
+        // object's lock (the one a coupled DELETE of the object holds while it lists the
+        // definitions to remove) around the gate and the write, then the verb key: the
+        // order is always object lock, then verb key. So a deploy and a DELETE of its anchor
+        // serialize, and a definition never lands after its anchor's delete listed them.
+        let run = || with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -1031,6 +1037,34 @@ async fn upload_module_inner(
             exec.deploy_source(&verb, &bytes, opts)
         })
         .map_err(GateOrDeploy::Deploy)?;
+        Ok((info, auto_obj, req_actor))
+        });
+        let mut run = Some(run);
+        let mut deployed = None;
+        match crate::registry::concrete_ancestor(&verb) {
+            Some(anchor) => {
+                let locked = coordinator.with_locks(&[anchor.as_str()], &mut || {
+                    if let Some(r) = run.take() {
+                        deployed = Some(r());
+                    }
+                    Ok(())
+                });
+                if let Err(e) = locked {
+                    return Err(GateOrDeploy::Deploy(DeployError::Io(format!("object lock unavailable: {e:?}"))));
+                }
+            }
+            None => {
+                if let Some(r) = run.take() {
+                    deployed = Some(r());
+                }
+            }
+        }
+        let Some(deployed) = deployed else {
+            return Err(GateOrDeploy::Deploy(DeployError::Io("deploy did not run".to_string())));
+        };
+        let (info, auto_obj, req_actor) = deployed?;
+        // Auto-create materializes the backing object after the deploy, outside both locks
+        // (the put takes the object's own lock).
         if let Some(obj) = auto_obj {
             let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
                 crate::delegation::with_request_actor(req_actor, || {
@@ -1063,7 +1097,6 @@ async fn upload_module_inner(
             }
         }
         Ok(info)
-        })
         })
     })
     .await

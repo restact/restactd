@@ -213,13 +213,13 @@ anchored_definitions() {
   code "[$L] bob creates zf"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zf"
   code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
   code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
-  # Move only the deep definition to carol: a reown scoped to the pattern path as written.
-  body "[$L] operator reowns zf/{id} (subtree) bob -> carol" '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"carol","path":"zf/{id}","subtree":true}' "$B/admin/reown"
+  # Move only the deep definition to carol: a subtree reown at zf/{id}/sub selects it and not zf/{id}:mine.
+  body "[$L] operator reowns zf/{id}/sub (subtree) bob -> carol" '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"carol","path":"zf/{id}/sub","subtree":true}' "$B/admin/reown"
   code "[$L] bob's DELETE is refused (a definition is carol's)" 403 -H "$BH" -X DELETE "$B/v1/zf"
   code "[$L] zf survived the refusal"                     200 -H "$BH" -X GET "$B/v1/zf"
   code "[$L] bob's own definition survived the refusal"   200 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
   code "[$L] carol's definition survived the refusal"     200 -H "$CH" -X GET "$B/v1/zf/{id}/sub/{id}:theirs/code"
-  body "[$L] operator hands the definition back to bob"   '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"carol","to":"bob","path":"zf/{id}","subtree":true}' "$B/admin/reown"
+  body "[$L] operator hands the definition back to bob"   '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"carol","to":"bob","path":"zf/{id}/sub","subtree":true}' "$B/admin/reown"
   code "[$L] now bob's DELETE succeeds"                   204 -H "$BH" -X DELETE "$B/v1/zf"
   code "[$L] and takes the rest with it"                  404 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
 

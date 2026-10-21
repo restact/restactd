@@ -10,7 +10,7 @@
 //! tests in `registry.rs`. This module drives the whole host: every store backend of
 //! `grants_tests::backends`, both deploy orders, and a node rebuilt from the store (which
 //! orders the stored definitions its own way, and on PostgreSQL by the database collation).
-//! The process-isolation cell is in `scripts/object-binding-test.sh`.
+//! The process-isolation cell is CORE/RES-05 in `scripts/conformance-test.sh`.
 
 use axum::http::StatusCode;
 
