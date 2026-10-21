@@ -1305,10 +1305,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 status(&reg, 201)?;
                 // A data-plane write auto-publishes onChange on its topic → the
                 // subscription fires → the target's write becomes visible. Delivery
-                // is asynchronous; poll briefly.
+                // is asynchronous (a worker spawn under process isolation), so poll
+                // up to 30 s and exit on the first sighting; a delivery that never
+                // arrives still fails (restact#332).
                 status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
                 let mut fired = false;
-                for _ in 0..50 {
+                for _ in 0..300 {
                     let g = c.send("GET", "/v1/confsub", &[], None)?;
                     if g.body.contains("\"fired\":\"yes\"") {
                         fired = true;
@@ -1317,7 +1319,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 if !fired {
-                    return Err("the subscription did not fire within 5s of the published event".into());
+                    return Err("the subscription did not fire within 30s of the published event".into());
                 }
                 Ok(())
             },

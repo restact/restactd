@@ -5,7 +5,8 @@
 # (`make build-runners build-examples`); this script then requires them, so a missing
 # runner/example is a failure, never a skip.
 #
-#   * umask 022: the runner image's ambient umask is 002 and secrets.rs refuses a 0775 tempdir.
+#   * umask 022: the runner image's ambient umask is 002 and integration binaries' bare
+#     tempdir()s land at 0775, which the host refuses (restact#500).
 #   * --no-fail-fast: every binary runs, so one red test does not hide the rest.
 #   * Thread pins are preserved. A binary pinned below is excluded from the main run and
 #     run once, in its own invocation, with its pin:

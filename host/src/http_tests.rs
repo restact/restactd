@@ -429,15 +429,16 @@ async fn upload(
 }
 
 /// Deploy a wasm component under `verb` (+ optional extra query like
-/// `&calls=…&kind=…`), asserting a 201.
+/// `&calls=…&kind=…`), asserting a 201. `wall_ms=30000` (restact#281): the fuel
+/// tests must be ended by fuel (429), never by the 2 s default wall clock (408) on a loaded box.
 async fn deploy_demo(state: &Arc<AppState>, verb_query: &str, bytes: &[u8]) {
-    let (s, body) = upload(state, verb_query, Some("application/wasm"), bytes).await;
+    let (s, body) = upload(state, &format!("{verb_query}&wall_ms=30000"), Some("application/wasm"), bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
 }
 
 /// Authenticated wasm deploy (M3: anonymous may not deploy when auth is on).
 async fn deploy_demo_as(state: &Arc<AppState>, verb_query: &str, token: &str, bytes: &[u8]) {
-    let (s, body) = upload_as(state, verb_query, token, bytes).await;
+    let (s, body) = upload_as(state, &format!("{verb_query}&wall_ms=30000"), token, bytes).await;
     assert_eq!(s, StatusCode::CREATED, "deploy {verb_query} failed: {body}");
 }
 
@@ -7275,7 +7276,7 @@ async fn deploy_location_and_budget_retry_after_headers() {
     let st = fresh_state();
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/modules?verb=loc:run")
+        .uri("/v1/modules?verb=loc:run&wall_ms=30000")
         .header(header::CONTENT_TYPE, "application/wasm")
         .body(Body::from(demo.clone()))
         .unwrap();
@@ -14956,7 +14957,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
 async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
     let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    crate::secrets::test_dirs::create_private_dir(&dir);
     let file = dir.join("secrets.json");
     let _ = std::fs::remove_file(&file);
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
