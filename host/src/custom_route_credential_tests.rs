@@ -10,9 +10,9 @@
 //! its current answer (`403 delegation-bound` where delegation is live, `401` where it
 //! is not) and the handler never runs.
 //!
-//! #199 rule: `HostBuilder::register_route` refuses (skips, like an unsupported method)
-//! a path at or under `/v1`, so the object at that path stays reachable and the
-//! handler never runs. Routes beside `/v1` (`/v1beta`, `/health`) are untouched.
+//! #199 rule: `HostBuilder::register_route` records a path at or under `/v1` and the
+//! host refuses to start (`check_routes`), so the object at that path stays reachable
+//! and the handler never runs. Routes beside `/v1` (`/v1beta`, `/health`) are untouched.
 //!
 //! Every test name starts with `cr419_` or `cr199_`.
 
@@ -226,11 +226,18 @@ async fn cr419_delegated_audience_bearer_keeps_its_current_answer() {
 // #199
 // =========================================================================
 
-/// A static route at `/v1/<x>` is refused at registration: the object at that path
-/// stays reachable (it is NOT shadowed) and the handler never runs. The same for the
-/// `/v1` root itself and for a pattern route under it.
+/// A route at or under `/v1` is refused at registration and the host refuses to
+/// start: `check_routes` (what `serve()` runs) names the path. Nothing is mounted,
+/// so the object at that path stays reachable and the handler never runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
+    let noop = || -> crate::RouteHandler { Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))) };
+    for path in ["/v1", "/v1/", "/v1/cr199x", "/v1/cr199y/{id}"] {
+        let hb = crate::HostBuilder::new().register_route("GET", path, noop());
+        let err = hb.check_routes().expect_err("a route under /v1 must fail the startup check");
+        assert!(err.contains(path), "{path}: the error must name the path: {err}");
+    }
+    assert!(crate::HostBuilder::new().register_route("GET", "/cr199/ok", noop()).check_routes().is_ok());
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg::default());
@@ -244,21 +251,26 @@ async fn cr199_a_route_under_v1_does_not_shadow_an_object() {
             assert_eq!(got.status, StatusCode::OK, "[{n}] {path}: GET: {}", got.text);
             assert_eq!(got.json["k"], json!("stored"), "[{n}] {path}: the route shadowed the object: {}", got.text);
             assert_eq!(probe.hits(), 0, "[{n}] {path}: the handler ran");
-            // A write also still reaches the object plane, not the handler.
-            let again = via(&app, "POST", uri, Some(&alice), &[]).await;
-            assert_ne!(again.json["ran"], json!(true), "[{n}] {path}: POST reached the handler: {}", again.text);
-            assert_eq!(probe.hits(), 0, "[{n}] {path}: the handler ran on POST");
         }
+    }
+}
+
+/// Only a Bearer credential is the host's to judge on a custom route. A different
+/// scheme (an HTTP signature, Basic) or an empty bearer reaches the handler as
+/// anonymous, so a federation route can still verify its own scheme.
+#[tokio::test(flavor = "multi_thread")]
+async fn cr419_other_schemes_and_an_empty_bearer_reach_the_handler_as_anonymous() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg::default());
         let probe = Probe::default();
-        let app = app_with(&st, "/v1", &probe);
-        let r = via(&app, "GET", "/v1", Some(&alice), &[]).await;
-        assert_ne!(r.json["ran"], json!(true), "[{n}] /v1: the listing was shadowed: {}", r.text);
-        assert_eq!(probe.hits(), 0, "[{n}] /v1: the handler ran");
-        let probe = Probe::default();
-        let app = app_with(&st, "/v1/", &probe);
-        let r = via(&app, "GET", "/v1/", Some(&alice), &[]).await;
-        assert_ne!(r.json["ran"], json!(true), "[{n}] /v1/: shadowed: {}", r.text);
-        assert_eq!(probe.hits(), 0, "[{n}] /v1/: the handler ran");
+        let app = app_with(&st, "/cr419/ping", &probe);
+        for (i, auth) in ["Signature keyId=\"k\",signature=\"s\"", "Basic YTpi", "Bearer "].into_iter().enumerate() {
+            let r = via(&app, "GET", "/cr419/ping", None, &[("Authorization", auth)]).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {auth:?}: {}", r.text);
+            assert_eq!(probe.hits(), i + 1, "[{n}] {auth:?}: the handler did not run");
+            assert_eq!(probe.last(), Some(None), "[{n}] {auth:?}: runs as anonymous");
+        }
     }
 }
 

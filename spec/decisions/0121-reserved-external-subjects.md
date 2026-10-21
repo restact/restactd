@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [26, 52]
+amends: [26, 52, 94, 100]
 summary: >-
   A subject from OIDC or the trusted identity header is refused 401 when it starts with a reserved
   prefix (RESTACT_RESERVED_SUBJECT_PREFIXES, HostBuilder::reserve_subject_prefix) or contains ':',
@@ -231,10 +231,10 @@ it with the rest on 2026-10-18 (Rulings).
 - **Rewrite only a refused subject** (escape or replace the `:`). A silent identity change: the user
   becomes a principal neither they nor the operator named.
 - **Downgrade a refused subject to anonymous everywhere.** Contradicts ADR-0026's fail-closed OIDC
-  rule and lets a public action run as if the request were unauthenticated. Custom routes already do
-  this for every failed credential today; restact#419 ends that (D2).
+  rule and lets a public action run as if the request were unauthenticated. Custom routes answer
+  `401` for every failed credential (D2).
 - **Answer `401` on custom routes for a refused subject only.** Keeps D2's `401` everywhere, but a
-  forged token there still runs as anonymous, so the different answer would reveal a reservation.
+  forged token there would still run as anonymous, so the different answer would reveal a reservation.
 - **A per-prefix source map** (`agent:=hs256`, `wf:=oidc`). More general. Today there are two kinds of
   source, the host's own secret and everything external, so the map adds grammar without a use. It can
   be added later without changing D3.
@@ -440,7 +440,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 - A proxy that forwards machine identities in a reserved namespace has to move those callers to
   HS256, or the embedder cannot reserve that namespace.
 - One warning per refused request, as with the existing OIDC rejection line; no rate limit is added.
-- Custom routes run a refused caller as anonymous until restact#419 lands (D2).
+- Custom routes answer a refused caller `401` like every other surface (D2).
 
 ## Rulings
 
@@ -452,8 +452,8 @@ Chris, 2026-10-18, on PR #409:
 4. restact#325 stays the restactd implementation issue; the stackumi side is stackumi/stackumi#688.
 5. External subjects refuse format characters (Cf) and U+FF1A by default; U+FF1A follows the colon
    rule (D1, D4). This ADR gives Cf no opt-out, as above.
-6. Custom routes will answer `401` for a credential that is sent but fails: restact#419, later work
-   that amends ADR-0094 A1 (D2).
+6. Custom routes answer `401` for a credential that is sent but fails (restact#419; amends ADR-0094
+   A1 and ADR-0100 D8) (D2).
 
 ## References
 

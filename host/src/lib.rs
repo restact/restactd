@@ -509,8 +509,10 @@ impl RouteExecutor {
 /// axum-free view so an embedding crate's handler stays decoupled from the HTTP
 /// framework: the method/path/query/headers/body plus a narrowed [`RouteExecutor`]
 /// handle (so the route can read the data plane, query, or invoke verbs — but not reach
-/// the control plane). Auth resolution is the handler's own concern — a federation route
-/// verifies its HTTP signatures. **The one exception is
+/// the control plane). The host authenticates the request first: a presented
+/// credential that fails verification is answered `401` before the handler runs, and a request
+/// with none runs as anonymous. Beyond that, auth is the handler's own concern (a federation
+/// route verifies its HTTP signatures). **The one exception is
 /// [`RouteContext::mediated_call`]** (ADR-0094): it resolves the principal ITSELF from
 /// the headers below, through the host's identity chain, and takes no `Principal` — a
 /// handler that could name one could spend any principal's credential.
@@ -534,7 +536,8 @@ pub struct RouteContext {
     /// which is exactly the "any native route can spend any principal's
     /// credential" hole A1 exists to close. Resolved once, in
     /// `custom_route_handler`, from the REQUEST's own `parts.headers`; anonymous
-    /// when the request carried no credential or one that did not verify.
+    /// when the request carried no credential (a credential that fails
+    /// verification is answered `401` before the handler runs).
     pub(crate) principal: Principal,
     /// The request method (`GET`/`POST`/…).
     pub method: String,
@@ -647,6 +650,8 @@ struct RouteSpec {
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
+    /// Paths `register_route` refused (at or under `/v1`); `serve()` stops on any.
+    rejected_routes: Vec<String>,
     // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
     // the correct default under the ruling. `with_builtin_site()` below flips it;
     // `build_router_with` (below) merges the site block + `repo_doc` fallback only
@@ -689,7 +694,8 @@ impl HostBuilder {
     /// Register a custom HTTP route (ADR-0052 Phase 2) at `path` for `method` — one of
     /// `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`. The path is an axum route
     /// pattern — `/.well-known/webfinger` or `/users/{id}` — so an embedder can mount
-    /// federation surfaces beside `/v1`. A `method` that is unparseable OR that the
+    /// federation surfaces beside `/v1`; a `path` at or under `/v1` would shadow the
+    /// object plane, so it is recorded and the host refuses to start. A `method` that is unparseable OR that the
     /// router can't dispatch (e.g. `CONNECT`/`TRACE`/an extension method, which have no
     /// `axum` `MethodFilter`) is warned to stderr and the route is **skipped** — never
     /// silently downgraded to another method.
@@ -724,10 +730,11 @@ impl HostBuilder {
             return self;
         }
         let path = path.into();
-        // A route at or under `/v1` would shadow the object plane; refuse it the same
-        // way as an unsupported method. Siblings (`/v1beta`, `/v10`) are untouched.
+        // A route at or under `/v1` would shadow the object plane. It is recorded
+        // here and the host refuses to start (see `check_routes`), so a dropped
+        // route's path never silently becomes an ordinary object path.
         if path == "/v1" || path.starts_with("/v1/") {
-            eprintln!("restact: register_route ignored — {path:?} is under /v1, which is the object plane");
+            self.rejected_routes.push(path);
             return self;
         }
         self.routes.push(RouteSpec { method: parsed, path, handler });
@@ -740,6 +747,18 @@ impl HostBuilder {
         for (route, spec, handler) in &self.native_verbs {
             exec.register_native_verb(route, spec.clone(), handler.clone());
         }
+    }
+
+    /// `Err` naming the paths `register_route` refused; `serve()` turns it into a
+    /// fatal startup error.
+    pub(crate) fn check_routes(&self) -> Result<(), String> {
+        if self.rejected_routes.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "register_route: {} is at or under /v1, which is the object plane; mount custom routes beside /v1",
+            self.rejected_routes.join(", ")
+        ))
     }
 
     /// Take the collected custom routes (the parent mounts these in its router).
@@ -1114,6 +1133,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             target: telemetry::facade::TARGET_BOOT,
             r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#
         );
+        std::process::exit(1);
+    }
+    // A custom route under `/v1` would shadow the object plane: refuse to start.
+    if let Err(e) = builder.check_routes() {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         std::process::exit(1);
     }
     // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
@@ -2240,11 +2264,10 @@ fn custom_route_handler(
                     }
                 };
                 // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
-                // for every custom route (the doc comment above) — an
-                // adopted-or-linked traceparent here covers the whole D8
-                // surface for this site, including the swallowed-error
-                // (forged bearer) case, which correctly stays a link since
-                // `principal` is anonymous by then.
+                // for every custom route — an adopted-or-linked traceparent here
+                // covers the whole D8 surface for this site. A failed credential
+                // never gets this far (refused above), so it neither parents nor
+                // links.
                 telemetry::decide_graft(
                     parts.headers.get("traceparent").and_then(|v| v.to_str().ok()),
                     !principal.is_anonymous(),
@@ -2254,9 +2277,9 @@ fn custom_route_handler(
                 }
                 // ADR-0109 D7: embedder custom routes are refused under delegation.
                 // The host cannot know what a handler touches. The refusal keys on
-                // the delegation record, never on the principal: an authentication
-                // error above becomes an anonymous principal (and no record), so
-                // the principal alone could not tell a delegated caller.
+                // the delegation record, never on the principal: an anonymous
+                // principal carries no record, so the principal alone could not tell
+                // a delegated caller.
                 if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
                     return resp;
                 }

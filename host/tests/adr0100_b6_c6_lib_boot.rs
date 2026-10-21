@@ -1824,7 +1824,6 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
         "fatal: telemetry initialization failed: {e}",
         "restact: register_route ignored — invalid HTTP method {method:?}",
         "restact: register_route ignored — unsupported method {parsed}",
-        "restact: register_route ignored — {path:?} is under /v1",
     ];
     let unexpected: Vec<&String> = offenders
         .iter()
@@ -1833,9 +1832,9 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
     assert!(
         unexpected.is_empty(),
         "ADR-0100 B.6 cluster 6: every `eprintln!` in src/lib.rs production code EXCEPT the P \
-         allowlist line (`:917`, `run`'s own pre-subscriber telemetry-init failure) and the two \
-         pre-init-reachable `register_route` findings (`:612`/`:620` -- see this file's header \
-         table; ruled to stay `eprintln!` because they run before `telemetry::init`) must convert \
+         allowlist line (`run`'s own pre-subscriber telemetry-init failure) and the two \
+         pre-init-reachable `register_route` findings (the invalid-method and unsupported-method \
+         arms -- see this file's header table; ruled to stay `eprintln!` because they run before `telemetry::init`) must convert \
          to a `tracing` event (conversion rule 7); unexpected remaining eprintln! \
          sites:\n{unexpected:#?}"
     );
@@ -1867,8 +1866,8 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
     }
     assert_eq!(
         offenders.len(),
-        4,
-        "expected EXACTLY four surviving `eprintln!` lines (P + the three register_route \
+        3,
+        "expected EXACTLY three surviving `eprintln!` lines (P + the two register_route \
          findings) once this cluster's other 16 sites are converted; found {}:\n{offenders:#?}",
         offenders.len()
     );

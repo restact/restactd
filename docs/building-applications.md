@@ -181,9 +181,12 @@ read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_pu
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
 construction. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
-reaches the handler, and a request with no credential runs as anonymous. Federation routes then verify
-their own HTTP signatures and choose the principal; a public WebFinger uses `Principal::anonymous`.
-`register_route` refuses a path at or under `/v1` (warned to stderr, skipped), since it would shadow an object. [`RouteResponse`](../host/src/lib.rs)
+reaches the handler, and a request with no credential runs as anonymous. The host owns
+`Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer
+gets `401`), so a route cannot accept its own bearer scheme; other schemes (`Signature`, `Basic`)
+reach the handler. Federation routes then verify their own HTTP signatures and choose the principal;
+a public WebFinger uses `Principal::anonymous`. A `register_route` path at or under `/v1` would
+shadow an object, so the host refuses to start and names the path. [`RouteResponse`](../host/src/lib.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). The built-in site paths are free custom-route territory

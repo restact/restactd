@@ -149,11 +149,6 @@ const STDERR_ALLOWLIST: &[Entry] = &[
         "rule P (cluster 6): the sibling register_route arm, same pre-init reachability",
     ),
     (
-        "src/lib.rs",
-        r#"eprintln!("restact: register_route ignored — {path:?} is under /v1, which is the object plane")"#,
-        "rule P (cluster 6): the sibling register_route arm, same pre-init reachability",
-    ),
-    (
         "src/telemetry.rs",
         r#"eprintln!("{line}")"#,
         "ADR-0100 D3: the one unconditional `telemetry:` boot line, raw by design (never RESTACT_LOG-filtered or JSON-wrapped)",
