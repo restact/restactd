@@ -228,10 +228,7 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 ## Demos
 
 [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
-library. `make tabularasa` starts a demo host with a generic client at `/app`, and `make tabularasa-seed`
-deploys a book library and its presentation verbs, which return UI documents the client renders;
-see [`demo/tabularasa/README.md`](demo/tabularasa/README.md). Hosted
-demos and projects are listed in the
+library. Hosted demos and projects are listed in the
 [specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
 
 ## Embedding restactd

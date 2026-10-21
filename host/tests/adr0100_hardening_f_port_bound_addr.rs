@@ -10,7 +10,7 @@
 //! currently sees `0` and fails to connect. GREEN today (a control, kept
 //! green through the fix): `f_port_fixed_bind_boot_line_is_byte_identical_to_today`
 //! pins that the existing fixed-port shape never changes byte-for-byte —
-//! tabularasa and the C.7a harness (`support/c7a_host.rs`) parse this exact
+//! downstream embedders and the C.7a harness (`support/c7a_host.rs`) parse this exact
 //! line.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_hardening_f_port_bound_addr`.
@@ -51,7 +51,7 @@ fn f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz() {
 }
 
 /// F-PORT bullet 3: a FIXED port's boot line is byte-identical to today's
-/// text — the format tabularasa and `support/c7a_host.rs`'s `HostProc`
+/// text — the format downstream embedders and `support/c7a_host.rs`'s `HostProc`
 /// identity check both parse must never change shape.
 #[test]
 fn f_port_fixed_bind_boot_line_is_byte_identical_to_today() {

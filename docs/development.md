@@ -27,7 +27,7 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
   on the machine. Run it in the background when it must persist across steps. The black-box
   suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
   for `conformance-test.sh`) and clean up only a restactd listening on that port.
-- The workspace members are `host` (with `host/cwasm`), `conformance`, `mcp` and `demo/tabularasa`.
+- The workspace members are `host` (with `host/cwasm`), `conformance`, and `mcp`.
   `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
   plain `cargo build --target wasm32-wasip2` for the SDK), not the host toolchain.
 - The JavaScript tier is interpreted, not compiled. Build the trusted QuickJS runner component once with
@@ -224,7 +224,6 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 | `mcp/` | the verbsmith MCP bridge |
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |
 | `openapi/` | the `x-restact` OpenAPI extension schema and examples |
-| `demo/` | demo applications |
 | `spec/` | maintainer design notes |
 | `scripts/` | black-box test suites and build scripts |
 | `Makefile`, `Dockerfile` | the build, test and image entry points |

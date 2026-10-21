@@ -25,7 +25,7 @@
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, `cargo test --workspace --exclude restactd`
-#                              (conformance, mcp, demo) and both runners' native tests.
+#                              (conformance, mcp) and both runners' native tests.
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the

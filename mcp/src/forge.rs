@@ -724,7 +724,7 @@ fn deploy_success_result(
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
     // invoke_verb recipe (for clients whose tool list was cached at connect time and
-    // will never show the new tool; the tabularasa M4 field failure — see DESIGN.md's
+    // will never show the new tool; a downstream M4 field failure — see DESIGN.md's
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
     let text = format!(
@@ -1271,7 +1271,7 @@ mod tests {
 
     /// The success text must name `invoke_verb` as the immediate-call path: a client
     /// that caches `tools/list` at connect time never surfaces the just-deployed
-    /// dynamic tool (the tabularasa M4 field failure — see DESIGN.md's M8 section), so
+    /// dynamic tool (a downstream M4 field failure — see DESIGN.md's M8 section), so
     /// the deploy result itself has to hand the agent a way to call the verb that
     /// doesn't depend on a re-list.
     #[tokio::test]

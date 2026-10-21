@@ -38,7 +38,7 @@ test_host_port_in_use() {
 
 # test_host_kill_port [PORT [COMM_GLOB [SIGNAL]]] : SIGTERM (or SIGNAL, e.g. KILL) only processes listening on PORT (default
 # $RESTACT_TEST_PORT) whose command name matches COMM_GLOB (default restactd*; an embedding
-# binary such as tabularasa passes its own name); anything else is reported and left alone.
+# binary passes its own name); anything else is reported and left alone.
 test_host_kill_port() {
   local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed=''
   for pid in $(test_host_listeners "$port"); do

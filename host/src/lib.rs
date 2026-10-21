@@ -1785,9 +1785,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // ever sees it — this line prints what was BOUND, not what was
     // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
     // port, so printing the literal `:0` back would be a port no caller
-    // could ever dial. Tabularasa is unaffected either way: it has no
-    // parser of this line (readiness uses `/healthz` and discovery) and
-    // every `RESTACT_BIND` it sets is an IP literal.
+    // could ever dial. An embedder that polls `/healthz` and discovery for
+    // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
     // Connect info: the delegation token endpoints rate-limit per source address

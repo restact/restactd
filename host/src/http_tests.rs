@@ -2009,7 +2009,7 @@ async fn description_lifecycle_post_code_and_rollback() {
 }
 
 /// S4 (fix-forward) — the description lifecycle over the SOURCE (JS) deploy
-/// path: the only one tabularasa actually uses, and — unlike the wasm path
+/// path: the one an embedder's JS verbs use, and — unlike the wasm path
 /// T5 above exercises — untouched by any test before this one, so every
 /// source-specific carry-forward site (`replace_source` and `set_policy`'s
 /// source branch in `manage.rs`, `deploy_source`'s own record/live
@@ -2553,7 +2553,7 @@ async fn history_unaffected_by_a_policy_only_rewrite() {
 /// amendment, this test asserted bob's rollback here was `FORBIDDEN` — the
 /// coupled-mode object gate's ancestor-ownership requirement blocked ANY
 /// non-owner rollback regardless of a registration `write` grant. The
-/// downstream owner ruled that finding a defect (tabularasa M19 T19.40,
+/// downstream owner ruled that finding a defect (M19 T19.40,
 /// live-confirmed three independent ways at pin `3b2f222`): it broke the
 /// granted-maintainer story ADR-0089 D5's write-gating implies, and left no
 /// human remediation path for agent-deployed verbs. The fix exempts
@@ -2688,7 +2688,7 @@ async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback(
     }
 }
 
-/// The exact live-confirmed scenario (downstream: tabularasa M19 T19.40,
+/// The exact live-confirmed scenario (downstream: M19 T19.40,
 /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
 /// non-owner caller holding an ORDINARY registration `write` grant on the
 /// verb (not the object, and not a public grant) may roll it back — the

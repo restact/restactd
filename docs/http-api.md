@@ -454,8 +454,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact-specs) and the reference client
-[`demo/tabularasa`](../demo/tabularasa).
+the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact-specs).
 
 ## Cross-cutting semantics
 

@@ -1221,7 +1221,7 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
 
 ### Why: a live field failure the bridge could not see
 
-A downstream field run (tabularasa's M4 live build: a Claude Agent SDK session connected to
+A downstream field run (an M4 live build: a Claude Agent SDK session connected to
 verbsmith against a blank host) deployed seven verbs through `deploy_verb`, then needed to invoke
 its own freshly deployed verbs for self-verification — and could not find any way to do so through
 its MCP tools. It flailed (scratch "test" deploys, `ListMcpResources`) and fell back to code

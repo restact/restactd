@@ -1826,7 +1826,7 @@ pub(crate) const LOG_QUERY: &str = "restact.query";
 /// **Scope (review C.7b m-4): the allowlist is process-wide, but the pin
 /// audits only `host/src`.** `telemetry.rs`'s appender matches
 /// `meta.target()` regardless of which crate the event came from — an
-/// EMBEDDER (e.g. tabularasa's own `src/`) that emits `target:
+/// EMBEDDER (a binary built on the `restactd` library) that emits `target:
 /// "restact.lifecycle"` (or `"restact.sse"`) with a path-bearing message
 /// gets that message exported as a body, and no test in THIS repo can see
 /// it. An embedder that reuses either literal target string is responsible

@@ -347,23 +347,6 @@ mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-br
 	cargo build -p verbsmith
 	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
 
-.PHONY: tabularasa-test
-tabularasa-test: ## Presentation-verbs demo smoke: view media type + catalog validity + live add-view/add-field (ADR-0056; needs the JS runner)
-	./scripts/tabularasa-test.sh
-
-##@ Presentation-verbs demo (demo/tabularasa — ADR-0056)
-.PHONY: tabularasa
-tabularasa: build-js-runner ## Build + run the tabularasa demo host on :8080 (serves /app); seed it with `make tabularasa-seed`
-	cargo run -p tabularasa
-
-.PHONY: tabularasa-seed
-tabularasa-seed: ## Seed the book library + presentation verbs into a RUNNING tabularasa host (then open http://localhost:8080/app)
-	./scripts/seed-library.sh
-
-.PHONY: tabularasa-demo
-tabularasa-demo: ## The payoff: an agent deploys a new view + adds a field via POST /v1/modules — the client shows both, no client change
-	./scripts/tabularasa-demo.sh
-
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
 plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
