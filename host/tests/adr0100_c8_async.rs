@@ -72,11 +72,20 @@ fn kick(base: &str, tok: &str, route: &str, tp: Option<&Tp>) -> (String, u64) {
     (loc, at)
 }
 
-fn wait_done(base: &str, tok: &str, loc: &str) {
+/// Poll the operation until it is done, then assert its result starts with `expect_prefix`,
+/// so a fuel or wall-clock failure names itself instead of surfacing as a span-timing diff.
+fn wait_done(base: &str, tok: &str, loc: &str, expect_prefix: &str) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let r = send("GET", &format!("{base}{loc}"), &[("Authorization", &format!("Bearer {tok}"))], None);
         if r.status == 200 && r.body.contains(r#""done":true"#) {
+            let v: serde_json::Value = serde_json::from_str(&r.body).expect("harness: operation body is JSON");
+            let result = v["result"].as_str().unwrap_or("");
+            assert!(
+                result.starts_with(expect_prefix),
+                "harness: operation {loc} finished without a `{expect_prefix}` result (fuel or wall-clock failure?): {}",
+                r.body
+            );
             return;
         }
         assert!(Instant::now() < deadline, "harness: operation {loc} did not finish; last: {} {}", r.status, r.body);
@@ -194,7 +203,7 @@ fn c8_pin10a_async_continuation_is_a_linked_new_root_and_the_202_ends_at_respons
     let tok = bearer();
     deploy_js_with_fuel(&host.base, &tok, "c8pinten/{id}:spin", "action", SPIN_FUEL, SPIN_JS);
     let (loc, at) = kick(&host.base, &tok, "c8pinten/a:spin", None);
-    wait_done(&host.base, &tok, &loc);
+    wait_done(&host.base, &tok, &loc, "spun:");
     let reqs = collect(&stub, &mut host);
     let mut failures = Vec::new();
     let ks = kickoff_roots(&reqs);
@@ -212,7 +221,7 @@ fn c8_pin10b_grafted_kickoff_continuation_links_to_the_grafted_trace() {
     deploy_js_with_fuel(&host.base, &tok, "c8pintenb/{id}:spin", "action", SPIN_FUEL, SPIN_JS);
     let tp = Tp::new(10, 2);
     let (loc, at) = kick(&host.base, &tok, "c8pintenb/a:spin", Some(&tp));
-    wait_done(&host.base, &tok, &loc);
+    wait_done(&host.base, &tok, &loc, "spun:");
     let reqs = collect(&stub, &mut host);
     let mut failures = Vec::new();
     let grafted: Vec<serde_json::Value> =
@@ -250,7 +259,7 @@ fn c8_pin10c_a_recorded_kickoff_always_has_a_recorded_continuation_below_ratio_o
     deploy_js(&host.base, &tok, "c8pintenc/{id}:quick", "action", QUICK_JS);
     for i in 0..KICKS {
         let (loc, _) = kick(&host.base, &tok, &format!("c8pintenc/k{i}:quick"), None);
-        wait_done(&host.base, &tok, &loc);
+        wait_done(&host.base, &tok, &loc, "quick");
     }
     let reqs = collect(&stub, &mut host);
     let ks = kickoff_roots(&reqs);

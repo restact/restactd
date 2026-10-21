@@ -290,5 +290,18 @@ if grep -q 'the compiler reports 0' "$work/out.log"; then bad "cargo_fails: the 
 # 29. the compile must be able to fetch: no --offline
 if grep -q -- '--offline' "$GUARD"; then bad "check-unsafe.sh must not pass --offline (a cold registry must fetch)"; fi
 
+# 30. a dependency that does not compile (restact#397): the guard must show rustc's own error for it
+# (here "unclosed delimiter"), and must not spend one of its three error slots on rustc's trailing
+# "aborting due to N previous errors" summary.
+d="$(fresh dep_does_not_compile)"
+mkdir -p "$work/dep_does_not_compile/brokendep/src"
+printf '[package]\nname = "brokendep"\nversion = "0.0.0"\nedition = "2021"\n' >"$work/dep_does_not_compile/brokendep/Cargo.toml"
+printf 'pub fn x( {\n' >"$work/dep_does_not_compile/brokendep/src/lib.rs"
+printf '\n[dependencies.brokendep]\npath = "../brokendep"\n' >>"$d/Cargo.toml"
+if run_guard "$d"; then bad "dep_does_not_compile: the guard PASSED when a dependency failed to compile"; else echo "ok (fails as required): a dependency that does not compile"; fi
+grep -q 'did not compile .*cwasm' "$work/out.log" || bad "dep_does_not_compile: the guard must print 'did not compile <dir>'"
+grep -q 'unclosed delimiter' "$work/out.log" || bad "dep_does_not_compile: the guard must show rustc's 'unclosed delimiter' error"
+if grep -q 'aborting due to' "$work/out.log"; then bad "dep_does_not_compile: an error slot was spent on rustc's 'aborting due to' summary"; fi
+
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"

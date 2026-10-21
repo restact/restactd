@@ -82,6 +82,8 @@ Behavior when the database misbehaves:
 - The cross-node quota read fails open, and the host logs `restact.pg.quota read_failed fail_open=true`.
 - `/readyz` runs a `SELECT 1`. Use it as the readiness probe so a node that lost its database link is taken out of rotation. Use `/healthz` as the liveness probe. See [Observability](observability.md#health-and-readiness).
 
+Listings and `obj.query` scan a path prefix as a byte range (`object_path ~>=~ $lo AND object_path ~<~ $hi`), and the built-in `object_attrs_path_pattern` index (`text_pattern_ops`) serves it. Do not add a partial index of the form `... WHERE object_path LIKE 'notes/%'`, which the older migration comments suggested. The range bounds and the ordering property arrive as bind parameters, and PostgreSQL may switch a prepared statement to a generic plan after a few executions. Under a generic plan the planner cannot prove a literal index predicate from those parameters, so a partial index cannot be relied on. An expression index on the ordering property (`attrs->>'published'`) fails the same way, because the property name is bound too. Both were checked with `EXPLAIN` on PostgreSQL 16 under `plan_cache_mode = force_generic_plan`: every plan used `object_attrs_path_pattern`.
+
 Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
 
 ## Pick an executor

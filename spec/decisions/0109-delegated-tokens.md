@@ -730,7 +730,8 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
     or elevated verbs run one the agent changed, the agent's code runs as the user, with no actor, for as long
     as that automation runs it. History's `deployedVia` shows which verbs the agent last deployed; only a
     re-deploy or rollback by the user removes the agent's code.
-20. **D6 c relies on ownership being fixed.** The stamp is cleared only by the owner's own write, and since
+20. **D6 c relies on ownership being fixed.** The stamp is cleared only by a non-delegated write of the owner or of
+    the grant's subject, and since
     ADR-0111 no write changes an owner, so the owner at the time of a write is the owner at any time. An
     operator `admin-reown` is the one ownership change; it clears the stamp it moves.
 21. **The reference host's exchange and redeem rate limits are coarse.** The source is the TCP peer, so every
@@ -748,8 +749,8 @@ enforcement site is attacked by mutation (a check that is deleted must fail a ca
     failure, never a valid proof.
 23. **A `client:` string can still appear in a stored subject slot.** Ownership is fixed (ADR-0111), so no write
     sets an owner to `client:abc123` (D1 refuses any change of owner; `admin-reown` refuses `to: "client:…"`).
-    A `client:` string in an owner slot can therefore only be data written before ADR-0111, where it keeps its
-    subjects; `runs_as=owner` frames and the provenance `subject` read it, and `caller.actor()` is null unless a
+    A `client:` string in an owner slot can therefore only be data written where the reservation did not apply
+    (before ADR-0111, or while delegation was off, below), where it keeps its subjects; `runs_as=owner` frames and the provenance `subject` read it, and `caller.actor()` is null unless a
     delegation bounds the frame, and then it is that delegation's real actor. **Consumers MUST identify a client
     only by the `actor` value, never by a subject's prefix.** The provenance, event-payload and `actor()` values
     are bare id strings: a value names a client exactly when it begins with the bytes `client:` on a server

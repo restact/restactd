@@ -254,7 +254,9 @@ fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
         &[],
         Duration::from_millis(500),
     );
-    assert!(matches!(o, Outcome::Served(_)), "boots");
+    if let Outcome::Exited(status, stderr) = &o {
+        panic!("the host exited ({status}) before serving:\n{stderr}");
+    }
     assert!(root.is_dir(), "RESTACT_COMPILE_CACHE_DIR was created at boot: {root:?}");
     assert_eq!(mode(&root), 0o700, "the root is 0700");
     assert_eq!(mode(&root.join("key")), 0o600, "the default key is 0600");
@@ -629,14 +631,18 @@ fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
                     &[],
                     Duration::from_millis(0),
                 );
-                (matches!(o, Outcome::Served(_)), t0.elapsed())
+                (o, t0.elapsed())
             })
         })
         .collect();
-    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    // Join every thread before unwrapping any, so one failed boot cannot leave the others unjoined.
+    let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+    let results: Vec<_> = joined.into_iter().map(|r| r.expect("a cold-boot thread panicked")).collect();
     eprintln!("cold boot times: {:?}", results.iter().map(|r| r.1).collect::<Vec<_>>());
-    for (served, took) in results {
-        assert!(served, "boots");
+    for (outcome, took) in results {
+        if let Outcome::Exited(status, stderr) = &outcome {
+            panic!("a cold-cache host exited ({status}) before serving:\n{stderr}");
+        }
         assert!(took < Duration::from_secs(25), "a cold-cache boot took {took:?} with {HOSTS} at once; the harnesses wait 30s");
     }
 }

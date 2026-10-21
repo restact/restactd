@@ -2105,14 +2105,14 @@ async fn deleg_an_unreadable_grant_fails_closed() {
 /// M-5, rewritten for ADR-0111 (ownership is fixed; ADR-0111 D8 item 2). alice
 /// owns a lifecycle hook, carol (the grant's subject) has write, bob's delegated
 /// props write stamps it (a hook is elevated by being a hook). The property it
-/// guards is unchanged: only the owner's own write clears the stamp, and giving
-/// the verb away must not be a way to shed it. Before ADR-0111 alice's policy
+/// guards is unchanged: only a non-delegated write by the owner or the grant's
+/// subject clears the stamp, and giving the verb away must not be a way to shed it. Before ADR-0111 alice's policy
 /// write naming carol was accepted and cleared the stamp; now it is a `403`
 /// (D1), so the give-away is refused with the stamp left in place, and alice's
 /// UNCHANGED re-save (the path that still exists) clears it. A delegated write
 /// never clears (control, in `deleg_a_delegated_write_never_clears_the_stamp`).
 #[tokio::test(flavor = "multi_thread")]
-async fn deleg_the_owner_clears_even_when_the_write_gives_the_verb_away() {
+async fn deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves() {
     for b in bk() {
         let n = b.name;
         let Some(w) = W::new(b.store.clone()) else {
@@ -2218,6 +2218,139 @@ async fn deleg_an_operator_reown_clears_the_stamp() {
             w.bound_via(&token(&carol), &route).await,
             None,
             "[{n}] the stamp does not survive the move to a new owner"
+        );
+    }
+}
+
+/// A `W` over `store` whose operator `op` may call `POST /admin/reown`.
+fn reown_world(store: &Arc<dyn Store>, op: &str) -> W {
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let st = crate::http_tests::with_reown_policy(st, &[&format!("sub:{op}")]);
+    W::from(finish(st, store), store.clone(), None)
+}
+
+/// ADR-0111 D8 item 4 (restact#288 m3). A hook that `admin-reown` paused is resumed by a
+/// DELEGATED owner code act, and that act is itself a stamping write: the hook fires again
+/// bound by the grant that resumed it, and pauses again when that grant ends. Kills: a
+/// delegated code act that leaves `paused` set; one that resumes the hook without stamping it
+/// (the hook would then outlive the grant that resumed it).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
+    for b in bk() {
+        let n = b.name;
+        if !have_runner() {
+            return;
+        }
+        let op = uniq("op");
+        let w = reown_world(&b.store, &op);
+        let (alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ct = token(&carol);
+        let (hk, hm) = (uniq("hk"), uniq("hm"));
+        let route = format!("{hk}/{{id}}:onCreate");
+        w.obj(&ct, &hm).await;
+        w.must_deploy(&at, &route, "kind=action", &hook_src(&hm)).await;
+        let r = w
+            .req(
+                "POST",
+                "/admin/reown",
+                Some(&token(&op)),
+                Some(json!({"from": alice, "to": carol, "path": hk, "subtree": true})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        // Precondition: the reown paused the hook, so a create under it does not fire it.
+        let meta = w.meta(&ct, &route).await;
+        assert_eq!(meta.json["verb"]["paused"], json!(true), "[{n}] precondition: paused: {}", meta.text);
+        let put = |obj: String| {
+            let (w, ct) = (&w, ct.clone());
+            async move { w.req("PUT", &format!("/v1/{obj}"), Some(&ct), Some(json!({"k": "1"}))).await }
+        };
+        assert_eq!(put(format!("{hk}/a")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(w.text(&ct, &hm, "saw").await, "", "[{n}] precondition: a paused hook does not fire");
+
+        // The delegated code act: bob, under carol's grant, redeploys the hook's code.
+        let (g, dt) = w.grant(&ct, &bob, false).await;
+        w.must_deploy(&dt, &route, "kind=action", &hook_src(&hm)).await;
+        let meta = w.meta(&ct, &route).await;
+        assert!(
+            meta.json["verb"].get("paused").is_none(),
+            "[{n}] the delegated code act resumed the hook: {}",
+            meta.text
+        );
+        assert_eq!(
+            w.bound_via(&ct, &route).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] and stamped it: the resumed hook is bound by the grant that resumed it"
+        );
+        assert_eq!(put(format!("{hk}/b")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(w.text(&ct, &hm, "saw").await, format!("{hk}/b"), "[{n}] the resumed hook fires");
+
+        // The grant ends: the stamp pauses the hook again.
+        w.kill(&ct, &g).await;
+        assert_eq!(put(format!("{hk}/c")).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(
+            w.text(&ct, &hm, "saw").await,
+            format!("{hk}/b"),
+            "[{n}] once the grant ends the stamped hook does not fire again (last firing still hk/b)"
+        );
+    }
+}
+
+/// ADR-0111 D8 item 5, rollback half (restact#288 m3). After `admin-reown` moves a stamped
+/// verb, the new owner's rollback to a history entry that was deployed under the OLD owner's
+/// grant must not bring `boundVia` back: the reown turned `runs_as` off, a rollback re-stamps
+/// only an elevated result, and a `boundVia` naming `from`'s actor on `to`'s verb is exactly
+/// what the reown's clearing exists to prevent. Kills: a rollback re-stamp that ignores the
+/// post-reown record (re-applying the old grant to the new owner's verb).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_rollback_after_a_reown_does_not_restamp() {
+    for b in bk() {
+        let n = b.name;
+        if !have_runner() {
+            return;
+        }
+        let op = uniq("op");
+        let w = reown_world(&b.store, &op);
+        let (alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ct = token(&carol);
+        let ow = uniq("rw");
+        let route = format!("{ow}:act");
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", &version("delegated"))
+            .await;
+        assert_eq!(
+            w.bound_via(&at, &route).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] control: the delegated deploy stamped it"
+        );
+        let r = w
+            .req(
+                "POST",
+                "/admin/reown",
+                Some(&token(&op)),
+                Some(json!({"from": alice, "to": carol, "path": ow})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        assert_eq!(w.bound_via(&ct, &route).await, None, "[{n}] the reown cleared the stamp");
+        // carol supersedes the delegated version (pushing it into the history ring) ...
+        w.must_deploy(&ct, &route, "kind=action&exec=public", &version("carols")).await;
+        let (body, hist) = head_entry(&w, &ct, &route, 0).await;
+        assert_eq!(
+            hist["history"][0]["deployedVia"],
+            json!(bob),
+            "[{n}] precondition: the entry to roll back to was deployed under the old owner's grant: {hist}"
+        );
+        // ... and rolls back to it.
+        let r = w.req("POST", &format!("/v1/{route}/rollback"), Some(&ct), Some(body)).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] carol's rollback: {}", r.text);
+        assert_eq!(
+            w.bound_via(&ct, &route).await,
+            None,
+            "[{n}] the rollback must not re-stamp the new owner's verb with the old owner's grant"
         );
     }
 }

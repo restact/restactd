@@ -130,17 +130,17 @@ impl CompileCacheConfig {
     /// No disk work and no checks; `None` when the parent had no cache or the key is unusable.
     pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?;
+        let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
         let key = CacheKey::from_bytes(&bytes).ok()?;
         Some(Self { root: PathBuf::from(root), key: Arc::new(key), max_bytes: DEFAULT_MAX_BYTES, max_entry_bytes: MAX_ENTRY_BYTES })
     }
 
     /// The cache root and key for a worker's stdin request.
-    pub fn for_worker(&self) -> (String, String) {
+    pub fn for_worker(&self) -> (String, zeroize::Zeroizing<String>) {
         use base64::Engine as _;
         (
             self.root.to_string_lossy().into_owned(),
-            base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes()),
+            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes())),
         )
     }
 
@@ -361,7 +361,7 @@ fn read_operator_key(path: &Path) -> Result<CacheKey, String> {
     if !md.is_file() {
         return Err(format!("{name} {}: not a regular file", path.display()));
     }
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     file.take(CacheKey::MAX_LEN as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("{name} {}: {e}", path.display()))?;
@@ -506,9 +506,8 @@ pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8
         }
     }
     let component = compile(engine, bytes)?;
-    match component.serialize() {
-        Ok(artifact) => {
-            let sealed = restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &artifact);
+    match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
+        Ok(sealed) => {
             if sealed.len() as u64 > cache.cfg.max_entry_bytes {
                 cache.refuse_write(
                     &path,
