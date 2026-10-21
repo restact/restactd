@@ -371,14 +371,26 @@ pub async fn deploy_impl(
             // than making the agent guess. Structured content stays the raw Problem
             // Details JSON, untouched — the hint is an EXTRA text content block, not a
             // rewrite of the error itself.
-            let is_invalid_source = problem.restact_code.as_deref() == Some("invalid-source")
-                || problem.status == Some(422);
+            // restact#491: a 503 `unavailable` (validation timed out) is not a verdict on
+            // the source, so it never points at the guide; it says to retry instead.
+            let is_unavailable = problem.status == Some(503)
+                || problem.restact_code.as_deref() == Some("unavailable");
+            let is_invalid_source = !is_unavailable
+                && (problem.restact_code.as_deref() == Some("invalid-source") || problem.status == Some(422));
             let problem_status = problem.status;
             let unsupported = (via_post && matches!(problem.status, Some(404 | 405 | 501)))
                 .then(|| unsupported_create_note(problem.status, advertised_reference));
             let mut result = problem.into_tool_error();
             if is_invalid_source {
                 append_guide_hint(&mut result);
+            }
+            if is_unavailable {
+                result.content.push(ContentBlock::text(
+                    "The host could not finish checking this source in time (it is busy or the \
+                     source is very large). Nothing was stored and the source was not judged \
+                     invalid: retry the same deploy shortly."
+                        .to_string(),
+                ));
             }
             if let Some(note) = unsupported {
                 result.content.push(ContentBlock::text(note));

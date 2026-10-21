@@ -520,8 +520,11 @@ impl WasmtimeExecutor {
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
         // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
         // Runtime errors still surface at invoke.
-        match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
+        let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
+        match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits) {
             Ok(_) => {}
+            // The operator's window elapsed: not a verdict on the source (restact#491).
+            Err(InvokeError::Timeout) => return Err(DeployError::ValidationTimeout),
             Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
             // A trap / limit hit while *parsing* means the source is rejected, not
             // a clean syntax diagnostic — still 422, with the engine's detail.

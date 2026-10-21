@@ -144,6 +144,22 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
+/// Take an in-flight wasm permit without waiting, for the synchronous deploy paths
+/// (`PUT :verb/code`, rollback). A saturated host answers 503 `unavailable` with
+/// `Retry-After`, like any other capacity refusal (restact#491, ADR-0123).
+fn wasm_permit(state: &Arc<AppState>) -> Result<tokio::sync::OwnedSemaphorePermit, Box<Response>> {
+    state.wasm_limiter.clone().try_acquire_owned().map_err(|_| {
+        let mut resp = problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "too many verbs executing; retry later".to_string(),
+            "",
+        );
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+        Box::new(resp)
+    })
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -662,12 +678,19 @@ async fn upload_module_inner(
     };
     // M1.1: clamp each uploader-requested limit to the server ceiling so a malicious
     // upload can't self-grant unbounded fuel/memory/wall (per-verb confinement).
-    let limits = Limits {
+    let mut limits = Limits {
         fuel: p.fuel.unwrap_or(d.fuel),
         memory_bytes,
         wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
     }
     .clamped_to(&verb_limit_ceiling());
+    // restact#491 / ADR-0123: every invoke of a source verb re-parses the source inside the
+    // runner, so an uploader who did not choose a fuel budget gets at least what validating
+    // that source costs (a ~250 KiB valid source must also run). An explicit `fuel=` is honoured.
+    if p.fuel.is_none() && p.lang.is_some() {
+        let parse_fuel = (bytes.len() as u64).saturating_mul(crate::wasm_exec::VALIDATE_FUEL_PER_BYTE);
+        limits.fuel = limits.fuel.max(parse_fuel.min(verb_limit_ceiling().fuel));
+    }
     let allowed_calls: HashSet<String> = p
         .calls
         .unwrap_or_default()
@@ -862,7 +885,7 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
@@ -1115,6 +1138,9 @@ async fn upload_module_inner(
             format!("no runtime for source language '{l}'"),
             &p.verb,
         ),
+        Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
+            crate::http_util::validation_timeout_problem(&p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
@@ -1475,6 +1501,14 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
+            // Source validation holds an in-flight wasm permit like an invocation
+            // (restact#491, ADR-0123). This path is synchronous (it runs inside the
+            // per-verb critical section), so the permit is taken without waiting and a
+            // saturated host answers 503 + Retry-After.
+            let _permit = match wasm_permit(state) {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            };
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
             } else {
@@ -1512,6 +1546,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
@@ -1785,6 +1822,10 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
+            let _permit = match wasm_permit(state) {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            };
             let rollback_result = state.exec.rollback(
                 route,
                 &target.sha256,
@@ -1823,6 +1864,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }

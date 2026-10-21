@@ -1241,6 +1241,17 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
+    // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value refuses boot.
+    match wasm_exec::resolve_source_validate_wall_ms(
+        std::env::var("RESTACT_SOURCE_VALIDATE_WALL_MS").ok().as_deref(),
+        env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    ) {
+        Ok(ms) => wexec.set_source_validate_wall_ms(ms),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    }
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the

@@ -259,6 +259,21 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// A source validation that hit the operator's window (restact#491, ADR-0123): 503
+/// `unavailable` + `Retry-After`. Not a verdict on the source, and nothing was stored.
+pub(crate) fn validation_timeout_problem(verb: &str) -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "source validation timed out before the source could be checked (the host is busy or \
+         the source is very large); nothing was stored, retry"
+            .to_string(),
+        verb,
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("2"));
+    resp
+}
+
 pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
     let mut resp = Response::new(Body::from(serde_json::to_vec(&value).unwrap_or_default()));
     *resp.status_mut() = status;

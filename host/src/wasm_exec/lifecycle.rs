@@ -185,6 +185,7 @@ impl WasmtimeExecutor {
             // PostgreSQL backend swaps in a clustered impl).
             coordinator,
             tick_ms,
+            validate_wall_ms: super::frame::DEFAULT_SOURCE_VALIDATE_WALL_MS,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas,
