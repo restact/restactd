@@ -71,9 +71,9 @@ run_data_tools_round() {
   # Descriptions name the spec resource (verbatim literal the bridge registers).
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="list_objects" or .name=="get_object" or .name=="put_object" or .name=="delete_object")
-        | select(.description | contains("verbsmith:spec/openapi") | not)] | length) == 0
+        | select(.description | contains("restact-mcp:spec/openapi") | not)] | length) == 0
     ' >/dev/null 2>&1; then
-    ok "all four data-plane tool descriptions name the verbsmith:spec/openapi resource"
+    ok "all four data-plane tool descriptions name the restact-mcp:spec/openapi resource"
   else
     bad "a data-plane tool description doesn't name the spec resource: $BODY"
   fi
@@ -236,7 +236,7 @@ run_instructions_round() {
 
   if printf '%s' "$BODY" | jq -e '
       (.result.instructions // "") as $i
-      | ($i | contains("verbsmith:spec/openapi")) and ($i | contains("list_objects"))
+      | ($i | contains("restact-mcp:spec/openapi")) and ($i | contains("list_objects"))
     ' >/dev/null 2>&1; then
     ok "initialize instructions name the spec resource and list_objects"
   else
@@ -244,7 +244,7 @@ run_instructions_round() {
   fi
 
   # Spec-first: the spec resource is mentioned before list_objects (numbered recipe order).
-  spec_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "verbsmith:spec/openapi" | head -1 | cut -d: -f1)
+  spec_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "restact-mcp:spec/openapi" | head -1 | cut -d: -f1)
   list_objects_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "list_objects" | head -1 | cut -d: -f1)
   if [ -n "$spec_pos" ] && [ -n "$list_objects_pos" ] && [ "$spec_pos" -lt "$list_objects_pos" ]; then
     ok "initialize instructions read the spec resource before list_objects is mentioned"

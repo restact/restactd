@@ -248,8 +248,8 @@ run_stdio_round() {
   start_host || exit 1
 
   mcp_start VERBSMITH_HOST_URL="$BASE"
-  if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "verbsmith" ]; then
-    ok "stdio initialize unaffected by M4: serverInfo.name == verbsmith with no VERBSMITH_LISTEN set"
+  if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
+    ok "stdio initialize unaffected by M4: serverInfo.name == restact-mcp with no VERBSMITH_LISTEN set"
   else
     bad "stdio initialize regression ($BODY)"
   fi
@@ -292,8 +292,8 @@ run_http_basic_round() {
     return
   fi
 
-  if [ "$(http_json "$INIT_BODY" | jq -r '.result.serverInfo.name // ""')" = "verbsmith" ]; then
-    ok "HTTP initialize: 2xx + mcp-session-id response header + serverInfo.name == verbsmith"
+  if [ "$(http_json "$INIT_BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
+    ok "HTTP initialize: 2xx + mcp-session-id response header + serverInfo.name == restact-mcp"
   else
     bad "HTTP initialize serverInfo (RC=$INIT_RC sid=${HTTP_SID:-<empty>}): $INIT_BODY"
   fi

@@ -52,8 +52,8 @@ run_anonymous_round() {
   # -- initialize handshake ---------------------------------------------------------------------
 
   mcp_start VERBSMITH_HOST_URL="$BASE"
-  if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "verbsmith" ]; then
-    ok "initialize: serverInfo.name == verbsmith"
+  if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
+    ok "initialize: serverInfo.name == restact-mcp"
   else
     bad "initialize serverInfo ($BODY)"
   fi
