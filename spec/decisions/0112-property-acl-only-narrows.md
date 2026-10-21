@@ -160,7 +160,8 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 - Under A4, one invocation that sets `editor` and then a member whose ACL is `prop:editor`
   commits only the first. Two sequential `PUT`s would commit both, because the second is decided
   after the first lands. A single `PUT` carrying both members already behaves like A4. The
-  call-time check still admits the second `set` (restact#448).
+  call-time check decides against the same stored state, so the second `set` is refused at the
+  call (restact#448); only `final` also sees the invocation's own earlier writes.
 - A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
 - The change is host-side and channel-neutral. The HTTP API, the verbsmith bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
@@ -184,11 +185,11 @@ targets" as `H`. That is the only reading under which the final clause holds. No
 is needed. restact-specs#14 proposes a clarifying sentence.
 
 **Residual.**
-- The call-time `prop:` check sees the invocation's own earlier writes, but the commit does not
-  (restact#448). This fails closed and deterministically.
-- A member that only another verb declares `inherit` is not seeded into a verb's snapshot
-  (restact#451). The result is narrower, never wider.
-- The ADR-0083 read set does not name the holder (restact#449).
+- The call-time `prop:` check decides against stored state, as the commit does (restact#448).
+- A member that only another verb declares `inherit` is resolved on the first `get`, with the
+  same holder gate (restact#451).
+- The ADR-0083 read set names the nearest holder that supplied an inherited value, on `get`,
+  `get-at`, `query` and `shape` (restact#449).
 - A shared-scope `set` has no size cap (restact#450).
 
 ## References

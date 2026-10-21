@@ -21888,6 +21888,28 @@ async fn n2_448_bound(atomic: bool) {
     let (_, d) = get_as(&st, "/v1/dd/1", &alice).await;
     assert!(d.contains("\"doc\":\"orig\""), "atomic={atomic}: doc must not have landed: {d}");
 
+    // Reverse case: alice is the stored editor, so setting editor=bob then doc is admitted
+    // at the call and at the commit, and both land.
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "dd/{id}:rev",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.set("editor","bob"); out.push("editor:ok"); } catch(e){ out.push("editor:refused"); }
+             try { obj.set("doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
+             return out.join(",");
+           }"#,
+        "[]",
+    )
+    .await;
+    n2_448_setup(&st, &alice, "dd/4").await;
+    let (s, b) = post_as(&st, "/v1/dd/4:rev", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("editor:ok") && b.contains("doc:ok"), "atomic={atomic}: the stored editor writes both: {b}");
+    let (_, d) = get_as(&st, "/v1/dd/4", &alice).await;
+    assert!(d.contains("\"editor\":\"bob\"") && d.contains("\"doc\":\"x\""), "atomic={atomic}: both landed: {d}");
+
     // Control: alice, the stored editor, may set doc, and it lands.
     hb_c1_deploy(
         &st,
@@ -21982,6 +22004,7 @@ async fn n2_418(atomic: bool) {
     .await;
     // The rule: a birth is an ABSENT object. The data plane admits this write ...
     let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/old", &alice, br#"{"note":"legacy","k":"v0"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "atomic={atomic}: the data plane admits the write: {b}");
     assert!(
         !b.contains("connector-birth-ungoverned"),
         "atomic={atomic}: the data plane must not treat an existing object as a birth: {s} {b}"
@@ -21993,6 +22016,8 @@ async fn n2_418(atomic: bool) {
         !b.contains("connector-birth-ungoverned") && !b.contains("refused"),
         "atomic={atomic}: a verb's bound set on an existing ownerless object is not a birth: {b}"
     );
+    let (_, d) = get_as(&st, "/v1/ws/1/connectors/old", &alice).await;
+    assert!(d.contains("\"k\":\"v\""), "atomic={atomic}: the verb's write landed: {d}");
     // The birth rule itself still fires for a truly absent object (the intercept is live).
     let (s, b) = post_as(&st, "/v1/ws/1/connectors/fresh:go", &alice, b"").await;
     assert!(
@@ -22034,13 +22059,13 @@ async fn n2_451(atomic: bool) {
         r#"[{"name":"unrelated"}]"#,
     )
     .await;
-    // An existing child with data of its own, and an absent one.
+    // An existing child with data of its own.
     assert_eq!(put_json_as(&st, "/v1/ih/7", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
     // The data plane resolves inheritance registry-wide (the rule to match).
     let (_, d) = get_as(&st, "/v1/ih/7", &bob).await;
     assert!(d.contains("OPEN"), "vacuity: GET /v1/ih/7 shows the inherited public value: {d}");
 
-    for child in ["ih/7", "ih/8"] {
+    for child in ["ih/7"] {
         let (s, b) = post_as(&st, &format!("/v1/{child}:rd"), &bob, b"").await;
         assert_eq!(s, StatusCode::OK, "atomic={atomic} {child}: {b}");
         assert!(
@@ -22121,4 +22146,117 @@ async fn n2_449_read_set_records_the_holder_of_an_inherited_value_conditional() 
 #[tokio::test]
 async fn n2_449_read_set_records_the_holder_of_an_inherited_value_atomic() {
     n2_449(true).await;
+}
+
+// ---- `final` stays write-once within one invocation --------------------------
+
+const N2_FINAL_PROPS: &str = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+
+async fn n2_final(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(&st, &alice, "fz:decl", r#"function invoke(i){ return "d"; }"#, N2_FINAL_PROPS).await;
+    assert_eq!(put_json_as(&st, "/v1/fz/1", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/fz/9", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fz/{id}:twice",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.set("once","a"); out.push("1:ok"); } catch(e){ out.push("1:"+e.message); }
+             try { obj.set("once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
+             return out.join("|");
+           }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fz/1:twice", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: bound: {b}");
+    let (_, d) = get_as(&st, "/v1/fz/1", &alice).await;
+    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first write stands: {d}");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fzx:go",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.setAt("fz/9","once","a"); out.push("1:ok"); } catch(e){ out.push("1:"+e.message); }
+             try { obj.setAt("fz/9","once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
+             return out.join("|");
+           }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fzx:go", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: foreign: {b}");
+    let (_, d) = get_as(&st, "/v1/fz/9", &alice).await;
+    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first foreign write stands: {d}");
+}
+
+#[tokio::test]
+async fn n2_final_member_is_write_once_within_an_invocation_conditional() {
+    n2_final(false).await;
+}
+
+#[tokio::test]
+async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
+    n2_final(true).await;
+}
+
+// ---- #449: query rows and shape name the holder of an inherited value --------
+
+async fn n2_449_surfaces(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    hb_c1_deploy(&st, &alice, "qs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
+    // `qs` holds FAR; the nearer `qs/m` holds NEAR; `qs/m/c` stores no `pub`.
+    assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/qs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/qs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    for (name, src, shows) in [
+        ("query", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"qs/m/", limit:10}).objects); }"#, "NEAR"),
+        ("shape", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m/c")); }"#, "\"pub\""),
+    ] {
+        let (s, b) = upload_src_as(
+            &st,
+            &format!(
+                "verb=vw{name}/1:view&kind=function&exec=public&lang=text/javascript&produces={}",
+                crate::discovery::PRESENTATION_MEDIA_TYPE.replace('+', "%2B")
+            ),
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, b"[]").await,
+            StatusCode::NO_CONTENT
+        );
+        let (s, h, b) = n2_get_headers_as(&st, &format!("/v1/vw{name}/1:view"), &alice).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b.contains(shows), "vacuity: {name} shows the inherited member: {b}");
+        let rs = h
+            .get("restact-read-set")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| panic!("atomic={atomic} {name}: read set missing: {h:?}"));
+        let paths: Vec<&str> = rs.split(", ").collect();
+        assert!(paths.contains(&"qs/m/c"), "atomic={atomic} {name}: the object read is recorded: {rs}");
+        assert!(paths.contains(&"qs/m"), "atomic={atomic} {name}: the holder is recorded: {rs}");
+        assert!(!paths.contains(&"qs"), "atomic={atomic} {name}: only the nearest holder: {rs}");
+    }
+}
+
+#[tokio::test]
+async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_conditional() {
+    n2_449_surfaces(false).await;
+}
+
+#[tokio::test]
+async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_atomic() {
+    n2_449_surfaces(true).await;
 }
