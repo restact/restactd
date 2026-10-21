@@ -8,7 +8,7 @@ Log events go to stderr, one event per line. The boot summary (the `store:`, `au
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
-restactd 0.0.0 commit=2c46581a1b2c target=x86_64-unknown-linux-gnu profile=release features=none
+restactd dev commit=2c46581a1b2c target=x86_64-unknown-linux-gnu profile=release features=none
 store: filesystem (durable) at /var/lib/restact
 auth: HS256 bearer tokens
 …

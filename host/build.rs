@@ -1,6 +1,7 @@
 //! Build info for `restactd --version` (restact#478): commit, target, profile, features.
-//! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad
-//! `RESTACT_BUILD_COMMIT` does fail it.
+//! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`
+//! or a `RESTACT_RELEASE_VERSION` that is malformed or differs from the crate version does fail it
+//! (restact#523). Without the release variable the version token is `dev`.
 #[path = "build/buildinfo.rs"]
 mod buildinfo;
 
@@ -20,8 +21,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 fn watch_git_path(dir: &Path, what: &str) {
     if let Some(p) = git(dir, &["rev-parse", "--git-path", what]) {
-        let p = PathBuf::from(p);
-        let p = if p.is_absolute() { p } else { dir.join(p) };
+        let p = buildinfo::resolve_git_path(dir, &p);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
         }
@@ -68,10 +68,8 @@ fn commit() -> String {
             return c;
         }
     }
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
-        if let Some(c) = git_commit(&manifest) {
-            return c;
-        }
+    if let Some(c) = git_commit(&manifest) {
+        return c;
     }
     "unknown".to_string()
 }
@@ -85,7 +83,17 @@ fn main() {
     let features = buildinfo::format_features(
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| k.starts_with("CARGO_FEATURE_")),
     );
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=RESTACT_RELEASE_VERSION");
+    let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let release = std::env::var("RESTACT_RELEASE_VERSION").ok();
+    let version = match buildinfo::version_token(release.as_deref(), &pkg) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("cargo:warning={e}");
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     println!(
         "cargo:rustc-env=RESTACTD_BUILD_INFO={version} commit={commit} target={target} profile={profile} features={features}"
     );

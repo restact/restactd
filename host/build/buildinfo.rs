@@ -2,7 +2,7 @@
 //! `host/tests/build_info_478.rs` with `#[path]`, so it must stay dependency-free.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const HEX_LEN: usize = 12;
 
@@ -67,4 +67,50 @@ pub fn toplevel_matches(toplevel: &Path, manifest_parent: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+fn is_numeric_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+/// `MAJOR.MINOR.PATCH` with an optional `-pre` of dot-separated alphanumeric/hyphen identifiers.
+/// No leading `v`, no `+build`, no leading zeros in the numbers, no empty pre-release.
+fn is_release_shape(s: &str) -> bool {
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let nums: Vec<&str> = core.split('.').collect();
+    if nums.len() != 3 || !nums.iter().all(|n| is_numeric_id(n)) {
+        return false;
+    }
+    pre.is_none_or(|p| !p.is_empty() && p.split('.').all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
+}
+
+/// The version token for `--version` (restact#478, restact#523). `release` is
+/// `RESTACT_RELEASE_VERSION`: unset or empty gives `dev`; a well-formed value equal to the
+/// package version gives that version; anything else is an error naming the variable.
+pub fn version_token(release: Option<&str>, pkg: &str) -> Result<String, String> {
+    let rel = match release {
+        None | Some("") => return Ok("dev".to_string()),
+        Some(r) => r,
+    };
+    if !is_release_shape(rel) {
+        return Err(format!(
+            "RESTACT_RELEASE_VERSION must be MAJOR.MINOR.PATCH with an optional -prerelease, no leading v; got {rel:?}"
+        ));
+    }
+    if rel != pkg {
+        return Err(format!(
+            "RESTACT_RELEASE_VERSION is {rel} but the restactd crate version is {pkg}; bump host/Cargo.toml or fix the tag"
+        ));
+    }
+    Ok(rel.to_string())
+}
+
+/// Resolve the output of `git -C <dir> rev-parse --git-path <what>`: git prints a path relative to
+/// the directory it ran in unless the path lives elsewhere (a linked worktree's common dir).
+pub fn resolve_git_path(dir: &Path, git_output: &str) -> PathBuf {
+    let p = PathBuf::from(git_output.trim());
+    if p.is_absolute() { p } else { dir.join(p) }
 }

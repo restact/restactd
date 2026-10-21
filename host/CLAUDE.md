@@ -3,6 +3,8 @@
 Guidance for working under `host/` (the reference host crate). See the root
 [`CLAUDE.md`](../CLAUDE.md) for the workspace as a whole (toolchain, build/test, conventions).
 
+A commit makes cargo rebuild the restactd package, because `build.rs` embeds the commit. Set a fixed `RESTACT_BUILD_COMMIT` (for example `RESTACT_BUILD_COMMIT=0000000`) to avoid that during local iteration.
+
 ## Architecture (`host/src/`)
 
 - **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points

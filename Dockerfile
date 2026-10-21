@@ -101,9 +101,12 @@ ARG WITH_OPENBAO=false
 # The commit `restactd --version` reports (restact#478). .dockerignore excludes .git, so the
 # build cannot read it; pass --build-arg RESTACT_BUILD_COMMIT=<sha>. Empty reports `unknown`.
 ARG RESTACT_BUILD_COMMIT=
+# The version `restactd --version` reports. Set it to the release tag without its `v`; the build
+# fails when it differs from the crate version (restact#523). Empty reports `dev`.
+ARG RESTACT_RELEASE_VERSION=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build -p restactd --release \
+    RESTACT_RELEASE_VERSION="$RESTACT_RELEASE_VERSION" cargo build -p restactd --release \
       $([ "$WITH_PG" = true ] && echo --features postgres) \
       $([ "$WITH_OPENBAO" = true ] && echo --features openbao) && \
     cp target/release/restactd /restactd

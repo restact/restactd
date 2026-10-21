@@ -20,7 +20,7 @@ cargo run -p restactd                    # serves http://127.0.0.1:8080
 
 The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
 
-The server prints its build as the first line on stdout. A debug build run with `cargo run` reports `commit=unknown` unless `RESTACT_BUILD_COMMIT` is set; a release build reads the commit from git. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
+The server prints its build as the first line on stdout. A build from source reports `dev` as its version, and the commit it was built from, read from git in every profile; `commit=unknown` appears only when there is no git checkout and `RESTACT_BUILD_COMMIT` is unset. A published release build reports its version number instead of `dev`. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
 
 In a second terminal, check that the server is up:
 
