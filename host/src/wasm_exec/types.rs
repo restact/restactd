@@ -233,6 +233,9 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+    /// Fuel the compile-only source validation actually consumed (0 for a wasm deploy), so
+    /// the quota debit for an accepted deploy can cover it (restact#491, ADR-0123).
+    pub validate_fuel: u64,
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into

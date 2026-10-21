@@ -144,20 +144,10 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
-/// Take an in-flight wasm permit without waiting, for the synchronous deploy paths
-/// (`PUT :verb/code`, rollback). A saturated host answers 503 `unavailable` with
-/// `Retry-After`, like any other capacity refusal (restact#491, ADR-0123).
-fn wasm_permit(state: &Arc<AppState>) -> Result<tokio::sync::OwnedSemaphorePermit, Box<Response>> {
-    state.wasm_limiter.clone().try_acquire_owned().map_err(|_| {
-        let mut resp = problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "too many verbs executing; retry later".to_string(),
-            "",
-        );
-        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
-        Box::new(resp)
-    })
+/// What an accepted deploy debits from the tenant's quota: the flat `DEPLOY_FUEL`, or the
+/// fuel the source validation actually consumed when that is more (ADR-0123).
+fn deploy_debit(info: &crate::wasm_exec::DeployInfo) -> u64 {
+    DEPLOY_FUEL.max(info.validate_fuel)
 }
 
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
@@ -678,19 +668,12 @@ async fn upload_module_inner(
     };
     // M1.1: clamp each uploader-requested limit to the server ceiling so a malicious
     // upload can't self-grant unbounded fuel/memory/wall (per-verb confinement).
-    let mut limits = Limits {
+    let limits = Limits {
         fuel: p.fuel.unwrap_or(d.fuel),
         memory_bytes,
         wall_clock_ms: p.wall_ms.unwrap_or(d.wall_clock_ms),
     }
     .clamped_to(&verb_limit_ceiling());
-    // restact#491 / ADR-0123: every invoke of a source verb re-parses the source inside the
-    // runner, so an uploader who did not choose a fuel budget gets at least what validating
-    // that source costs (a ~250 KiB valid source must also run). An explicit `fuel=` is honoured.
-    if p.fuel.is_none() && p.lang.is_some() {
-        let parse_fuel = (bytes.len() as u64).saturating_mul(crate::wasm_exec::VALIDATE_FUEL_PER_BYTE);
-        limits.fuel = limits.fuel.max(parse_fuel.min(verb_limit_ceiling().fuel));
-    }
     let allowed_calls: HashSet<String> = p
         .calls
         .unwrap_or_default()
@@ -1091,9 +1074,10 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    if result.is_ok() {
+    if let Ok(info) = &result {
         // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
-        state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+        // A refused deploy (422/503) debits nothing: restact#541.
+        state.exec.quota_debit(principal.label(), deploy_debit(info));
     }
     match result {
         Ok(info) => {
@@ -1501,21 +1485,16 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            // Source validation holds an in-flight wasm permit like an invocation
-            // (restact#491, ADR-0123). This path is synchronous (it runs inside the
-            // per-verb critical section), so the permit is taken without waiting and a
-            // saturated host answers 503 + Retry-After.
-            let _permit = match wasm_permit(state) {
-                Ok(p) => p,
-                Err(resp) => return *resp,
-            };
+            // The in-flight wasm permit for this validation is held by the caller
+            // (`lib.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
             } else {
                 state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
             };
-            if matches!(put_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused replace debits nothing: restact#541.
+            if let Some(Ok(info)) = &put_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match put_result {
                 Some(Ok(info)) => {
@@ -1652,6 +1631,9 @@ fn property_op_locked(
                 }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1822,10 +1804,6 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
-            let _permit = match wasm_permit(state) {
-                Ok(p) => p,
-                Err(resp) => return *resp,
-            };
             let rollback_result = state.exec.rollback(
                 route,
                 &target.sha256,
@@ -1834,8 +1812,9 @@ fn property_op_locked(
                 deployed_by.clone(),
                 via.clone(),
             );
-            if matches!(rollback_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused rollback debits nothing: restact#541.
+            if let Some(Ok(info)) = &rollback_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match rollback_result {
                 Some(Ok(info)) => {

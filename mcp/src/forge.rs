@@ -386,9 +386,9 @@ pub async fn deploy_impl(
             }
             if is_unavailable {
                 result.content.push(ContentBlock::text(
-                    "The host could not finish checking this source in time (it is busy or the \
-                     source is very large). Nothing was stored and the source was not judged \
-                     invalid: retry the same deploy shortly."
+                    "The host answered 503: it is busy or temporarily unavailable, which is not a \
+                     verdict on the source. Nothing was stored. Retry the same deploy after the \
+                     Retry-After interval."
                         .to_string(),
                 ));
             }

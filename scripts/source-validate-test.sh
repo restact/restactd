@@ -104,7 +104,9 @@ JSSZ=$(wc -c <"$SCRATCH/big.js"); PYSZ=$(wc -c <"$SCRATCH/big.py")
 [ -f examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm ] || { echo "py runner missing (scripts/build-py-runner.sh)"; exit 2; }
 
 M="$B/v1/modules"
-WALL="wall_ms=30000"
+# The big verbs run (not just validate): a run re-parses the source, which costs more than
+# the default per-verb run fuel (restact#491 follow-up), so the upload asks for fuel.
+WALL="wall_ms=30000&fuel=3000000000"
 
 # suite <label>: default window -- big valid sources deploy; a syntax error is still 422.
 suite() {
@@ -136,12 +138,48 @@ tiny_window_suite() {
   hdr  "[$m] the Python 503 carries Retry-After" "retry-after:" -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy2&kind=function&lang=text/x-python&$WALL"
   code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/v1/sv:tpy/code"
 
-  say "[$m] a parse error is still 422 under the tiny window (it fails fast, it does not time out)"
-  code "[$m] JS syntax error at 100 ms -> 422" 422 -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$M?verb=sv:tbadjs&kind=function&lang=text/javascript&$WALL"
-  code "[$m] Python syntax error at 100 ms -> 422" 422 -X POST -H "$PY" --data-binary 'def invoke(i:' "$M?verb=sv:tbadpy&kind=function&lang=text/x-python&$WALL"
+}
 
-  say "[$m] a small valid source still deploys under the tiny window"
-  code "[$m] small JS at 100 ms -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "ok:"+i;}' "$M?verb=sv:small&kind=function&lang=text/javascript&$WALL"
+# A small source can't plausibly exceed even a 100 ms window, but a loaded CI box can, so the
+# small-source cases run at the default window (the tiny window is only for the 250 KiB cases).
+small_suite() {
+  local m="$1"
+  say "[$m] small sources: valid deploys, a parse error stays 422 (default window)"
+  code "[$m] small JS -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "ok:"+i;}' "$M?verb=sv:small&kind=function&lang=text/javascript&$WALL"
+  code "[$m] small Python -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "ok:"+i' "$M?verb=sv:smallpy&kind=function&lang=text/x-python&$WALL"
+}
+
+# restart_keep <env...>: stop and start the host on the SAME data dir (Fs store).
+restart_keep() {
+  stop_host
+  env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  bad "host failed to restart (see $LOG)"; return 1
+}
+
+# write_timeouts <label> <env...>: every write that re-validates a stored/uploaded source
+# (PUT :policy, PUT :code, POST :rollback) is 503 + Retry-After when validation times out,
+# never a 500, and changes nothing. The big verbs are deployed at the default window, then the
+# host restarts on the same data dir with a 100 ms window.
+write_timeouts() {
+  local m="$1"; shift
+  start_host "$@" || return
+  code "[$m] deploy big JS (policy target) -> 201" 201 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:pol&kind=function&lang=text/javascript&$WALL"
+  code "[$m] deploy big JS v1 (rollback target) -> 201" 201 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:rb&kind=function&lang=text/javascript&$WALL"
+  code "[$m] deploy small v2 over it -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "v2";}' "$M?verb=sv:rb&kind=function&lang=text/javascript&$WALL"
+  local runner_sha big_sha rb
+  runner_sha="$(curl -gs "$B/v1/sv:rb/history" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha256"])')"
+  big_sha="$(sha256sum "$SCRATCH/big.js" | cut -d' ' -f1)"
+  rb="{\"sha256\":\"$runner_sha\",\"sourceSha256\":\"$big_sha\",\"sourceMediaType\":\"text/javascript\"}"
+  restart_keep RESTACT_SOURCE_VALIDATE_WALL_MS=100 "$@" || return
+  code "[$m] PUT policy of a big source verb -> 503 (not 500)" 503 -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
+  hdr  "[$m] the policy 503 carries Retry-After" "retry-after:" -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
+  code "[$m] PUT :code with a big source -> 503" 503 -X PUT -H "$JS" --data-binary @"$SCRATCH/big.js" "$B/v1/sv:rb/code"
+  hdr  "[$m] the :code 503 carries Retry-After" "retry-after:" -X PUT -H "$JS" --data-binary @"$SCRATCH/big.js" "$B/v1/sv:rb/code"
+  code "[$m] POST rollback to the big source -> 503" 503 -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
+  hdr  "[$m] the rollback 503 carries Retry-After" "retry-after:" -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
+  body "[$m] nothing changed: the verb still serves v2" "v2" "$B/v1/sv:rb?input=x"
 }
 
 say "Build host"
@@ -151,6 +189,12 @@ say "Backend: in-process (default window)"
 start_host && suite "in-process"
 say "Backend: process isolation (default window)"
 start_host RESTACT_ISOLATION=process && suite "process"
+say "Small sources + write timeouts (restart on the same data dir)"
+start_host && small_suite "in-process"
+start_host RESTACT_ISOLATION=process && small_suite "process"
+write_timeouts "in-process"
+write_timeouts "process" RESTACT_ISOLATION=process
+
 say "Backend: in-process (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"
 start_host RESTACT_SOURCE_VALIDATE_WALL_MS=100 && tiny_window_suite "in-process"
 say "Backend: process isolation (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"

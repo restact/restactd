@@ -259,6 +259,18 @@ pub(crate) fn problem(status: StatusCode, code: &str, detail: String, verb: &str
     resp
 }
 
+/// 503 `unavailable` + `Retry-After`: the host is at its in-flight wasm cap.
+pub(crate) fn wasm_saturated_problem(verb: &str) -> Response {
+    let mut resp = problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "too many verbs executing; retry later".to_string(),
+        verb,
+    );
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// A source validation that hit the operator's window (restact#491, ADR-0123): 503
 /// `unavailable` + `Retry-After`. Not a verdict on the source, and nothing was stored.
 pub(crate) fn validation_timeout_problem(verb: &str) -> Response {

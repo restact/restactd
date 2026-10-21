@@ -82,12 +82,11 @@ mod tests {
     /// measured ~2700.
     #[test]
     fn validate_fuel_covers_a_max_size_source() {
-        assert!(
-            VALIDATE_LIMITS.fuel >= MAX_SOURCE_BYTES as u64 * 5500,
-            "validation fuel {} must be >= MAX_SOURCE_BYTES x 5500 = {}",
-            VALIDATE_LIMITS.fuel,
-            MAX_SOURCE_BYTES as u64 * 5500
-        );
+        // Independent literals, not the constants under test: the cap is 256 KiB and the
+        // budget must cover 5500 fuel/byte of it (256 * 1024 * 5500 = 1_441_792_000).
+        let (cap, fuel) = std::hint::black_box((MAX_SOURCE_BYTES, VALIDATE_LIMITS.fuel));
+        assert_eq!(cap, 262_144);
+        assert!(fuel >= 1_441_792_000, "validation fuel {fuel} must cover a max-size source");
     }
 
     #[test]

@@ -31,14 +31,14 @@ verdicts on the host's budget, not on the source.
    max alone never refuses boot. It is never uploader-set: scaling it from the verb's own `wall_ms`
    would let the uploader size the bound on unmetered work.
 3. **Validation holds a permit** from `RESTACT_MAX_WASM_INFLIGHT` like an invocation, on `POST
-   /v1/modules`, `PUT :verb/code` and rollback, and runs off the async reactor.
+   /v1/modules`, `PUT :verb/code`, `PUT :verb/policy` (a source verb is re-validated) and rollback,
+   and runs off the async reactor. The permit is taken before the per-verb lock (a bounded wait for
+   the management writes, then 503 + Retry-After).
 4. **A validation timeout is 503, not 422.** The window elapsing says nothing about the source, so
    the response is problem type `unavailable` (the host's existing capacity code) with
    `Retry-After`, and nothing is stored. A parse error, fuel exhaustion, memory limit or trap
    stays 422 `invalid-source`.
-5. **Default run fuel for a source verb** is at least `source bytes x 5500` when the uploader sets no
-   `fuel=`, because every invoke re-parses the source in the runner; an explicit `fuel=` is honoured.
-6. **The MCP bridge** does not append its "rewrite your code" authoring-guide hint to a 503; it
+5. **The MCP bridge** does not append its "rewrite your code" authoring-guide hint to a 503; it
    tells the agent to retry.
 
 ## Consequences
@@ -46,4 +46,8 @@ verdicts on the host's budget, not on the source.
 - The standard is unchanged: the draft's `invalid-source` stays 422 and 408 stays scoped to a
   terminated verb. `unavailable` is already minted under the errors table's extension point.
 - A client that retries a 503 deploy needs no change to the source.
-- Fuel is a ceiling, not a cost: a small source consumes only what it parses.
+- Fuel is a ceiling, not a cost: a small source consumes only what it parses. An accepted source
+  deploy debits the larger of the flat deploy cost and the fuel its validation consumed; a refused
+  deploy debits nothing (restact#541).
+- Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
+  default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
