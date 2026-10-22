@@ -84,19 +84,25 @@ sync_manifest() {
   done <"$MANIFEST"
 }
 
-update_lock() {
+# render_lock prints the lock for the current tree: one "# path / hash / blank"
+# stanza per source. The unchanged header and blank lines keep updates to
+# different sources from merging as conflicts.
+render_lock() {
   local f
-  : >"$LOCK.tmp"
   for f in "${DISTILLED_SOURCES[@]}"; do
     if [ ! -f "$REPO_ROOT/$f" ]; then
       echo "sync-vendored: missing distilled source: $f" >&2
-      rm -f "$LOCK.tmp"
       return 1
     fi
-    # One "# path / hash / blank" stanza per source: the unchanged header and
-    # blank lines keep updates to different sources from merging as conflicts.
-    printf '# %s\n%s\n\n' "$f" "$(sha256 "$REPO_ROOT/$f")" >>"$LOCK.tmp"
+    printf '# %s\n%s\n\n' "$f" "$(sha256 "$REPO_ROOT/$f")"
   done
+}
+
+update_lock() {
+  if ! render_lock >"$LOCK.tmp"; then
+    rm -f "$LOCK.tmp"
+    return 1
+  fi
   mv "$LOCK.tmp" "$LOCK"
   echo "  wrote $(basename "$LOCK") (${#DISTILLED_SOURCES[@]} sources)"
 }
@@ -114,6 +120,7 @@ check_lock() {
       "# "*) path="${line#\# }"; continue ;;
     esac
     want="$line"
+    [ -n "$path" ] || continue
     if [ ! -f "$REPO_ROOT/$path" ]; then
       echo "  STALE  $path (file missing)" >&2
       ok=1
@@ -129,6 +136,11 @@ check_lock() {
     echo "sync-vendored: canonical docs changed — review the derived references/ cheat-sheets" >&2
     echo "  (see the mapping at the top of plugins/tools/sync-vendored.sh), then re-bless with:" >&2
     echo "  ./plugins/tools/sync-vendored.sh --update-lock" >&2
+    return 1
+  fi
+  # Hashes are current; the file must also be byte-for-byte the current format.
+  if ! cmp -s <(render_lock) "$LOCK"; then
+    echo "sync-vendored: sources.lock is not in the current format; run --update-lock after reviewing" >&2
     return 1
   fi
   echo "  sources.lock is current"
