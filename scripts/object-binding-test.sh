@@ -46,6 +46,16 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
 
+# same <desc> <objA> <urlA> <objB> <urlB> <curl args...> — the two requests (differing only in
+# the URL) get the same status and body, each with its own object path blanked.
+same() {
+  local d="$1" oa="$2" ua="$3" ob="$4" ub="$5"; shift 5
+  local ga gb
+  ga="$(curl -gs -w '\n%{http_code}' "$@" "$ua" | sed "s#$oa#<P>#g")"
+  gb="$(curl -gs -w '\n%{http_code}' "$@" "$ub" | sed "s#$ob#<P>#g")"
+  [ "$ga" = "$gb" ] && ok "$d" || bad "$d — '$ga' vs '$gb'"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
 trap cleanup EXIT
@@ -158,6 +168,60 @@ fresh_key_gate() {
   code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
   body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/v1/ws/bobws:pageView"
   code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action&$WALL"
+
+  # --- an object the caller may not read is answered as an absent one -------
+  local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  local UP="wall_ms=30000"
+  code "[$L] alice creates hq/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/hq/priv"
+  code "[$L] alice deploys hq/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:a&kind=action&$UP"
+  code "[$L] alice creates hq/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/hq/pub"
+  code "[$L] alice deploys hq/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/pub:a&kind=action&$UP"
+  code "[$L] bob cannot read hq/priv -> 404"      404 -H "$BH" -X GET "$B/v1/hq/priv"
+  code "[$L] bob's upload onto hidden hq/priv -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:x&kind=action&$UP"
+  body "[$L] ... carries the object-binding code" '"restact_code":"object-binding"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:x&kind=action&$UP"
+  same "[$L] hidden upload equals the absent-object upload" hq/priv "$B/v1/modules?verb=hq/priv:x&kind=action&$UP" hq/nope "$B/v1/modules?verb=hq/nope:x&kind=action&$UP" -H "$BH" -X POST --data-binary @"$DEMO"
+  code "[$L] nothing was registered -> 404"       404 -X GET "$B/v1/hq/priv:x/code"
+  code "[$L] alice still owns hq/priv, data intact" 200 -H "$AH" -X GET "$B/v1/hq/priv"
+  code "[$L] a reader keeps the 403 (hq/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/pub:x&kind=action&$UP"
+  # the verb-property plane: the absent baseline is a child of hq/pub that does not exist
+  # (the collection verb hq/pub:a resolves there by inheritance, so the gate decides).
+  same "[$L] hidden PUT :code equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/code" hq/pub/zz "$B/v1/hq/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  same "[$L] hidden PUT :policy equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/policy" hq/pub/zz "$B/v1/hq/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
+  same "[$L] hidden DELETE :code equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/code" hq/pub/zz "$B/v1/hq/pub/zz:a/code" -H "$BH" -X DELETE
+  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/priv:a/code"
+  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/pub:a/code"
+  code "[$L] hq/priv:a is unchanged (alice reads it)" 200 -H "$AH" -X GET "$B/v1/hq/priv:a/code"
+  stop_host
+}
+
+# auto_create_hidden_gate <label> [extra KEY=VAL env...] — under `auto-create` with auth, a deploy or
+# verb-property write onto an existing object the caller does not own and may not read is
+# `not-found` (the free-path answer would be a success), registers nothing and touches nothing.
+auto_create_hidden_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH OWN PUBP UP="wall_ms=30000"
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates ac/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
+  code "[$L] alice deploys ac/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:a&kind=action&$UP"
+  code "[$L] alice creates ac/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
+  code "[$L] alice deploys ac/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:a&kind=action&$UP"
+  code "[$L] bob cannot read ac/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ac/priv"
+  code "[$L] bob's upload onto hidden ac/priv -> 404" 404 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
+  body "[$L] ... carries the not-found code"      '"restact_code":"not-found"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
+  code "[$L] no verb was registered -> 404"       404 -X GET "$B/v1/ac/priv:x/code"
+  local DISC; DISC="$(curl -gs "$B/.well-known/restact")"
+  case "$DISC" in *"ac/priv:x"*) bad "[$L] ac/priv:x must not be in discovery";; *) ok "[$L] ac/priv:x is not in discovery";; esac
+  code "[$L] alice still owns ac/priv, data intact" 200 -H "$AH" -X GET "$B/v1/ac/priv"
+  code "[$L] a reader keeps the 403 (ac/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:x&kind=action&$UP"
+  same "[$L] hidden PUT :code equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/code" ac/pub/zz "$B/v1/ac/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  same "[$L] hidden PUT :policy equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/policy" ac/pub/zz "$B/v1/ac/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
+  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/priv:a/code"
+  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/pub:a/code"
   stop_host
 }
 
@@ -175,6 +239,8 @@ done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
+say "Hidden objects under auto-create, two principals"
+auto_create_hidden_gate "auto-create/auth"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -237,6 +303,7 @@ done
 # the engine verb it authorizes still resolves + executes in a worker.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
+auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"
