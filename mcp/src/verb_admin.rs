@@ -18,10 +18,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bridge::BridgeServer;
-use crate::discovery::DiscoveryDoc;
+use restact::discovery::DiscoveryDoc;
 use crate::forge::{canonical_route, deserialize_args};
-use crate::host::{CodeReply, HostClient, Invocation, RequestOptions};
-use crate::problem::Problem;
+use restact::host::{CodeReply, HostClient, Invocation, RequestOptions};
+use crate::problem::ProblemExt;
+use restact::problem::Problem;
 use crate::tools::{self, json_success_result};
 
 /// The default `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest source `get_verb` returns.
@@ -120,7 +121,7 @@ async fn resolve_route_conditional(
     };
     let conditional = doc
         .service
-        .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS);
+        .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
     resolve_in(&doc, &route).map(|r| Ok((r, conditional)))
 }
 
@@ -344,13 +345,13 @@ pub(crate) async fn call(
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
             };
-            if !doc.service.has_feature(crate::host::OBJECT_PROVENANCE) {
+            if !doc.service.has_feature(restact::host::OBJECT_PROVENANCE) {
                 return Ok(tool_error(
                     "get_provenance unavailable",
                     &format!(
                         "get_provenance needs the host's `{}` feature, which this host \
                          does not advertise; nothing was sent",
-                        crate::host::OBJECT_PROVENANCE
+                        restact::host::OBJECT_PROVENANCE
                     ),
                 ));
             }
@@ -372,7 +373,7 @@ pub(crate) async fn call(
 /// bound. A policy the caller may not read (401/403) leaves the rest of the answer intact
 /// and says so; any other policy failure is a tool error.
 async fn get_verb(
-    call: &crate::host::HostCall<'_>,
+    call: &restact::host::HostCall<'_>,
     route: &str,
     want_etags: bool,
     want_source: bool,

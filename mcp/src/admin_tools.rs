@@ -12,7 +12,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
-use crate::discovery::DiscoveryDoc;
+use restact::discovery::DiscoveryDoc;
 use crate::tools::Gates;
 
 pub(crate) const GET_VERB: &str = "get_verb";
@@ -61,7 +61,7 @@ pub(crate) const ALL: [&str; 15] = [
 /// (D10), so `deploy_impl` refuses it there. Every other built-in refuses the option rather
 /// than send it unenforced.
 pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
-    use crate::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
+    use restact::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
     match name {
         crate::tools::PUT_OBJECT_TOOL_NAME | crate::tools::DELETE_OBJECT_TOOL_NAME => {
             Some(&[CONDITIONAL_REQUESTS])
@@ -245,7 +245,7 @@ pub(crate) fn tools_for(
             ),
         );
     }
-    if any_host(crate::host::OBJECT_PROVENANCE) {
+    if any_host(restact::host::OBJECT_PROVENANCE) {
         out.push(read_tool(
             GET_PROVENANCE,
             "Reads who last changed an object and when (GET /v1/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and either may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
@@ -268,7 +268,7 @@ pub(crate) fn tools_for(
         );
     }
 
-    let verb_conditional = any_host(crate::host::VERB_CONDITIONAL_REQUESTS);
+    let verb_conditional = any_host(restact::host::VERB_CONDITIONAL_REQUESTS);
     if gates.allow_deploy {
         out.push(write_tool(
             ROLLBACK_VERB,

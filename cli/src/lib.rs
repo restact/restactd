@@ -1,0 +1,18 @@
+//! The `restact` client core: a protocol-generic HTTP client for REST:ACT hosts.
+//!
+//! [`host::HostClient`] speaks the data plane and the verb plane of one host, [`discovery`]
+//! models `GET /.well-known/restact`, [`problem`] parses RFC 9457 problem responses with the
+//! REST:ACT extension members, and [`route`] is the one safe route builder every URL goes
+//! through. The crate has no MCP dependency; the MCP bridge (`restact-mcp`) builds on it.
+//!
+//! The API is not yet a promise to outside users.
+
+pub mod discovery;
+pub mod host;
+pub mod problem;
+pub mod route;
+
+/// A request-capturing mock host for tests, behind the `testing` feature.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod testing;

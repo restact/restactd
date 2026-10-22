@@ -7,7 +7,7 @@
 //!
 //! Every field is `Option` (serde's automatic behavior for missing keys) or carries
 //! `#[serde(default)]` (for `Vec`s, which serde does NOT default automatically) — the
-//! host is the authority on this shape and may add fields restact-mcp doesn't know about
+//! host is the authority on this shape and may add fields this client doesn't know about
 //! yet, so we deliberately do NOT add `#[serde(deny_unknown_fields)]` anywhere here.
 //! Unknown fields are silently ignored, matching the conformance suite's "small core +
 //! advertised optional features" model: a client must not choke on advertisement of a
@@ -34,7 +34,6 @@ pub struct DiscoveryDoc {
 // languages, ...) aren't read by anything yet. Modeled fully against the OpenAPI
 // schema anyway (see module doc) so a later milestone that DOES need them doesn't
 // have to touch the parser again.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
@@ -100,7 +99,6 @@ pub struct RouteEntry {
 // M0-A brief): the bridge only ever summarizes them, never enforces or interprets them
 // — that's the host's job — and keeping them raw means an upstream shape change can't
 // break discovery parsing here.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerbDescriptor {

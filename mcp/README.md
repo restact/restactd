@@ -250,6 +250,7 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 | Path | What |
 |---|---|
 | `mcp/src/` | the bridge (Rust; matches the REST:ACT family's pure-Rust, strict-lint posture) |
+| `cli/src/` | the `restact` client core the bridge builds on: `HostClient`, discovery, problems, the route builder |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
 | `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m10-provenance.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |

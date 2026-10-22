@@ -13,9 +13,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::bridge::BridgeServer;
-use crate::discovery::DiscoveryDoc;
+use restact::discovery::DiscoveryDoc;
 use crate::forge::deserialize_args;
-use crate::host::{HostClient, Invocation};
+use restact::host::{HostClient, Invocation};
+use crate::problem::ProblemExt;
 use crate::tools;
 
 /// The host's schedule-registration token.

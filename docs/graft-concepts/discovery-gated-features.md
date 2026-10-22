@@ -7,7 +7,7 @@ sources:
   - path: host/src/openapi_doc.rs
   - path: conformance/src/main.rs
   - path: conformance/src/client.rs
-  - path: mcp/src/discovery.rs
+  - path: cli/src/discovery.rs
   - path: openapi/x-restact-extension.schema.json
   - path: openapi/scripts/validate.py
   - path: spec/decisions/0054-discovery-advertised-openapi.md
@@ -37,5 +37,5 @@ new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
 advertised features (an unadvertised optional feature is skipped, not failed;
 `RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
-never reveals more than unauthenticated discovery. Downstream, restact-mcp (`mcp/src/discovery.rs`)
+never reveals more than unauthenticated discovery. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of it
 treats unadvertised features as absent too.

@@ -1,0 +1,37 @@
+# The `restact` client core (#486): the protocol-generic HTTP client extracted from the MCP
+# bridge. Library only for now; the `restact` binary arrives with the CLI skeleton.
+#
+# Licence is provisional, inherited from the workspace (TODO(#471)); `publish = false` until
+# the release task decides the crates.io question (#476).
+[package]
+name = "restact"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Client core for REST:ACT hosts: HostClient, discovery, RFC 9457 problems, the safe route builder"
+
+[features]
+default = []
+# The request-capturing mock host (`restact::testing`). Off by default so the library carries
+# no test-server code; the bridge and this crate's own tests turn it on.
+testing = ["dep:tokio"]
+
+[dependencies]
+anyhow = "1"
+# Pure-Rust TLS (rustls), the family's no-C-TLS-in-the-TCB posture.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Only the mock host in `restact::testing` uses tokio directly.
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+# Turns the `testing` feature on for this crate's own unit and integration tests, so
+# `cargo test -p restact` needs no flags.
+restact = { path = ".", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }
+
+[lints]
+workspace = true
