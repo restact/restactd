@@ -47,25 +47,44 @@ pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<req
     http_client_for(None, timeout)
 }
 
-/// Whether requests to `url` must bypass the ambient proxy environment: a plain `http://`
-/// target would show its bearer token to the proxy in the clear. An `https://` target keeps
-/// reqwest's proxy handling, since CONNECT leaves TLS end to end.
+/// Whether requests to `url` must bypass the ambient proxy environment. Only a URL that parses
+/// with an `https` scheme keeps reqwest's proxy handling, since CONNECT leaves TLS end to end;
+/// anything else, including text that does not parse, bypasses it so a bearer token is never
+/// shown to a proxy. The decision is made on the parsed URL, the same parse reqwest applies, so
+/// spellings such as `http:/h`, `http:h` or a leading control character cannot slip past.
 pub fn bypasses_ambient_proxy(url: &str) -> bool {
-    url.trim_start()
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
 
-/// The client for one target: `http_client_with_timeout`, with ambient proxies off when the
-/// target is `http://` (see [`bypasses_ambient_proxy`]).
+/// Whether a redirect from `from` to `to` may be followed: never from `https` down to `http`,
+/// which would carry the request and its bearer over a cleartext hop.
+pub fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    !(from.scheme() == "https" && to.scheme() == "http")
+}
+
+/// The client for one target: `http_client_with_timeout`, with ambient proxies off unless the
+/// target is `https://` (see [`bypasses_ambient_proxy`]).
 pub fn http_client_for(
     target: Option<&str>,
     timeout: Duration,
 ) -> reqwest::Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if attempt
+            .previous()
+            .last()
+            .is_some_and(|from| !redirect_allowed(from, attempt.url()))
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    });
     let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+        .redirect(policy);
     if target.is_some_and(bypasses_ambient_proxy) {
         b = b.no_proxy();
     }
@@ -149,8 +168,11 @@ impl HostClient {
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
         let client = http_client_for(Some(url), timeout)?;
+        // The base is the parsed (canonical) spelling when the text parses, so the URL requests
+        // go to is the one the proxy decision was made on.
+        let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
         Ok(HostClient {
-            base_url: url.trim_end_matches('/').to_string(),
+            base_url: base.trim_end_matches('/').to_string(),
             bearer,
             client,
             timeout,

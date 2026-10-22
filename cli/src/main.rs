@@ -10,9 +10,9 @@ mod context;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_config_mode, check_plaintext, config_path, credentials_path, load_config_with_mode,
+    check_config_file, check_plaintext, config_path, credentials_path, load_config_with_mode,
     load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials,
-    TargetInputs, TokenSource,
+    FileMeta, Target, TargetInputs, TokenSource,
 };
 use restact::discovery::DiscoveryDoc;
 use restact::exit;
@@ -46,7 +46,15 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     context: Option<String>,
     /// One JSON document on stdout per command; failures are {"error": {...}}
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value_t = false
+    )]
     json: bool,
     /// Log each request line and response status on stderr (never a token)
     #[arg(short = 'v', long, global = true)]
@@ -162,7 +170,7 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             if e.use_stderr() {
-                if std::env::args_os().any(|a| a == "--json") {
+                if std::env::args_os().any(|a| a == "--json" || a == "--json=true") {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
                     let first = msg.lines().next().unwrap_or("usage error");
@@ -227,12 +235,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
 /// sent before every refusal has had its say.
 fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     let cfg_path = env.config_path();
-    let (cfg, cfg_mode) = match &cfg_path {
+    let (cfg, cfg_meta) = match &cfg_path {
         Some(p) => load_config_with_mode(p)?,
-        None => (ConfigFile::default(), 0o600),
+        None => (
+            ConfigFile::default(),
+            FileMeta {
+                mode: 0o600,
+                owner_is_self: true,
+            },
+        ),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
-    parse_server_url(&target.url)?;
+    let url = parse_server_url(&target.url)?;
+    let target = Target {
+        url: url.to_string(),
+        ..target
+    };
     let env_token = env.token.as_deref().filter(|t| !t.is_empty());
     if let Some(t) = env_token {
         context::check_token(t, "RESTACT_TOKEN")?;
@@ -244,7 +262,7 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     };
     let token = resolve_token(&target, env_token, &creds);
     if let (Some((_, TokenSource::Stored)), Some(p)) = (&token, &cfg_path) {
-        check_config_mode(p, cfg_mode)?;
+        check_config_file(p, cfg_meta)?;
     }
     if let Some((t, _)) = &token {
         context::check_token(t, "the stored token")?;
@@ -277,7 +295,8 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
     }
     let doc: DiscoveryDoc = serde_json::from_value(value).map_err(|e| {
         CliError::transport(format!(
-            "{base} returned a discovery document restact cannot read: {e}"
+            "{base} returned a discovery document restact cannot read: {}",
+            sanitize_line(&e.to_string())
         ))
     })?;
     let s = &doc.service;

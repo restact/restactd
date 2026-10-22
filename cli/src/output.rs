@@ -22,12 +22,20 @@ fn is_line_unsafe(c: char) -> bool {
         || ('\u{202a}'..='\u{202e}').contains(&c)
         || ('\u{2066}'..='\u{2069}').contains(&c)
         || ('\u{200b}'..='\u{200f}').contains(&c)
-        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{61c}' | '\u{180e}'
+        )
+        || ('\u{2060}'..='\u{2064}').contains(&c)
+        || ('\u{206a}'..='\u{206f}').contains(&c)
+        || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || ('\u{e0000}'..='\u{e007f}').contains(&c)
 }
 
 /// `s` cleaned for ONE line of human output: everything [`sanitize`] replaces, plus `\n` and
 /// `\t`, the bidi controls (U+202A-U+202E, U+2066-U+2069) and the zero-width and format
-/// characters (U+200B-U+200F, U+2028, U+2029, U+FEFF), each by U+FFFD. A server value cannot
+/// characters (U+200B-U+200F, U+2028, U+2029, U+FEFF, U+061C, U+180E, U+2060-U+2064,
+/// U+206A-U+206F, U+FFF9-U+FFFB and the tag block U+E0000-U+E007F), each by U+FFFD. A server value cannot
 /// start a line of its own or reorder the text around it.
 pub fn sanitize_line(s: &str) -> String {
     s.chars()
@@ -36,12 +44,14 @@ pub fn sanitize_line(s: &str) -> String {
 }
 
 /// `s` with newlines kept (so a multi-line Problem detail stays readable) and each line cleaned
-/// of everything [`sanitize_line`] removes except the newline itself.
+/// of everything [`sanitize_line`] removes except the newline itself. Every line after the first
+/// is indented by two spaces, so a server line never starts at column 0 and cannot pass as a
+/// `restact:` line of the CLI's own.
 pub fn sanitize_text(s: &str) -> String {
     s.split('\n')
         .map(sanitize_line)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n  ")
 }
 
 /// `v` as JSON text that is safe to print: serde_json already escapes the C0 range, and DEL and

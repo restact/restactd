@@ -143,12 +143,21 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 struct Opened {
     text: String,
     mode: u32,
+    owner_is_self: bool,
 }
 
-/// Open `path` once, check the handle (a regular file owned by the current user, reached
-/// without following a symlink on the last component), and read it through that handle,
-/// capped at 1 MiB. `Ok(None)` means the file does not exist. The caller checks the mode.
-fn open_checked(path: &Path, what: &str) -> Result<Option<Opened>> {
+/// What `config.toml`'s handle showed, for [`check_config_file`].
+#[derive(Debug, Clone, Copy)]
+pub struct FileMeta {
+    pub mode: u32,
+    pub owner_is_self: bool,
+}
+
+/// Open `path` once, check the handle (a regular file), and read it through that handle,
+/// capped at 1 MiB. `Ok(None)` means the file does not exist. With `strict`, the last component
+/// may not be a symlink and the file must belong to the current user; without it the symlink is
+/// followed and the owner is only reported. The caller checks the mode.
+fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -156,16 +165,19 @@ fn open_checked(path: &Path, what: &str) -> Result<Option<Opened>> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // NOFOLLOW refuses a symlink; NONBLOCK keeps a FIFO from blocking the open.
-        opts.custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
+        let mut flags = rustix::fs::OFlags::NONBLOCK;
+        if strict {
+            flags |= rustix::fs::OFlags::NOFOLLOW;
+        }
+        opts.custom_flags(flags.bits() as i32);
     }
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+        #[cfg(unix)]
+        Err(e) if strict && e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
             bail!(
-                "{}: the {what} is a symlink; it must be a regular file, not a link",
+                "{}: the {what} is a symlink; replace it with a regular file",
                 path.display()
             )
         }
@@ -181,18 +193,19 @@ fn open_checked(path: &Path, what: &str) -> Result<Option<Opened>> {
         );
     }
     #[cfg(unix)]
-    let mode = {
+    let (mode, owner_is_self) = {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != rustix::process::geteuid().as_raw() {
+        let own = meta.uid() == rustix::process::geteuid().as_raw();
+        if strict && !own {
             bail!(
-                "{}: the {what} is owned by another user; refusing to read it",
+                "{}: the {what} is owned by another user; `chown` it to you or remove it",
                 path.display()
             );
         }
-        meta.mode()
+        (meta.mode(), own)
     };
     #[cfg(not(unix))]
-    let mode = 0o600;
+    let (mode, owner_is_self) = (0o600, true);
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -202,18 +215,31 @@ fn open_checked(path: &Path, what: &str) -> Result<Option<Opened>> {
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
-    Ok(Some(Opened { text, mode }))
+    Ok(Some(Opened {
+        text,
+        mode,
+        owner_is_self,
+    }))
 }
 
-/// Read `config.toml`; a missing file is an empty config. Returns the file's mode with it, for
-/// [`check_config_mode`].
-pub fn load_config_with_mode(path: &Path) -> Result<(ConfigFile, u32)> {
-    match open_checked(path, "config file")? {
+/// Read `config.toml` (a symlink is followed, as dotfile managers make them); a missing file is
+/// an empty config. Returns what the handle showed, for [`check_config_file`].
+pub fn load_config_with_mode(path: &Path) -> Result<(ConfigFile, FileMeta)> {
+    match open_checked(path, "config file", false)? {
         Some(o) => Ok((
             ConfigFile::parse(&o.text).with_context(|| path.display().to_string())?,
-            o.mode,
+            FileMeta {
+                mode: o.mode,
+                owner_is_self: o.owner_is_self,
+            },
         )),
-        None => Ok((ConfigFile::default(), 0o600)),
+        None => Ok((
+            ConfigFile::default(),
+            FileMeta {
+                mode: 0o600,
+                owner_is_self: true,
+            },
+        )),
     }
 }
 
@@ -222,14 +248,21 @@ pub fn load_config(path: &Path) -> Result<ConfigFile> {
     load_config_with_mode(path).map(|(c, _)| c)
 }
 
-/// Refuse a config file other users can write when a stored token would be used: whoever can
-/// edit it can point a context at a server of their choosing and collect the token.
-pub fn check_config_mode(path: &Path, mode: u32) -> Result<()> {
-    if mode & 0o022 != 0 {
+/// Refuse a config file that another user owns or other users can write, when a stored token
+/// would be used: whoever can edit it can point a context at a server of their choosing and
+/// collect the token.
+pub fn check_config_file(path: &Path, meta: FileMeta) -> Result<()> {
+    if !meta.owner_is_self {
+        bail!(
+            "{}: the config file is owned by another user, who could change where your token is sent; `chown` it to you or remove it",
+            path.display()
+        );
+    }
+    if meta.mode & 0o022 != 0 {
         bail!(
             "{}: the config file has mode {:o}, which lets other users change where your token is sent; fix it with `chmod 600` on that file",
             path.display(),
-            mode & 0o777
+            meta.mode & 0o777
         );
     }
     Ok(())
@@ -239,7 +272,7 @@ pub fn check_config_mode(path: &Path, mode: u32) -> Result<()> {
 /// ssh does with keys. `mode` is the file's `st_mode`; only the permission bits are looked at.
 pub fn check_credentials_mode(mode: u32, owner_is_self: bool) -> Result<()> {
     if !owner_is_self {
-        bail!("the credentials file is owned by another user; refusing to read it");
+        bail!("the credentials file is owned by another user; `chown` it to you or remove it");
     }
     if mode & 0o077 != 0 {
         bail!(
@@ -253,7 +286,7 @@ pub fn check_credentials_mode(mode: u32, owner_is_self: bool) -> Result<()> {
 /// Read `credentials.toml` after checking its owner and mode on the opened handle; a missing
 /// file is empty.
 pub fn load_credentials(path: &Path) -> Result<Credentials> {
-    let Some(o) = open_checked(path, "credentials file")? else {
+    let Some(o) = open_checked(path, "credentials file", true)? else {
         return Ok(Credentials::default());
     };
     check_credentials_mode(o.mode, true).map_err(|e| anyhow!("{}: {e}", path.display()))?;

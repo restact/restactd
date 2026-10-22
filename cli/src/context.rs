@@ -91,7 +91,9 @@ pub fn add(
     allow_plaintext: bool,
 ) -> Result<Printed, CliError> {
     valid_name(name)?;
-    parse_server_url(url)?;
+    // Store the canonical spelling, never the text as typed.
+    let url = parse_server_url(url)?.to_string();
+    let url = url.as_str();
     let cfg_path = config_location(env)?;
     let mut cfg = load_config(&cfg_path)?;
     let mut creds = None;
