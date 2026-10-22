@@ -43,9 +43,11 @@ Layout (tests parse this with regexes, so keep it):
   `docker-compose.openbao.yml`; `conformance` iff `conformance/Cargo.toml`.
 - `mcp = softwareSystem "restact-mcp"` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
   the modules of `mcp/src` (same module rule as the host, no groups).
+- `cli = softwareSystem "restact client core"` containing `core = container`, iff `cli/Cargo.toml`; core components are
+  the modules of `cli/src` (same module rule, no groups).
 - Relationships, after all declarations, fully qualified: `client|author -> restactd.host`,
   `restactd.host -> <ext>` for each present external, `restactd.host -> restactd.jsRunner|pyRunner`,
-  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> restactd.host`.
+  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> cli.core` and `cli.core -> restactd.host` (iff cli; else `mcp.bridge -> restactd.host`).
 - Host components: modules of `host/src`: each `*.rs` file (stem) or each subdirectory (collapsed to one
   module named after the dir). Excluded: `*_tests.rs`, directories `tests/` and `bin/`. Line form
   `<name> = component "<name>" "<desc>" "Rust module"` inside the `host` container, wrapped in
@@ -72,7 +74,7 @@ Layout (tests parse this with regexes, so keep it):
   (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,
   `HostComponents` (one `include restactd.host.<mod>` per module joined by a non-Minor edge, or `include *` when there is none, and `exclude "relationship.tag==Minor"`), `Host<Group>` per non-empty group
   (`HostHttpSurface`, `HostExecutionEngine`, `HostCapabilityConfinement`, `HostExecutorBackends`,
-  `HostDiscovery`, `HostSupport`), `BridgeComponents` (iff mcp; `include *`, excludes Minor), `DockerDeployment`
+  `HostDiscovery`, `HostSupport`), `BridgeComponents` (iff mcp; `include *`, excludes Minor), `ClientCoreComponents` (iff cli, same body), `DockerDeployment`
   (iff `Dockerfile` exists).
   A `Host<Group>` view does not use `include *`: it includes the group's members plus the neighbours joined to a
   member by a non-Minor edge, and `exclude r_<a>_<b>` for each Minor edge whose endpoints are both in the view

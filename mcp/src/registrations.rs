@@ -13,11 +13,12 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::bridge::BridgeServer;
-use restact::discovery::DiscoveryDoc;
 use crate::forge::deserialize_args;
-use restact::host::{HostClient, Invocation};
 use crate::problem::ProblemExt;
 use crate::tools;
+
+use restact::discovery::DiscoveryDoc;
+use restact::host::{HostClient, Invocation};
 
 /// The host's schedule-registration token.
 pub(crate) const SCHEDULES: &str = "schedules";

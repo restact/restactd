@@ -12,13 +12,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bridge::SPEC_URI_BASE;
-use restact::discovery::{DiscoveryDoc, VerbKind};
 use crate::forge::{deserialize_args, require_non_empty};
 use crate::guide;
-use restact::host::{HostCall, Invocation};
-use restact::route::{is_param_segment, route_matches_template, route_segments, CatalogEntry};
 use crate::problem::ProblemExt;
 use crate::openapi::SchemaIndex;
+
+use restact::discovery::{DiscoveryDoc, VerbKind};
+use restact::host::{HostCall, Invocation};
+use restact::route::{is_param_segment, route_matches_template, route_segments, CatalogEntry};
 
 /// MCP tool names are constrained to a much smaller alphabet than REST:ACT routes
 /// (which contain `:` and `/`), so this encoding is one-way: `by_name` in `Catalog`
@@ -587,17 +588,26 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
     result
 }
 
+/// The text for a host-call error. A deadline overrun names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`,
+/// the variable that sets the deadline; anything else is the error's own message.
+pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<restact::host::RequestTimedOut>() {
+        Some(timeout) => format!(
+            "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
+             host may still be working on it",
+            timeout.after.as_secs()
+        ),
+        None => err.to_string(),
+    }
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
-    if let Some(timeout) = err.downcast_ref::<restact::host::RequestTimedOut>() {
-        let detail = format!(
-            "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
-             host may still be working on it",
-            timeout.after.as_secs()
-        );
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        let detail = host_err_text(&err);
         let mut result = CallToolResult::structured_error(json!({
             "title": "request timed out",
             "detail": detail,
@@ -619,7 +629,7 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         return Ok(result);
     }
     Err(McpError::internal_error(
-        format!("host call failed: {err}"),
+        format!("host call failed: {}", host_err_text(&err)),
         None,
     ))
 }

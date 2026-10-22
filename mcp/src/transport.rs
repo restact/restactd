@@ -18,8 +18,9 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 
 use crate::bridge::BridgeServer;
-use restact::host::HostClient;
 use crate::openapi::LoadedDoc;
+
+use restact::host::HostClient;
 
 /// Bind `listen` and serve the bridge over Streamable HTTP at `http://{listen}/mcp`
 /// until the process exits (mirrors stdio's `running.waiting()` — this future only

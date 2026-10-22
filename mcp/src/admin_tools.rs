@@ -12,8 +12,9 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
-use restact::discovery::DiscoveryDoc;
 use crate::tools::Gates;
+
+use restact::discovery::DiscoveryDoc;
 
 pub(crate) const GET_VERB: &str = "get_verb";
 pub(crate) const VERB_HISTORY: &str = "verb_history";

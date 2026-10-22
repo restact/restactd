@@ -14,14 +14,15 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
 use crate::admin_tools;
-use restact::discovery::VerbKind;
 use crate::forge;
 use crate::guide;
-use restact::host::{self, HostClient, Invocation, RequestOptions};
 use crate::problem::ProblemExt;
 use crate::openapi::LoadedDoc;
 use crate::resources;
 use crate::tools::{self, Catalog, Gates, HostDiscovery};
+
+use restact::discovery::VerbKind;
+use restact::host::{self, HostClient, Invocation, RequestOptions};
 use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
@@ -289,7 +290,7 @@ impl BridgeServer {
                 }
             }
             Err(err) => Err(McpError::internal_error(
-                format!("discovery failed: {err}"),
+                format!("discovery failed: {}", tools::host_err_text(&err)),
                 None,
             )),
         }
@@ -416,7 +417,7 @@ impl BridgeServer {
         let mut fetched = Vec::with_capacity(self.hosts.len());
         for (idx, host) in self.hosts.iter().enumerate() {
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(format!("discovery failed for host {idx}: {err}"), None)
+                McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
             })?;
             fetched.push((idx, doc));
         }
@@ -468,7 +469,7 @@ impl BridgeServer {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(format!("discovery failed: {err}"), None))
+            .map_err(|err| McpError::internal_error(format!("discovery failed: {}", tools::host_err_text(&err)), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -586,7 +587,7 @@ impl BridgeServer {
                     None,
                 )),
                 Err(err) => Err(McpError::internal_error(
-                    format!("host call failed: {err}"),
+                    format!("host call failed: {}", tools::host_err_text(&err)),
                     None,
                 )),
             };
@@ -627,7 +628,7 @@ impl BridgeServer {
                 }
                 Err(err) => {
                     return Err(McpError::internal_error(
-                        format!("host '{host_name}' call failed: {err}"),
+                        format!("host '{host_name}' call failed: {}", tools::host_err_text(&err)),
                         None,
                     ));
                 }
@@ -648,9 +649,10 @@ impl BridgeServer {
                 Ok(doc) => doc,
                 Err(err) => {
                     eprintln!(
-                        "restact-mcp: resource-template discovery failed for host '{}': {err} \
+                        "restact-mcp: resource-template discovery failed for host '{}': {} \
                          — omitting its template",
-                        self.host_names[idx]
+                        self.host_names[idx],
+                        tools::host_err_text(&err)
                     );
                     continue;
                 }
@@ -774,7 +776,7 @@ impl BridgeServer {
                 None,
             )),
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {err}"),
+                format!("host call failed reading {uri}: {}", tools::host_err_text(&err)),
                 None,
             )),
         }
@@ -1403,9 +1405,10 @@ impl ServerHandler for BridgeServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use restact::testing::{mock_once, mock_sequence};
     use crate::openapi::{DocFormat, SchemaIndex};
     use rmcp::model::{ContentBlock, ErrorCode};
+
+    use restact::testing::{mock_once, mock_sequence};
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
@@ -3627,6 +3630,30 @@ mod tests {
         hold.abort();
     }
 
+    /// A protocol-level discovery failure caused by the request deadline still names the
+    /// variable that sets it.
+    #[tokio::test]
+    async fn refresh_catalog_timeout_names_the_timeout_variable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let err = server.refresh_catalog(None).await.unwrap_err();
+        assert!(
+            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
+            "{}",
+            err.message
+        );
+        hold.abort();
+    }
+
     // --- M9 task 2: deploy_verb options through the bridge (DESIGN.md D23) --------------
 
     /// A host that serves an empty discovery and accepts any module POST.
@@ -3834,11 +3861,12 @@ mod tests {
 #[cfg(test)]
 mod m9_verb_admin_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use rmcp::model::ErrorCode;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const ROUTE: &str = "demo:shout";
     const DISCOVERY: &str = "/.well-known/restact";
@@ -5851,11 +5879,12 @@ mod m9_verb_admin_tests {
 #[cfg(test)]
 mod m9_blob_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use serde_json::{json, Value};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     const PNGISH: [u8; 12] = [
@@ -6513,8 +6542,9 @@ mod m9_blob_tests {
 #[cfg(test)]
 mod m9_registration_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     const ALL: &[&str] = &[
@@ -7194,9 +7224,10 @@ mod m9_registration_tests {
 #[cfg(test)]
 mod verb_conditional_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use rmcp::model::ErrorCode;
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const ROUTE: &str = "demo:shout";
     const TOKEN: &str = "verb-conditional-requests";
@@ -7618,8 +7649,9 @@ mod verb_conditional_tests {
 #[cfg(test)]
 mod m10_provenance_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, MockHost};
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     /// What the bridge must say for a bound-delegation refusal, never "you may not".

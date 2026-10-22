@@ -6,9 +6,10 @@
 //! `invoke_verb` facet refusal. Every tool that puts an object path or a verb route in a URL
 //! goes through here.
 
+use rmcp::ErrorData as McpError;
+
 use restact::route::{check_data_path, drop_empty_segments};
 pub(crate) use restact::route::{check_route, UnsafeRoute};
-use rmcp::ErrorData as McpError;
 
 /// The verb-property facets a route suffix can name.
 const VERB_FACETS: [&str; 6] = ["meta", "code", "history", "policy", "props", "rollback"];

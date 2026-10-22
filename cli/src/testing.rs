@@ -1,6 +1,6 @@
 //! A hand-rolled, request-capturing mock HTTP server (no wiremock), for the client core's
-//! tests and the MCP bridge's. Behind the `testing` feature and `#[doc(hidden)]`: it is test
-//! support, not API.
+//! tests and for tests of crates built on it. Behind the `testing` feature and
+//! `#[doc(hidden)]`: it is test support, not API.
 //!
 //! The helpers panic on a broken socket or a hung future, which is what a test wants; the
 //! crate's `unwrap`/`expect` lints are lifted for this module only.
@@ -152,8 +152,8 @@ pub async fn mock_router(
     }
 }
 
-/// Await `fut`, failing the test (rather than hanging it) after 15 s. Every M9 test
-/// that awaits a mock goes through this, so a regressed bridge is a crisp red.
+/// Await `fut`, failing the test (rather than hanging it) after 15 s. Tests that
+/// await a mock go through this, so a regression is a clear failure.
 pub async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(std::time::Duration::from_secs(15), fut)
         .await

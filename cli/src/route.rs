@@ -1,4 +1,4 @@
-//! The ONE safe route/URL builder (DESIGN.md D24), protocol half.
+//! The ONE safe route/URL builder (protocol half).
 //!
 //! Every client that puts an object path or a verb route into a URL goes through this module,
 //! and `host.rs` re-checks at the last step (`HostClient::verb_url` for verb routes,
@@ -28,8 +28,8 @@
 use crate::discovery::VerbKind;
 
 /// What a refusal message points at when the caller supplies no wording of its own: the
-/// last-step checks inside [`crate::host::HostClient`] have no tool names to cite.
-pub const DEFAULT_FACET_HINT: &str = "the dedicated verb and policy calls";
+/// last-step checks inside [`crate::host::HostClient`] have no caller wording to cite.
+pub(crate) const DEFAULT_FACET_HINT: &str = "the dedicated verb and policy calls";
 
 fn segment_ok(segment: &str) -> bool {
     segment != "."
@@ -89,7 +89,7 @@ pub fn drop_empty_segments(object: &str) -> String {
 }
 
 /// A refused route, as a typed error so a caller can answer it as the caller's own input
-/// problem (the MCP bridge returns a tool error the model can read) instead of an internal
+/// problem (an MCP adapter can return a tool error a model can read) instead of an internal
 /// error.
 #[derive(Debug)]
 pub struct UnsafeRoute(pub String);
@@ -105,7 +105,7 @@ impl std::error::Error for UnsafeRoute {}
 /// The data plane's last-step check (`host.rs`): the URL parser trims leading and trailing
 /// whitespace from the whole URL, so an object path (the part before any `?`) that starts or
 /// ends with whitespace would address a different object than the one named.
-pub fn check_data_url(path_and_query: &str) -> Result<(), UnsafeRoute> {
+pub(crate) fn check_data_url(path_and_query: &str) -> Result<(), UnsafeRoute> {
     let path = path_and_query.split('?').next().unwrap_or("");
     if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) {
         return Err(UnsafeRoute(format!(
@@ -177,13 +177,11 @@ pub struct CatalogEntry {
     pub kind: VerbKind,
 }
 
-/// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
-/// lookup (M8), and (T-fix, 2026-08-13) template-aware: `route` may be either
-/// exactly what discovery advertises (including a wildcard template like
-/// `ws/{id}:rowCreate` itself) OR a CONCRETE instantiation of one of discovery's
-/// wildcard templates (`ws/m11fixture:rowCreate`) — the shape every real caller
-/// actually has in hand, since nothing calls a literal `{id}` placeholder. Resolution
-/// order:
+/// Resolve a route to its verb kind on the given host. The lookup is template-aware:
+/// `route` may be exactly what discovery advertises (including a wildcard template like
+/// `ws/{id}:rowCreate` itself) or a concrete instantiation of one of discovery's wildcard
+/// templates (`ws/m11fixture:rowCreate`), the shape a real caller has in hand, since
+/// nothing calls a literal `{id}` placeholder. Resolution order:
 ///
 /// 1. An exact `entry.route == route` match always wins outright, even over a
 ///    template that would also structurally match — a concrete route that happens
@@ -199,8 +197,8 @@ pub struct CatalogEntry {
 ///    genuinely unresolvable — refuse (`None`) rather than guess.
 ///
 /// A linear scan over the entries rather than a second route-keyed map: a catalog
-/// is rebuilt from scratch on every listing and holds at most a few hundred entries, so a parallel index would be bookkeeping without a measurable
-/// win.
+/// is rebuilt from scratch on every listing and holds at most a few hundred entries, so a
+/// parallel index would be bookkeeping without a measurable win.
 pub fn kind_for_route<'a>(
     entries: impl IntoIterator<Item = &'a CatalogEntry>,
     host: usize,

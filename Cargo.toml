@@ -1,6 +1,7 @@
 # REST:ACT reference implementation — Cargo workspace.
 #
 # The workspace contains the native host + the black-box conformance runner, plus
+# `cli` (the `restact` client core, a library the bridge builds on) and
 # `mcp` (the restact-mcp bridge — a pure HTTP client of a REST:ACT host, vendored
 # in-repo so it can evolve alongside the host and ship in the Claude Code plugin;
 # see mcp/CLAUDE.md). Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2`

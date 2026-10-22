@@ -3,8 +3,8 @@
 //! (runs-as-caller end to end), and it holds no authority of its own.
 //!
 //! `HostClient::with_bearer` is a zero-cost *borrowed view* (`HostCall`) carrying a
-//! per-request bearer override (the MCP bridge takes it from the Streamable HTTP
-//! transport's own `Authorization` header) — no per-request client rebuild, no interior
+//! per-request bearer override (an MCP server takes it from its transport's own
+//! `Authorization` header) — no per-request client rebuild, no interior
 //! mutability. `HostClient`'s own HTTP methods (`invoke`, `read_object`, ...) are
 //! private and take the resolved bearer explicitly; `HostCall` is the only way to
 //! reach them, so `with_bearer(None)` falls back to `self.bearer`, the default the
@@ -29,22 +29,20 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// intentional choice instead of a library default that could silently change.
 const MAX_REDIRECTS: usize = 5;
 
-/// The one `reqwest::Client` constructor for the whole client: `HostClient::new` (this
-/// module) AND `openapi::fetch_and_parse` both go through this, so neither can regress
-/// to a bare, timeout-less `Client::builder().build()` — which is exactly what let a
-/// discovery-advertised (i.e. attacker-influenceable, since it comes from the host
-/// verbatim) `service.openapi` URL tarpit the client indefinitely or feed it an
-/// unbounded redirect chain (see openapi.rs's `fetch_and_parse` doc comment for the
-/// matching body-size cap, which this helper can't enforce since that's a per-response,
-/// not per-client, concern).
+/// The one `reqwest::Client` constructor for the whole client: `HostClient::new` and any
+/// other fetch of a URL the host supplied go through it, so none can fall back to a bare,
+/// timeout-less `Client::builder().build()`. Such a client lets a host-advertised URL
+/// (attacker-influenceable, since it comes from the host verbatim) tarpit the caller
+/// indefinitely or feed it an unbounded redirect chain. A response body cap is a
+/// per-response concern, so each caller enforces its own.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     http_client_with_timeout(REQUEST_TIMEOUT)
 }
 
 /// `http_client` with an operator-chosen whole-request deadline
-/// (the bridge's `RESTACT_MCP_REQUEST_TIMEOUT_SECS`). Only the host client uses this; the
-/// bridge's OpenAPI fetch keeps the fixed default, since its body cap and tarpit bound are a
-/// separate concern from how long an operator lets a verb run.
+/// (the caller sets it). Only the host client uses this; other fetches keep the fixed
+/// default, since a body cap and tarpit bound are a separate concern from how long an
+/// operator lets a verb run.
 pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -54,8 +52,8 @@ pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<req
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
-/// type (not just a `reqwest::Error` string) so the tool layer can answer with a TOOL
-/// error that says it was a timeout, instead of an opaque protocol error.
+/// type (not just a `reqwest::Error` string) so a caller can tell a timeout from other
+/// transport failures.
 #[derive(Debug)]
 pub struct RequestTimedOut {
     pub after: Duration,
@@ -84,14 +82,11 @@ pub struct HostClient {
 /// The outcome of invoking a verb: either a (possibly non-2xx-but-still-JSON... no,
 /// only 2xx) successful call, or a REST:ACT problem the caller should see. Transport
 /// failures (connection refused, DNS, etc.) are not represented here — they bubble as
-/// `anyhow::Error` from `invoke` itself, since they mean the bridge couldn't reach the
+/// `anyhow::Error` from `invoke` itself, since they mean the client couldn't reach the
 /// host at all, not that the host answered with an error.
 pub enum Invocation {
     Ok {
-        // MCP's `CallToolResult` has no notion of an HTTP status, so `call_tool`
-        // doesn't read this today — kept for tests and for a future annotation (e.g.
-        // surfacing 202-Accepted once M4/async support lands) rather than dropped.
-        #[allow(dead_code)]
+        // The HTTP status of the successful reply. Not every caller reads it.
         status: u16,
         body: Value,
         // True iff the raw response bytes actually parsed as JSON; false when `body`
@@ -201,7 +196,7 @@ impl HostClient {
     /// `path_and_query` is appended after `/v1/` completely verbatim, including any
     /// query string: the MCP resource URI a `read_resource` call carries in IS the
     /// object's real URL (see `resources::parse_uri`), so whatever followed `/v1/` in
-    /// that URI is exactly what the host should see — the bridge never interprets it.
+    /// that URI is exactly what the host should see; the client never interprets it.
     async fn read_object(
         &self,
         path_and_query: &str,
@@ -235,7 +230,7 @@ impl HostClient {
         if let Some(token) = page_token {
             params.push(("pageToken", token.to_string()));
         }
-        // M9: the host's AIP-160/161 query parameters (`object-query`), percent-encoded
+        // The host's AIP-160/161 query parameters (`object-query`), percent-encoded
         // by `.query()` like `pageToken`.
         if let Some(filter) = filter {
             params.push(("filter", filter.to_string()));
@@ -260,8 +255,8 @@ impl HostClient {
     /// `PUT {base}/v1/<path>` — the object data-plane write (draft §Addressing;
     /// `docs/http-api.md` "Data plane (the noun)"): an upsert-merge of `value`'s
     /// string-valued fields into the object's existing stored properties (creating the
-    /// object if it doesn't exist), honoring per-property write ACL and `final`. Bridges
-    /// the `put_object` built-in tool (M7) — sibling to `read_object`'s GET and
+    /// object if it doesn't exist), honoring per-property write ACL and `final`. Sibling
+    /// to `read_object`'s GET and
     /// `delete_object` below, none of which touch a verb's `:code`/`:policy`/... property
     /// surface the way `put_code`/`post_module`/`delete_code` do.
     async fn put_object(
@@ -295,8 +290,8 @@ impl HostClient {
 
     /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
     /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
-    /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
-    /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
+    /// verbs/shared state, entirely a host-side decision). See
+    /// `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
     async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
@@ -370,7 +365,7 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `POST {base}/v1/modules?<params>` with an explicit query — the D23 deploy, which
+    /// `POST {base}/v1/modules?<params>` with an explicit query (the deploy), which
     /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
     /// `params` must include `verb`, `kind` and `lang`.
     async fn post_module_params(
@@ -401,8 +396,8 @@ impl HostClient {
 
     /// THE one place a verb route becomes a URL: `{base}/v1/<route>[/<facet>]`. The route is
     /// checked by `route::check_route` here, at the last step, so no caller can reach the
-    /// wire with a route the safe builder refuses (DESIGN.md D24) even by skipping its own
-    /// tool-level check. A refusal is an error, never an encoding.
+    /// wire with a route the safe builder refuses even by skipping its own
+    /// caller-level check. A refusal is an error, never an encoding.
     fn verb_url(&self, route: &str, facet: Option<&str>) -> anyhow::Result<String> {
         crate::route::check_route(route)
             .map_err(|why| anyhow::Error::new(crate::route::UnsafeRoute(why)))?;
@@ -490,7 +485,7 @@ impl HostClient {
     /// the module doc. `bearer` (the caller's own HTTP
     /// `Authorization`, when present) wins over `self.bearer` (the env-resolved
     /// default); `None` falls back to `self.bearer` unchanged, so a stdio caller (which
-    /// never has an override) sees bit-for-bit the same behavior as before M4. Zero
+    /// never has an override) sees the same behavior as without an override. Zero
     /// cost: just a reference plus a borrowed `Option<&str>`, never a new `reqwest::
     /// Client` or any interior mutability on `self`.
     pub fn with_bearer<'a>(&'a self, bearer: Option<&'a str>) -> HostCall<'a> {
@@ -502,7 +497,7 @@ impl HostClient {
     }
 
     /// A transport error, with a deadline overrun lifted into the typed
-    /// `RequestTimedOut` so the tool layer can report it as a timeout.
+    /// `RequestTimedOut` so a caller can report it as a timeout.
     fn classify(&self, err: reqwest::Error) -> anyhow::Error {
         if err.is_timeout() {
             anyhow::Error::new(RequestTimedOut {
@@ -576,7 +571,7 @@ impl HostClient {
     }
 }
 
-/// Per-request header options (M9, DESIGN.md D22): `if_match` -> `If-Match`,
+/// Per-request header options `if_match` -> `If-Match`,
 /// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
 /// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -587,8 +582,7 @@ pub struct RequestOptions {
     pub idempotency_key: Option<String>,
 }
 
-/// The feature token for `If-Match` on the data plane (and, historically, the only one the
-/// bridge looked at).
+/// The feature token for `If-Match` on the data plane.
 pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
 /// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
 /// always advertises it, and it is never tied to `delegated-tokens`.
@@ -643,7 +637,7 @@ impl RequestOptions {
 
 /// A borrowed per-request view over a `HostClient` carrying a resolved bearer override
 /// (see `HostClient::with_bearer`). Exposes the same method surface as `HostClient`
-/// itself (so callers that only ever hold a `HostCall` — `bridge.rs`, `forge.rs` — read
+/// itself (so callers that only ever hold a `HostCall` read
 /// no differently than if they held the `HostClient` directly), but every call uses
 /// this view's resolved `bearer` instead of `HostClient`'s own configured one.
 pub struct HostCall<'a> {
@@ -711,7 +705,7 @@ impl HostCall<'_> {
             .await
     }
 
-    /// `list_objects` with the M9 `filter`/`read_mask` query parameters and the
+    /// `list_objects` with the `filter`/`read_mask` query parameters and the
     /// `object-listing-prefix` `prefix` (the head only; callers check the token).
     pub async fn list_objects_query(
         &self,
@@ -832,7 +826,7 @@ impl HostCall<'_> {
         self.host.delete_object(path, &self.ctx()).await
     }
 
-    /// A request to a registrations/operations path (M9 task 5, D27); see
+    /// A request to a registrations/operations path; see
     /// `HostClient::registry_request`.
     pub async fn registry_request(
         &self,
@@ -846,7 +840,7 @@ impl HostCall<'_> {
     }
 
     /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`
-    /// (the host stores a non-JSON body as a content-addressed blob; M9 task 4). `path` goes
+    /// (the host stores a non-JSON body as a content-addressed blob). `path` goes
     /// through `check_blob_path` before anything is sent; a non-2xx reply is
     /// `Invocation::Problem` (the host's own 413 included).
     pub async fn put_blob(
@@ -868,9 +862,9 @@ impl HostCall<'_> {
 
     /// `GET {base}/v1/<path>` returning the body BYTES verbatim (never lossy-decoded as
     /// text), the stored `Content-Type` and the `ETag`. Same path rules as `put_blob`.
-    /// Unbounded; the tools use `get_blob_bounded`.
-    #[allow(dead_code)]
-    pub async fn get_blob(&self, path: &str) -> anyhow::Result<BlobFetch> {
+    /// Unbounded, so only tests use it; callers use `get_blob_bounded`.
+    #[cfg(test)]
+    pub(crate) async fn get_blob(&self, path: &str) -> anyhow::Result<BlobFetch> {
         self.get_blob_bounded(path, usize::MAX).await
     }
 
@@ -1334,7 +1328,7 @@ mod tests {
         }
     }
 
-    // --- M7: put_object / delete_object (data-plane built-in tools) ------------------
+    // --- put_object / delete_object ------------------
 
     #[tokio::test]
     async fn put_object_sends_json_body_and_content_type() {
@@ -1423,7 +1417,7 @@ mod tests {
         }
     }
 
-    // --- M4: `with_bearer` per-request override --------------------------------------
+    // --- `with_bearer` per-request override --------------------------------------
 
     #[tokio::test]
     async fn with_bearer_override_wins_over_the_configured_bearer() {
@@ -1464,7 +1458,7 @@ mod tests {
         assert_eq!(captured.header("authorization"), None);
     }
 
-    // --- M9: request options (If-Match / Idempotency-Key) ------------------------------
+    // --- request options (If-Match / Idempotency-Key) ------------------------------
 
     #[tokio::test]
     async fn if_match_option_is_sent_as_an_if_match_header_on_put_object() {
@@ -1600,7 +1594,7 @@ mod tests {
         };
         assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
     }
-    /// Review M2: `verb_url` is the last line of defence. A caller that skipped its own
+    /// `verb_url` is the last line of defence. A caller that skipped its own
     /// check still cannot put an unsafe route on the wire, on any verb call.
     #[tokio::test]
     async fn every_verb_call_refuses_an_unsafe_route_before_sending_anything() {
@@ -1638,7 +1632,7 @@ mod tests {
         assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
     }
 
-    // --- M9 task 4: put_blob / get_blob host calls (D26) ------------------------------
+    // --- put_blob / get_blob host calls ------------------------------
 
     /// Not valid UTF-8 and holding a NUL, so a text round-trip corrupts it.
     const PNGISH: [u8; 12] = [

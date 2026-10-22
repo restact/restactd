@@ -18,12 +18,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bridge::BridgeServer;
-use restact::discovery::DiscoveryDoc;
 use crate::forge::{canonical_route, deserialize_args};
-use restact::host::{CodeReply, HostClient, Invocation, RequestOptions};
 use crate::problem::ProblemExt;
-use restact::problem::Problem;
 use crate::tools::{self, json_success_result};
+
+use restact::discovery::DiscoveryDoc;
+use restact::host::{CodeReply, HostClient, Invocation, RequestOptions};
+use restact::problem::Problem;
 
 /// The default `RESTACT_MCP_MAX_SOURCE_BYTES`: the largest source `get_verb` returns.
 pub(crate) const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;

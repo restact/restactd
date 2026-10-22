@@ -40,6 +40,7 @@ pub fn bearer_override(extensions: &rmcp::model::Extensions) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use restact::discovery::VerbKind;
     use restact::host::HostClient;
     use restact::testing::mock_once;

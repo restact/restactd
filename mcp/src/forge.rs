@@ -14,10 +14,11 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use restact::discovery::VerbKind;
-use restact::host::{HostCall, Invocation};
 use crate::problem::ProblemExt;
 use crate::tools;
+
+use restact::discovery::VerbKind;
+use restact::host::{HostCall, Invocation};
 
 fn default_language() -> String {
     "text/javascript".to_string()
@@ -206,7 +207,7 @@ pub async fn deploy_impl(
         }
         Err(err) => {
             return Err(McpError::internal_error(
-                format!("discovery failed before deploy: {err}"),
+                format!("discovery failed before deploy: {}", tools::host_err_text(&err)),
                 None,
             ));
         }
@@ -592,7 +593,7 @@ async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, Call
     let why = match host.verb_get(route, "meta").await {
         Ok(Invocation::Ok { body, .. }) => return Ok(body.get("verb").cloned().unwrap_or(body)),
         Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
-        Err(err) => err.to_string(),
+        Err(err) => tools::host_err_text(&err),
     };
     Err(refusal(format!(
         "an options redeploy needs read on the verb: GET {route}/meta failed ({why}). \
@@ -768,9 +769,10 @@ fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::model::ErrorCode;
+
     use restact::testing::mock_sequence;
     use restact::host::HostClient;
-    use rmcp::model::ErrorCode;
 
     fn args_map(json: Value) -> Option<JsonObject> {
         match json {
@@ -1324,10 +1326,11 @@ mod tests {
 #[cfg(test)]
 mod m9_deploy_tests {
     use super::*;
-    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
-    use restact::host::HostClient;
     use rmcp::model::ErrorCode;
     use std::collections::BTreeMap;
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use restact::host::HostClient;
 
     const ROUTE: &str = "demo:shout";
 

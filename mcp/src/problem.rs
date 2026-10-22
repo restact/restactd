@@ -1,8 +1,9 @@
 //! The MCP half of RFC 9457 problem handling: turning a `restact::problem::Problem` (parsed
 //! by the client core) into a tool-level MCP error.
 
-use restact::problem::Problem;
 use rmcp::model::{CallToolResult, ContentBlock};
+
+use restact::problem::Problem;
 
 /// The `restact_code` of a 403 from a bound delegation grant (ADR-0109 D5).
 const DELEGATION_BOUND: &str = "delegation-bound";

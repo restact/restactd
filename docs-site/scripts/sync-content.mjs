@@ -298,7 +298,7 @@ function frontmatter({ title, description }, entry) {
   return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
 }
 
-const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'BridgeComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
+const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'BridgeComponents' || k === 'ClientCoreComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
 
 /** Context, containers, host overview, host groups, restact-mcp, deployment. */
 export function orderViews(keys) {
@@ -307,7 +307,7 @@ export function orderViews(keys) {
 
 /** A heading for a view key; a numbered split reads "(1 of N)". */
 export function viewLabel(key, all) {
-  const fixed = { SystemContext: 'System context', Containers: 'Containers', HostComponents: 'Host components', BridgeComponents: 'restact-mcp components', DockerDeployment: 'Deployment' };
+  const fixed = { SystemContext: 'System context', Containers: 'Containers', HostComponents: 'Host components', BridgeComponents: 'restact-mcp components', ClientCoreComponents: 'Client core components', DockerDeployment: 'Deployment' };
   if (fixed[key]) return fixed[key];
   const m = /^Host(.+?)(\d+)?$/.exec(key);
   if (!m) return key;

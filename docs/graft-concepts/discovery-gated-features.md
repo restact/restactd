@@ -37,5 +37,5 @@ new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
 advertised features (an unadvertised optional feature is skipped, not failed;
 `RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
-never reveals more than unauthenticated discovery. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of it
-treats unadvertised features as absent too.
+never reveals more than unauthenticated discovery. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
+it treat unadvertised features as absent too.

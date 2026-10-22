@@ -49,3 +49,9 @@ Modules that serve several concerns: configuration of quotas and limits, telemet
 The MCP bridge is a separate program with its own small set of modules: discovery reading, route building, tool listing and calling, and the transports. It turns what the host advertises into tools an AI agent can call.
 
 <!-- c4:BridgeComponents -->
+
+## Client core components
+
+The `restact` client core is the library the MCP bridge uses for every call to a host. It holds the discovery model, the route builder that refuses unsafe paths, problem parsing and the HTTP client.
+
+<!-- c4:ClientCoreComponents -->

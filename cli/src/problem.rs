@@ -23,7 +23,7 @@ pub struct Problem {
     pub restact_verb: Option<String>,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
-    /// hand it back verbatim (the MCP bridge returns it as `structured_content`).
+    /// hand it back verbatim (an MCP adapter returns it as `structured_content`).
     pub raw: Value,
 }
 
@@ -41,7 +41,7 @@ impl Problem {
                 return Problem::from_value(status, value);
             }
             // Advertised as problem+json but didn't parse — fall through to synthesis
-            // rather than failing outright; the bridge should stay useful even when the
+            // rather than failing outright; the client should stay useful even when the
             // host sends a malformed error body.
         }
         Problem::synthesize(status, body)
