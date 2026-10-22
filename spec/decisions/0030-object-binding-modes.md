@@ -132,3 +132,12 @@ Design points:
 - **Gating against the exact binding path including the wildcard.** Rejected: `counters/{id}` is not
   itself an addressable object and could never satisfy the gate; the concrete ancestor is the deepest
   path that can exist.
+
+## Amendment (2026-10-22, restact#583): the gate's answer to a caller who may not read the object
+
+A coupled-mode deploy or verb-property write refused because the caller does not own an existing
+object is `403` only to a caller who may read that object. A caller who may not read it gets the
+answer an absent object would get at that call site: `409` `object-binding` under `strict` and on
+the verb-property plane, and `404` `not-found` for an upload under `auto-create`, which never
+creates the object or defines the verb. Existence is still tested against the registry. The rule
+and its reasoning are in [ADR-0023](0023-object-data-capability.md)'s 2026-10-22 amendment (A6).
