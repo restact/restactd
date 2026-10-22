@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, VerbKind};
 
 /// A bare object's representation for one data-plane GET: its binary value, its
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
@@ -100,6 +100,41 @@ pub trait Executor: Send + Sync {
         source: &[u8],
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
+
+    /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
+    /// component when `want_wasm`, else source), touching neither the store nor the
+    /// registry. [`Self::commit_deploy`] finishes it.
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<PreparedDeploy, DeployError>;
+
+    /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
+    /// validated. `deploy`/`deploy_source` are the two halves back to back.
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError>;
+
+    /// Create bare object `object_path` for `principal` while the CALLER holds that
+    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
+    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
+    /// object was newly created.
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
+
+    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
+    /// the object's lock is released.
+    fn object_fire_created(&self, object_path: &str, principal: &Principal);
+
+    /// Remove an object [`Self::object_create_held`] just created, because the work it
+    /// was created for failed. The caller still holds the object's lock.
+    fn object_discard_created(&self, object_path: &str);
 
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.

@@ -204,12 +204,12 @@ impl Catalog {
     /// 2. Otherwise, every entry whose route is a wildcard template is tried via
     ///    [`route_matches_template`] (segment-wise: a `{param}` segment matches any one
     ///    concrete segment, every other segment and the `:verb` tail must match
-    ///    literally). If every matching template agrees on `kind`, that's the answer —
-    ///    which of several structurally-identical templates "actually" owns the route is
-    ///    irrelevant here, since only `kind` (which decides GET vs POST) is returned; the
-    ///    concrete route itself, not any template's spelling, is what a caller forwards
-    ///    to the host. If matching templates DISAGREE on `kind`, the method to use is
-    ///    genuinely unresolvable — refuse (`None`) rather than guess.
+    ///    literally). When several match, the host's precedence picks one: compare the
+    ///    templates segment by segment from the left, and at the first segment where one
+    ///    has a literal and the other a placeholder, the literal wins (`counters/2` beats
+    ///    `counters/{id}`; `ws/1/{id}/{id}` beats `ws/{id}/pages/{id}`). Discovery's
+    ///    listing order never matters. Only that template's `kind` is returned; the
+    ///    concrete route itself is what a caller forwards to the host.
     ///
     /// A linear scan over `by_name`'s values rather than a second route-keyed map: the
     /// catalog is rebuilt from scratch on every `tools/list` and holds at most a few
@@ -224,18 +224,35 @@ impl Catalog {
             return Some(entry.kind);
         }
 
-        let mut matches = self
+        let mut best: Option<&CatalogEntry> = None;
+        for entry in self
             .by_name
             .values()
             .filter(|entry| entry.host == host && route_matches_template(route, &entry.route))
-            .map(|entry| entry.kind);
-        let first = matches.next()?;
-        if matches.all(|kind| kind == first) {
-            Some(first)
-        } else {
-            None
+        {
+            best = match best {
+                Some(cur) if !template_outranks(&entry.route, &cur.route) => Some(cur),
+                _ => Some(entry),
+            };
+        }
+        best.map(|entry| entry.kind)
+    }
+}
+
+/// Whether template `a` outranks template `b` (both already known to match one concrete
+/// route, so same length): at the first segment where exactly one is a literal, that one
+/// wins. Identical shapes do not outrank each other.
+fn template_outranks(a: &str, b: &str) -> bool {
+    let (a_segs, _) = route_segments(a);
+    let (b_segs, _) = route_segments(b);
+    for (x, y) in a_segs.iter().zip(b_segs.iter()) {
+        match (is_param_segment(x), is_param_segment(y)) {
+            (false, true) => return true,
+            (true, false) => return false,
+            _ => {}
         }
     }
+    false
 }
 
 /// Split a REST:ACT route into its object segments and verb name (draft §Addressing:
@@ -1701,18 +1718,52 @@ mod tests {
         assert_eq!(catalog.kind_for_route(0, "x/y:go"), Some(VerbKind::Action));
     }
 
-    /// The genuine ambiguity case: two different templates both match the same concrete
-    /// route but disagree on kind (function vs. action) — refuse rather than guess
-    /// the HTTP method.
+    /// Two templates that both match one concrete route and disagree on kind are not
+    /// ambiguous: the host resolves them by comparing segment by segment from the left, and at
+    /// the first segment where one has a literal and the other a placeholder the literal wins.
+    /// `x/{b}:go` wins over `{a}/y:go` for `x/y:go`, whichever order discovery lists them in.
     #[test]
-    fn kind_for_route_is_none_when_matching_templates_disagree_on_kind() {
-        let doc = doc_with_routes(&[
-            ("{a}/y:go", VerbKind::Function),
-            ("x/{b}:go", VerbKind::Action),
-        ]);
-        let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true, true);
-        assert_eq!(catalog.kind_for_route(0, "x/y:go"), None);
+    fn kind_for_route_follows_the_leftmost_literal_when_templates_disagree_on_kind() {
+        for flip in [false, true] {
+            let mut routes = [
+                ("{a}/y:go", VerbKind::Function),
+                ("x/{b}:go", VerbKind::Action),
+            ];
+            if flip {
+                routes.reverse();
+            }
+            let doc = doc_with_routes(&routes);
+            let docs = vec![hd(0, "default", &doc)];
+            let catalog = build_catalog(&docs, false, true, true);
+            assert_eq!(
+                catalog.kind_for_route(0, "x/y:go"),
+                Some(VerbKind::Action),
+                "the template with the earlier literal decides (listed flipped: {flip})"
+            );
+        }
+    }
+
+    /// A literal further right never outranks an earlier one, however many literals the
+    /// other template has: `a/b/{p}/{q}:go` beats `a/{p}/c/d:go` for `a/b/c/d:go`.
+    #[test]
+    fn kind_for_route_an_earlier_literal_beats_more_literals_further_right() {
+        for flip in [false, true] {
+            let mut routes = [
+                ("a/b/{p}/{q}:go", VerbKind::Function),
+                ("a/{p}/c/d:go", VerbKind::Action),
+            ];
+            if flip {
+                routes.reverse();
+            }
+            let doc = doc_with_routes(&routes);
+            let docs = vec![hd(0, "default", &doc)];
+            let catalog = build_catalog(&docs, false, true, true);
+            assert_eq!(
+                catalog.kind_for_route(0, "a/b/c/d:go"),
+                Some(VerbKind::Function),
+                "listed flipped: {flip}"
+            );
+        }
     }
 
     #[test]

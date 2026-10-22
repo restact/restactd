@@ -72,7 +72,7 @@ plane and in-verb `obj.get`/`obj.set`.
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
 `verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. In coupled object-binding modes,
-deleting the *object* (`DELETE /v1/<obj>`) cascades to its bound verbs.
+deleting the *object* (`DELETE /v1/<obj>`) cascades to every verb anchored at it.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /v1/modules` redeploy on a
 lifecycle hook (`onCreate`, `onChange`, `onDelete`) are owner-only for every caller: a non-owner

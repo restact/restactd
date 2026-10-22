@@ -35,7 +35,7 @@ A verb is deployed at a route, and the route decides which objects it answers fo
 | Collection | `docs:bulkImport` | `docs:bulkImport`, and by the lookup below any object under `docs` |
 | Unbound | `:ping` | the service root, `/v1/:ping` |
 
-When you invoke `docs/42:wordCount`, the verb runs bound to the concrete object `docs/42`. Resolution also walks up the path: `:ping` invoked on `docs/42` looks at `docs/42`, then `docs`, then the root, and runs the first match, still bound to `docs/42`. If a literal route and a `{id}` route both match at one level, the literal one wins regardless of deploy order.
+When you invoke `docs/42:wordCount`, the verb runs bound to the concrete object `docs/42`. Resolution also walks up the path: `:ping` invoked on `docs/42` looks at `docs/42`, then `docs`, then the root, and runs the first match, still bound to `docs/42`. If two routes both match at one level, they are compared segment by segment from the left, and at the first segment where one has a literal and the other a `{id}`, the literal one wins, regardless of deploy order (`ws/1/{id}` beats `ws/{id}/pages`).
 
 A verb can read the concrete path of the object it is bound to, so it can address itself without being told its own name. See the `path` function in [`wit/object.wit`](../../wit/object.wit).
 
@@ -68,7 +68,7 @@ The binding mode decides whether an object and its verbs are coupled. The operat
 | `auto-create` | allowed; the object is created, owned by the deployer |
 | `strict` | refused with `409`; create the object first |
 
-In the coupled modes (`auto-create` and `strict`) you also need to own an existing object to deploy a verb onto it, and `DELETE /v1/<obj>` removes the object's bound verbs along with its data. A server with authentication configured defaults to `strict`; one without defaults to `implicit`. See [Configuration](../configuration.md).
+In the coupled modes (`auto-create` and `strict`) you also need to own an existing object to deploy a verb onto it, and `DELETE /v1/<obj>` removes every verb anchored at the object (those bound to it and the `{id}` patterns beneath it) along with its data. If any of them isn't yours to remove, the whole delete is refused with `403`. A server with authentication configured defaults to `strict`; one without defaults to `implicit`. See [Configuration](../configuration.md).
 
 ## Accessor verbs
 

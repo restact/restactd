@@ -1,10 +1,10 @@
 ---
 status: accepted
 summary: >-
-  Within one ancestry level the most-specific matching verb definition wins: more literal segments beat a
-  `{id}` wildcard (`counters/2:increment` shadows `counters/{id}:increment`). Depth still dominates;
-  specificity orders only same-depth candidates, and an uploaded verb outranks a native one at equal
-  specificity (ADR-0052).
+  Within one ancestry level the most-specific matching verb definition wins: a literal beats a `{id}`
+  wildcard at the first segment, from the left, where the patterns differ (`counters/2:increment`
+  shadows `counters/{id}:increment`; amended by ADR-0118). Depth still dominates; the rank orders only
+  same-depth candidates, and an uploaded verb outranks a native one at the same pattern (ADR-0052).
 ---
 # ADR-0029 — Verb resolution within a level: most-specific match (literal beats wildcard)
 
@@ -38,19 +38,20 @@ the property-declaration walk ([ADR-0023](0023-object-data-capability.md)'s `res
 ## Decision
 
 **Within a single ancestry level, the most-specific matching definition wins; a literal segment is
-more specific than a `{id}` wildcard.** Specificity is the count of literal (non-wildcard) segments
-in the pattern — among the equal-length patterns that match a concrete path at one level, the one
-with the most literals is selected (`counters/2` overrides `counters/{id}`). Resolution does not
+more specific than a `{id}` wildcard.** Among the equal-length patterns that match a concrete
+path at one level, the patterns are compared segment by segment from the left; at the first segment
+where one has a literal and the other a wildcard, the literal wins (`counters/2` overrides
+`counters/{id}`, and `ws/1/{id}/{id}` overrides `ws/{id}/pages/{id}`; [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)). Resolution does not
 depend on definition or storage order. At equal specificity an uploaded verb outranks a native
-(host-implemented) one: the rank is `(specificity, is_uploaded)` ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
+(host-implemented) one: the rank is `(leftmost-literal order, is_uploaded)` ([ADR-0052](0052-native-verbs-and-embedding-api.md)).
 
 - **The cross-level rule is unchanged.** The ancestor walk still prefers the **deepest** matching
   level first (a longer, more deeply nested path beats a shorter one), *then* applies the
-  within-level specificity tiebreak. A deeper wildcard still beats a shallower literal — depth
-  dominates, exactly as before; specificity only orders candidates that tie on depth.
-- **No genuine ties.** Two *distinct* equal-length patterns that match the same concrete path and
-  have the same literal count would have to differ only at literal positions whose values are pinned
-  by that concrete path — i.e. they are the same pattern. `insert` already dedups identical
+  within-level tiebreak. A deeper wildcard still beats a shallower literal — depth
+  dominates, exactly as before; the tiebreak only orders candidates that tie on depth.
+- **No genuine ties.** Two *distinct* equal-length patterns that match the same concrete path differ
+  somewhere in whether a segment is a literal or a wildcard (literals they share are pinned by the
+  path), so the leftmost such segment decides. `insert` already dedups identical
   `(pattern, verb)` definitions, so the most-specific match at a level is unique.
 - **Applied uniformly.** The tiebreak is centralized in one `most_specific` helper used by verb
   resolution (`resolve`/`resolve_def`/`info`) **and** the data-property declaration walk
