@@ -22380,6 +22380,213 @@ async fn repeated_if_none_match_lines_combine_on_put_and_get() {
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak If-Match never matches");
 }
 
+// ---- #182 / #245 round-2 review: DELETE joins the rule, §13.2.1, authority before 400 ----
+
+/// Policy that lets bob read and write but not delete, and alice own everything.
+const NO_DELETE_FOR_BOB: &[u8] =
+    br#"{"v":"a","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+/// Policy that lets bob write but not read.
+const WRITE_ONLY_BOB: &[u8] =
+    br#"{"v":"a","$policy":{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+/// Policy under which bob has no authority at all.
+const OWNER_ONLY: &[u8] =
+    br#"{"v":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+
+fn status_of(r: &(StatusCode, HeaderMap, Vec<u8>)) -> StatusCode {
+    r.0
+}
+
+fn body_str(r: &(StatusCode, HeaderMap, Vec<u8>)) -> String {
+    String::from_utf8_lossy(&r.2).into_owned()
+}
+
+/// GET with `If-Match` follows RFC 9110 13.2.1: a stale tag on a readable object is
+/// 412, a matching tag is 200, an ABSENT object is the normal 404, an object the
+/// caller cannot read answers exactly as it does without the header, and
+/// `If-None-Match: *` on an existing object is 304.
+#[tokio::test]
+async fn get_if_match_applies_only_to_a_readable_object() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/g13/pub", None).await;
+    let stale = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", b"\"nope\"")])).await;
+    assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale If-Match on a readable object: {}", body_str(&stale));
+    let ok = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", etag.as_bytes())])).await;
+    assert_eq!(status_of(&ok), StatusCode::OK, "matching If-Match");
+    let star = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&star), StatusCode::NOT_MODIFIED, "If-None-Match: * on an existing object");
+    // Absent: the normal 404, whatever the precondition says.
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("GET", "/v1/g13/absent", None, "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "If-Match on an absent object: {}", body_str(&r));
+    }
+    // Unreadable to bob: the same answer with and without the header, never 412.
+    assert_eq!(put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), status_of(&plain), "If-Match must not change an unreadable object's answer: {}", body_str(&r));
+    }
+}
+
+/// DELETE of a binary value honours `If-Match` against the blob ETag that GET serves.
+#[tokio::test]
+async fn delete_if_match_uses_the_blob_etag() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_blob_with("/v1/d182/blob", b"\x00\x01\x02bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/blob", None).await;
+    let stale = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", b"\"nope\"")])).await;
+    assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale tag on a blob");
+    assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::OK, "still there");
+    let ok = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", etag.as_bytes())])).await;
+    assert_eq!(status_of(&ok), StatusCode::NO_CONTENT, "the ETag GET serves deletes the blob: {}", body_str(&ok));
+    assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::NOT_FOUND);
+}
+
+/// DELETE with `If-None-Match: *` on an existing object is 412 and deletes nothing.
+#[tokio::test]
+async fn delete_if_none_match_star_on_an_existing_object_is_412() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/d182/inm", br#"{"v":"keep"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("DELETE", "/v1/d182/inm", None, "", b"", &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "{}", body_str(&r));
+    let (s, _, b) = body_of(&st, "/v1/d182/inm").await;
+    assert_eq!(s, StatusCode::OK, "the object must survive");
+    assert!(String::from_utf8_lossy(&b).contains("keep"));
+}
+
+/// Repeated `If-Match` lines combine as one list: `[stale, current]` deletes.
+#[tokio::test]
+async fn delete_honours_combined_if_match_lines() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/d182/lines", br#"{"v":"x"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/lines", None).await;
+    let lines: [(&str, &[u8]); 2] = [("if-match", b"\"nope\""), ("if-match", etag.as_bytes())];
+    let r = send(&st, raw_req("DELETE", "/v1/d182/lines", None, "", b"", &lines)).await;
+    assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
+    assert_eq!(body_of(&st, "/v1/d182/lines").await.0, StatusCode::NOT_FOUND);
+}
+
+/// DELETE with `If-Match` on an absent object is the normal 404, not 412.
+#[tokio::test]
+async fn delete_if_match_on_an_absent_object_is_404() {
+    let st = fresh_state();
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("DELETE", "/v1/d182/none", None, "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "{}", body_str(&r));
+    }
+}
+
+/// Negative: authority comes first on DELETE. A caller who may not delete gets 403
+/// for a stale tag, a matching tag, `If-None-Match: *` and a malformed header, never
+/// 412 or 400, and the object survives.
+#[tokio::test]
+async fn delete_by_a_non_deleter_is_403_whatever_the_precondition() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/d182/owned", &alice, NO_DELETE_FOR_BOB).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/owned", None).await;
+    let cases: [(&str, &[u8]); 5] = [
+        ("if-match", b"\"nope\""),
+        ("if-match", etag.as_bytes()),
+        ("if-match", b"\"\xff\""),
+        ("if-match", b"abc"),
+        ("if-none-match", b"*"),
+    ];
+    for (name, val) in cases {
+        let r = send(&st, raw_req("DELETE", "/v1/d182/owned", Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(
+            status_of(&r),
+            StatusCode::FORBIDDEN,
+            "non-deleter with {name}: {}: {}",
+            String::from_utf8_lossy(val),
+            body_str(&r)
+        );
+    }
+    assert_eq!(get_as(&st, "/v1/d182/owned", &alice).await.0, StatusCode::OK, "object survives");
+}
+
+/// A deleter with a malformed header still gets the 400 (it is only a caller without
+/// authority that gets 403), and nothing is deleted.
+#[tokio::test]
+async fn delete_by_the_owner_with_a_malformed_header_is_400() {
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/d182/mal", &alice, br#"{"v":"a"}"#).await, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("DELETE", "/v1/d182/mal", Some(&alice), "", b"", &[("if-match", b"abc")])).await;
+    assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
+    assert_eq!(get_as(&st, "/v1/d182/mal", &alice).await.0, StatusCode::OK);
+}
+
+/// Negative: a PUT by a caller with no write authority is 403 even with a malformed
+/// precondition header (authority before the syntax check, as on the verb plane).
+#[tokio::test]
+async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/p182/owned", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    for (name, val) in [
+        ("if-match", &b"abc"[..]),
+        ("if-match", b"\"\xff\""),
+        ("if-none-match", b"abc"),
+        ("if-none-match", b"*, \"x\""),
+    ] {
+        let r = send(&st, raw_req("PUT", "/v1/p182/owned", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)])).await;
+        assert_eq!(
+            status_of(&r),
+            StatusCode::FORBIDDEN,
+            "{name}: {}: {}",
+            String::from_utf8_lossy(val),
+            body_str(&r)
+        );
+    }
+    let (s, body) = get_as(&st, "/v1/p182/owned", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!body.contains("bob"), "{body}");
+}
+
+/// A GET by a caller who cannot read, with a malformed header, is the normal
+/// not-found/forbidden answer rather than a 400.
+#[tokio::test]
+async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/p182/hidden", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-none-match", b"abc")] {
+        let r = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), status_of(&plain), "{name}: a non-reader's answer must not turn into 400: {}", body_str(&r));
+    }
+}
+
+/// `If-Match: *` means "a current representation exists", the test `If-None-Match: *`
+/// uses. A caller who may write but not read an existing object passes it (2xx), and
+/// learns nothing more than `If-None-Match: *` already tells them. A caller with no
+/// write authority is still refused 403.
+#[tokio::test]
+async fn if_match_star_works_for_a_write_only_caller() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/w182/wo", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    // The existence test is the same one If-None-Match: * already exposes.
+    let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
+    let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
+    assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
+    // Negative: no write authority, no pass.
+    assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+    assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
+    // And a tag still needs a representation bob can compare: absent is 404 as before.
+    let r = send(&st, raw_req("PUT", "/v1/w182/missing", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+    assert_ne!(r.0.as_u16() / 100, 2, "If-Match: * never creates: {}", body_str(&r));
+}
+
 // ---- #245 ---------------------------------------------------------------
 
 fn allow_set(h: &HeaderMap) -> Option<std::collections::BTreeSet<String>> {

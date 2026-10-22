@@ -7759,47 +7759,89 @@ mod tests {
 
     /// restact#182 review M6: the create-only check (`If-None-Match: *`) and the write
     /// it guards are ONE critical section under the coordinator's per-object lock.
-    /// Deterministic interleave: the test holds that lock itself, starts the
-    /// create-only PUT on another thread, proves it is parked on the lock (it has not
-    /// returned), then lands a concurrent writer's object and releases. A check done
-    /// BEFORE the lock saw the object absent and overwrites the concurrent writer
-    /// (204); a check inside the lock sees it and refuses (412), leaving the winner's
-    /// bytes. Mutation check: evaluating the precondition ahead of `with_locks` turns
-    /// this RED.
+    ///
+    /// Deterministic, no sleeps: the test holds the object's stripe itself, starts the
+    /// create-only PUT on another thread, and waits for that PUT to announce (through
+    /// the coordinator double's channel) that it has reached `with_locks`. It then
+    /// lands a concurrent writer's object directly in the store and releases the
+    /// stripe. A check evaluated BEFORE the lock saw the object absent and overwrites
+    /// the winner (204); a check inside the lock sees it and refuses (412).
     #[test]
     fn m182_create_only_check_and_write_share_one_critical_section() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::coordinator::{Coordinator, InProcessCoordinator};
+        use crate::store::RegistrationRecord;
+        use crate::sync::LockExt;
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct Tap {
+            inner: InProcessCoordinator,
+            tx: Mutex<mpsc::Sender<Vec<String>>>,
+        }
+        impl Coordinator for Tap {
+            fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+                self.inner.lock_for(key)
+            }
+            fn with_locks(
+                &self,
+                keys: &[&str],
+                body: &mut dyn FnMut() -> Result<(), InvokeError>,
+            ) -> Result<(), InvokeError> {
+                let _ = self.tx.lock_safe().send(keys.iter().map(|k| k.to_string()).collect());
+                self.inner.with_locks(keys, body)
+            }
+            fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+                self.inner.claim_schedule(rec, prev)
+            }
+            fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool {
+                self.inner.claim_subscription_fire(sub_id, ev_seq)
+            }
+            fn notify_registry_change(&self, route: &str) {
+                self.inner.notify_registry_change(route)
+            }
+            fn notify_registration_change(&self) {
+                self.inner.notify_registration_change()
+            }
+        }
+
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let (tx, rx) = mpsc::channel();
+        let coord = Arc::new(Tap { inner: InProcessCoordinator::new(store.clone()), tx: Mutex::new(tx) });
+        let exec = WasmtimeExecutor::with_backends(
+            store,
+            coord.clone(),
+            Arc::new(crate::quota::Quotas::from_env()),
+            StoreRole::Worker,
+        )
+        .expect("executor");
         let path = "co182/interleave";
-        let done = AtomicBool::new(false);
-        let mut seen_parked = false;
+        let lock = coord.lock_for(path);
+        let guard = lock.lock_safe();
         let result = std::thread::scope(|sc| {
             let h = sc.spawn(|| {
                 let mut inc = BTreeMap::new();
                 inc.insert("v".to_string(), "loser".to_string());
-                let r = exec.object_put(path, &alice(), inc, Some(crate::Preconditions::create_only()));
-                done.store(true, Ordering::SeqCst);
-                r
+                exec.object_put(path, &alice(), inc, Some(crate::Preconditions::create_only()))
             });
-            exec.ctx
-                .coordinator
-                .with_locks(&[path], &mut || {
-                    // Give the create-only PUT every chance to run to completion; it
-                    // must instead be waiting for the lock this closure holds.
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    seen_parked = !done.load(Ordering::SeqCst);
-                    // A concurrent writer creates the object while we hold the lock.
-                    let mut cur = BTreeMap::new();
-                    cur.insert("$owner".to_string(), "alice".to_string());
-                    cur.insert("v".to_string(), "winner".to_string());
-                    exec.ctx.store.put_attrs(path, &cur).expect("concurrent create");
-                    Ok(())
-                })
-                .expect("hold the lock");
+            // Intercept: the PUT reached the write lock for THIS object (and is now
+            // parked on the stripe we hold). A route or lock-key change breaks this
+            // loudly instead of letting the test pass vacuously.
+            loop {
+                let keys = rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("intercept: the create-only PUT must reach with_locks");
+                if keys.iter().any(|k| k == path) {
+                    break;
+                }
+            }
+            let mut cur = BTreeMap::new();
+            cur.insert("$owner".to_string(), "alice".to_string());
+            cur.insert("v".to_string(), "winner".to_string());
+            exec.ctx.store.put_attrs(path, &cur).expect("concurrent create");
+            drop(guard);
             h.join().expect("create-only thread")
         });
-        assert!(seen_parked, "intercept: the create-only PUT must be parked on the object lock, not finished");
         assert!(
             matches!(result, Err(InvokeError::PreconditionFailed(_))),
             "the check must run under the lock and see the concurrent create: {result:?}"
