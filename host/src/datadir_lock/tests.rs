@@ -158,3 +158,21 @@ fn real_flock_excludes_a_second_holder_until_the_first_drops() {
     );
     drop(lock);
 }
+
+#[test]
+fn busy_line_is_one_line_with_no_control_characters_whatever_the_holder_text_says() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("locks")).unwrap();
+    let text = serde_json::json!({
+        "holder": "x\ny\u{1b}[2Jz\u{7}\r\u{0}",
+        "pid": 5, "since": 1792512000, "build": "b"
+    });
+    std::fs::write(lock_file(d.path()), format!("{text}\n")).unwrap();
+    let msg = acquire_server(d.path(), &Busy).err().expect("busy").to_string();
+    assert!(
+        !msg.chars().any(char::is_control),
+        "the busy line must hold no control character: {msg:?}"
+    );
+    let off = acquire_offline(d.path(), "restore", &Busy).err().expect("busy").to_string();
+    assert!(!off.chars().any(char::is_control), "offline busy line too: {off:?}");
+}

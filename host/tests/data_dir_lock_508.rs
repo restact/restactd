@@ -114,6 +114,35 @@ impl Host {
         )
         .0
     }
+    /// Like `deploy_js`, with an explicit fuel budget so the verb ends on its wall budget.
+    fn deploy_js_with_fuel(&self, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
+        let url = format!(
+            "{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}&fuel={fuel}",
+            self.base
+        );
+        status_body(
+            ureq::post(&url)
+                .set("Content-Type", "text/javascript")
+                .timeout(Duration::from_secs(60))
+                .send_string(src),
+        )
+        .0
+    }
+    /// SIGTERM without waiting.
+    fn sigterm(&self) {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.pid().to_string())
+            .status();
+    }
+    /// Wait for the process to be gone, up to `secs`.
+    fn wait_gone(&mut self, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "host never exited; stderr:\n{}", self.stderr());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     /// SIGTERM, then wait for the process to be gone (the restart rule this PR adds to every
     /// helper: wait for the pid, not only for the port).
     fn stop_and_wait(&mut self) {
@@ -464,7 +493,12 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     ];
     let mut a = boot(d.path(), &env);
     assert_eq!(
-        a.deploy_js("spin/1:burn", 15000, "function invoke(i){ while(true){} }"),
+        a.deploy_js_with_fuel(
+            "spin/1:burn",
+            15000,
+            100_000_000_000,
+            "function invoke(i){ while(true){} }"
+        ),
         201
     );
 
@@ -674,4 +708,197 @@ fn case7_restore_in_progress_marker_refuses_boot() {
     let d = tempfile::tempdir().unwrap();
     let h = boot(d.path(), INPROC);
     assert_eq!(h.get("/healthz").0, 200, "control: no marker, host boots");
+}
+
+// ---- review fixes (T3a r1) --------------------------------------------------------------------
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+fn fatal_open_prefix(dir: &Path) -> String {
+    format!("fatal: cannot open RESTACT_DATA_DIR={}: ", dir.display())
+}
+
+/// C1: the lock outlives the last write. A verb whose request timed out keeps running on a
+/// blocking thread after `serve` returns; the directory must stay locked until the process is
+/// really gone.
+#[test]
+fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
+    let runner = require_js_runner!();
+    let d = tempfile::tempdir().unwrap();
+    let env = [
+        ("RESTACT_REQUEST_TIMEOUT_MS", "1500"),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
+    ];
+    let mut a = boot(d.path(), &env);
+    // Ends on its 8 s wall budget, not on fuel.
+    assert_eq!(
+        a.deploy_js_with_fuel(
+            "spin/1:burn",
+            8000,
+            100_000_000_000,
+            "function invoke(i){ while(true){} }"
+        ),
+        201
+    );
+    let (code, _) = a.post("/v1/spin/1:burn", "x");
+    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+
+    a.sigterm();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !a.stdout().contains("shutdown complete") {
+        assert!(
+            Instant::now() < deadline,
+            "host never reached `shutdown complete`; stdout:\n{}",
+            a.stdout()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        is_alive(a.pid()),
+        "precondition: the process must still be alive (the verb is still running)"
+    );
+    let err = expect_refused(d.path(), &env, "second host while the first process is still alive");
+    assert!(err.contains("in use"), "busy line expected: {err}");
+    assert!(err.contains(&a.pid().to_string()), "busy line names pid {}: {err}", a.pid());
+    a.wait_gone(30);
+}
+
+/// I1: a lock file that cannot be opened is a fatal `cannot open RESTACT_DATA_DIR` pair, never a
+/// warning and an unlocked serve.
+#[test]
+fn i1_unopenable_lock_file_is_fatal_not_warn_and_serve() {
+    use std::os::unix::fs::PermissionsExt;
+    // A directory in the lock file's place (works as root too).
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(lock_path(d.path())).unwrap();
+    let err = expect_refused(d.path(), INPROC, "lock path is a directory");
+    assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
+    assert!(err.contains("RESTACT_DATA_DIR asks for a durable store"), "static second line: {err}");
+    assert!(!err.contains("serving without"), "no warn-and-serve: {err}");
+
+    if is_root() {
+        eprintln!("SKIP: running as root, mode 0444 and mode 000 do not stop root");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("locks")).unwrap();
+    std::fs::write(lock_path(d.path()), "").unwrap();
+    std::fs::set_permissions(lock_path(d.path()), std::fs::Permissions::from_mode(0o444)).unwrap();
+    let err = expect_refused(d.path(), INPROC, "lock file mode 0444");
+    assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
+    assert!(!err.contains("serving without"), "no warn-and-serve: {err}");
+}
+
+/// I1: on a wholly unwritable data directory the only complaint is the fatal pair; no
+/// contradictory "serving without the lock" warning comes first.
+#[test]
+fn i1_unwritable_data_dir_prints_no_serving_without_lock_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        eprintln!("SKIP: running as root, mode 000 does not stop root");
+        return;
+    }
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _r = Restore(d.path().to_path_buf());
+    let err = expect_refused(d.path(), INPROC, "mode 000 data dir");
+    assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
+    assert!(
+        !err.contains("serving without the one-server-per-directory lock"),
+        "no contradictory warning before the fatal pair: {err}"
+    );
+}
+
+/// M1: a symlinked lock file is refused and its target is left alone.
+#[test]
+fn m1_symlinked_lock_file_is_refused_and_target_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let victim = out.path().join("victim.txt");
+    let bytes = b"precious line 1\nprecious line 2\n";
+    std::fs::write(&victim, bytes).unwrap();
+    std::fs::create_dir_all(d.path().join("locks")).unwrap();
+    std::os::unix::fs::symlink(&victim, lock_path(d.path())).unwrap();
+    let err = expect_refused(d.path(), INPROC, "symlinked lock file");
+    assert!(err.contains("fatal"), "{err}");
+    assert_eq!(std::fs::read(&victim).unwrap(), bytes, "the symlink target must be unchanged");
+}
+
+/// M2: while another process holds the lock, the refusal is the busy line naming the holder,
+/// even when a restore marker exists (a live restore creates the marker under the lock).
+#[test]
+fn m2_busy_check_comes_before_the_restore_marker_check() {
+    let d = tempfile::tempdir().unwrap();
+    let a = boot(d.path(), INPROC);
+    std::fs::write(d.path().join("RESTORE-IN-PROGRESS.json"), "{\"from\":\"/snap\"}").unwrap();
+    let err = expect_refused(d.path(), INPROC, "live holder plus marker");
+    assert!(err.contains("is in use"), "busy line expected: {err}");
+    assert!(err.contains(&a.pid().to_string()), "names the holder pid {}: {err}", a.pid());
+    assert!(
+        !err.contains("RESTORE-IN-PROGRESS"),
+        "must not report an interrupted restore while a live process holds the lock: {err}"
+    );
+}
+
+/// M4 (black box): a holder file whose text carries newlines and control characters still
+/// yields one clean busy line.
+#[test]
+fn m4_busy_line_is_one_line_without_control_characters() {
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("locks")).unwrap();
+    let text = serde_json::json!({
+        "holder": "evil\nfatal: forged line\u{1b}[2J\u{7}\r",
+        "pid": 4242, "since": 1792512000, "build": "b"
+    });
+    std::fs::write(lock_path(d.path()), format!("{text}\n")).unwrap();
+    let holder = Kill(
+        Command::new("flock")
+            .arg("-x")
+            .arg(lock_path(d.path()))
+            .args(["sleep", "120"])
+            .spawn()
+            .expect("spawn flock(1)"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Command::new("flock")
+        .arg("-n")
+        .arg("-x")
+        .arg(lock_path(d.path()))
+        .arg("true")
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(Instant::now() < deadline, "flock(1) never took the lock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = expect_refused(d.path(), INPROC, "hostile holder text");
+    drop(holder);
+    assert!(err.contains("is in use"), "busy line expected: {err:?}");
+    let bad: Vec<char> = err.chars().filter(|c| c.is_control() && *c != '\n').collect();
+    assert!(bad.is_empty(), "raw control characters in stderr: {err:?}");
+    assert_eq!(
+        err.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "the refusal must be exactly one line: {err:?}"
+    );
 }
