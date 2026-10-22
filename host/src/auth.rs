@@ -404,6 +404,45 @@ pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
     format!("{h}.{p}.{sig}")
 }
 
+/// The claim names `restactd token mint` never lets `--claim` set: the identity and time claims
+/// the verifier reads into typed fields, plus the sub-token and delegation claims.
+pub(crate) const MINT_RESERVED_CLAIMS: [&str; 12] =
+    ["sub", "exp", "iat", "nbf", "aud", "iss", "prefix", "act", "grant", "roles", "groups", "scope"];
+
+/// The claims `restactd token mint` signs (restact#505), built with the names the verifier reads
+/// (`sub`, `exp`, `roles`, `groups`, the space-joined `scope`), so the command and
+/// [`authenticate`] cannot disagree. `exp` is `now + ttl_secs`. An `extra` pair whose name is in
+/// [`MINT_RESERVED_CLAIMS`] is dropped: it never displaces an identity, time, sub-token or
+/// delegation claim. Values are strings, which the verifier exposes by name to `claim:K=V`.
+pub(crate) fn mint_cli_claims(
+    sub: &str,
+    roles: &[String],
+    groups: &[String],
+    scopes: &[String],
+    extra: &[(String, String)],
+    now: u64,
+    ttl_secs: u64,
+) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (k, v) in extra {
+        if !MINT_RESERVED_CLAIMS.contains(&k.as_str()) {
+            m.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+    }
+    m.insert("sub".into(), serde_json::Value::String(sub.to_string()));
+    m.insert("exp".into(), serde_json::json!(now.saturating_add(ttl_secs)));
+    if !roles.is_empty() {
+        m.insert("roles".into(), serde_json::json!(roles));
+    }
+    if !groups.is_empty() {
+        m.insert("groups".into(), serde_json::json!(groups));
+    }
+    if !scopes.is_empty() {
+        m.insert("scope".into(), serde_json::Value::String(scopes.join(" ")));
+    }
+    serde_json::Value::Object(m)
+}
+
 /// Flatten the JWT payload's scalar members (string/number/bool) into a
 /// `name → string` map for `claim:<k>=<v>` matching. Arrays/objects are skipped
 /// (the typed `scope`/`roles` claims are handled separately).
@@ -791,6 +830,42 @@ mod tests {
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
         assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
+    }
+
+    /// restact#505: `restactd token mint` builds its claims through one function and signs them
+    /// with `mint_hs256`, so the command and the verifier cannot disagree on claim names. This
+    /// fails to compile until `mint_cli_claims` exists with exactly this signature.
+    #[test]
+    fn token_mint_claims_round_trip_through_the_verifier_with_the_same_names() {
+        let claims = mint_cli_claims(
+            "bob",
+            &["editor".to_string(), "admin".to_string()],
+            &["eng".to_string(), "oncall".to_string()],
+            &["read".to_string(), "write".to_string()],
+            &[("dept".to_string(), "eng".to_string()), ("level".to_string(), "7".to_string())],
+            1000,
+            3600,
+        );
+        assert_eq!(claims["exp"], serde_json::json!(4600), "exp = now + ttl_secs");
+        let token = mint_hs256(&claims, SECRET);
+        let p = authenticate(Some(&token), Some(SECRET), 1001).unwrap();
+        assert_eq!(p.subject.as_deref(), Some("bob"));
+        assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
+        assert_eq!(p.groups, vec!["eng".to_string(), "oncall".to_string()]);
+        assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
+        assert_eq!(p.claims.get("level").map(String::as_str), Some("7"));
+        assert!(p.sub_scope.is_none(), "an ordinary bearer, never a sub-token");
+        assert!(authenticate(Some(&token), Some(SECRET), 4600).is_err(), "expires at now + ttl");
+        // An extra claim never displaces sub, exp, aud, prefix, act or grant.
+        let c = mint_cli_claims(
+            "bob", &[], &[], &[],
+            &[("sub".into(), "root".into()), ("exp".into(), "9999999999".into()), ("aud".into(), SUBTOKEN_AUD.into())],
+            1000, 60,
+        );
+        assert_eq!(c["sub"], "bob");
+        assert_eq!(c["exp"], serde_json::json!(1060));
+        assert!(c.get("aud").is_none());
     }
 
     // ---- trusted forwarded-identity headers (Phase 1, ADR-0026) -------------

@@ -210,9 +210,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put(self, object_path, principal, incoming, if_match)
+        WasmtimeExecutor::object_put(self, object_path, principal, incoming, pre)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -235,8 +235,9 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes)
+        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
     }
     fn object_get_blob(
         &self,
@@ -290,9 +291,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, if_match)
+        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)
@@ -312,14 +313,16 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: BTreeMap<String, String>,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other)
+        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, pre)
     }
     fn secret_mount_delete(
         &self,
         object_path: &str,
         principal: &Principal,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::secret_mount_delete(self, object_path, principal)
+        WasmtimeExecutor::secret_mount_delete(self, object_path, principal, pre)
     }
 }

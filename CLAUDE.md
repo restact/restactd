@@ -135,6 +135,10 @@ below are the ones a session can break by not knowing them:
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal.
+- **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
+  `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
+  with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
+  the port to free.
 - **PostgreSQL is fail-safe on TLS.** `RESTACT_DATABASE_URL` defaults to `sslmode=require`; the
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out. `RESTACT_DATABASE_URL` on a binary built
