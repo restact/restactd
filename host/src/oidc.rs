@@ -190,7 +190,7 @@ impl HttpJwksProvider {
         // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
         // every read, so a slow-drip response cannot outlast it.
         //
-        // F1 item 6: never follow a redirect. `jwks_url_is_secure` (`lib.rs`)
+        // F1 item 6: never follow a redirect. `secure_jwks_url` (`lib.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
@@ -220,7 +220,7 @@ impl HttpJwksProvider {
         // ADR-0100 ruling 9 (2026-09-24, P-3): `ureq`'s `Error` `Display`
         // reproduces the exact request URL, verbatim -- userinfo included
         // when `self.url` carries one (a loopback `http://user:pass@…` is
-        // permitted by `jwks_url_is_secure`). Scrub every occurrence of
+        // permitted by `secure_jwks_url`). Scrub every occurrence of
         // `self.url`'s own userinfo from the resulting text before it can
         // reach `OidcError::Jwks`'s `Display` (stderr, JSON mode alike).
         let mut resp = self.agent.get(&self.url).call().map_err(|e| {

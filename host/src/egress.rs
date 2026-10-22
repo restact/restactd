@@ -3144,7 +3144,7 @@ pub(crate) fn send(
     // Dial the `url::Url` serialization: ureq 3 sends `http::Uri` bytes verbatim,
     // and the two parsers differ on which path/query bytes they percent-encode
     // (restact#502). The destination is not at stake (the resolver is pinned).
-    let url = url::Url::parse(&target).map_err(|_| upstream_bad_request("BadUrl"))?;
+    let url = url::Url::parse(&target).map_err(|_| upstream_bad_request("InvalidUrl"))?;
     let mut request = ureq::http::Request::builder()
         .method(spliced.method.as_str())
         .uri(url.as_str());
@@ -3153,22 +3153,19 @@ pub(crate) fn send(
         if is_host_owned_header(name) {
             continue;
         }
-        // `set` semantics: a repeated name replaces the earlier value.
         match (
             ureq::http::HeaderName::from_bytes(name.as_bytes()),
             ureq::http::HeaderValue::from_str(value),
         ) {
-            (Ok(n), Ok(v)) => {
+            // ureq 2 accepted visible ASCII (plus tab) only and appended repeats.
+            (Ok(n), Ok(v)) if value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) => {
                 if let Some(h) = request.headers_mut() {
-                    h.insert(n, v);
+                    h.append(n, v);
                 }
             }
             _ => return Err(upstream_bad_request("BadHeader")),
         }
     }
-    let request = request
-        .body(spliced.body.as_slice())
-        .map_err(|_| upstream_bad_request("BadHeader"))?;
     let started = std::time::Instant::now();
     // From here on the call has spent something, so every return carries what it
     // spent (D6): a refusal that reported zeros made a slow origin and an
@@ -3178,7 +3175,19 @@ pub(crate) fn send(
         bytes_in: 0,
         wall_ms: started.elapsed().as_millis() as u64,
     };
-    let outcome = agent.run(request);
+    // An empty body runs as `()`: ureq 3 would add `content-length: 0` to a
+    // `&[]` body, which a GET/HEAD/DELETE must not carry (RFC 9110 8.6).
+    let outcome = if spliced.body.is_empty() {
+        match request.body(()) {
+            Ok(r) => agent.run(r),
+            Err(_) => return Err(upstream_bad_request("BadHeader")),
+        }
+    } else {
+        match request.body(spliced.body.as_slice()) {
+            Ok(r) => agent.run(r),
+            Err(_) => return Err(upstream_bad_request("BadHeader")),
+        }
+    };
     // An upstream 4xx/5xx is a RESPONSE, not an error (D9): `http_status_as_error`
     // is off on the agent, so 4xx/5xx and 3xx alike arrive as `Ok` and are judged
     // below. A 3xx is the one status that is a refusal.
@@ -3326,12 +3335,15 @@ fn is_host_owned_header(name: &str) -> bool {
 fn upstream_reason(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(s) => format!("status {s}"),
-        // Connect, TLS handshake and timeout failures, all collapsed (the TLS cause
-        // is deliberately not distinguished).
-        ureq::Error::Io(_)
-        | ureq::Error::Timeout(_)
-        | ureq::Error::Tls(_)
-        | ureq::Error::Rustls(_) => "connection or timeout".to_string(),
+        // A refused connect and a failed TLS handshake keep ureq 2's label (the TLS
+        // cause is deliberately not distinguished).
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            "ConnectionFailed".to_string()
+        }
+        ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+            "ConnectionFailed".to_string()
+        }
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) => "connection or timeout".to_string(),
         ureq::Error::ConnectionFailed => "ConnectionFailed".to_string(),
         ureq::Error::HostNotFound => "Dns".to_string(),
         ureq::Error::Protocol(_) => "BadStatus".to_string(),

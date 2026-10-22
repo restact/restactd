@@ -308,6 +308,7 @@ impl HostProc {
 pub fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
         Ok(resp) => resp.status().as_u16(),
+        Err(ureq::Error::StatusCode(c)) => c,
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }

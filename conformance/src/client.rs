@@ -31,7 +31,7 @@ impl Client {
         // variables by default; ureq 2 never did.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            // ureq 2's default: follow up to 5 redirects, then hand back the last response.
+            // Follow up to 5 redirects, then hand back the last response rather than erroring.
             .max_redirects(5)
             .max_redirects_will_error(false)
             .proxy(None)
@@ -75,11 +75,14 @@ impl Client {
             }
             req = req.header(*k, *v);
         }
-        let req = req
-            .body(body.unwrap_or_default())
-            .map_err(|e| format!("transport: {e}"))?;
-        let mut resp = match self.agent.run(req) {
-            Ok(r) => r,
+        // No body runs as `()`: a `&[]` body would add `content-length: 0` to a GET.
+        let sent = match body.filter(|b| !b.is_empty()) {
+            Some(b) => req.body(b).map(|r| self.agent.run(r)),
+            None => req.body(()).map(|r| self.agent.run(r)),
+        };
+        let mut resp = match sent {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(format!("transport: {e}")),
             Err(e) => return Err(format!("transport: {e}")),
         };
         let status = resp.status().as_u16();
