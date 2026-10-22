@@ -333,7 +333,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
     // processes, so there would be nothing for a file lock to protect.
     let mut fs_dir: Option<&str> = None;
-    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(std::path::Path::new(dir)));
+    let data_dir_lock = data_dir.and_then(lock_data_dir);
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
@@ -342,23 +342,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
-                // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
-                // falling back to an ephemeral MemStore would lose every write at
-                // the next restart, which is data loss disguised as a working
-                // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
-                // corrupt format.json, or a corrupt deployments.json/
-                // registrations.json), matching the bad-RESTACT_DATABASE_URL
-                // precedent above and the lock-establishment fatal pair below.
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
-                );
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
-                );
-                std::process::exit(1);
+                fatal_cannot_open_data_dir(dir, &e);
             }
         },
         None => {
@@ -380,36 +364,71 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     }
 }
 
+/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// for the store's own open and for the lock file's.
+fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
+    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
+    // falling back to an ephemeral MemStore would lose every write at
+    // the next restart, which is data loss disguised as a working
+    // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
+    // corrupt format.json, or a corrupt deployments.json/
+    // registrations.json), matching the bad-RESTACT_DATABASE_URL
+    // precedent above and the lock-establishment fatal pair below.
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
+    );
+    std::process::exit(1);
+}
+
 /// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
-/// A directory with an interrupted restore's marker, or one another process holds, is fatal.
-/// A filesystem that cannot lock only warns. Parent-only: a worker never calls this and
-/// inherits the descriptor instead.
-fn lock_data_dir(dir: &std::path::Path) -> Option<Arc<datadir_lock::DataDirLock>> {
-    if datadir_lock::restore_marker_present(dir) {
-        tracing::error!(
-            target: telemetry::facade::TARGET_BOOT,
-            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
-            dir.display(),
-            datadir_lock::RESTORE_MARKER
-        );
-        std::process::exit(1);
-    }
-    match datadir_lock::acquire_server(dir, &datadir_lock::FlockProbe) {
-        Ok(datadir_lock::ServerLock::Held(lock)) => {
-            if std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") {
-                lock.inherit_across_exec();
-            }
-            Some(Arc::new(lock))
-        }
+/// A lock file that cannot be opened is the same fatal as an unopenable data directory, and a
+/// directory another process holds is fatal. The lock comes before the restore-marker check, so a
+/// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
+/// filesystem that cannot lock warns. Parent-only: a worker never calls this and inherits the
+/// descriptor instead.
+fn lock_data_dir(dir: &str) -> Option<Arc<datadir_lock::DataDirLock>> {
+    let path = std::path::Path::new(dir);
+    let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
+        Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
         Ok(datadir_lock::ServerLock::Unlocked { warning }) => {
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
             None
         }
+        // Under process isolation the cross-process coordinator creates the same `locks`
+        // directory next and refuses a non-directory there with its own, byte-pinned fatal pair
+        // (`select_fs_coordinator`); leave that case to it.
+        Err(datadir_lock::ServerRefusal::Open(e))
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") =>
+        {
+            return None;
+        }
+        Err(datadir_lock::ServerRefusal::Open(e)) => fatal_cannot_open_data_dir(dir, &e),
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
+    };
+    if datadir_lock::restore_marker_present(path) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
+            path.display(),
+            datadir_lock::RESTORE_MARKER
+        );
+        std::process::exit(1);
     }
+    let lock = held?;
+    if std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") {
+        lock.inherit_across_exec();
+    }
+    Some(Arc::new(lock))
 }
 
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
@@ -1101,7 +1120,13 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;
-    let result = rt.block_on(serve(builder));
+    // `serve` leaves the data-directory lock here instead of dropping it: a verb that outlived
+    // its request keeps writing on a blocking thread until the runtime is dropped, and the
+    // directory must stay locked until then (ADR-0125 D1).
+    let mut data_dir_lock = None;
+    let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    drop(rt);
+    drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).
     // Known cosmetic residual (review C.7b m-5/R2-4, non-blocking, same shape as
     // the pre-existing one for spans): a `spawn_blocking` invocation still running
@@ -1124,7 +1149,10 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
 
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
-async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
+async fn serve(
+    mut builder: HostBuilder,
+    lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
+) -> anyhow::Result<()> {
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -1199,6 +1227,9 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         listeners,
         data_dir_lock,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
+    // directory locked until the runtime is gone.
+    lock_out.clone_from(&data_dir_lock);
     // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
     // `off` revokes every stored grant (in the shared store on a multi-node
     // backend) BEFORE the first request, and a revocation that cannot be
@@ -1832,7 +1863,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if let Some(lock) = &data_dir_lock {
         lock.mark_serving();
     }
-    // `data_dir_lock` stays owned by this function, so the directory stays locked until the
+    // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
     // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
     let stopping_lock = data_dir_lock.clone();
     // Connect info: the delegation token endpoints rate-limit per source address

@@ -75,12 +75,17 @@ stripe files.
   `fatal: data directory /data is in use (restactd restore, pid 812, since 1792512000)`. A
   filesystem store is not a cluster backend (ADR-0072). Docker, Kubernetes and systemd restart
   policies retry and succeed once the holder exits.
-- When the filesystem cannot lock (any error other than "would block", as on some network
-  filesystems), the server warns once and serves unlocked, and the offline commands refuse with
+- The lock file is opened without following a symlink and must be a regular file. A lock file that
+  cannot be opened (a permissions error, a directory or a symlink in its place) is the same fatal
+  as an unopenable data directory (`fatal: cannot open RESTACT_DATA_DIR=<dir>: <error>`, exit 1),
+  never a warning. The server holds the lock until the process stops writing: `run` drops it after
+  the Tokio runtime, which waits for verbs still running on blocking threads.
+- When the filesystem cannot lock (the `flock` itself fails with any error other than "would
+  block", as on some network filesystems), the server warns once and serves unlocked, and the offline commands refuse with
   exit 3 because they cannot prove the directory is free. ADR-0072's boot probe still makes process
   isolation fatal on such a filesystem.
-- A host that finds `<data-dir>/RESTORE-IN-PROGRESS.json` (an interrupted restore, D3), readable or
-  not, refuses to start, exit 1, and names the `restactd restore` command that finishes it.
+- A host that takes the lock and then finds `<data-dir>/RESTORE-IN-PROGRESS.json` (an interrupted
+  restore, D3), readable or not, refuses to start, exit 1, and names the `restactd restore` command that finishes it.
 
 The holder text is never trusted for more than that. A stale or forged one can change the exit
 code, or send a live checkpoint's request to the `RESTACT_BIND` address while no server listens
