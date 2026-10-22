@@ -1064,6 +1064,8 @@ mod tests {
     /// `json.dumps` of a ~60 MB structure exceeds the 24 MiB heap cap: it must raise
     /// `MemoryError` (as `[0] * 10**9` does) instead of building the string.
     #[test]
+    #[ignore = "monty 1.1.0 defect, restact#454"]
+    // Root cause: monty 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
     fn json_dumps_past_the_heap_cap_raises_memory_error() {
         let small = run(
             b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
@@ -1080,6 +1082,8 @@ mod tests {
     /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
     /// or `SyntaxError`), not overflow the native stack in the parser.
     #[test]
+    #[ignore = "monty 1.1.0 defect, restact#454"]
+    // Root cause: monty 1.1.0 does not bound left-leaning binary chains, so dropping the deep AST overflows the native stack.
     fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
         let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
         assert_eq!(String::from_utf8(small).unwrap(), "2");
