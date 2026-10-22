@@ -9,6 +9,8 @@
 
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use c7a_host::{spawn_expect_exit, status_of, HostProc};
 use std::path::PathBuf;
