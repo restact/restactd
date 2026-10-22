@@ -7781,6 +7781,57 @@ mod tests {
         assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
     }
 
+    /// restact#182 review M6: the create-only check (`If-None-Match: *`) and the write
+    /// it guards are ONE critical section under the coordinator's per-object lock.
+    /// Deterministic interleave: the test holds that lock itself, starts the
+    /// create-only PUT on another thread, proves it is parked on the lock (it has not
+    /// returned), then lands a concurrent writer's object and releases. A check done
+    /// BEFORE the lock saw the object absent and overwrites the concurrent writer
+    /// (204); a check inside the lock sees it and refuses (412), leaving the winner's
+    /// bytes. Mutation check: evaluating the precondition ahead of `with_locks` turns
+    /// this RED.
+    #[test]
+    fn m182_create_only_check_and_write_share_one_critical_section() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let path = "co182/interleave";
+        let done = AtomicBool::new(false);
+        let mut seen_parked = false;
+        let result = std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                let mut inc = BTreeMap::new();
+                inc.insert("v".to_string(), "loser".to_string());
+                let r = exec.object_put_cond(path, &alice(), inc, None, Some("*"));
+                done.store(true, Ordering::SeqCst);
+                r
+            });
+            exec.ctx
+                .coordinator
+                .with_locks(&[path], &mut || {
+                    // Give the create-only PUT every chance to run to completion; it
+                    // must instead be waiting for the lock this closure holds.
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    seen_parked = !done.load(Ordering::SeqCst);
+                    // A concurrent writer creates the object while we hold the lock.
+                    let mut cur = BTreeMap::new();
+                    cur.insert("$owner".to_string(), "alice".to_string());
+                    cur.insert("v".to_string(), "winner".to_string());
+                    exec.ctx.store.put_attrs(path, &cur).expect("concurrent create");
+                    Ok(())
+                })
+                .expect("hold the lock");
+            h.join().expect("create-only thread")
+        });
+        assert!(seen_parked, "intercept: the create-only PUT must be parked on the object lock, not finished");
+        assert!(
+            matches!(result, Err(InvokeError::PreconditionFailed(_))),
+            "the check must run under the lock and see the concurrent create: {result:?}"
+        );
+        let after = exec.ctx.store.get_attrs(path).expect("attrs");
+        assert_eq!(after.get("v").map(String::as_str), Some("winner"), "{after:?}");
+    }
+
     /// RED (#450): the conditional commit's `@shared/<def>` merge never runs the
     /// per-object size caps: a 600 KB buffered shared value folded into a reload that a
     /// concurrent writer grew by another 600 KB overshoots the 1 MiB cap.

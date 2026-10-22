@@ -22120,13 +22120,264 @@ async fn create_only_put_does_not_bypass_write_authority() {
         .body(Body::from(br#"{"v":"bob"}"#.to_vec()))
         .unwrap();
     let (s, _, _) = send(&st, req).await;
-    assert!(
-        s == StatusCode::FORBIDDEN || s == StatusCode::PRECONDITION_FAILED,
-        "a non-owner's create-only PUT on an existing object must be refused, got {s}"
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "a non-owner's create-only PUT on an existing object is 403, never 412 (RFC 9110 13.2.2: authority first)"
     );
     let (s, body) = get_as(&st, "/v1/co182/owned", &alice).await;
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("alice") && !body.contains("bob"), "{body}");
+}
+
+// ---- #182 / #245 review fixes: one precondition rule ---------------------
+
+/// A request with raw header bytes (so an obs-text value and repeated lines can be
+/// sent) and an optional bearer token.
+fn raw_req(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    ctype: &str,
+    body: &[u8],
+    hdrs: &[(&str, &[u8])],
+) -> Request<Body> {
+    let mut rb = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        rb = rb.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if !body.is_empty() {
+        rb = rb.header(header::CONTENT_TYPE, ctype);
+    }
+    for (k, v) in hdrs {
+        rb = rb.header(*k, axum::http::HeaderValue::from_bytes(v).unwrap());
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+async fn etag182(st: &Arc<AppState>, uri: &str, token: Option<&str>) -> String {
+    let (s, h, _) = send(st, raw_req("GET", uri, token, "", b"", &[])).await;
+    assert_eq!(s, StatusCode::OK, "GET {uri}");
+    h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag").to_string()
+}
+
+/// I4: a caller who may not write is refused 403 for `If-None-Match: *` on an
+/// ABSENT and on an EXISTING object under a governed tree (ADR-0062 creation gate),
+/// and for a matching and a non-matching `If-Match`, never 412 (RFC 9110 13.2.2).
+#[tokio::test]
+async fn non_writer_gets_403_not_412_for_either_precondition_header() {
+    let st = auth_state_governed();
+    let (alice, bob) = alice_bob();
+    // alice anchors a governed tree only she may write, and owns a child in it.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/gv182",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/gv182/child", &alice, br#"{"v":"alice"}"#).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/gv182/child", Some(&alice)).await;
+
+    let cases: [(&str, &str, &[u8]); 5] = [
+        ("absent + *", "/v1/gv182/new", b"*"),
+        ("existing + *", "/v1/gv182/child", b"*"),
+        ("existing + other INM tag", "/v1/gv182/child", b"\"nope\""),
+        ("existing + matching If-Match", "/v1/gv182/child", etag.as_bytes()),
+        ("existing + stale If-Match", "/v1/gv182/child", b"\"nope\""),
+    ];
+    for (i, (what, uri, val)) in cases.iter().enumerate() {
+        let name = if i < 3 { "if-none-match" } else { "if-match" };
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", uri, Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{what}: {}", String::from_utf8_lossy(&b));
+    }
+    // An ungoverned bare create is refused 403 by the ADR-0085 gate even with `*`.
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/zzz182/never", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[("if-none-match", b"*")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "creation gate: absent + * by a non-creator");
+    let (s, body) = get_as(&st, "/v1/gv182/child", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("alice") && !body.contains("bob"), "{body}");
+    assert_eq!(get_as(&st, "/v1/gv182/new", &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+/// I1: the blob path honours both headers against the blob ETag.
+#[tokio::test]
+async fn blob_put_honours_if_match_and_if_none_match_against_the_blob_etag() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_blob_with("/v1/bl182/b", b"v1-bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/bl182/b", None).await;
+
+    // If-None-Match: <current blob ETag> -> 412, unchanged.
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-none-match", etag.as_str())])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    // Weak comparison: W/ is stripped for If-None-Match.
+    let weak = format!("W/{etag}");
+    let (s, _, _) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-none-match", weak.as_str())])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak INM match");
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v1-bytes", "a refused blob PUT changes nothing");
+
+    // If-Match: "nope" -> 412, unchanged.
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-match", "\"nope\"")])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v1-bytes");
+
+    // If-Match with the right tag (also inside a list) -> 204.
+    let list = format!("\"nope\", {etag}");
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-match", list.as_str())])).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v2-bytes");
+}
+
+/// I1 negative: a non-writer's blob PUT with either header is 403, not 412.
+#[tokio::test]
+async fn blob_put_precondition_does_not_bypass_write_authority() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let (s, _, _) = send(&st, raw_req("PUT", "/v1/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[])).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/bl182/own", Some(&alice)).await;
+    for (name, val) in [("if-match", etag.as_bytes()), ("if-match", b"\"nope\""), ("if-none-match", b"*"), ("if-none-match", b"\"nope\"")] {
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", "/v1/bl182/own", Some(&bob), "application/octet-stream", b"bob-bytes", &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{name}: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, b) = send(&st, raw_req("GET", "/v1/bl182/own", Some(&alice), "", b"", &[])).await;
+    assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"alice-bytes"[..]));
+}
+
+/// I2: the secrets mount honours `If-None-Match: *` (412 over an existing value,
+/// backend untouched; 204 on an absent one) and answers 400 invalid-input for
+/// `If-Match` or a non-`*` `If-None-Match`: its values have no ETag.
+#[tokio::test]
+async fn secrets_mount_put_honours_create_only_and_refuses_other_preconditions() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let put = |hdrs: Vec<(&'static str, &'static [u8])>, v: &'static str| {
+        let st = st.clone();
+        let alice = alice.clone();
+        let uri = uri.clone();
+        async move {
+            let body = serde_json::json!({ "value": v }).to_string();
+            let (s, _, b) =
+                send(&st, raw_req("PUT", &uri, Some(&alice), "application/json", body.as_bytes(), &hdrs)).await;
+            (s, String::from_utf8_lossy(&b).to_string())
+        }
+    };
+
+    // Absent value + `*` -> 204 (created).
+    let (s, b) = put(vec![("if-none-match", b"*")], "sk_first").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let v1 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    assert_eq!(v1.map(|x| x.0), Some(1));
+
+    // Existing value + `*` -> 412, backend value unchanged.
+    let (s, b) = put(vec![("if-none-match", b"*")], "sk_second").await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+    assert!(b.contains("precondition-failed"), "{b}");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v1, "a refused PUT never reaches the backend");
+
+    // If-Match (any form) and a non-`*` If-None-Match -> 400 invalid-input, nothing written.
+    for (name, val) in [
+        ("if-match", &b"\"abc\""[..]),
+        ("if-match", &b"*"[..]),
+        ("if-none-match", &b"\"abc\""[..]),
+    ] {
+        let (s, b) = put(vec![(name, val)], "sk_third").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {b}");
+        assert!(b.contains("invalid-input"), "{name}: {b}");
+        assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v1, "{name}: nothing written");
+    }
+    // Unconditional PUT still rotates.
+    let (s, b) = put(vec![], "sk_fourth").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).map(|x| x.0), Some(2));
+}
+
+/// M1: a method the verb plane has no route for (an undeployed verb) is 404, the
+/// same answer OPTIONS gives, not a 405 without `Allow`.
+#[tokio::test]
+async fn put_to_an_undeployed_verb_is_404() {
+    let st = fresh_state();
+    let (s, _, b) = send(&st, put_json_with("/v1/m1obj:nosuchverb", br#"{"v":1}"#, &[])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&b));
+    let (s, h, _) = send(&st, raw_req("OPTIONS", "/v1/m1obj:nosuchverb", None, "", b"", &[])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "OPTIONS agrees: {h:?}");
+}
+
+/// M3: one parser for the data-plane `If-Match` / `If-None-Match`, on PUT and GET.
+/// Malformed -> 400 invalid-input and the PUT changes nothing.
+#[tokio::test]
+async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/m3/x", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let bad: [(&str, &[u8]); 5] = [
+        ("if-none-match", b"*, \"x\""),
+        ("if-none-match", b"abc"),
+        ("if-none-match", b"\"\xff\""),
+        ("if-match", b"\"\xff\""),
+        ("if-match", b"abc"),
+    ];
+    for (name, val) in bad {
+        let shown = format!("{name}: {}", String::from_utf8_lossy(val));
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", "/v1/m3/x", None, "application/json", br#"{"v":"new"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "PUT {shown}: {}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("invalid-input"), "PUT {shown}");
+        let (s, _, b) = send(&st, raw_req("GET", "/v1/m3/x", None, "", b"", &[(name, val)])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "GET {shown}: {}", String::from_utf8_lossy(&b));
+    }
+    let (_, _, b) = body_of(&st, "/v1/m3/x").await;
+    assert!(String::from_utf8_lossy(&b).contains("orig"), "a refused PUT changes nothing");
+}
+
+/// M3: repeated header lines combine as one comma list, so a matching tag on any
+/// line counts (PUT -> 412 and unchanged; GET -> 304), and a weak validator
+/// matches for `If-None-Match`.
+#[tokio::test]
+async fn repeated_if_none_match_lines_combine_on_put_and_get() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/m3/y", None).await;
+    let lines: [(&str, &[u8]); 2] = [("if-none-match", b"\"nope\""), ("if-none-match", etag.as_bytes())];
+    let (s, _, b) = send(&st, raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &lines)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/m3/y").await;
+    assert!(String::from_utf8_lossy(&b).contains("orig"));
+    let (s, _, _) = send(&st, raw_req("GET", "/v1/m3/y", None, "", b"", &lines)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED, "GET with a matching tag on the second line");
+    // Weak comparison.
+    let weak = format!("W/{etag}");
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &[("if-none-match", weak.as_bytes())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak INM match");
+    // If-Match is strong: a weak validator never matches.
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &[("if-match", weak.as_bytes())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak If-Match never matches");
 }
 
 // ---- #245 ---------------------------------------------------------------

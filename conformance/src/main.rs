@@ -344,7 +344,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
     // methods; OPTIONS on the same path reports the same set.
-    r.run("CORE/METH-05", "§taxonomy", Should, |c| {
+    r.run("CORE/METH-08", "§taxonomy", Should, |c| {
         let bad = c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?;
         status(&bad, 405)?;
         let got = bad.allow.clone().ok_or("405 without an Allow header")?;
