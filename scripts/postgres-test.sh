@@ -245,6 +245,30 @@ wait $burst_pids
 n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/race/1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
 [ "$n" = "20" ] && ok "20 concurrent cross-node writes: all 20 fields present (no lost update)" || bad "lost update: $n/20 fields survived"
 
+# 2b. Create-only PUT cross-node (restact#182): 8 racing `If-None-Match: *` first-creates on
+# ONE path, alternating nodes, resolve to exactly one 204 and seven 412s -- the check and the
+# write share the advisory lock, so two nodes cannot both see the object absent.
+codir=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-co.XXXXXX")
+co_pids=""
+for i in $(seq 1 8); do
+  if [ $((i % 2)) -eq 0 ]; then conode="$A"; else conode="$B"; fi
+  curl -s -m 15 -o /dev/null -w "%{http_code}" -X PUT -H "Authorization: Bearer $ALICE" \
+    -H 'content-type: application/json' -H 'If-None-Match: *' -d "{\"writer\":\"w$i\"}" \
+    "$conode/v1/co182/race" >"$codir/$i" &
+  co_pids="$co_pids $!"
+done
+# shellcheck disable=SC2086
+wait $co_pids
+cwin=0; cref=0
+for i in $(seq 1 8); do
+  cc=$(cat "$codir/$i" 2>/dev/null)
+  case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac
+done
+rm -rf "$codir"
+[ "$cwin" = "1" ] && [ "$cref" = "7" ] \
+  && ok "8 racing cross-node create-only PUTs: one 204, seven 412" \
+  || bad "cross-node create-only race: got ${cwin}x204, ${cref}x412 (want 1x204 + 7x412)"
+
 # 3. Idempotency replay cross-node: key on A, repeat on B -> replay (side effect once).
 r1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/v1/counters/idem:increment")
 r2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$B/v1/counters/idem:increment")

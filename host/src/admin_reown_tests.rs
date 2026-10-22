@@ -1412,14 +1412,14 @@ impl Executor for ConflictExec {
     fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
     fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<std::collections::BTreeMap<String, String>> { self.inner.object_get(p, who) }
-    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, if_match: Option<&str>) -> Result<bool, InvokeError> {
-        self.inner.object_put(p, who, incoming, if_match)
+    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
+        self.inner.object_put(p, who, incoming, pre)
     }
     fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
-    fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes) }
+    fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes, pre) }
     fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }
     fn object_get_blob(&self, p: &str, who: &crate::auth::Principal) -> Option<(String, Vec<u8>)> { self.inner.object_get_blob(p, who) }
     fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
@@ -1433,15 +1433,15 @@ impl Executor for ConflictExec {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
-    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, if_match: Option<&str>) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, if_match)
+    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
+        self.inner.object_delete(p, who, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
     fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
-    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(p, who, value, other)
+    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put(p, who, value, other, pre)
     }
-    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who) }
+    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre) }
 }
 
 /// Every `admin reown by` audit line captured so far.

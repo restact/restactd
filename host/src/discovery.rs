@@ -50,9 +50,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "code-management",
         "conditional-requests",
         // Guaranteed atomic single-resource conditional writes (ADR-0061): the
-        // reference host evaluates a data-plane `If-Match` INSIDE the object's write
-        // lock, so the check and the write are one compare-and-swap — at most one of
-        // two racing conditional writers succeeds, the other gets 412. This is
+        // reference host evaluates a data-plane `If-Match` and `If-None-Match` (so
+        // `If-None-Match: *` create-only too) INSIDE the object's write lock, after
+        // the write-authority check, so the check and the write are one
+        // compare-and-swap — at most one of two racing conditional writers succeeds,
+        // the other gets 412. This is
         // STRONGER than the base `conditional` level's best-effort precondition
         // (which permits last-writer-wins); a client may rely on lost-update-free
         // optimistic concurrency only when this token is present. Unconditional here
