@@ -25,7 +25,6 @@ rust-version = "1.99"
 # same release of its siblings. bump-version.sh keeps them equal to the workspace version.
 [workspace.dependencies]
 restact-cwasm = { path = "host/cwasm", version = "=0.0.0" }
-restactd = { path = "host", version = "=0.0.0" }
 
 # Security-critical host: encode the invariants we already satisfy so they can't
 # silently rot (BP-H1). The host contains zero `unsafe` and zero panicking calls

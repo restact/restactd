@@ -41,9 +41,10 @@ make check-version          # the script's own tests, then --check
 3. Merge it when CI is green.
 4. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 5. Approve the workflow's protected environments when the run reaches them.
+6. Once the release exists, refresh the bridge pins: `plugins/tools/update-mcp-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 
 ## If `Cargo.lock` moved too far
 
-The bump edits only the members' `version` lines. If `git diff Cargo.lock` shows anything else, a dependency changed: revert that part and send it as a separate pull request.
+The bump edits `Cargo.lock` as text and edits only the members' `version` lines; it runs no cargo. If `git diff Cargo.lock` shows anything else, a cargo command run after the bump (a build, `cargo update`) moved a dependency. Revert that part and send it as a separate pull request.

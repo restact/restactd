@@ -22,7 +22,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SDK_LOCKS="sdk/rust/Cargo.lock examples/word-count-sdk/Cargo.lock examples/summarize-sdk/Cargo.lock examples/clock-probe-sdk/Cargo.lock"
 # Workspace crates other than members that must carry an exact `=` requirement in
 # [workspace.dependencies] (a publishable lockstep crate pins them).
-REQUIRED_REQS="restact-cwasm restactd"
+REQUIRED_REQS="restact-cwasm"
 
 die() { printf 'bump-version: %s\n' "$*" >&2; exit 1; }
 usage() {
@@ -116,7 +116,10 @@ root_facts() {
     sec == "[workspace.package]" && /^version[ \t]*=[ \t]*"/ { print "ws " q($0) }
     sec == "[workspace.dependencies]" && match($0, /[ {,]version[ \t]*=[ \t]*"=[^"]*"/) {
       name = $0; sub(/[ \t]*=.*/, "", name)
-      print "req " name " " substr(q(substr($0, RSTART, RLENGTH)), 2)
+      ver = substr(q(substr($0, RSTART, RLENGTH)), 2)
+      path = ""
+      if (match($0, /[ {,]path[ \t]*=[ \t]*"[^"]*"/)) path = q(substr($0, RSTART, RLENGTH))
+      print "req " name " " ver " " path
     }
   ' "$1"
 }
@@ -151,7 +154,7 @@ unreleased_state() {
   awk '
     /^## / { if (inu) inu = 0 }
     /^## \[Unreleased\][ \t]*$/ { n++; inu = 1; next }
-    inu && NF { filled = 1 }
+    inu && NF && $0 !~ /^#/ { filled = 1 }
     END { if (n == 0) print "none"; else if (n > 1) print "dup"; else if (filled) print "filled"; else print "empty" }
   ' "$1"
 }
@@ -159,17 +162,20 @@ unreleased_state() {
 # ---------------------------------------------------------------------------------------------
 # Writers: each writes the edited copy of $1 to $2.
 # ---------------------------------------------------------------------------------------------
-edit_root() { # edit_root SRC DST VERSION
-  VER="$3" awk '
-    function q(s,   a) { split(s, a, "\""); return a[2] }
+edit_root() { # edit_root SRC DST VERSION NAME... : NAME... are the lockstep requirement keys
+  local src="$1" dst="$2" ver="$3"; shift 3
+  VER="$ver" NAMES="$*" awk '
+    BEGIN { n = split(ENVIRON["NAMES"], l, " "); for (i = 1; i <= n; i++) want[l[i]] = 1 }
     /^[ \t]*\[/ { sec = $0; sub(/[ \t]*(#.*)?$/, "", sec) }
     sec == "[workspace.package]" && /^version[ \t]*=[ \t]*"/ {
       i = index($0, "\""); rest = substr($0, i + 1); j = index(rest, "\"")
       print substr($0, 1, i) ENVIRON["VER"] substr(rest, j); next }
     sec == "[workspace.dependencies]" && match($0, /[ {,]version[ \t]*=[ \t]*"=[^"]*"/) {
+      name = $0; sub(/[ \t]*=.*/, "", name)
+      if (!(name in want)) { print; next }
       print substr($0, 1, RSTART) "version = \"=" ENVIRON["VER"] "\"" substr($0, RSTART + RLENGTH); next }
     { print }
-  ' "$1" >"$2"
+  ' "$src" >"$dst"
 }
 edit_lock() { # edit_lock SRC DST VERSION NAME...
   local src="$1" dst="$2" ver="$3"; shift 3
@@ -227,13 +233,25 @@ load_tree() {
       fail "$d/Cargo.toml ($name): must say version.workspace = true (it has its own version)"
     fi
   done
+  # Only a workspace member's key (or a path = into a member) is lockstep; an external pin is not.
+  LOCK_NAMES=""
+  local pth m
+  while read -r _ r _ pth; do
+    m=0
+    case " $MEMBER_NAMES" in *" $r "*) m=1 ;; esac
+    if [ -n "$pth" ]; then for d in $MEMBER_DIRS; do [ "$pth" = "$d" ] && m=1; done; fi
+    [ $m = 1 ] && LOCK_NAMES="$LOCK_NAMES$r "
+  done <<EOF2
+$(grep '^req ' "$SCRATCH/root.facts")
+EOF2
+  REQ_NAMES="$LOCK_NAMES"
   # exact requirements: each required name once, every other one once too
   local r cnt
   for r in $REQUIRED_REQS; do
+    case " $LOCK_NAMES" in *" $r "*) ;; *) fail "Cargo.toml: [workspace.dependencies] needs exactly one version = \"=X\" requirement for $r, found 0"; continue ;; esac
     cnt="$(grep -c "^req $r " "$SCRATCH/root.facts")"
     [ "$cnt" = 1 ] || fail "Cargo.toml: [workspace.dependencies] needs exactly one version = \"=X\" requirement for $r, found $cnt"
   done
-  REQ_NAMES="$(sed -n 's/^req \([^ ]*\) .*/\1/p' "$SCRATCH/root.facts" | tr '\n' ' ')"
   for r in $REQ_NAMES; do
     cnt="$(grep -c "^req $r " "$SCRATCH/root.facts")"
     [ "$cnt" = 1 ] || fail "Cargo.toml: more than one = requirement for $r"
@@ -262,13 +280,18 @@ check_changelog() { # check_changelog FILE LABEL
   esac
 }
 
-do_check() {
-  load_tree
-  local r got nm
+check_reqs() {
+  local r got
   for r in $REQ_NAMES; do
-    got="$(sed -n "s/^req $r //p" "$SCRATCH/root.facts")"
+    got="$(sed -n "s/^req $r \([^ ]*\).*/\1/p" "$SCRATCH/root.facts")"
     [ "$got" = "$WS_VER" ] || fail "Cargo.toml: $r requires =$got, workspace version is $WS_VER"
   done
+}
+
+do_check() {
+  load_tree
+  local nm
+  check_reqs
   # shellcheck disable=SC2086
   expect_lock "$ROOT/Cargo.lock" "Cargo.lock" "$WS_VER" $MEMBER_NAMES
   check_changelog "$ROOT/CHANGELOG.md" "CHANGELOG.md"
@@ -323,6 +346,7 @@ fi
 # Validate, then build every edited file in the scratch directory
 # ---------------------------------------------------------------------------------------------
 load_tree
+check_reqs
 [ "$ERRS" -eq 0 ] || die "the tree is not consistent; run scripts/release/bump-version.sh --check"
 valid_version "$WS_VER" || die "the current workspace version '$WS_VER' is malformed"
 semver_cmp "$NEW" "$WS_VER"
@@ -333,7 +357,8 @@ EDITS=""   # lines "REL STAGEFILE"
 add_edit() { EDITS="$EDITS$1 $2
 "; }
 
-edit_root "$ROOT/Cargo.toml" "$STAGE/root.toml" "$NEW"
+# shellcheck disable=SC2086
+edit_root "$ROOT/Cargo.toml" "$STAGE/root.toml" "$NEW" $REQ_NAMES
 add_edit Cargo.toml "$STAGE/root.toml"
 # shellcheck disable=SC2086
 edit_lock "$ROOT/Cargo.lock" "$STAGE/root.lock" "$NEW" $MEMBER_NAMES
@@ -389,7 +414,7 @@ root_facts "$STAGE/root.toml" >"$SCRATCH/after.facts"
 [ "$(grep -c '^ws ' "$SCRATCH/after.facts")" = 1 ] && [ "$(sed -n 's/^ws //p' "$SCRATCH/after.facts")" = "$NEW" ] \
   || die "internal error: the staged workspace version did not read back as $NEW"
 for r in $REQ_NAMES; do
-  [ "$(sed -n "s/^req $r //p" "$SCRATCH/after.facts")" = "$NEW" ] || die "internal error: the staged $r requirement did not read back as $NEW"
+  [ "$(sed -n "s/^req $r \([^ ]*\).*/\1/p" "$SCRATCH/after.facts")" = "$NEW" ] || die "internal error: the staged $r requirement did not read back as $NEW"
 done
 # shellcheck disable=SC2086
 expect_lock "$STAGE/root.lock" "staged Cargo.lock" "$NEW" $MEMBER_NAMES
