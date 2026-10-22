@@ -5,8 +5,6 @@
 # (`make build-runners build-examples`); this script then requires them, so a missing
 # runner/example is a failure, never a skip.
 #
-#   * umask 022: the runner image's ambient umask is 002 and integration binaries' bare
-#     tempdir()s land at 0775, which the host refuses (restact#500).
 #   * --no-fail-fast: every binary runs, so one red test does not hide the rest.
 #   * Thread pins are preserved. A binary pinned below is excluded from the main run and
 #     run once, in its own invocation, with its pin:
@@ -18,7 +16,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-umask 022
 export RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_SDK=1
 
 SERIAL=(adr0109_delegation_nosign adr0100_guestlog_accesslog adr0109_delegation_frames_worker adr0109_actor_native)

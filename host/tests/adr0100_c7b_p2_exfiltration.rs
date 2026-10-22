@@ -49,6 +49,9 @@ mod c7a_host;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -144,7 +147,7 @@ fn c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do() {
     let Some(runner) = require_js_runner() else { return };
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let mut host = HostProc::start_in(
         data.path(),
         &[

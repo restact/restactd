@@ -7,9 +7,12 @@
 //! only when the `postgres` feature is off; the postgres build has its own
 //! connect-failure refusal.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test database_url_without_postgres_boot`.
+//! Run with `cargo test -p restactd --test database_url_without_postgres_boot`.
 #![cfg(not(feature = "postgres"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -55,7 +58,7 @@ fn spawn(data: Option<&std::path::Path>, url: &str) -> Child {
 }
 
 fn assert_refuses(with_data_dir: bool) {
-    let dir = tempfile::tempdir().expect("data dir");
+    let dir = private_tempdir::private_tempdir();
     let mut child = spawn(
         with_data_dir.then(|| dir.path()),
         "postgres://restact:pw@127.0.0.1:1/restact?sslmode=require",

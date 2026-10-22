@@ -85,7 +85,7 @@
 //! `tests/*.rs` file compiles as its own binary crate, so this is the
 //! established convention in this tree rather than a new one).
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c1_registrations_events -- --test-threads=4` (each test spawns
 //! its own host on its own ephemeral port).
 
@@ -93,6 +93,9 @@
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -210,7 +213,7 @@ struct HostProc {
 
 impl HostProc {
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
