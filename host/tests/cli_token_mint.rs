@@ -425,7 +425,16 @@ fn the_secret_never_reaches_stdout_or_stderr_on_any_path() {
 // ---- live round trips -------------------------------------------------------------------
 
 fn host() -> (BoundHost, String) {
-    let h = BoundHost::start("127.0.0.1:0", &[("RESTACT_JWT_SECRET", SECRET)]);
+    // BoundHost drops its own data dir on return, so a write would find none; give the host one
+    // that outlives it (the OS temp cleaner removes it).
+    let data = tempfile::tempdir().unwrap().keep();
+    let h = BoundHost::start(
+        "127.0.0.1:0",
+        &[
+            ("RESTACT_JWT_SECRET", SECRET),
+            ("RESTACT_DATA_DIR", data.to_str().unwrap()),
+        ],
+    );
     let base = format!("http://127.0.0.1:{}", h.port.unwrap());
     (h, base)
 }
@@ -523,7 +532,7 @@ fn roles_groups_scopes_and_claims_arrive_as_policy_matchers_do() {
         ("claim", "claim:dept=eng"),
     ] {
         let url = format!("{base}/v1/mint/{name}");
-        let body = json!({"v": "x", "$policy": {"read": [matcher]}}).to_string();
+        let body = json!({"v": "x", "$policy": {"read": ["owner", matcher]}}).to_string();
         let (st, b) = call("PUT", &url, Some(&alice), Some(&body));
         assert!(
             (200..300).contains(&st),
@@ -546,28 +555,39 @@ fn the_host_refuses_the_reserved_subject_the_command_refuses_to_mint() {
     // The refusals above are the guard; this pins the host side of the premise so a change in the
     // server's reserved names breaks here loudly.
     let (_h, base) = host();
-    for sub in ["anonymous"] {
-        let hand = {
-            let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
-            let p = URL_SAFE_NO_PAD.encode(json!({"sub": sub, "exp": now() + 600}).to_string());
-            // the command refuses to mint this subject, so sign it here to prove the host refuses it too
-            use hmac::{Hmac, KeyInit, Mac};
-            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
-            mac.update(format!("{hdr}.{p}").as_bytes());
-            format!(
-                "{hdr}.{p}.{}",
-                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-            )
-        };
-        let (st, _) = call(
-            "PUT",
-            &format!("{base}/v1/mint/reserved"),
-            Some(&hand),
-            Some(r#"{"v":"1"}"#),
-        );
-        assert!(
-            st == 401 || st == 403,
-            "premise: a credential naming {sub} is refused by the host: {st}"
-        );
-    }
+    let sub = "anonymous";
+    let hand = {
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let p = URL_SAFE_NO_PAD.encode(json!({"sub": sub, "exp": now() + 600}).to_string());
+        // the command refuses to mint this subject, so sign it here to prove the host refuses it too
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(format!("{hdr}.{p}").as_bytes());
+        format!(
+            "{hdr}.{p}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        )
+    };
+    let (st, _) = call(
+        "PUT",
+        &format!("{base}/v1/mint/reserved"),
+        Some(&hand),
+        Some(r#"{"v":"1"}"#),
+    );
+    assert!(
+        st == 401 || st == 403,
+        "premise: a credential naming {sub} is refused by the host: {st}"
+    );
+}
+
+#[test]
+fn ttl_accepts_a_day_unit_up_to_thirty_days() {
+    let b = now();
+    let t = token_of(&mint(&["--sub", "alice", "--ttl", "30d"]));
+    let exp = payload(&t)["exp"].as_u64().unwrap();
+    assert!(
+        exp >= b + 2_592_000 && exp <= now() + 2_592_000,
+        "--ttl 30d is 2592000 s: {exp}"
+    );
+    assert_refused(&["--sub", "alice", "--ttl", "31d"], "ttl 31d");
 }

@@ -1,0 +1,184 @@
+//! `restactd healthcheck` (restact#505): one GET against the loopback address in `RESTACT_BIND`.
+
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+/// A failed probe: the process exit code (1 unhealthy, 2 a configuration or usage error) and the
+/// one line to print.
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) code: u8,
+    pub(super) msg: String,
+}
+
+fn usage(msg: String) -> Failure {
+    Failure { code: 2, msg }
+}
+
+/// The addresses to probe for a `RESTACT_BIND` value, in the order the server's own bind tries
+/// them: the value is resolved with `ToSocketAddrs`, like `TcpListener::bind` does, so a host name
+/// such as `localhost` yields every address it resolves to. An unspecified address maps to the
+/// loopback of its family, an IP literal is kept as given, port 0 (the OS picks a port, so none is
+/// knowable) is refused, and so is a value that does not resolve.
+fn targets(bind: &str) -> Result<Vec<SocketAddr>, Failure> {
+    let resolved: Vec<SocketAddr> = bind
+        .to_socket_addrs()
+        .map_err(|e| usage(format!("RESTACT_BIND {bind:?} does not resolve to an address and port: {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(usage(format!("RESTACT_BIND {bind:?} resolves to no address")));
+    }
+    if resolved.iter().any(|a| a.port() == 0) {
+        return Err(usage("RESTACT_BIND has port 0, so the port to probe is not known".into()));
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|addr| {
+            let ip = match addr.ip() {
+                IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            SocketAddr::new(ip, addr.port())
+        })
+        .collect())
+}
+
+/// What one probe learned.
+enum Probe {
+    /// No connection could be made (refused, unreachable): try the next address.
+    NoConnection(Failure),
+    /// A connection was made, so this address decides: healthy, or the failure to report.
+    Decided(Result<(), Failure>),
+}
+
+/// One GET; healthy only on a 200.
+fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
+    let url = format!("http://{addr}{path}");
+    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
+    let unhealthy = |msg: String| Probe::Decided(Err(Failure { code: 1, msg }));
+    match agent.get(&url).call() {
+        Ok(resp) if resp.status() == 200 => Probe::Decided(Ok(())),
+        Ok(resp) => unhealthy(format!("GET {path} answered {}", resp.status())),
+        Err(ureq::Error::Status(code, _)) => unhealthy(format!("GET {path} answered {code}")),
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
+            Probe::NoConnection(Failure { code: 1, msg: format!("GET {url} failed: {t}") })
+        }
+        Err(e) => unhealthy(format!("GET {url} failed: {e}")),
+    }
+}
+
+/// Try `addrs` in order within one overall `timeout`. A failed connection (refused, unreachable,
+/// address not available) moves on to the next address; once a connection is made, that address
+/// decides the result. With a host name, a different process on one of the addresses can answer
+/// in the server's place. No credential is sent, so that is acceptable. The deadline covers the
+/// whole probe: each attempt gets what is left, and when none is left the last failure is
+/// reported.
+fn first_connection(
+    addrs: Vec<SocketAddr>,
+    timeout: Duration,
+    mut try_addr: impl FnMut(SocketAddr, Duration) -> Probe,
+) -> Result<(), Failure> {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    for addr in addrs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match try_addr(addr, left) {
+            Probe::Decided(r) => return r,
+            Probe::NoConnection(f) => last = Some(f),
+        }
+    }
+    Err(last.unwrap_or_else(|| Failure { code: 1, msg: "timed out before any address could be tried".into() }))
+}
+
+/// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
+pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
+    let path = if ready { "/readyz" } else { "/healthz" };
+    first_connection(targets(bind)?, timeout, |addr, left| probe(addr, path, left))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_connection, targets, Failure, Probe};
+    use std::net::SocketAddr;
+
+    fn strs(bind: &str) -> Vec<String> {
+        targets(bind).unwrap().iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn literals_are_kept_unspecified_maps_to_loopback_and_port_zero_is_refused() {
+        assert_eq!(strs("0.0.0.0:8080"), ["127.0.0.1:8080"]);
+        assert_eq!(strs("[::]:8080"), ["[::1]:8080"]);
+        assert_eq!(strs("10.1.2.3:9"), ["10.1.2.3:9"]);
+        assert_eq!(targets("127.0.0.1:0").err().unwrap().code, 2);
+        assert_eq!(targets("not-an-address").err().unwrap().code, 2);
+        assert_eq!(targets("host.invalid:80").err().unwrap().code, 2);
+    }
+
+    #[test]
+    fn localhost_yields_every_loopback_address_it_resolves_to() {
+        let got = targets("localhost:8080").unwrap();
+        assert!(!got.is_empty());
+        assert!(got.iter().all(|a| a.ip().is_loopback() && a.port() == 8080), "{got:?}");
+    }
+
+    const T: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn two() -> Vec<SocketAddr> {
+        vec!["[::1]:1".parse().unwrap(), "127.0.0.1:1".parse().unwrap()]
+    }
+
+    #[test]
+    fn a_refused_connection_moves_on_to_the_next_address() {
+        let mut seen = 0;
+        let r = first_connection(two(), T, |a, _| {
+            seen += 1;
+            if a.is_ipv6() {
+                Probe::NoConnection(Failure { code: 1, msg: "refused".into() })
+            } else {
+                Probe::Decided(Ok(()))
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn an_address_that_connected_decides_even_when_unhealthy() {
+        let mut seen = 0;
+        let r = first_connection(two(), T, |_, _| {
+            seen += 1;
+            Probe::Decided(Err(Failure { code: 1, msg: "503".into() }))
+        });
+        assert_eq!(r.err().unwrap().msg, "503");
+        assert_eq!(seen, 1, "no fall through to the second address");
+    }
+
+    #[test]
+    fn no_connection_anywhere_reports_the_last_failure() {
+        let r = first_connection(two(), T, |a, _| Probe::NoConnection(Failure { code: 1, msg: a.to_string() }));
+        assert_eq!(r.err().unwrap().msg, "127.0.0.1:1");
+    }
+
+    #[test]
+    fn the_timeout_bounds_the_whole_probe_not_each_address() {
+        use std::time::{Duration, Instant};
+        let addrs: Vec<SocketAddr> = (1..=5).map(|p| format!("127.0.0.1:{p}").parse().unwrap()).collect();
+        let t0 = Instant::now();
+        let mut lefts = Vec::new();
+        let r = first_connection(addrs, Duration::from_millis(150), |_, left| {
+            lefts.push(left);
+            std::thread::sleep(Duration::from_millis(60));
+            Probe::NoConnection(Failure { code: 1, msg: "refused".into() })
+        });
+        assert_eq!(r.err().unwrap().code, 1);
+        assert!(lefts.len() < 5, "the deadline stopped the walk: {lefts:?}");
+        assert!(lefts.windows(2).all(|w| w[1] < w[0]), "each attempt gets what is left: {lefts:?}");
+        assert!(lefts[0] <= Duration::from_millis(150));
+        assert!(t0.elapsed() < Duration::from_millis(400), "{:?}", t0.elapsed());
+    }
+}

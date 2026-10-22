@@ -5,7 +5,11 @@
 //! parent. argv carries one-shot flags only. clap never prints or exits by itself: the
 //! rendering is explicit here so the ADR-0100 print allowlist can see every site.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+
+mod duration;
+mod healthcheck;
+mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
 pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"));
@@ -17,23 +21,120 @@ pub const VERSION_LINE: &str = concat!("restactd ", env!("RESTACTD_BUILD_INFO"))
     bin_name = "restactd",
     version = env!("RESTACTD_BUILD_INFO"),
     about = "restactd serves the REST:ACT API.",
-    override_usage = "restactd [OPTIONS]",
-    help_template = "{about}\n\n{usage-heading} {usage}\n\nWith no arguments, restactd starts the server. Server settings come only\nfrom RESTACT_* environment variables; see docs/configuration.md.\n\n{all-args}"
+    override_usage = "restactd [OPTIONS] [COMMAND]",
+    help_template = "{about}\n\n{usage-heading} {usage}\n\nWith no arguments, restactd starts the server. Server settings come only\nfrom RESTACT_* environment variables; see docs/configuration.md. The\ncommands below read the same variables and do not start a server.\n\n{all-args}"
 )]
 #[command(disable_version_flag = true)]
 struct Cli {
     /// Print the version and build information
     #[arg(short = 'V', long, action = clap::ArgAction::Version)]
     version: (),
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Probe the running host's /healthz (or /readyz) on the RESTACT_BIND address
+    ///
+    /// Silent and exit 0 on a 200; exit 1 with one line on stderr otherwise; exit 2 when
+    /// RESTACT_BIND or an option is unusable. Loopback only.
+    Healthcheck {
+        /// Probe /readyz instead of /healthz
+        #[arg(long)]
+        ready: bool,
+        /// Give up after this long: a whole number and s, m, h or d (default 3s)
+        #[arg(long, value_name = "D", allow_hyphen_values = true)]
+        timeout: Option<String>,
+    },
+    /// Token commands
+    Token {
+        #[command(subcommand)]
+        command: TokenCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Print an HS256 bearer token signed with RESTACT_JWT_SECRET
+    ///
+    /// The secret comes from the environment, never from an argument. The token is printed
+    /// alone on stdout.
+    Mint {
+        /// The token's subject
+        #[arg(long, value_name = "S", allow_hyphen_values = true)]
+        sub: Option<String>,
+        /// A role to grant; repeatable
+        #[arg(long = "role", value_name = "R", allow_hyphen_values = true)]
+        roles: Vec<String>,
+        /// A group to put the subject in; repeatable
+        #[arg(long = "group", value_name = "G", allow_hyphen_values = true)]
+        groups: Vec<String>,
+        /// A scope to grant; repeatable
+        #[arg(long = "scope", value_name = "S", allow_hyphen_values = true)]
+        scopes: Vec<String>,
+        /// An extra claim, K=V, readable as claim:K=V in a policy; repeatable
+        #[arg(long = "claim", value_name = "K=V", allow_hyphen_values = true)]
+        claims: Vec<String>,
+        /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
+        #[arg(long, value_name = "D", allow_hyphen_values = true)]
+        ttl: Option<String>,
+        /// Print {"token": ..., "expiresAt": <unix seconds>} instead of the bare token
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Run `healthcheck`. Prints only on failure.
+fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCode {
+    let result = match timeout.as_deref().map(|t| duration::parse("--timeout", t)).transpose() {
+        Ok(t) => {
+            healthcheck::run(&crate::bind_setting(), ready, t.unwrap_or(std::time::Duration::from_secs(3)))
+        }
+        Err(msg) => Err(healthcheck::Failure { code: 2, msg }),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(f) => {
+            let msg = f.msg;
+            eprintln!("restactd healthcheck: {msg}");
+            std::process::ExitCode::from(f.code)
+        }
+    }
+}
+
+/// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
+fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
+    match token::mint(args) {
+        Ok(m) if json => {
+            let json = serde_json::json!({ "token": m.token, "expiresAt": m.expires_at });
+            println!("{json}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(m) => {
+            let token = m.token;
+            println!("{token}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("restactd token mint: {msg}");
+            std::process::ExitCode::from(2)
+        }
+    }
 }
 
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
-/// parse succeeds. clap stops at the first help or version flag, so `--version extra` prints the
+/// parse succeeds. The `healthcheck` and `token` subcommands run to completion without starting
+/// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
-        Ok(Cli { .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
+        Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
+        Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
+            Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
+        }
         Err(e) => {
             if e.use_stderr() {
                 eprint!("{}", e.render());

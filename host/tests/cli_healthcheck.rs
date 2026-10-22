@@ -87,6 +87,36 @@ fn healthz_on_a_live_host_exits_0_and_is_silent() {
     );
 }
 
+/// `localhost` resolves to ::1 first on some machines; the probe tries each resolved address, so
+/// a host on 127.0.0.1 or on ::1 is found whatever the order.
+#[test]
+fn localhost_bind_finds_a_host_on_either_loopback_family() {
+    let mut families = vec!["127.0.0.1:0"];
+    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        families.push("[::1]:0");
+    }
+    for fam in families {
+        let host = BoundHost::start(fam, &[]);
+        let d = tempfile::tempdir().unwrap();
+        let bind = format!("localhost:{}", host.port.unwrap());
+        assert_silent_success(
+            &run(&["healthcheck"], &bind, d.path()),
+            &format!("RESTACT_BIND=localhost:<port> against a host on {fam}"),
+        );
+    }
+}
+
+#[test]
+fn localhost_bind_maps_to_loopback() {
+    let host = live_host();
+    let d = tempfile::tempdir().unwrap();
+    let bind = format!("localhost:{}", host.port.unwrap());
+    assert_silent_success(
+        &run(&["healthcheck"], &bind, d.path()),
+        "RESTACT_BIND=localhost:<port>",
+    );
+}
+
 #[test]
 fn ready_flag_probes_readyz_and_exits_0_on_a_live_host() {
     let host = live_host();

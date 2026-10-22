@@ -862,7 +862,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 35, "the D3 residual is 32 println! sites + the build line + clap output + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 37, "the D3 residual is 32 println! sites + the build line + clap output + the two token mint outputs + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

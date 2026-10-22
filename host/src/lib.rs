@@ -1125,7 +1125,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if host_allowlist.is_any() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
     }
-    let bind_setting = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let bind_setting = bind_setting();
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
@@ -3135,7 +3135,20 @@ fn reserve_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
 ///
 /// A later reserved prefix (restact#325) joins here.
 fn reserved_subject_refused(sub: &str) -> bool {
-    sub == ANONYMOUS_SUBJECT || (client_subjects_reserved() && sub.starts_with("client:"))
+    subject_is_reserved(sub, client_subjects_reserved())
+}
+
+/// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes
+/// it, so both read the one definition.
+pub(crate) fn bind_setting() -> String {
+    std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
+}
+
+/// The reservation rule itself, with the `client:` reservation as a parameter. The server passes
+/// [`client_subjects_reserved`]; `restactd token mint` (restact#505) passes `true`, so it never
+/// signs a subject any host that reserves the prefix would refuse.
+pub(crate) fn subject_is_reserved(sub: &str, client_prefix_reserved: bool) -> bool {
+    sub == ANONYMOUS_SUBJECT || (client_prefix_reserved && sub.starts_with("client:"))
 }
 
 /// The host's encoding of the anonymous identity, which no credential may carry.

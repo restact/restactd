@@ -55,25 +55,15 @@ HTTP/1.1 401 Unauthorized
 
 ## Mint a test token
 
-An HS256 token is a signed JWT. This script signs one for any subject. Extra claims are passed as a JSON fragment. Save it as `mint.sh`:
+An HS256 token is a signed JWT. `restactd token mint` signs one for any subject. It reads the secret from `RESTACT_JWT_SECRET` in its own environment, never from an argument, so run it where the secret is set (your shell, or `docker exec` into the container):
 
 ```sh
-#!/usr/bin/env bash
-# usage: mint.sh SUBJECT ['"roles":["editor"],"scope":"a b"']
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-exp=$(( $(date +%s) + 3600 ))
-extra=${2:+,$2}
-h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp$extra}" | b64url)
-s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$RESTACT_JWT_SECRET" -binary | b64url)
-printf '%s.%s.%s\n' "$h" "$p" "$s"
+export RESTACT_JWT_SECRET=...   # the secret the server runs with
+ALICE=$(restactd token mint --sub alice --role editor --scope notes:read --scope notes:write --group eng --claim dept=platform)
+BOB=$(restactd token mint --sub bob --role viewer)
 ```
 
-```sh
-chmod +x mint.sh
-ALICE=$(./mint.sh alice '"roles":["editor"],"scope":"notes:read notes:write","groups":["eng"],"dept":"platform"')
-BOB=$(./mint.sh bob '"roles":["viewer"]')
-```
+`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `30d`). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses an empty subject, `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
 
 The claims restactd reads:
 

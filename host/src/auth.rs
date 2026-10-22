@@ -404,6 +404,45 @@ pub(crate) fn mint_hs256(claims: &serde_json::Value, secret: &[u8]) -> String {
     format!("{h}.{p}.{sig}")
 }
 
+/// The claim names `restactd token mint` never lets `--claim` set: the identity and time claims
+/// the verifier reads into typed fields, plus the sub-token and delegation claims.
+pub(crate) const MINT_RESERVED_CLAIMS: [&str; 12] =
+    ["sub", "exp", "iat", "nbf", "aud", "iss", "prefix", "act", "grant", "roles", "groups", "scope"];
+
+/// The claims `restactd token mint` signs (restact#505), built with the names the verifier reads
+/// (`sub`, `exp`, `roles`, `groups`, the space-joined `scope`), so the command and
+/// [`authenticate`] cannot disagree. `exp` is `now + ttl_secs`. An `extra` pair whose name is in
+/// [`MINT_RESERVED_CLAIMS`] is dropped: it never displaces an identity, time, sub-token or
+/// delegation claim. Values are strings, which the verifier exposes by name to `claim:K=V`.
+pub(crate) fn mint_cli_claims(
+    sub: &str,
+    roles: &[String],
+    groups: &[String],
+    scopes: &[String],
+    extra: &[(String, String)],
+    now: u64,
+    ttl_secs: u64,
+) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (k, v) in extra {
+        if !MINT_RESERVED_CLAIMS.contains(&k.as_str()) {
+            m.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+    }
+    m.insert("sub".into(), serde_json::Value::String(sub.to_string()));
+    m.insert("exp".into(), serde_json::json!(now.saturating_add(ttl_secs)));
+    if !roles.is_empty() {
+        m.insert("roles".into(), serde_json::json!(roles));
+    }
+    if !groups.is_empty() {
+        m.insert("groups".into(), serde_json::json!(groups));
+    }
+    if !scopes.is_empty() {
+        m.insert("scope".into(), serde_json::Value::String(scopes.join(" ")));
+    }
+    serde_json::Value::Object(m)
+}
+
 /// Flatten the JWT payload's scalar members (string/number/bool) into a
 /// `name → string` map for `claim:<k>=<v>` matching. Arrays/objects are skipped
 /// (the typed `scope`/`roles` claims are handled separately).
