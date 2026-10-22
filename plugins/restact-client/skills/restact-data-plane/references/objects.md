@@ -52,9 +52,9 @@ verb's `object.set`.
 does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
 Both headers work the same on JSON values, binary values (the `ETag` is the content hash),
 `GET` and `DELETE`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`.
-A caller who may not write or delete gets `403`, never `412` or `400`. `GET` on an absent or
-unreadable object is the plain `404`; `DELETE` on an absent object is `404`, and on an object the
-caller cannot delete it is `403`. `If-Match: *` means "the object exists". A secrets-mount value has
+A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. `GET`,
+`PUT` and `DELETE` on an absent or unreadable object are the plain `404`; on a readable object the
+caller cannot delete, `DELETE` is `403`. `If-Match: *` means "the object exists". A secrets-mount value has
 no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
 `If-None-Match: *` against an existing value is `412`).
 

@@ -85,7 +85,7 @@ curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
 `GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). `POST` and
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an object gets `404` from `PUT` and `DELETE` too, as for an absent one; a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -536,8 +536,8 @@ value compares against the content hash `GET` serves, repeated `If-Match` lines 
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
 verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's rule: the precondition
-is checked after the authority gates and before the backend is purged, so a refused request leaves the
-secret in place.
+is checked after the authority gates and before the backend is purged, and the purge and the reference
+removal run in the same critical section, so a refused request leaves the secret in place.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb

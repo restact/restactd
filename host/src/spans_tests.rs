@@ -2558,7 +2558,7 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     );
 
     let (s, b) = put_as(&st, "/v1/spans/policyWriteDeny", &bob, r#"{"k":"v2"}"#).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
 
     let policies = layer.spans_named("restact.policy");
     assert!(
@@ -2597,7 +2597,7 @@ async fn policy_span_is_recorded_for_a_denied_delete() {
     );
 
     let status = delete_as(&st, "/v1/spans/policyDeleteDeny", &bob).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let policies = layer.spans_named("restact.policy");
     assert!(

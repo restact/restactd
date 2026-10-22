@@ -14067,7 +14067,7 @@ async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, Stri
     (st, backend, alice, bob)
 }
 
-/// The editor sees nothing of the slot: 404 on read, 403 on a `value` write
+/// The editor sees nothing of the slot: 404 on read and on a `value` write
 /// (and the refused write never reaches the backend), absent from the listing.
 async fn assert_slot_owner_only_for_editor(
     st: &Arc<AppState>,
@@ -14080,7 +14080,7 @@ async fn assert_slot_owner_only_for_editor(
     assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
     let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
-    assert_eq!(ws, StatusCode::FORBIDDEN, "{what}: an ungranted editor must not write the slot's value");
+    assert_eq!(ws, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not write the slot's value");
     assert_eq!(
         backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
         before,
@@ -14122,7 +14122,7 @@ async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
     let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor substitution into an empty slot must be refused");
+    assert_eq!(status, StatusCode::NOT_FOUND, "editor substitution into an empty slot must be refused");
     assert!(
         !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
         "the refused substitution must never have reached the backend"
@@ -14259,7 +14259,7 @@ async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+    assert_eq!(sub, StatusCode::NOT_FOUND, "an editor must never be able to substitute the owner's value");
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
 }
 
@@ -14276,7 +14276,7 @@ async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+    assert_eq!(sub, StatusCode::NOT_FOUND, "an editor must never be able to substitute the owner's value");
 }
 
 /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
@@ -19508,7 +19508,7 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             .await;
             put_json_as(&st, "/v1/app/doc1", &alice, br#"{"secret":"doc-secret"}"#).await;
             let before = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
-            assert_eq!(before, StatusCode::FORBIDDEN, "{ctx}: precondition: bob is refused before any declaration");
+            assert_eq!(before, StatusCode::NOT_FOUND, "{ctx}: precondition: bob is refused before any declaration");
 
             let ops = tok("ops");
             let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
@@ -19518,10 +19518,15 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             if ps != StatusCode::FORBIDDEN || !pb.contains("data properties may not be declared") {
                 fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
             }
-            for (uri, expect) in [("/v1/alicepriv", "alice-priv"), ("/v1/app/doc1", "doc-secret")] {
+            // The owner-only object is unreadable to bob (404, as for an absent one); the governed
+            // child is readable to him but not writable (403).
+            for (uri, expect, want) in [
+                ("/v1/alicepriv", "alice-priv", StatusCode::NOT_FOUND),
+                ("/v1/app/doc1", "doc-secret", StatusCode::FORBIDDEN),
+            ] {
                 let w = put_json_as(&st, uri, &bob, br#"{"secret":"bob-wrote"}"#).await;
-                if w != StatusCode::FORBIDDEN {
-                    fails.push(format!("{ctx}: bob PUT {uri} after the declaration attempt: got {w}, want 403"));
+                if w != want {
+                    fails.push(format!("{ctx}: bob PUT {uri} after the declaration attempt: got {w}, want {want}"));
                 }
                 let (_, g) = get_as(&st, uri, &alice).await;
                 if !g.contains(expect) || g.contains("bob-wrote") {
@@ -19792,7 +19797,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                 let st = rv3_state(store.clone(), binding);
                 let b2 = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-after-restart"}"#).await;
                 let (_, ag) = get_as(&st, "/v1/alicepriv", &alice).await;
-                if b2 != StatusCode::FORBIDDEN || ag.contains("bob-after-restart") {
+                if b2 != StatusCode::NOT_FOUND || ag.contains("bob-after-restart") {
                     fails.push(format!("{ctx}: bob's props write after restart: {b2}, alice sees {ag}"));
                 }
             }
@@ -22431,7 +22436,7 @@ async fn put_to_an_unreadable_object_is_404_like_get() {
         StatusCode::NOT_FOUND,
         "a caller who cannot read the object learns nothing more from PUT than from GET"
     );
-    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), true, "unchanged");
+    assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
 
 /// PATCH of an object the caller may not read answers exactly as for an absent object. (A bare
@@ -22447,7 +22452,7 @@ async fn patch_of_an_unreadable_object_is_404_like_get() {
         status, absent,
         "PATCH of an object the caller cannot read answers exactly as for an absent object"
     );
-    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), true, "unchanged");
+    assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
 
 /// A caller who may read the object but not delete or write it gets an honest 403.

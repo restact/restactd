@@ -16,7 +16,6 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::auth::Principal;
-use crate::executors::Executor;
 use crate::secrets::{SecretMeta, SecretsBackend};
 use crate::store::{MemStore, Store as VerbStore};
 use crate::wasm_exec::WasmtimeExecutor;
@@ -122,7 +121,7 @@ fn fixture() -> (Arc<WasmtimeExecutor>, Arc<GateBackend>) {
 }
 
 fn put_value(exec: &WasmtimeExecutor, p: &Principal, v: &[u8]) -> Result<bool, crate::wasm_exec::InvokeError> {
-    exec.secret_mount_put(PATH, p, Zeroizing::new(v.to_vec()), BTreeMap::new())
+    exec.secret_mount_put(PATH, p, Zeroizing::new(v.to_vec()), BTreeMap::new(), &crate::Preconditions::default())
 }
 
 /// Park the delete (run by `a`) inside its backend purge, run `b` on a second thread, wait out a
@@ -154,7 +153,7 @@ fn a_rotate_during_a_mount_delete_never_leaves_an_unreferenced_backend_value() {
     let rotate_out = rotate.clone();
     let del = interleave(
         &backend,
-        move || e1.secret_mount_delete(PATH, &who("alice")),
+        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default()),
         move || {
             *rotate_out.lock().unwrap() = Some(put_value(&e2, &who("alice"), b"v2"));
         },
@@ -188,7 +187,7 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
     let recreate_out = recreate.clone();
     let del = interleave(
         &backend,
-        move || e1.secret_mount_delete(PATH, &who("alice")),
+        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default()),
         move || {
             // The slot is removed and re-created by someone else while the first delete is in flight.
             let _ = e2.object_delete(PATH, &who("alice"), false, None);
@@ -214,7 +213,7 @@ fn an_oversized_mount_creation_leaves_no_backend_value() {
     let (exec, backend) = fixture();
     let mut other = BTreeMap::new();
     other.insert("notes".to_string(), "x".repeat(2 * 1024 * 1024));
-    let r = exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v1".to_vec()), other);
+    let r = exec.secret_mount_put(PATH, &who("alice"), Zeroizing::new(b"v1".to_vec()), other, &crate::Preconditions::default());
     assert!(r.is_err(), "an oversized creation must be refused, got {r:?}");
     assert!(!backend.has(PATH), "a refused creation must not leave a backend value");
     assert!(exec.object_get(PATH, &who("alice")).is_none(), "and no reference");

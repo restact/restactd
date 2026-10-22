@@ -384,6 +384,35 @@ impl WasmtimeExecutor {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
+        let pre_delete_attrs =
+            self.object_delete_locked(object_path, principal, cascade, pre, &mut |_| Ok(()))?;
+        // The lock is released BEFORE firing the onDelete hook (a hook that writes via
+        // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
+        // auto-publish + fire under registrant authority (ADR-0035/0039), best-effort.
+        on_object_delete(
+            &self.ctx,
+            object_path,
+            principal.subject.as_deref(),
+            pre_delete_attrs,
+        );
+        Ok(())
+    }
+
+    /// The locked body of [`object_delete`](Self::object_delete): existence, delete
+    /// authority, `pre_step`, preconditions, the cascade and the store delete all run
+    /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
+    /// caller fires `onDelete` AFTER the lock is released (the mutex is not
+    /// reentrant). `pre_step` runs once the delete is authorized and before anything
+    /// is removed; the secrets mount uses it to purge the backend inside the same
+    /// critical section as the reference removal.
+    fn object_delete_locked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        cascade: bool,
+        pre: Option<&crate::Preconditions>,
+        pre_step: &mut DeletePreStep<'_>,
+    ) -> std::result::Result<Arc<BTreeMap<String, String>>, InvokeError> {
         // The existence/policy gate + cascade + delete all run under the object's
         // write lock (ADR-0050: per-process today, a cross-node `pg_advisory_lock` on
         // the PostgreSQL backend), so the decision can't race a concurrent
@@ -418,6 +447,7 @@ impl WasmtimeExecutor {
             let effective = self.ctx.effective_object_policy(object_path, &attrs);
             effective.require_resolved()?;
             let delete_allowed = effective.allows_delete(principal);
+            let may_read = delete_allowed || effective.allows_read(principal);
             drop(effective);
             if delete_allowed {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
@@ -426,11 +456,17 @@ impl WasmtimeExecutor {
             }
             drop(_policy_entered);
             if !delete_allowed {
+                // A caller who may not READ the object gets the answer an absent
+                // object gets; a reader who may not delete gets an honest 403.
+                if !may_read {
+                    return Err(InvokeError::NotFound);
+                }
                 return Err(InvokeError::Forbidden(format!(
                     "'{}' may not delete object '{object_path}'",
                     principal.label()
                 )));
             }
+            pre_step(&attrs)?;
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
             // `If-Match` / `If-None-Match` run inside the lock, after the
             // existence, delete-authority and (coupled mode) bound-verb authority
@@ -532,19 +568,10 @@ impl WasmtimeExecutor {
             );
             result
         })?;
-        // The lock is released BEFORE firing the onDelete hook (a hook that writes via
-        // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
-        // auto-publish + fire under registrant authority (ADR-0035/0039), best-effort.
         // `pre_delete_attrs` is always `Some` here (`with_locks` returned `Ok`, which
         // only happens after the snapshot line above ran) — the `unwrap_or_default`
         // is defense-in-depth, not an expected branch.
-        on_object_delete(
-            &self.ctx,
-            object_path,
-            principal.subject.as_deref(),
-            pre_delete_attrs.unwrap_or_default(),
-        );
-        Ok(())
+        Ok(pre_delete_attrs.unwrap_or_default())
     }
 
     /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT` — the
@@ -576,6 +603,11 @@ impl WasmtimeExecutor {
     /// itself happens INSIDE the same lock that serializes every writer of this
     /// reference, so the persisted `version` can never desync from the
     /// backend's own counter under a race.
+    ///
+    /// Every refusal, the object size cap included, is decided BEFORE the backend
+    /// write, so a refused creation or rotation leaves no backend value. A
+    /// caller who may not read an existing slot is answered `NotFound`, as for an
+    /// absent one; a reader who may not write it gets `Forbidden`.
     pub fn secret_mount_put(
         &self,
         object_path: &str,
@@ -658,7 +690,8 @@ impl WasmtimeExecutor {
                 &probe,
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
-            )?;
+            )
+            .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -677,6 +710,26 @@ filled: delete and recreate the slot as the anchor owner"
             // I/O, so a refused write never rotates the backend. The mount's
             // values are never readable, so only `If-None-Match: *` can apply.
             check_mount_preconditions(object_path, pre, !was_created)?;
+
+            // The size cap is checked on the candidate map BEFORE the backend
+            // write, so a creation refused for size leaves no backend value. The
+            // backend-derived members are stood in for by their widest forms.
+            {
+                let mut candidate = fresh.clone();
+                for (name, val) in &other {
+                    candidate.insert(name.clone(), val.clone());
+                }
+                candidate.insert("version".to_string(), u64::MAX.to_string());
+                candidate.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(0));
+                candidate.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(0));
+                if stamp_policy {
+                    candidate.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+                }
+                if was_created {
+                    candidate.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+                }
+                check_object_size(&candidate)?;
+            }
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -730,19 +783,17 @@ filled: delete and recreate the slot as the anchor owner"
         Ok(was_created)
     }
 
-    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
-    /// backend FIRST (idempotent: an already-absent key counts as purged, so a
-    /// crashed half-delete can complete on retry), then remove the reference
-    /// exactly as an ordinary object `DELETE` (`object_delete`) — so ACL and
-    /// the `onDelete` hook (R6) apply unchanged. Refused before EITHER side
-    /// effect if this principal may not delete the reference at all (no
-    /// backend I/O for a doomed request) — the same oracle-avoidance
-    /// `object_delete` itself uses (a denied-but-readable caller gets an
-    /// honest Forbidden; a denied reader gets NotFound). This authorization
-    /// pre-check runs OUTSIDE the write lock (a benign TOCTOU, the same class
-    /// `object_directly_readable` already accepts elsewhere in this module) —
-    /// the actual reference removal still runs under the lock via
-    /// `object_delete`, so the final state is always consistent.
+    /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE`, one critical
+    /// section. Existence, delete authority, the data-plane preconditions, the
+    /// backend purge (idempotent: an already-absent key counts as purged, so a
+    /// crashed half-delete can complete on retry) and the reference removal all
+    /// run under the object's single write lock, so a concurrent rotate or
+    /// re-create cannot interleave and the authority is judged against the slot
+    /// that is actually removed. Nothing is purged for a request that is not
+    /// authorized: a caller who may not read the slot gets `NotFound` (as for an
+    /// absent one), a reader who may not delete it gets `Forbidden`, and a failed
+    /// precondition leaves the secret intact. The `onDelete` hook (R6) fires after
+    /// the lock is released, exactly as for an ordinary object `DELETE`.
     pub fn secret_mount_delete(
         &self,
         object_path: &str,
@@ -757,70 +808,25 @@ filled: delete and recreate the slot as the anchor owner"
         let backend = self.ctx.secrets_backend.clone().ok_or_else(|| {
             InvokeError::Trap("secrets mount is not configured on this host".into())
         })?;
-        let attrs = self
-            .ctx
-            .store
-            .get_attrs(object_path)
-            .map_err(|e| store_fault(object_path, "read", &e))?;
-        if attrs.is_empty() {
-            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&InvokeError::NotFound));
-            return Err(InvokeError::NotFound);
-        }
-        let eff = self.ctx.effective_object_policy(object_path, &attrs);
-        // ADR-0100 D4: `restact.policy` — the mediated
-        // secrets mount's delete pre-check gate (the oracle-avoidance
-        // shaping below, ahead of `object_delete`'s own gate), previously
-        // ungated by any span.
-        let policy_span = crate::telemetry::facade::policy_span();
-        let _policy_entered = policy_span.enter();
-        let delete_allowed = eff.allows_delete(principal);
-        if delete_allowed {
-            crate::telemetry::facade::record_policy_allow(&policy_span);
-        } else {
-            crate::telemetry::facade::record_policy_deny(
-                &policy_span,
-                crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
-        }
-        drop(_policy_entered);
-        if !delete_allowed {
-            // Oracle-avoidance mirrors `object_delete`'s own gate: a denied
-            // reader gets `NotFound` (indistinguishable from absent); a
-            // denied-but-readable caller gets an honest `Forbidden`.
-            let err = if eff.allows_read(principal) {
-                InvokeError::Forbidden(format!("'{}' may not delete '{object_path}'", principal.label()))
-            } else {
-                InvokeError::NotFound
-            };
-            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
-            return Err(err);
-        }
-        // The data-plane preconditions run after the authority checks above and
-        // before the purge, under the object's lock, so a concurrent rotate cannot
-        // slip between the check and the purge. A refusal leaves the secret intact.
-        let purged = self.ctx.coordinator.with_locks(&[object_path], &mut || {
+        let result = self.object_delete_locked(object_path, principal, false, None, &mut |_attrs| {
             if *pre != crate::Preconditions::default() {
-                let current = self
-                    .ctx
-                    .store
-                    .get_attrs(object_path)
-                    .map_err(|e| store_fault(object_path, "read", &e))?;
-                check_mount_preconditions(object_path, pre, !current.is_empty())?;
+                check_mount_preconditions(object_path, pre, true)?;
             }
             backend.delete(object_path).map_err(|e| {
                 InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
             })
         });
-        if let Err(err) = purged {
-            crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
-            return Err(err);
+        match result {
+            Ok(snapshot) => {
+                on_object_delete(&self.ctx, object_path, principal.subject.as_deref(), snapshot);
+                crate::secrets::audit("delete", object_path, principal.label(), "ok");
+                Ok(())
+            }
+            Err(e) => {
+                crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&e));
+                Err(e)
+            }
         }
-        let result = self.object_delete(object_path, principal, false, None);
-        match &result {
-            Ok(()) => crate::secrets::audit("delete", object_path, principal.label(), "ok"),
-            Err(e) => crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(e)),
-        }
-        result
     }
 }
 
@@ -1481,7 +1487,8 @@ impl ExecCtx {
                 &incoming,
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
-            )?;
+            )
+            .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
             drop(effective);
             // Data-plane `If-Match` / `If-None-Match` (ADR-0061, restact#182): after
             // the authorization gates, so an unauthorized caller never learns
@@ -3224,6 +3231,26 @@ pub(crate) struct WriteFlags {
     /// The object is being CREATED by this writer (a buffered object the invocation
     /// is still creating): the writer is its pending owner for `owner` matchers.
     pub pending_create: bool,
+}
+
+/// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
+type DeletePreStep<'a> = dyn FnMut(&BTreeMap<String, String>) -> std::result::Result<(), InvokeError> + 'a;
+
+/// A write refused for authority on an EXISTING object the caller may not read is answered as
+/// an absent object is (`NotFound`), the same as `GET`; a reader who may not write keeps the
+/// honest `Forbidden`. Decided inside the check that refuses, so the body and timing of the two
+/// cases do not differ.
+fn hide_unreadable(
+    effective: &EffectivePolicy<'_>,
+    principal: &Principal,
+    current: &BTreeMap<String, String>,
+    err: InvokeError,
+) -> InvokeError {
+    if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
+        InvokeError::NotFound
+    } else {
+        err
+    }
 }
 
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
@@ -5956,7 +5983,7 @@ mod tests {
         let err = exec
             .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
-        assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
+        assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
         // Metadata (e.g. `version`) is not readable by bob either — born
         // owner-only, no grant issued.
         assert!(exec.object_get(MOUNT_PATH, &bob()).is_none());
@@ -6069,7 +6096,7 @@ mod tests {
         let err = exec
             .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
-        assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, got {err:?}");
+        assert!(matches!(err, InvokeError::NotFound), "the editor is out after the stamp, got {err:?}");
     }
 
     /// Rule 2 is the OWNER's act: a writer who is not the slot's `$owner` is
