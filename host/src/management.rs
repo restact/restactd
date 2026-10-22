@@ -157,6 +157,10 @@ pub(crate) enum GateDecision {
     /// (empty, caller-owned) object — AFTER its own operation succeeds, so a
     /// rejected upload leaves no orphan (SEC-3).
     AutoCreate(String),
+    /// The object exists, the caller neither owns nor may read it: the answer is the one
+    /// the same request gets for an absent object (the inner decision). The span still
+    /// records the true reason (`policy`); the caller renders the inner decision.
+    Hidden(Box<GateDecision>),
 }
 
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
@@ -332,6 +336,12 @@ pub(crate) fn object_binding_gate(
         GateDecision::Proceed | GateDecision::AutoCreate(_) => {
             crate::telemetry::facade::record_policy_allow(&span);
         }
+        GateDecision::Hidden(_) => {
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
         GateDecision::Reject { code: "object-binding", .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
@@ -346,6 +356,22 @@ pub(crate) fn object_binding_gate(
         }
     }
     decision
+}
+
+/// What a coupled mode answers for a verb on an absent object.
+fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) -> GateDecision {
+    match binding {
+        crate::policy::ObjectBinding::Strict => GateDecision::Reject {
+            status: StatusCode::CONFLICT,
+            code: "object-binding",
+            detail: format!(
+                "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
+                 deploying a verb on it (strict object-binding)"
+            ),
+        },
+        crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
+        crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
+    }
 }
 
 fn object_binding_gate_decide(
@@ -377,6 +403,10 @@ fn object_binding_gate_decide(
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
+        // A non-owner who may not read the object is answered as for an absent one.
+        Some(_) if !exec.object_directly_readable(&obj, principal) => {
+            GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
+        }
         Some(_) => GateDecision::Reject {
             status: StatusCode::FORBIDDEN,
             code: "forbidden",
@@ -385,18 +415,7 @@ fn object_binding_gate_decide(
                 principal.label()
             ),
         },
-        None => match binding {
-            crate::policy::ObjectBinding::Strict => GateDecision::Reject {
-                status: StatusCode::CONFLICT,
-                code: "object-binding",
-                detail: format!(
-                    "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
-                     deploying a verb on it (strict object-binding)"
-                ),
-            },
-            crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
-            crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
-        },
+        None => absent_object_decision(binding, obj),
     }
 }
 
@@ -992,6 +1011,20 @@ async fn upload_module_inner(
             GateDecision::AutoCreate(obj) if crate::grants::is_reserved_object_path(&obj) => None,
             GateDecision::AutoCreate(obj) => Some(obj),
             GateDecision::Proceed => None,
+            // A hidden object under strict answers as an absent one; under auto-create
+            // the upload is refused as not found, with nothing registered or created.
+            GateDecision::Hidden(inner) => match *inner {
+                GateDecision::Reject { status, code, detail } => {
+                    return Err(GateOrDeploy::Gate { status, code, detail })
+                }
+                _ => {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::NOT_FOUND,
+                        code: "not-found",
+                        detail: format!("no object data at /v1/{}", crate::wasm_exec::split_route(&verb).0),
+                    })
+                }
+            },
         };
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -1322,6 +1355,21 @@ fn property_op_locked(
             enforce_ancestor_ownership,
         ) {
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+            GateDecision::Hidden(inner) => match *inner {
+                GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+                GateDecision::AutoCreate(obj) => {
+                    return problem(
+                        StatusCode::CONFLICT,
+                        "object-binding",
+                        format!(
+                            "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
+                             to create it (object binding)"
+                        ),
+                        route,
+                    )
+                }
+                GateDecision::Proceed | GateDecision::Hidden(_) => {}
+            },
             GateDecision::AutoCreate(obj) => {
                 return problem(
                     StatusCode::CONFLICT,
