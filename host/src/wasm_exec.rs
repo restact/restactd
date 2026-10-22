@@ -2912,7 +2912,7 @@ fn invoke_core(
     // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
     // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
     // tracked as a refinement.
-    let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
+    let deadline = clamp_to_worker_deadline((dv.limits.wall_clock_ms / ctx.tick_ms).max(1), ctx.tick_ms);
 
     call_stack.lock_safe().push(route.to_string());
 
@@ -2998,6 +2998,33 @@ fn invoke_core(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// The instant by which a process-isolation worker must have stopped running wasm, set once
+/// from the parent's request. The parent kills the worker some margin after it, so wasm always
+/// ends first and the response still carries the fuel and hook usage to be charged.
+static WORKER_DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Record the worker's wasm deadline as a unix-epoch millisecond timestamp (the form the parent
+/// sends). A deadline already past makes every frame stop at its first tick.
+pub(crate) fn set_worker_deadline(unix_ms: u64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = WORKER_DEADLINE
+        .set(std::time::Instant::now() + std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms)));
+}
+
+/// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
+fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
+    match WORKER_DEADLINE.get() {
+        None => ticks,
+        Some(at) => {
+            let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+            ticks.min(left_ms.div_ceil(tick_ms.max(1)).max(1))
+        }
+    }
 }
 
 /// Load the per-invocation object-data snapshot for a verb granted `object`

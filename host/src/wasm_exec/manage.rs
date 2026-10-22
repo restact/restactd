@@ -542,10 +542,10 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
     }
 
-    /// The registrants of deployed lifecycle hooks that are over quota right now: the set a
-    /// process-isolation worker refuses hooks for.
-    pub fn over_quota_hook_owners(&self) -> Vec<String> {
-        self.ctx.registry.hook_owners().into_iter().filter(|o| self.ctx.quotas.is_exceeded(o)).collect()
+    /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
+    /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
+    pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
+        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
     }
 
     /// Every registrant of a deployed lifecycle hook.

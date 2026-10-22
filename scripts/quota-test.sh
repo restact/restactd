@@ -202,7 +202,7 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   hq_start "$p" 1000000000 RESTACT_MAX_VERB_WALL_MS=60000 RESTACT_WORKER_TIMEOUT_MS=60000 "$@" || return 1
   local W='wall_ms=60000&fuel=100000000000'
   # Finite but long: burns well over the cap and runs for several seconds, then returns normally.
-  local LONG='function invoke(i){ var x=0; for(var k=0;k<8000000;k++){ x=(x+k)%1000003; } obj.setAt("hqlog","n","1"); return String(x); }'
+  local LONG='function invoke(i){ var x=0; for(var k=0;k<24000000;k++){ x=(x+k)%1000003; } obj.setAt("hqlog","n","1"); return String(x); }'
   local PING='function invoke(i){ return "pong"; }' POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"

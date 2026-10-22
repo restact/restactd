@@ -56,11 +56,15 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
-    /// Lifecycle-hook registrants already over quota on the parent's ledger. The worker holds
-    /// no caps, so it refuses these registrants' hooks exactly as the in-process gate does.
-    /// Bounded by the number of distinct hook registrants, and only over-quota ones are sent.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hook_refused: Vec<String>,
+    /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
+    /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
+    /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_allowance: Option<Vec<crate::quota::HookAllowance>>,
+    /// Unix-epoch milliseconds by which the worker must have stopped running wasm: the parent's
+    /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -157,6 +161,22 @@ pub struct WireResponse {
     /// parent to debit on its ledger. Carried in the response, never on any other stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_usage: Vec<(String, u64)>,
+}
+
+/// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
+/// at least 100 ms (an epoch tick plus writing the response and exiting) and at most 1 s, and
+/// never more than half the timeout so a short timeout still leaves wasm time to run.
+fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
+    (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
+}
+
+/// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
+fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -355,6 +375,13 @@ impl ProcessExecutor {
     ) {
         use crate::telemetry::facade::WorkerExit;
         let cache_wire = self.inner.compile_cache_for_worker();
+        let hook_allowance = self.inner.hook_allowances();
+        let hook_allowance_present = hook_allowance.is_some();
+        let spawn_owners: std::collections::HashSet<String> = hook_allowance
+            .iter()
+            .flatten()
+            .map(|a| a.owner.clone())
+            .collect();
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -367,7 +394,8 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
-            hook_refused: self.inner.over_quota_hook_owners(),
+            hook_allowance,
+            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -561,18 +589,26 @@ impl ProcessExecutor {
         };
         let consumed = resp.consumed_fuel;
         // Charge each hook the worker ran to its registrant. The worker is host code, but the
-        // entries are still checked: only a registrant of a deployed hook is debited.
-        if !resp.hook_usage.is_empty() {
-            let owners = self.inner.hook_owners();
+        // entries are still checked: only a registrant of a hook deployed when the worker was
+        // spawned, or deployed now, is debited (a hook undeployed mid-run is still charged).
+        // Without a cap there is nothing to debit and nothing to check.
+        if hook_allowance_present && !resp.hook_usage.is_empty() {
+            let mut current: Option<std::collections::HashSet<String>> = None;
+            let mut ignored = 0usize;
             for (owner, fuel) in &resp.hook_usage {
-                if owners.contains(owner) {
+                if spawn_owners.contains(owner)
+                    || current.get_or_insert_with(|| self.inner.hook_owners()).contains(owner)
+                {
                     self.inner.quota_debit(owner, *fuel);
                 } else {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "worker hook usage ignored: not a hook registrant"
-                    );
+                    ignored += 1;
                 }
+            }
+            if ignored > 0 {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WORKER,
+                    "worker hook usage ignored: n={ignored} entries name no hook registrant"
+                );
             }
         }
         // Republish the worker's events to the PARENT's bus so SSE subscribers see
@@ -1031,6 +1067,12 @@ impl Executor for ProcessExecutor {
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
         let (result, consumed_fuel, wire_outcome) =
             self.run_in_worker(route, required, principal, input);
+        // A worker the parent had to kill reports nothing, so the caller is charged the root
+        // verb's whole fuel limit: a run cut off outside wasm is never free.
+        let consumed_fuel = match (&result, &info) {
+            (Err(InvokeError::Timeout), Some(i)) => i.limits.fuel,
+            _ => consumed_fuel,
+        };
         self.inner.quota_debit(&label, consumed_fuel);
         if let Some(span) = &span {
             // Record the WORKER's own native
@@ -1091,7 +1133,8 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
-            hook_refused: Vec::new(),
+            hook_allowance: None,
+            deadline_unix_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
