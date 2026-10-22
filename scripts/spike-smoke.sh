@@ -911,6 +911,24 @@ else
       "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"
+    # A caller who may not read an object gets the same answer from every data-plane method as for
+    # an absent object (404); one who may read it but not change it gets 403.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$DB/v1/dgspike/ro"
+    BH=(-H "Authorization: Bearer $DBOB")
+    check_code "unreadable object: GET is 404" 404 "${BH[@]}" "$DB/v1/dgspike/priv"
+    check_code "unreadable object: DELETE is 404 like GET" 404 -X DELETE "${BH[@]}" "$DB/v1/dgspike/priv"
+    check_code "unreadable object: PUT is 404 like GET" 404 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv"
+    PA="$(d_status -X PATCH "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/absent")"
+    PP="$(d_status -X PATCH "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv")"
+    [ "$PA" = "$PP" ] && ok "unreadable object: PATCH answers as for an absent object (HTTP $PP)" \
+      || bad "unreadable object: PATCH answered $PP, an absent object $PA"
+    check_code "unreadable object: still there for the owner" 200 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/priv"
+    check_code "readable object: GET is 200" 200 "${BH[@]}" "$DB/v1/dgspike/ro"
+    check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
+    check_code "readable but not writable: PUT is 403" 403 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"mine"}' "$DB/v1/dgspike/ro"
     # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys
     # only onto an existing object its subject owns. Alice creates the stamp verb's object first.
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \

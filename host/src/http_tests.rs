@@ -22360,3 +22360,102 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
     );
 }
+
+// =========================================================================
+// A caller who may not read an object gets the same answer from every data-plane method as for
+// an absent object (404); a caller who may read it but not change it gets 403.
+// =========================================================================
+
+async fn patch_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> StatusCode {
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    send(state, req).await.0
+}
+
+/// alice owns `p/priv` (read/write/delete owner-only) and `p/shared` (bob may read, only the
+/// owner may write or delete).
+async fn private_and_shared_state() -> (Arc<AppState>, String, String) {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/p/priv",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/p/shared",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    (st, alice, bob)
+}
+
+/// DELETE of an object the caller may not read answers like GET and like an absent object.
+#[tokio::test]
+async fn delete_of_an_unreadable_object_is_404_like_get() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
+    assert_eq!(delete_as(&st, "/v1/p/absent", &bob).await, StatusCode::NOT_FOUND, "absent baseline");
+    assert_eq!(
+        delete_as(&st, "/v1/p/priv", &bob).await,
+        StatusCode::NOT_FOUND,
+        "a caller who cannot read the object learns nothing more from DELETE than from GET"
+    );
+    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.0, StatusCode::OK, "the object is untouched");
+}
+
+/// PUT to an object the caller may not read answers like GET and like an absent object.
+#[tokio::test]
+async fn put_to_an_unreadable_object_is_404_like_get() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
+    let status = put_json_as(&st, "/v1/p/priv", &bob, br#"{"k":"mine"}"#).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a caller who cannot read the object learns nothing more from PUT than from GET"
+    );
+    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), true, "unchanged");
+}
+
+/// PATCH of an object the caller may not read answers exactly as for an absent object. (A bare
+/// data object has no PATCH handler, so both answer the same status today; this pins that the two
+/// stay identical.)
+#[tokio::test]
+async fn patch_of_an_unreadable_object_is_404_like_get() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
+    let absent = patch_as(&st, "/v1/p/absent", &bob, br#"{"k":"mine"}"#).await;
+    let status = patch_as(&st, "/v1/p/priv", &bob, br#"{"k":"mine"}"#).await;
+    assert_eq!(
+        status, absent,
+        "PATCH of an object the caller cannot read answers exactly as for an absent object"
+    );
+    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), true, "unchanged");
+}
+
+/// A caller who may read the object but not delete or write it gets an honest 403.
+#[tokio::test]
+async fn a_readable_but_unwritable_object_is_403_on_delete_and_put() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
+    assert_eq!(delete_as(&st, "/v1/p/shared", &bob).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/p/shared", &bob, br#"{"k":"mine"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(get_as(&st, "/v1/p/shared", &alice).await.0, StatusCode::OK, "still there, unchanged");
+}

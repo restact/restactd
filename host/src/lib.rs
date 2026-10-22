@@ -163,6 +163,9 @@ mod sec_principal_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+mod secret_mount_lock_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
