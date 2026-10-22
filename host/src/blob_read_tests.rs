@@ -189,9 +189,9 @@ fn blob_read_raw_wasm_distinct_blobs_are_each_read_once_and_shared_blobs_once() 
 
     let counting = CountingStore::new(store);
     let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
-    for i in 0..5 {
+    for (i, sha) in shas.iter().enumerate().take(5) {
         assert!(exec.verb_info(&format!("blob:raw{i}")).is_some());
-        assert_eq!(counting.reads_of(&shas[i]), 1, "distinct blob {i} must still be read and validated, once");
+        assert_eq!(counting.reads_of(sha), 1, "distinct blob {i} must still be read and validated, once");
     }
     for j in 0..5 {
         assert!(exec.verb_info(&format!("blob:dup{j}")).is_some(), "a route sharing a validated blob stays indexed");
