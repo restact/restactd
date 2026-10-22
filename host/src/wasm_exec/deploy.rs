@@ -218,6 +218,16 @@ fn apply_stamp(
     );
 }
 
+/// The outcome of the lock-free half of a deploy (see
+/// [`WasmtimeExecutor::prepare_deploy`]): the validated, compiled code, held until
+/// the commit half persists it. Opaque to callers.
+pub struct PreparedDeploy(Prepared);
+
+enum Prepared {
+    Wasm { component: Component, imports: Vec<String> },
+    Source { runtime: ScriptRuntime },
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -228,28 +238,57 @@ impl WasmtimeExecutor {
         wasm: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        let DeployOptions {
-            kind,
-            limits,
-            allowed_calls,
-            source_media_type,
-            policy,
-            grant_compose,
-            grant_data,
-            grant_event,
-            grant_llm,
-            produces,
-            description,
-            runs_as_owner,
-            invoker_grant,
-            paused,
-            deployed_by,
-            stamp: stamp_ctx,
-        } = opts;
+        let prepared = self.prepare_deploy(route, wasm, true, &opts)?;
+        self.commit_deploy(route, wasm, prepared, opts)
+    }
+
+    /// The slow, lock-free half of a deploy: every refusal that depends only on the
+    /// uploaded bytes and the declared options (name, kind, call edges, compile,
+    /// import allow-list, runtime parse), with no store write and no registry
+    /// change. [`Self::commit_deploy`] finishes it; a caller that serializes the
+    /// commit against other writers does the slow work here, outside its locks.
+    pub fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        if want_wasm {
+            self.prepare_wasm(route, bytes, opts)
+        } else {
+            self.prepare_source(route, bytes, opts)
+        }
+    }
+
+    /// The short half of a deploy: persist the content-addressed code and the
+    /// deployment record, then index the route. Re-checks the cheap registry-dependent
+    /// validations, since the registry may have changed since [`Self::prepare_deploy`].
+    pub fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        match prepared {
+            PreparedDeploy(Prepared::Wasm { component, imports }) => self.commit_wasm(route, bytes, component, imports, opts),
+            PreparedDeploy(Prepared::Source { runtime }) => self.commit_source(route, bytes, runtime, opts),
+        }
+    }
+
+    fn prepare_wasm(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        let kind = opts.kind;
+        let allowed_calls = &opts.allowed_calls;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
-        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
-        validate_call_patterns(kind, &allowed_calls)?;
+        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
+        validate_call_patterns(kind, allowed_calls)?;
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -288,6 +327,39 @@ impl WasmtimeExecutor {
         // `validate_function_call_edges` above (same purity-contradiction shape,
         // caught fast at deploy rather than left to the runtime refusal alone).
         validate_function_llm_purity(kind, &imports)?;
+        Ok(PreparedDeploy(Prepared::Wasm { component, imports }))
+    }
+
+    fn commit_wasm(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        component: Component,
+        imports: Vec<String>,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type,
+            policy,
+            grant_compose,
+            grant_data,
+            grant_event,
+            grant_llm,
+            produces,
+            description,
+            runs_as_owner,
+            invoker_grant,
+            paused,
+            deployed_by,
+            stamp: stamp_ctx,
+        } = opts;
+        validate_verb_name(route)?;
+        validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
+        validate_call_patterns(kind, &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -462,28 +534,23 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        let DeployOptions {
-            kind,
-            limits,
-            allowed_calls,
-            source_media_type,
-            policy,
-            grant_compose,
-            grant_data,
-            grant_event,
-            grant_llm,
-            produces,
-            description,
-            runs_as_owner,
-            invoker_grant,
-            paused,
-            deployed_by,
-            stamp: stamp_ctx,
-        } = opts;
+        let prepared = self.prepare_deploy(route, source, false, &opts)?;
+        self.commit_deploy(route, source, prepared, opts)
+    }
+
+    fn prepare_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        let kind = opts.kind;
+        let allowed_calls = &opts.allowed_calls;
+        let source_media_type = opts.source_media_type.clone();
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
-        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
-        validate_call_patterns(kind, &allowed_calls)?;
+        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
+        validate_call_patterns(kind, allowed_calls)?;
         // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
         // here — see `validate_function_llm_purity`'s doc comment (T24b.70
         // scope note, resolved T24b.73/fix round 1): the shared runner's
@@ -528,6 +595,38 @@ impl WasmtimeExecutor {
             Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
         }
 
+        Ok(PreparedDeploy(Prepared::Source { runtime }))
+    }
+
+    fn commit_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        runtime: ScriptRuntime,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type,
+            policy,
+            grant_compose,
+            grant_data,
+            grant_event,
+            grant_llm,
+            produces,
+            description,
+            runs_as_owner,
+            invoker_grant,
+            paused,
+            deployed_by,
+            stamp: stamp_ctx,
+        } = opts;
+        validate_verb_name(route)?;
+        validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
+        validate_call_patterns(kind, &allowed_calls)?;
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
