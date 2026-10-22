@@ -9,6 +9,10 @@
 # `make plugins-check` runs the sync and fails if `git diff` shows drift, and
 # fails if sources.lock no longer matches the canonical docs (meaning a doc
 # changed and the distilled cheat-sheets need a review before re-blessing).
+#
+# sources.lock holds one stanza per source (`# <path>`, the sha256, a blank
+# line), so two branches that re-bless different docs merge without a conflict
+# while two that change the same doc still do.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -89,7 +93,9 @@ update_lock() {
       rm -f "$LOCK.tmp"
       return 1
     fi
-    printf '%s  %s\n' "$(sha256 "$REPO_ROOT/$f")" "$f" >>"$LOCK.tmp"
+    # One "# path / hash / blank" stanza per source: the unchanged header and
+    # blank lines keep updates to different sources from merging as conflicts.
+    printf '# %s\n%s\n\n' "$f" "$(sha256 "$REPO_ROOT/$f")" >>"$LOCK.tmp"
   done
   mv "$LOCK.tmp" "$LOCK"
   echo "  wrote $(basename "$LOCK") (${#DISTILLED_SOURCES[@]} sources)"
@@ -97,15 +103,17 @@ update_lock() {
 
 check_lock() {
   # Verify sources.lock against the working tree; list every stale entry.
-  local ok=0 line want path have
+  local ok=0 line want="" path="" have
   if [ ! -f "$LOCK" ]; then
     echo "sync-vendored: $LOCK missing — run: ./plugins/tools/sync-vendored.sh --update-lock" >&2
     return 1
   fi
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    want="${line%%  *}"
-    path="${line##*  }"
+    case "$line" in
+      "# "*) path="${line#\# }"; continue ;;
+    esac
+    want="$line"
     if [ ! -f "$REPO_ROOT/$path" ]; then
       echo "  STALE  $path (file missing)" >&2
       ok=1
