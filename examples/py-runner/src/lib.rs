@@ -568,7 +568,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, run, validate, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -726,7 +726,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["claim", "complete", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -924,6 +924,71 @@ mod tests {
                 !e.message.contains("NameError") && !e.message.contains("is not defined"),
                 "{call}: refused as an undefined name, not as a bad argument: {e:?}"
             );
+        }
+    }
+
+    /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
+    const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
+        (a quarter of the 24 MiB script heap); read it from a compiled verb";
+    const TAG: &str = "\u{1}restact-host-error\u{1}";
+
+    /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
+    /// so `ct, data = obj.get_bytes()` unpacks. (The host imports are wasm-only, so this drives
+    /// the conversion seam `binary_result`, which `get_bytes`/`get_bytes_at` return through.)
+    #[test]
+    fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
+        let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];
+        match super::binary_result(Some(("image/png".to_string(), bytes.clone()))) {
+            super::ExtFunctionResult::Return(v) => {
+                let want = MontyObject::named_tuple(
+                    "BinaryValue",
+                    ["content_type", "data"],
+                    [MontyObject::string("image/png"), MontyObject::bytes(bytes)],
+                );
+                assert_eq!(v, want);
+            }
+            _ => panic!("a value must be returned, not raised"),
+        }
+        // An empty value is still a value, not None.
+        match super::binary_result(Some(("application/octet-stream".to_string(), vec![]))) {
+            super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
+            _ => panic!("an empty value must be returned"),
+        }
+    }
+
+    #[test]
+    fn no_value_is_none() {
+        match super::binary_result(None) {
+            super::ExtFunctionResult::Return(v) => assert_eq!(v, MontyObject::none()),
+            _ => panic!("none must be returned as None"),
+        }
+    }
+
+    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+    /// the code and detail the tag carries; it is never returned as a value.
+    #[test]
+    fn a_tagged_refusal_is_raised_as_a_memory_limit_error() {
+        match super::binary_result(Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]))) {
+            super::ExtFunctionResult::Error(e) => {
+                // The message carries the tag, so a script can test `"memory-limit" in str(e)` ...
+                let shown = e.message().unwrap_or_default().to_string();
+                assert!(shown.contains("memory-limit") && shown.contains("compiled verb"), "{shown:?}");
+                // ... and, uncaught, the original code and detail reach the invocation error.
+                let ie = super::exc_to_err(&e);
+                assert_eq!(ie.code, "memory-limit");
+                assert_eq!(ie.message, DETAIL);
+            }
+            _ => panic!("a refusal must be raised, not returned"),
+        }
+    }
+
+    /// The tag is recognised at the START of the content type only.
+    #[test]
+    fn the_tag_is_recognised_only_as_a_prefix() {
+        let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
+        match super::binary_result(Some((ct, vec![1, 2]))) {
+            super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
+            _ => panic!("a value that merely mentions the tag is a value"),
         }
     }
 

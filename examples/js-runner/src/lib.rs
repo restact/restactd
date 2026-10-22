@@ -664,6 +664,123 @@ mod tests {
         assert!(parse_frame(&oob).is_err());
     }
 
+    /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
+    const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
+        (a quarter of the 24 MiB script heap); read it from a compiled verb";
+    const TAG: &str = "\u{1}restact-host-error\u{1}";
+
+    /// Run `body` (a JS function body) with a global `fetched()` that returns `binary_to_js` of
+    /// `v`, exactly as `obj.getBytes()` does with the host's answer. The host imports are wasm-only,
+    /// so a native test drives the conversion seam, not the import. `Err` is the uncaught
+    /// exception as `(code, message)` the way `run` would surface it.
+    fn with_fetched(body: &str, v: Option<(String, Vec<u8>)>) -> Result<String, (String, String)> {
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime, Value};
+        fn install<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::Result<()> {
+            ctx.globals().set(
+                "fetched",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    super::binary_to_js(&ctx, v.clone())
+                })?,
+            )
+        }
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            install(&ctx, v).unwrap();
+            ctx.eval::<String, _>(format!("(function(){{ {body} }})()"))
+                .catch(&ctx)
+                .map_err(|caught| {
+                    super::host_error_from(&caught)
+                        .unwrap_or_else(|| ("script-error".to_string(), caught.to_string()))
+                })
+        })
+    }
+
+    /// A value crosses as `{ contentType, data }` with `data` a `Uint8Array` holding the bytes.
+    #[test]
+    fn a_binary_value_becomes_content_type_and_a_uint8array() {
+        let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 128];
+        let out = with_fetched(
+            "var r = fetched(); return JSON.stringify([r.contentType, r.data instanceof Uint8Array, r.data.length, Array.from(r.data)]);",
+            Some(("image/png".into(), bytes.clone())),
+        )
+        .expect("a value is returned, not thrown");
+        assert_eq!(out, format!("[\"image/png\",true,7,{:?}]", bytes).replace(' ', ""));
+        // An empty value is still a value, not `undefined`.
+        let out = with_fetched(
+            "var r = fetched(); return r === undefined ? 'undef' : r.contentType + ':' + r.data.length;",
+            Some(("application/octet-stream".into(), vec![])),
+        )
+        .unwrap();
+        assert_eq!(out, "application/octet-stream:0");
+    }
+
+    #[test]
+    fn no_value_is_undefined() {
+        assert_eq!(with_fetched("return String(fetched());", None).unwrap(), "undefined");
+    }
+
+    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+    /// the code and detail the tag carries; it is never returned as a value.
+    #[test]
+    fn a_tagged_refusal_is_a_catchable_memory_limit_error() {
+        let refusal = Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]));
+        // Uncaught: the original code and detail survive to the invocation error.
+        let (code, message) = with_fetched("var r = fetched(); return 'returned ' + typeof r;", refusal.clone())
+            .expect_err("a refusal must throw");
+        assert_eq!(code, "memory-limit");
+        assert_eq!(message, DETAIL);
+        // Caught: the script sees an Error whose message names the code.
+        let out = with_fetched(
+            "try { fetched(); return 'no-throw'; } catch (e) { return e.message.includes('memory-limit') + ':' + e.message.includes('compiled verb'); }",
+            refusal,
+        )
+        .expect("a caught refusal is the script's own result");
+        assert_eq!(out, "true:true");
+    }
+
+    /// The tag is recognised at the START of the content type only: an ordinary value whose type
+    /// merely mentions it later is a value.
+    #[test]
+    fn the_tag_is_recognised_only_as_a_prefix() {
+        let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
+        let out = with_fetched("var r = fetched(); return r.data.length + ':' + (r.contentType.length > 0);", Some((ct, vec![1, 2])))
+            .expect("not a refusal");
+        assert_eq!(out, "2:true");
+    }
+
+    /// ADR-0126 D7 (restact#561): a returned `Uint8Array` or `ArrayBuffer` leaves as the raw bytes,
+    /// as a Python `bytes` already does, not as `{"0":137,...}`.
+    #[test]
+    fn a_returned_uint8array_is_the_raw_bytes() {
+        let png = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+        let out = run(b"function invoke(){ return new Uint8Array([137,80,78,71,13,10,26,10,0,255]); }", b"")
+            .expect("runs");
+        assert_eq!(out, png);
+        assert_eq!(run(b"function invoke(){ return new Uint8Array(0); }", b"").unwrap(), b"");
+    }
+
+    #[test]
+    fn a_returned_arraybuffer_is_the_raw_bytes() {
+        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,250]).buffer; }", b"").expect("runs");
+        assert_eq!(out, [1, 2, 3, 250]);
+    }
+
+    /// A view over part of a larger buffer returns only the view.
+    #[test]
+    fn a_returned_subarray_is_only_the_view() {
+        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,4,5]).subarray(1,4); }", b"").expect("runs");
+        assert_eq!(out, [2, 3, 4]);
+    }
+
+    /// Everything else is unchanged: a string passes through, a plain array and an object are JSON.
+    #[test]
+    fn other_return_values_keep_their_encoding() {
+        assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
+        assert_eq!(run(b"function invoke(){ return [1,2]; }", b"").unwrap(), b"[1,2]");
+        assert_eq!(run(b"function invoke(){ return {a:1}; }", b"").unwrap(), br#"{"a":1}"#);
+    }
+
     /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has
     /// `Atomics`, compiled out under `__wasi__`); the authoritative pin runs through the real runner
     /// in `host/src/http_tests.rs` (`js_runner_verb_globals_are_exactly_the_pinned_allowlist`).

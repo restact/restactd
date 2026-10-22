@@ -95,4 +95,45 @@ mod tests {
         assert!(!looks_like_component(b"not wasm!"));
         assert!(!looks_like_component(&[]));
     }
+
+    /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must
+    /// size their heap to it, or the quarter-of-the-heap read cap no longer protects what it
+    /// says it protects. Runner sources are read as text (test code only): each must name a
+    /// `SCRIPT_HEAP_BYTES` constant equal to the host's, and spell the host-error tag the host
+    /// writes into a refusal.
+    #[test]
+    fn both_runners_pin_the_host_script_heap_and_host_error_tag() {
+        const JS: &str = include_str!("../../../examples/js-runner/src/lib.rs");
+        const PY: &str = include_str!("../../../examples/py-runner/src/lib.rs");
+
+        // `const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;` -> the product of the literals.
+        fn heap_of(src: &str, who: &str) -> usize {
+            let line = src
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("const SCRIPT_HEAP_BYTES") || l.starts_with("pub const SCRIPT_HEAP_BYTES"))
+                .unwrap_or_else(|| panic!("{who} must define `const SCRIPT_HEAP_BYTES` (ADR-0126 D5)"));
+            let rhs = line.split_once('=').expect("const has a value").1.trim().trim_end_matches(';');
+            rhs.split('*')
+                .map(|t| t.trim().replace('_', "").parse::<usize>().unwrap_or_else(|_| panic!("{who}: `{rhs}`")))
+                .product()
+        }
+
+        assert_eq!(SCRIPT_HEAP_BYTES, 24 * 1024 * 1024, "the heap both runners are built around");
+        assert_eq!(heap_of(JS, "the js-runner"), SCRIPT_HEAP_BYTES, "js-runner heap drifted from the host");
+        assert_eq!(heap_of(PY, "the py-runner"), SCRIPT_HEAP_BYTES, "py-runner heap drifted from the host");
+
+        assert_eq!(HOST_ERROR_TAG, "\u{1}restact-host-error\u{1}");
+        let spelled = format!("\"{}\"", HOST_ERROR_TAG.replace('\u{1}', "\\u{1}"));
+        assert!(JS.contains(&spelled), "js-runner must spell the host-error tag as the host does");
+        assert!(PY.contains(&spelled), "py-runner must spell the host-error tag as the host does");
+    }
+
+    /// ADR-0126 D2: only a source-language verb (one with a `source_sha256`) runs in a runner, so
+    /// only its frame carries the heap the read cap derives from; a compiled verb's frame has none.
+    #[test]
+    fn only_a_source_verb_frame_gets_a_script_heap() {
+        assert_eq!(script_heap_for(Some("0123abcd")), Some(SCRIPT_HEAP_BYTES));
+        assert_eq!(script_heap_for(None), None);
+    }
 }

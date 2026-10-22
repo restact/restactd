@@ -23,7 +23,8 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
-body() { local d="$1" w="$2"; shift 2; local b; b="$(curl -gs "$@")"; case "$b" in *"$w"*) ok "$d";; *) bad "$d — wanted body *$w* (got: $b)";; esac; }
+body() { local d="$1" w="$2"; shift 2; local b; b="$(curl -gs "$@")"; case "$b" in *"$w"*) ok "$d";; *) bad "$d — wanted body *$w* (got: ${b:0:300})";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local b; b="$(curl -gs "$@")"; case "$b" in *"$w"*) bad "$d — body unexpectedly has *$w* (got: ${b:0:300})";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; rm -rf "$TMP"; }
@@ -111,6 +112,142 @@ if ! ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 
 fi
 run_matrix "in-process"
 run_matrix "process-isolation" RESTACT_ISOLATION=process
+
+# Script verbs read binary values (ADR-0126, restact#559, #561): `obj.getBytes()` /
+# `obj.getBytesAt(path)` (JavaScript) and `obj.get_bytes()` / `obj.get_bytes_at(path)` (Python),
+# capped at a quarter of the 24 MiB script heap (6,291,456 bytes) before the value is read. Both
+# runners, both backends, under HS256 so the read gate has a second caller (bob). A runner that is
+# not built skips its legs; RESTACT_REQUIRE_JS=1 / RESTACT_REQUIRE_PY=1 turn that skip into a failure.
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
+CAP=6291456
+SECRET="binary-script-secret-$$-padding-to-32-bytes"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+mkblob() { [ -f "$TMP/blob-$1" ] || head -c "$1" /dev/zero | tr '\0' '\253' > "$TMP/blob-$1"; }  # N bytes of 0xAB
+
+need_runner() {  # need_runner <wasm> <label> <REQUIRE_VAR>: 0 when the leg should run
+  [ -f "$1" ] && return 0
+  if [ "${!3:-}" = 1 ]; then bad "$2 runner not built ($1) but $3=1"; else say "skip: $2 runner not built"; fi
+  return 1
+}
+
+script_matrix() {  # script_matrix <label> <js|py> [extra env...]
+  local label="$1" lang="$2"; shift 2
+  local ct undef tru at bound fn catch_at catch_b raw
+  local A=(-H "Authorization: Bearer $(mint alice)") BOB=(-H "Authorization: Bearer $(mint bob)")
+  local DEP="exec=public&$WALL"
+  case "$lang" in
+    js) ct='Content-Type: text/javascript'; local L=text/javascript; undef=undefined; tru=true
+      at='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; var d = r.data; return r.contentType+":"+d.length+":"+d[0]+":"+d[d.length-1]+":"+(d instanceof Uint8Array); }'
+      bound='function invoke(i){ var r = obj.getBytes(); if (r === undefined) return "undefined"; var d = r.data; return r.contentType+":"+d.length+":"+d[0]+":"+d[d.length-1]+":"+(d instanceof Uint8Array); }'
+      catch_at='function invoke(i){ try { var r = obj.getBytesAt(i); return r === undefined ? "undefined" : "read"; } catch (e) { return "caught:" + (String(e.message).indexOf("memory-limit") >= 0); } }'
+      catch_b='function invoke(i){ try { var r = obj.getBytes(); return r === undefined ? "undefined" : "read"; } catch (e) { return "caught:" + (String(e.message).indexOf("memory-limit") >= 0); } }'
+      raw='function invoke(i){ var r = obj.getBytesAt(i); return r.data; }' ;;
+    py) ct='Content-Type: text/x-python'; local L=text/x-python; undef=none; tru=True
+      at=$'def invoke(i):\n    r = obj.get_bytes_at(i)\n    if r is None:\n        return "none"\n    ct, d = r\n    return ct + ":" + str(len(d)) + ":" + str(d[0]) + ":" + str(d[len(d) - 1]) + ":" + str(isinstance(d, bytes))\n'
+      bound=$'def invoke(i):\n    r = obj.get_bytes()\n    if r is None:\n        return "none"\n    ct, d = r\n    return ct + ":" + str(len(d)) + ":" + str(d[0]) + ":" + str(d[len(d) - 1]) + ":" + str(isinstance(d, bytes))\n'
+      catch_at=$'def invoke(i):\n    try:\n        r = obj.get_bytes_at(i)\n        return "none" if r is None else "read"\n    except Exception as e:\n        return "caught:" + str("memory-limit" in str(e))\n'
+      catch_b=$'def invoke(i):\n    try:\n        r = obj.get_bytes()\n        return "none" if r is None else "read"\n    except Exception as e:\n        return "caught:" + str("memory-limit" in str(e))\n'
+      raw=$'def invoke(i):\n    r = obj.get_bytes_at(i)\n    return r.data\n' ;;
+  esac
+  local P="[$label/$lang]"
+  say "Script verbs read binary values — $label, $lang"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_MAX_BLOB_BYTES=16777216 "$@" || return
+  mkblob "$CAP"; mkblob $((CAP+1)); mkblob 12582912
+  head -c 3000 /dev/urandom > "$TMP/rand.bin"
+
+  # Stored values (alice owns them): at the cap, one over, a private pair, a JSON object, 12 MiB.
+  code "$P PUT blob at the cap"      204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$CAP" "$B/v1/media/atcap"
+  code "$P PUT blob one byte over"   204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$((CAP+1))" "$B/v1/media/over"
+  code "$P PUT 12 MiB blob"          204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/blob-12582912" "$B/v1/media/big12"
+  code "$P PUT random 3000 B blob"   204 "${A[@]}" -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$TMP/rand.bin" "$B/v1/media/rand"
+  code "$P PUT JSON object"          204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"alice"}' "$B/v1/users/alice"
+  for pv in "private-small:3000" "private-over:$((CAP+1))"; do
+    local pn="${pv%%:*}" pl="${pv##*:}"; mkblob "$pl"
+    code "$P PUT \$policy read=alice on media/$pn" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"$policy":{"read":["sub:alice"]}}' "$B/v1/media/$pn"
+    code "$P PUT blob onto media/$pn"              204 "${A[@]}" -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/blob-$pl" "$B/v1/media/$pn"
+  done
+
+  # Authenticated hosts bind strictly: a verb must sit on an object its deployer owns.
+  code "$P PUT tools/x (alice's host object for the readers)" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"name":"readers"}' "$B/v1/tools/x"
+  # Deploy: an unbound reader (tools/x:rdat), bound readers, a catching pair, a function, a raw returner.
+  local U="$B/v1/modules"
+  code "$P deploy tools/x:rdat"          201 "${A[@]}" -X POST -H "$ct" --data-binary "$at"       "$U?verb=tools/x:rdat&kind=action&lang=$L&$DEP"
+  code "$P deploy tools/x:rdcatch"       201 "${A[@]}" -X POST -H "$ct" --data-binary "$catch_at" "$U?verb=tools/x:rdcatch&kind=action&lang=$L&$DEP"
+  code "$P deploy tools/x:rdraw"         201 "${A[@]}" -X POST -H "$ct" --data-binary "$raw"      "$U?verb=tools/x:rdraw&kind=action&lang=$L&$DEP"
+  local r
+  for r in atcap over big12 rand; do
+    code "$P deploy media/$r:rd"       201 "${A[@]}" -X POST -H "$ct" --data-binary "$bound"    "$U?verb=media/$r:rd&kind=action&lang=$L&$DEP"
+  done
+  code "$P deploy media/over:rdcatch"  201 "${A[@]}" -X POST -H "$ct" --data-binary "$catch_b"  "$U?verb=media/over:rdcatch&kind=action&lang=$L&$DEP"
+  code "$P deploy media/atcap:fnrd (function)" 201 "${A[@]}" -X POST -H "$ct" --data-binary "$bound" "$U?verb=media/atcap:fnrd&kind=function&lang=$L&$DEP"
+  code "$P deploy users/alice:rd"      201 "${A[@]}" -X POST -H "$ct" --data-binary "$bound"    "$U?verb=users/alice:rd&kind=action&lang=$L&$DEP"
+
+  # At the cap: both reads succeed with the whole value (0xAB = 171 at both ends).
+  body "$P bound read at the cap"   "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST "$B/v1/media/atcap:rd"
+  body "$P at-read at the cap"      "image/png:$CAP:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/atcap' "$B/v1/tools/x:rdat"
+  body "$P a function may read (GET)" "image/png:$CAP:171:171:$tru" "${A[@]}" -X GET "$B/v1/media/atcap:fnrd"
+  body "$P a small value reads whole" "application/octet-stream:3000:" "${A[@]}" -X POST "$B/v1/media/rand:rd"
+
+  # One byte over, uncaught: 507 memory-limit, the D4 detail (host constants only).
+  code "$P bound read one over, uncaught -> 507"  507 "${A[@]}" -X POST "$B/v1/media/over:rd"
+  code "$P at-read one over, uncaught -> 507"     507 "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  body "$P 507 names the code"           'memory-limit'   "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  body "$P 507 names the limit"          '6291456'        "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  body "$P 507 points at compiled verbs" 'compiled verb'  "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  nbody "$P 507 does not echo the object's path" 'media/over' "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdat"
+  # Caught: the script's own 200.
+  body "$P bound read one over, caught"  "caught:$tru" "${A[@]}" -X POST "$B/v1/media/over:rdcatch"
+  code "$P bound read one over, caught is 200" 200 "${A[@]}" -X POST "$B/v1/media/over:rdcatch"
+  body "$P at-read one over, caught"     "caught:$tru" "${A[@]}" -X POST --data-binary 'media/over' "$B/v1/tools/x:rdcatch"
+
+  # none: absent, a JSON object, an unaddressable path, a bound JSON object.
+  body "$P absent -> $undef"           "$undef" "${A[@]}" -X POST --data-binary 'media/nope' "$B/v1/tools/x:rdat"
+  body "$P JSON object -> $undef"      "$undef" "${A[@]}" -X POST --data-binary 'users/alice' "$B/v1/tools/x:rdat"
+  body "$P unaddressable path -> $undef" "$undef" "${A[@]}" -X POST --data-raw '@shared/x' "$B/v1/tools/x:rdat"
+  body "$P bound JSON object -> $undef" "$undef" "${A[@]}" -X POST "$B/v1/users/alice:rd"
+
+  # The read gate: bob may not read alice's private blobs, at any size, and learns nothing of
+  # their size (never the over-cap refusal).
+  body  "$P bob: private small -> $undef"      "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-small' "$B/v1/tools/x:rdat"
+  body  "$P bob: private over-cap -> $undef"   "$undef" "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
+  nbody "$P bob: private over-cap shows no limit" 'memory-limit' "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
+  code  "$P bob: private over-cap is a 200, not a 507" 200 "${BOB[@]}" -X POST --data-binary 'media/private-over' "$B/v1/tools/x:rdat"
+  body  "$P alice reads her private small blob" "image/png:3000:171:171:$tru" "${A[@]}" -X POST --data-binary 'media/private-small' "$B/v1/tools/x:rdat"
+  body  "$P bob reads a public blob at the cap" "image/png:$CAP:171:171:$tru" "${BOB[@]}" -X POST --data-binary 'media/atcap' "$B/v1/tools/x:rdat"
+
+  # A 12 MiB value (RESTACT_MAX_BLOB_BYTES=16 MiB): the script tier refuses it ...
+  code "$P 12 MiB bound read, uncaught -> 507" 507 "${A[@]}" -X POST "$B/v1/media/big12:rd"
+  code "$P 12 MiB at-read, uncaught -> 507"    507 "${A[@]}" -X POST --data-binary 'media/big12' "$B/v1/tools/x:rdat"
+  # ... while a compiled verb reads it whole (the cap is for script frames only).
+  if [ -n "$OP" ]; then
+    code "$P deploy tools/x:probe (compiled)" 201 "${A[@]}" -X POST --data-binary @"$OP" "$U?verb=tools/x:probe&kind=action&$DEP"
+    body "$P compiled verb reads the 12 MiB value whole" 'type=application/octet-stream len=12582912' "${A[@]}" -X POST --data-binary 'bytesat media/big12' "$B/v1/tools/x:probe"
+    body "$P compiled verb reads one-over whole"         "type=image/png len=$((CAP+1))" "${A[@]}" -X POST --data-binary "bytesat media/over" "$B/v1/tools/x:probe"
+  fi
+
+  # restact#561 (ADR-0126 D7): a verb that returns the bytes it read returns them unchanged.
+  curl -gs "${A[@]}" -X POST --data-binary 'media/rand' "$B/v1/tools/x:rdraw" -o "$TMP/raw-back.bin"
+  if cmp -s "$TMP/rand.bin" "$TMP/raw-back.bin"; then ok "$P a verb returns the stored bytes unchanged"; else bad "$P returned bytes differ from the stored bytes ($(wc -c < "$TMP/raw-back.bin") of 3000)"; fi
+}
+
+if ! command -v openssl >/dev/null 2>&1; then
+  say "skip: script-verb binary reads need openssl to mint JWTs"
+else
+  if need_runner "$JS_RUNNER" "JavaScript" RESTACT_REQUIRE_JS; then
+    script_matrix "in-process" js
+    script_matrix "process-isolation" js RESTACT_ISOLATION=process
+  fi
+  if need_runner "$PY_RUNNER" "Python" RESTACT_REQUIRE_PY; then
+    script_matrix "in-process" py
+    script_matrix "process-isolation" py RESTACT_ISOLATION=process
+  fi
+fi
 
 # Per-tenant STORAGE quota (ADR-0053, RESTACT_QUOTA_STORAGE_BYTES): a blob is metered
 # against a dedicated storage dimension (not fuel), checked BEFORE the write → over-cap
