@@ -178,13 +178,16 @@
 //! `--test-threads=4`) after its required js-runner build, so the rule-8
 //! sentinel twins and the worker pin run for real in hosted CI.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7b_final_sites -- --test-threads=4`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -276,7 +279,7 @@ struct HostProc {
 impl HostProc {
     /// Boot over a fresh, throwaway data dir.
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let path = data.path().to_path_buf();
         let mut h = Self::start_at(&path, extra_env);
         h._owned = Some(data);
@@ -592,7 +595,7 @@ const TRIVIAL_JS: &str = r#"function invoke(i){ return "ok"; }"#;
 /// First boot: deploy one JS verb at `route`, confirm it answers, stop.
 /// Returns the store dir (caller-owned) and the record's `sha256`.
 fn store_with_one_js_verb(runner: &Path, route: &str) -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     {
         let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
         assert_eq!(host.deploy_js(route, TRIVIAL_JS), 201, "deploy {route}");
@@ -763,7 +766,7 @@ fn b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm() {
 /// NON-JSON file for each path in `corrupt` (every other path has no state
 /// file at all, which the store reads as an empty object).
 fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("state")).expect("mkdir state");
     std::fs::create_dir_all(dir.path().join("blobs")).expect("mkdir blobs");
     std::fs::write(dir.path().join("format.json"), br#"{"format":"restact-fsstore/1"}"#).expect("format.json");

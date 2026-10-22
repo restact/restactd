@@ -55,7 +55,7 @@
 //! request in a genuinely broken state (a fail-closed 409 that never clears,
 //! or a claim never released), not a background tick silently skipped.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c2_store_pg -- --test-threads=4` (each test spawns its own host
 //! on its own ephemeral port). `cargo check -p restactd --features
 //! postgres --all-targets` must also succeed — this file imports no `sqlx`/pg
@@ -65,6 +65,9 @@
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -293,7 +296,7 @@ fn write_valid_format_stamp(dir: &std::path::Path) {
 #[test]
 fn b6c2_store_corrupt_objects_index_stderr_byte_identical() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
@@ -323,7 +326,7 @@ fn b6c2_store_unreadable_objects_index_stderr_byte_identical() {
         return;
     }
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"[]").expect("write objects.json");
@@ -359,7 +362,7 @@ fn b6c2_store_unreadable_objects_index_stderr_byte_identical() {
 #[test]
 fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().display().to_string();
     let expected =
@@ -438,7 +441,7 @@ fn assert_json_line_prefix(
 #[test]
 fn b6c2_json_format_corrupt_objects_index_is_a_warn_event_on_restact_store() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
@@ -456,7 +459,7 @@ fn b6c2_json_format_unreadable_objects_index_is_a_warn_event_on_restact_store() 
         return;
     }
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"[]").expect("write objects.json");
@@ -479,7 +482,7 @@ fn b6c2_json_format_unreadable_objects_index_is_a_warn_event_on_restact_store() 
 #[test]
 fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().display().to_string();
     let expected_msg =
@@ -504,7 +507,7 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
 #[test]
 fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().display().to_string();
     let expected =
@@ -526,7 +529,7 @@ fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
 #[test]
 fn b6c2_restact_log_warn_does_not_hide_the_warn_level_corrupt_objects_line() {
     let runner = require_js_runner!();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");

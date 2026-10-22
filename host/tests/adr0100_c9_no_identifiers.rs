@@ -49,6 +49,9 @@ mod c9_host;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use c7a_host::{require_js_runner, HostProc};
 use c9_host::{call, call_body, deploy_js, named, stop_and_collect, HEADER};
 use otlp_stub::{describe_points, needle_hits, OtlpStub};
@@ -62,7 +65,7 @@ const CONN_SNT: &str = "c9connsnt3hjty";
 fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
     let Some(runner) = require_js_runner() else { return };
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
-    let secrets = tempfile::tempdir().expect("secrets tempdir");
+    let secrets = private_tempdir::private_tempdir();
     let secrets_url = format!("file:{}", secrets.path().join("secrets.json").display());
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[

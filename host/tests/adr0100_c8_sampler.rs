@@ -64,6 +64,9 @@ mod c8_support;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::time::Duration;
 
 use c7a_host::{fatal_lines, spawn_expect_exit, HostProc};
@@ -282,7 +285,7 @@ fn c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built() {
     // (c) a worker, driven directly with an endpoint AND the bad values in
     // its own environment: it builds no exporter (D2), so it must run the
     // verb and exit 0.
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     if seed_js_verb(data.path(), "c8samp/{id}:hi", "action", r#"function invoke(i){ return "hi"; }"#).is_some() {
         let stub = OtlpStub::start();
         let url = stub.base_url();

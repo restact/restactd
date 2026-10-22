@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# Self-test of check-verb-types.py (restactd#483): a consistent fixture tree passes; each kind of
+# drift fires. Fixtures are tiny stand-ins for wit/, sdk/ and the two runners.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+g="$here/check-verb-types.py"
+base="$(mktemp -d)"; trap 'rm -rf "$base"' EXIT
+t=""
+
+mkfix() {
+  t="$base/$1"; rm -rf "$t"
+  mkdir -p "$t/wit" "$t/sdk/js" "$t/sdk/python" "$t/examples/js-runner/src" "$t/examples/py-runner/src"
+  cat > "$t/wit/world.wit" <<'W'
+package fx:plugin@0.1.0;
+interface types { record e { code: string } }
+interface host {
+    // log: func(x: string);  (a comment, not a function)
+    log: func(message: string);
+}
+interface object {
+    get: func(name: string) -> option<string>;
+    get-at: func(path: string, name: string) -> option<string>;
+    record shape { properties: list<string> }
+    query: func(prefix: string) -> option<string>;
+}
+interface identity {
+    subject: func() -> option<string>;
+    is-anonymous: func() -> bool;
+}
+world w { import host; import object; import identity; }
+W
+  cat > "$t/sdk/bindings.json" <<'J'
+{"version": 1,
+ "functions": {
+  "host.log": {"js": "log", "py": "log"},
+  "object.get": {"js": "obj.get", "py": "obj.get"},
+  "object.get-at": {"js": "obj.getAt", "py": "obj.get_at"},
+  "object.query": {"js": "obj.query", "py": null, "exempt": {"py": {"issue": 321}}},
+  "identity.subject": {"js": "caller.subject", "py": "caller.subject"},
+  "identity.is-anonymous": {"js": "caller.isAnonymous", "py": "caller.is_anonymous"}
+ },
+ "extras": {"js": ["console.log"], "py": []}}
+J
+  cat > "$t/sdk/js/restact.d.ts" <<'D'
+/** Log a line. */
+declare function log(message: string): void;
+declare const console: { log(message: string): void };
+interface ObjectApi {
+  get(name: string): string | null;
+  getAt(path: string, name: string): string | null;
+  query(req: { prefix: string; limit?: number }): { objects: unknown[] };
+}
+declare const obj: ObjectApi;
+declare namespace caller {
+  function subject(): string | null;
+  function isAnonymous(): boolean;
+}
+declare function invoke(input: string): string;
+D
+  cat > "$t/sdk/python/restact.pyi" <<'P'
+from typing import Optional
+def log(message: str) -> None: ...
+class _Obj:
+    def get(self, name: str) -> Optional[str]: ...
+    def get_at(self, path: str, name: str) -> Optional[str]: ...
+class _Caller:
+    def subject(self) -> Optional[str]: ...
+    def is_anonymous(self) -> bool: ...
+obj: _Obj
+caller: _Caller
+P
+  cat > "$t/sdk/python/__builtins__.pyi" <<'B'
+from restact import log as log, obj as obj, caller as caller
+B
+  cat > "$t/examples/js-runner/src/lib.rs" <<'R'
+fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    let g = ctx.globals();
+    g.set("log", log_fn.clone())?;
+    console.set("log", log_fn)?;
+    g.set("console", console)?;
+    obj.set("get", f)?;
+    obj.set(
+        "getAt",
+        f,
+    )?;
+    obj.set("query", f)?;
+    g.set("obj", obj)?;
+    caller.set("subject", f)?;
+    caller.set("isAnonymous", f)?;
+    g.set("caller", caller)?;
+    Ok(())
+}
+fn other() { obj.set("notThisOne", f); }
+R
+  cat > "$t/examples/py-runner/src/lib.rs" <<'R'
+const EXTERNALS: &[&str] = &["log"];
+fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
+    match function_name {
+        "log" if !method_call => {}
+        "get" if method_call => X,
+        "get_at" if method_call => {
+        }
+        "subject" if method_call => X,
+        "is_anonymous" if method_call => X,
+        _ => Y,
+    }
+}
+fn names() { if lookup.name == "obj" {} else if lookup.name == "caller" {} }
+R
+}
+
+ok() { python3 -I "$g" "$t" >/dev/null 2>&1 || { echo "selftest: $1 must pass" >&2; python3 -I "$g" "$t" >&2 || true; exit 1; }; }
+bad() { # name, expected substring
+  local out rc=0
+  out="$(python3 -I "$g" "$t" 2>&1)" || rc=$?
+  [ "$rc" -eq 1 ] || { echo "selftest: $1 must exit 1 (got $rc)" >&2; echo "$out" >&2; exit 1; }
+  printf '%s' "$out" | grep -qF -- "$2" || { echo "selftest: $1 must report '$2'" >&2; echo "$out" >&2; exit 1; }
+}
+edit() { python3 -I - "$1" "$2" "$3" <<'E'
+import sys
+p, a, b = sys.argv[1:4]
+s = open(p).read()
+assert a in s, f"fixture edit target not found: {a!r} in {p}"
+open(p, "w").write(s.replace(a, b, 1))
+E
+}
+
+mkfix clean; ok "a consistent fixture"
+
+# table against wit
+mkfix wit-new; edit "$t/wit/world.wit" "subject: func" "subject: func() -> bool;
+    extra: func"
+bad "a wit function with no row" "identity.extra has no row"
+mkfix row-unknown; edit "$t/sdk/bindings.json" '"host.log"' '"host.nope": {"js": "nope", "py": "nope"}, "host.log"'
+bad "a row naming no wit function" "host.nope names no guest-imported"
+mkfix not-imported; edit "$t/wit/world.wit" "import identity;" ""
+bad "an interface the world does not import" "sdk/bindings.json row identity.subject"
+
+# exemptions
+mkfix ex-none; edit "$t/sdk/bindings.json" ', "exempt": {"py": {"issue": 321}}' ''
+bad "a null side with no exemption" "object.query: py is null with no exemption"
+mkfix ex-noissue; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"note": "later"}'
+bad "an exemption without an issue" "needs an integer issue"
+mkfix ex-stale; edit "$t/sdk/bindings.json" '"py": null, "exempt": {"py": {"issue": 321}}' '"py": "obj.query", "exempt": {"py": {"issue": 321}}'
+bad "a bound side that still has an exemption" "stale"
+mkfix ex-bydesign; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"by_design": "binary values stay out of scripts"}'
+ok "a by_design exemption"
+
+# JS types
+mkfix js-missing; edit "$t/sdk/js/restact.d.ts" "  getAt(path: string, name: string): string | null;
+" ""
+bad "a member missing from the d.ts" "restact.d.ts does not declare obj.getAt"
+mkfix js-extra; edit "$t/sdk/js/restact.d.ts" "  get(name: string): string | null;" "  get(name: string): string | null;
+  invented(): void;"
+bad "an extra member in the d.ts" "restact.d.ts declares obj.invented"
+mkfix js-rename; edit "$t/sdk/js/restact.d.ts" "getAt(" "get_at("
+bad "a renamed member in the d.ts (missing side)" "restact.d.ts does not declare obj.getAt"
+bad "a renamed member in the d.ts (extra side)" "restact.d.ts declares obj.get_at"
+mkfix js-ns-extra; edit "$t/sdk/js/restact.d.ts" "function isAnonymous(): boolean;" "function isAnonymous(): boolean;
+  function actor(): string | null;"
+bad "an extra namespace member in the d.ts" "restact.d.ts declares caller.actor"
+mkfix js-global-extra; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare function fetch(u: string): string;
+declare function invoke"
+bad "an extra global in the d.ts" "restact.d.ts declares fetch"
+mkfix js-nofile; rm "$t/sdk/js/restact.d.ts"
+bad "a missing d.ts" "sdk/js/restact.d.ts is missing"
+mkfix js-params; edit "$t/sdk/js/restact.d.ts" "log(message: string): void };" "log(message: string, extra: number): void };"
+ok "parameters are not members"
+
+# Python types
+mkfix py-missing; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[str]: ..." ""
+bad "a method missing from the pyi" "restact.pyi does not declare obj.get_at"
+mkfix py-extra; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "    def set_at_if(self) -> None: ...
+obj: _Obj"
+bad "a method the table exempts, declared anyway" "restact.pyi declares caller.set_at_if"
+mkfix py-extra2; edit "$t/sdk/python/restact.pyi" "    def get(self" "    def invented(self) -> None: ...
+    def get(self"
+bad "an extra method in the pyi" "restact.pyi declares obj.invented"
+mkfix py-rename; edit "$t/sdk/python/restact.pyi" "def is_anonymous" "def isAnonymous"
+bad "a renamed method in the pyi (missing side)" "restact.pyi does not declare caller.is_anonymous"
+bad "a renamed method in the pyi (extra side)" "restact.pyi declares caller.isAnonymous"
+mkfix py-glob-extra; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "def fetch(u: str) -> str: ...
+obj: _Obj"
+bad "an extra function in the pyi" "restact.pyi declares fetch"
+mkfix py-syntax; edit "$t/sdk/python/restact.pyi" "def log(message: str) -> None: ..." "def log(message: str -> None: ..."
+bad "a pyi that does not parse" "restact.pyi does not parse"
+mkfix py-nofile; rm "$t/sdk/python/restact.pyi"
+bad "a missing pyi" "sdk/python/restact.pyi is missing"
+
+# __builtins__.pyi
+mkfix bi-missing; edit "$t/sdk/python/__builtins__.pyi" ", caller as caller" ""
+bad "a global missing from __builtins__.pyi" "__builtins__.pyi does not provide the global caller"
+mkfix bi-extra; edit "$t/sdk/python/__builtins__.pyi" "obj as obj" "obj as obj, open as open"
+bad "an extra global in __builtins__.pyi" "__builtins__.pyi provides open"
+mkfix bi-undefined; edit "$t/sdk/python/__builtins__.pyi" "log as log" "log as log, compose as compose"
+bad "a re-export restact.pyi does not define" "imports compose from restact"
+mkfix bi-nofile; rm "$t/sdk/python/__builtins__.pyi"
+bad "a missing __builtins__.pyi" "__builtins__.pyi is missing"
+
+# runners
+mkfix jsr-missing; edit "$t/examples/js-runner/src/lib.rs" 'caller.set("isAnonymous", f)?;' ''
+bad "a name the JS runner does not install" "js-runner does not install caller.isAnonymous"
+mkfix jsr-extra; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.set("shapeAt", f)?;'
+bad "a name the JS runner installs unlisted" "js-runner installs obj.shapeAt"
+mkfix jsr-wrongfn; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' ''
+edit "$t/examples/js-runner/src/lib.rs" 'obj.set("notThisOne", f);' 'obj.set("query", f);'
+bad "a registration outside install_globals does not count" "js-runner does not install obj.query"
+mkfix pyr-ext; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&["log", "compose"]'
+bad "an EXTERNALS entry the table lacks" "py-runner EXTERNALS has compose"
+mkfix pyr-ext-missing; edit "$t/examples/py-runner/src/lib.rs" '&["log"]' '&[]'
+bad "an EXTERNALS entry missing" "py-runner EXTERNALS lacks log"
+mkfix pyr-arm-missing; edit "$t/examples/py-runner/src/lib.rs" '"get_at" if method_call' '"get_at_x" if method_call'
+bad "a method arm missing" "py-runner dispatch has no method arm for get_at"
+mkfix pyr-arm-extra; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" if method_call => X,
+        "subject" if method_call'
+bad "a method arm the table exempts" "py-runner dispatch has an arm set_at_if"
+mkfix pyr-ns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller"' 'lookup.name == "callr"'
+bad "an unbound namespace global" "py-runner does not bind the caller global"
+
+# runner parsing: forms the checker must not miss
+mkfix pyr-or; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" | "query" if method_call => X,
+        "subject" if method_call'
+bad "an or-pattern dispatch arm" "py-runner dispatch has an arm query"
+mkfix pyr-plain; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" => X,
+        _ => Y,'
+bad "an unguarded dispatch arm" "py-runner dispatch has an arm fetch"
+mkfix pyr-split; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if"
+        | "query" if method_call => X,
+        "subject" if method_call'
+bad "a dispatch pattern split across lines" "split across lines"
+mkfix pyr-fnarm; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" if !method_call => X,
+        _ => Y,'
+bad "a function arm the table lacks" "py-runner dispatch has a function arm fetch"
+mkfix pyr-newns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller" {}' 'lookup.name == "caller" {} else if lookup.name == "llm" {}'
+bad "a new namespace global in the py-runner" "py-runner binds the llm global"
+mkfix pyr-orok; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"subject" | "subject" if method_call'
+ok "an or-pattern of listed names"
+
+mkfix jsr-prop; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.prop("extra", f)?;'
+bad "a member defined with .prop(" "install_globals uses \`obj.prop\`"
+mkfix jsr-helper; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; add_members(&ctx, &obj)?;'
+bad "a member installed from a helper" "install_globals uses \`obj)\`"
+mkfix jsr-const; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.set(NAME, f)?;'
+bad "a const-named member" "install_globals uses \`obj.set\`"
+mkfix jsr-nopublish; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' ''
+bad "the obj global never published" "never publishes the obj global"
+mkfix jsr-wrongpub; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' 'g.set("obj", caller)?;'
+bad "obj published from the wrong object" "publishes obj from caller"
+
+# d.ts forms
+mkfix js-fnvar; edit "$t/sdk/js/restact.d.ts" "declare function log(message: string): void;" "declare var log: (message: string) => void;"
+ok "a function-typed var global"
+mkfix js-fnvar-extra; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare var fetch: (u: string) => string;
+declare function invoke"
+bad "an extra function-typed var global" "restact.d.ts declares fetch"
+mkfix js-class; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare class Foo { run(): void }
+declare function invoke"
+bad "a declared class" "restact.d.ts declares Foo"
+mkfix js-extends; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { sneaky(): void }
+interface ObjectApi extends Base {"
+bad "a member inherited through extends" "restact.d.ts declares obj.sneaky"
+mkfix js-extends-ok; edit "$t/sdk/js/restact.d.ts" "  get(name: string): string | null;
+" ""
+edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { get(name: string): string | null }
+interface ObjectApi extends Base {"
+ok "a listed member inherited through extends"
+mkfix js-global; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare global { var sneaky: number }
+declare function invoke"
+bad "declare global" "not read by the gate"
+
+# pyi forms
+mkfix py-base; edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
+    def sneaky(self) -> None: ...
+class _Obj(_Base):"
+bad "a method inherited from a base class" "restact.pyi declares obj.sneaky"
+mkfix py-base-ok; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[str]: ..." ""
+edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
+    def get_at(self, path: str, name: str) -> Optional[str]: ...
+class _Obj(_Base):"
+ok "a listed method inherited from a base class"
+mkfix py-if; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "import sys
+if sys.version_info >= (3, 9):
+    def fetch(u: str) -> str: ...
+obj: _Obj"
+bad "a declaration under a top-level if" "restact.pyi declares fetch"
+mkfix py-if-ok; edit "$t/sdk/python/restact.pyi" "def log(message: str) -> None: ..." "import sys
+if sys.version_info >= (3, 9):
+    def log(message: str) -> None: ...
+else:
+    def log(message: str) -> None: ..."
+ok "a listed declaration under a top-level if"
+mkfix bi-syntax; edit "$t/sdk/python/__builtins__.pyi" "log as log," "log as log ->"
+bad "a __builtins__.pyi that does not parse" "__builtins__.pyi does not parse"
+mkfix bi-if; edit "$t/sdk/python/__builtins__.pyi" "from restact import log as log, obj as obj, caller as caller" "from restact import log as log, obj as obj, caller as caller
+import sys
+if sys.platform == 'x':
+    open = 1"
+bad "a global under an if in __builtins__.pyi" "__builtins__.pyi provides open"
+
+# exemption values
+mkfix ex-empty; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"by_design": "  "}'
+bad "an empty by_design" "needs an integer issue or a by_design reason"
+mkfix ex-bool; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"issue": true}'
+bad "a boolean issue" "needs an integer issue or a by_design reason"
+
+# cannot run (exit 2)
+cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }
+mkfix no-install; edit "$t/examples/js-runner/src/lib.rs" "fn install_globals" "fn install_other"
+cant "a JS runner without install_globals"
+mkfix no-externals; edit "$t/examples/py-runner/src/lib.rs" "EXTERNALS" "OTHERS"
+cant "a py runner without EXTERNALS"
+mkfix no-dispatch; edit "$t/examples/py-runner/src/lib.rs" "fn dispatch" "fn other"
+cant "a py runner without dispatch"
+mkfix ver2; edit "$t/sdk/bindings.json" '"version": 1' '"version": 2'
+cant "a bindings.json version other than 1"
+mkfix ver-missing; edit "$t/sdk/bindings.json" '"version": 1,' ''
+cant "a bindings.json without a version"
+
+# cannot run
+mkfix no-table; rm "$t/sdk/bindings.json"
+rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "selftest: a missing bindings.json must exit 2 (got $rc)" >&2; exit 1; }
+
+echo "check-verb-types-test: ok"

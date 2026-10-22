@@ -17,7 +17,7 @@
 //! to `CARGO_MANIFEST_DIR`) — every other test here needs no wasm artifact at
 //! all and runs with nothing but the built `restactd` binary.
 //!
-//! Run with `cd host && umask 022 && cargo test --test adr0100_telemetry_boot
+//! Run with `cd host && cargo test --test adr0100_telemetry_boot
 //! -- --test-threads=1` (each test spawns its own host on its own ephemeral
 //! port, so `--test-threads=4` like the sibling suite would also be safe, but
 //! the brief pins `--test-threads=1` for this file and that is what CI runs).
@@ -30,6 +30,9 @@
 //! waits, harness setup) exactly like the in-crate unit tests those knobs
 //! already cover.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -123,7 +126,7 @@ impl HostProc {
     /// ephemeral port, and wait for `/healthz` to answer — i.e. for a normal
     /// (non-fatal) boot to complete.
     fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -270,7 +273,7 @@ impl Drop for HostProc {
 /// is generous for a check that runs before the Tokio runtime is even built
 /// (`serve()`'s governed-creation interlock, `host/src/lib.rs`).
 fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (this function's own doc comment
