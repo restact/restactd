@@ -158,8 +158,10 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
   that the caller could read on that ancestor directly, else the declared default.
-- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`) or when
-  a write-once (`final`) property is already set (`property-final`). Writes to the bound object
+- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
+  a write-once (`final`) property is already set (`property-final`), or `not-found` when the
+  object exists but the caller may not read it (the answer a path with nothing stored gets).
+  A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.

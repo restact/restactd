@@ -661,6 +661,17 @@ impl WasmtimeExecutor {
             // (The anchor owner can still delete a policy-less slot and recreate it.)
             let restamp = stamp_policy && !was_created;
 
+            // Refusals independent of stored state come first, so they answer alike
+            // for an existing slot and an absent path.
+            write_stateless_refusal(&self.ctx.registry, object_path, principal, &other)?;
+
+            let mut probe = other.clone();
+            probe.insert("version".to_string(), String::new());
+            if stamp_policy {
+                probe.insert("$policy".to_string(), String::new());
+            }
+            let effective = self.ctx.effective_object_policy(object_path, &fresh);
+
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
             // is ABOUT to establish its own `$policy` below.
@@ -674,24 +685,22 @@ impl WasmtimeExecutor {
             // rotates the backend. Runs only when this write stamps `$policy` (a
             // birth, or a legacy policy-less slot, rule 2); a later rotation never
             // does: R2/D6.3 — post-birth, `$`-member writes stay off the
-            // mediated PUT path entirely.
+            // mediated PUT path entirely. A caller who may not read an existing slot
+            // is answered as at an absent one, by these gates too.
             let policy_write_authorized = if stamp_policy {
-                let governed_descendant =
-                    self.ctx.authorize_governed_policy_write(object_path, principal)?;
-                let marked_self =
-                    self.ctx
-                        .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)?;
+                let governed_descendant = self
+                    .ctx
+                    .authorize_governed_policy_write(object_path, principal)
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
+                let marked_self = self
+                    .ctx
+                    .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
                 governed_descendant || marked_self
             } else {
                 false
             };
 
-            let mut probe = other.clone();
-            probe.insert("version".to_string(), String::new());
-            if stamp_policy {
-                probe.insert("$policy".to_string(), String::new());
-            }
-            let effective = self.ctx.effective_object_policy(object_path, &fresh);
             check_object_write(
                 &self.ctx.registry,
                 object_path,
@@ -701,7 +710,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -1455,15 +1464,6 @@ impl ExecCtx {
             {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
-            // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
-            // reloaded committed state UNDER this lock — so an `If-Match` / `set-at-if`
-            // CAS check and the write it guards are one indivisible compare-and-swap,
-            // not the old best-effort HTTP-handler pre-check with an unlocked window.
-            // Runs FIRST (a create-if-absent CAS passes here for a non-existent path),
-            // so the governed-tree creation gate below still governs who may create.
-            if let Some(pre) = &precondition {
-                self.check_precondition(object_path, principal, &fresh, pre)?;
-            }
             // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
             // write under a marked anchor requires the anchor's `write` policy to
             // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
@@ -1491,10 +1491,10 @@ impl ExecCtx {
             let policy_write_authorized = if incoming.contains_key("$policy") {
                 let governed_descendant = self
                     .authorize_governed_policy_write(object_path, principal)
-                    .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
+                    .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
                 let marked_self = self
                     .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                    .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
+                    .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
                 governed_descendant || marked_self
             } else {
                 false
@@ -1508,8 +1508,18 @@ impl ExecCtx {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
+            .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
             drop(effective);
+            // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
+            // reloaded committed state UNDER this lock — so an `If-Match` / `set-at-if`
+            // CAS check and the write it guards are one indivisible compare-and-swap,
+            // not the old best-effort HTTP-handler pre-check with an unlocked window.
+            // Object authority comes first: a caller who may not write (or may not
+            // even read) the object is answered by the gates above, never by a
+            // comparison that would tell them whether the stored value matched.
+            if let Some(pre) = &precondition {
+                self.check_precondition(object_path, principal, &fresh, pre)?;
+            }
             // Data-plane `If-Match` / `If-None-Match` (ADR-0061, restact#182): after
             // the authorization gates, so an unauthorized caller never learns
             // whether the object exists (RFC 9110 13.2.1).
@@ -1664,8 +1674,8 @@ impl ExecCtx {
                 let _policy_entered = policy_span.enter();
                 let effective = self.effective_object_policy(path, &attrs);
                 let allowed = effective.allows_write(principal);
-                // A caller who may not READ the object is answered as for an
-                // absent one; a reader who may not write gets the 403.
+                // A caller who may not READ the object is answered as at a free
+                // path; a reader who may not write gets the 403.
                 unreadable = !allowed && !effective.allows_read(principal);
                 drop(effective);
                 if allowed {
@@ -1682,7 +1692,8 @@ impl ExecCtx {
             };
             if !blob_write_allowed {
                 if unreadable {
-                    return Err(InvokeError::NotFound);
+                    // As the same binary PUT is at a path with nothing stored.
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), false));
                 }
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
@@ -2149,8 +2160,46 @@ impl ExecCtx {
     /// `$owner`) — only once the object is owned, so first-writer-owns still holds.
     /// Returns whether the property is `shared`-scoped so the caller routes the
     /// buffered write to the right map.
+    ///
+    /// A refusal for authority on an EXISTING object the caller may not read is answered as
+    /// the same `set` is at that path with nothing stored (the free path): the creation
+    /// rules' refusal, else `not-found`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
+        &self,
+        object_path: &str,
+        instance_attrs: &BTreeMap<String, String>,
+        shared_attrs: &BTreeMap<String, String>,
+        def_path: &str,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+    ) -> Result<bool, Deny> {
+        let decided = self.buffered_prop_write_decide(
+            object_path,
+            instance_attrs,
+            shared_attrs,
+            def_path,
+            principal,
+            name,
+            pending_create,
+        );
+        if !matches!(decided, Err(Deny::Forbidden(_)))
+            || pending_create
+            || !instance_attrs.contains_key("$owner")
+            || self.effective_object_policy(object_path, instance_attrs).allows_read(principal)
+        {
+            return decided;
+        }
+        let empty = BTreeMap::new();
+        match self.buffered_prop_write_decide(object_path, &empty, shared_attrs, def_path, principal, name, true) {
+            Ok(_) => Err(Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() }),
+            refused => refused,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffered_prop_write_decide(
         &self,
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
@@ -2174,21 +2223,9 @@ impl ExecCtx {
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
             let creating = !instance_attrs.contains_key("$owner");
-            // Creation admission first (governed-tree anchor / governed-creation gate),
-            // so a creator the anchor denies gets that refusal and never learns the
-            // connector prefix from the birth refusal (mirrors the atomic `set-at` order).
-            if creating
-                && self.connector_birth_check(object_path, true).is_err()
-            {
-                self.check_creation_gate(object_path, instance_attrs, principal, false)
-                    .map_err(|e| match e {
-                        // A store fault in the gate stays a fault, not a refusal.
-                        InvokeError::Unavailable(detail) => {
-                            Deny::Refused { code: "unavailable".to_string(), detail }
-                        }
-                        other => Deny::Forbidden(other.to_string()),
-                    })?;
-            }
+            // Creation admission was decided above, at the call, so a creator the anchor
+            // denies got that refusal and never learns the connector prefix from the birth
+            // refusal (mirrors the atomic `set-at` order).
             self
                 .connector_birth_check(object_path, creating)
                 .map_err(|e| match e {
@@ -2199,31 +2236,35 @@ impl ExecCtx {
         Ok(shared)
     }
 
-    /// restact#375: a bound write to an EXISTING but ownerless object (legacy data
-    /// with no `$owner`; ADR-0111 reads its owner as `anonymous`) is governed by the
-    /// same anchor admission the data plane applies to it (`check_creation_gate`
-    /// treats an ownerless object as unowned): a marked anchor's `write` policy must
-    /// admit the caller. With no governing anchor it stays writable, as before. A
-    /// true creation (empty attrs, or `pending_create`) is left to the commit-time
-    /// creation gate.
-    fn existing_ownerless_gate(
+    /// Creation admission for a bound write, decided AT THE CALL so the guest sees the
+    /// refusal and no refused creation is lost at commit. A marked anchor's `write` policy
+    /// must admit the caller, and with the governed-creation gate on and no anchor a verb's
+    /// creating write is refused (a verb never writes `$policy`). A creation is answered as a
+    /// foreign `set-at` is: `not-found` where the caller may not even read under the anchor,
+    /// else `forbidden`. The same gate governs a write to an EXISTING ownerless object
+    /// (restact#375; the gate treats it as unowned): a reader refused is told it may not write
+    /// the object, a non-reader is answered `not-found`. A bound write to an object that
+    /// already has an owner is left to the ordinary write gates.
+    fn creation_gate_at_call(
         &self,
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
         principal: &Principal,
         pending_create: bool,
     ) -> Result<(), Deny> {
-        if pending_create || instance_attrs.is_empty() || instance_attrs.contains_key("$owner") {
+        if instance_attrs.contains_key("$owner") {
             return Ok(());
         }
-        self.check_creation_gate(object_path, instance_attrs, principal, false)
-            .map_err(|e| match e {
-                InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
-                // The data plane answers 404 when the caller may not even read under the
-                // anchor (oracle avoidance); the verb plane answers 403 for both, with a
-                // message that names nothing about the anchor.
-                _ => Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label())),
-            })
+        let existing = !pending_create && !instance_attrs.is_empty();
+        self.check_creation_gate(object_path, instance_attrs, principal, false).map_err(|e| match e {
+            InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
+            InvokeError::NotFound => Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() },
+            InvokeError::Forbidden(_) if existing => {
+                Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label()))
+            }
+            InvokeError::Forbidden(m) => Deny::Forbidden(m),
+            other => Deny::Forbidden(other.to_string()),
+        })
     }
 
     /// The connector birth rule (ADR-0094) for a verb-tier write, which never
@@ -2308,7 +2349,7 @@ impl ExecCtx {
                 let acl_owner = if p.scope == PropScope::Shared {
                     decl_owner
                 } else {
-                    self.existing_ownerless_gate(object_path, instance_attrs, principal, pending_create)?;
+                    self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
                     let eff = instance_attrs
                         .contains_key("$owner")
                         .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -2350,7 +2391,7 @@ impl ExecCtx {
                 // verb-bound `object.set` write gate on an undeclared
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
-                self.existing_ownerless_gate(object_path, instance_attrs, principal, pending_create)?;
+                self.creation_gate_at_call(object_path, instance_attrs, principal, pending_create)?;
                 let eff = instance_attrs
                     .contains_key("$owner")
                     .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -2834,6 +2875,93 @@ impl ExecCtx {
         eff.allows_read(principal)
     }
 
+    /// A write refused for authority on an EXISTING object the caller may not read is answered
+    /// exactly as the same write is at that path with nothing stored (the free path): the
+    /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
+    /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
+    /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    pub(crate) fn hide_unreadable(
+        &self,
+        object_path: &str,
+        effective: &EffectivePolicy<'_>,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        incoming: &BTreeMap<String, String>,
+        err: InvokeError,
+    ) -> InvokeError {
+        if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
+            self.free_path_answer(object_path, principal, incoming, false)
+        } else {
+            err
+        }
+    }
+
+    /// [`Self::hide_unreadable`] for a write buffered by an atomic invocation, whose free path
+    /// also refuses to birth a secrets-mount object (born only through the mediated PUT).
+    pub(crate) fn hide_unreadable_buffered(
+        &self,
+        object_path: &str,
+        effective: &EffectivePolicy<'_>,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        incoming: &BTreeMap<String, String>,
+        err: InvokeError,
+    ) -> InvokeError {
+        if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
+            self.free_path_answer(object_path, principal, incoming, true)
+        } else {
+            err
+        }
+    }
+
+    /// The answer a write of `incoming` gets at `object_path` with nothing stored there: the
+    /// first refusal of the creation rules and write gates, else `NotFound` (the free path would
+    /// succeed, so the caller is told only that there is nothing to write).
+    fn free_path_answer(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: &BTreeMap<String, String>,
+        buffered_mount_birth: bool,
+    ) -> InvokeError {
+        let empty = BTreeMap::new();
+        let has_policy = incoming.contains_key("$policy");
+        let decided = (|| {
+            self.check_creation_gate(object_path, &empty, principal, has_policy)?;
+            let effective = self.effective_object_policy(object_path, &empty);
+            effective.require_resolved()?;
+            let policy_write_authorized =
+                if has_policy { self.authorize_governed_policy_write(object_path, principal)? } else { false };
+            check_object_write(
+                &self.registry,
+                object_path,
+                principal,
+                &empty,
+                incoming,
+                &effective,
+                WriteFlags { policy_write_authorized, pending_create: false },
+            )?;
+            if buffered_mount_birth && self.is_secret_mount_path(object_path) {
+                return Err(InvokeError::Forbidden(format!(
+                    "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                )));
+            }
+            match crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                object_path,
+                true,
+                incoming.get("$policy").map(String::as_str),
+            ) {
+                Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
+                None => Ok(()),
+            }
+        })();
+        match decided {
+            Ok(()) => InvokeError::NotFound,
+            Err(e) => e,
+        }
+    }
+
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by
     /// ADR-0085's governed-creation gate: a FIRST write (object creation) at a
     /// path under a marked anchor requires that anchor's `write` policy to admit
@@ -3138,7 +3266,7 @@ fn cached_object_write_allowed(
 /// drift. An object with a recorded `$owner` admits only what its EFFECTIVE
 /// `$policy.write` admits; an unowned object admits HERE (first-writer-owns, and the
 /// creation gate decides a creating write). An EXISTING ownerless object under a
-/// governing anchor is refused by `existing_ownerless_gate` (the data plane's
+/// governing anchor is refused by `creation_gate_at_call` (the data plane's
 /// `check_creation_gate`) before this runs (restact#375). `effective` is `None` only when
 /// `current` has no `$owner` (the caller skips resolving the policy then).
 fn data_member_object_grant(
@@ -3264,23 +3392,6 @@ pub(crate) struct WriteFlags {
 
 /// The step [`WasmtimeExecutor::object_delete_locked`] runs once a delete is authorized.
 type DeletePreStep<'a> = dyn FnMut(&BTreeMap<String, String>) -> std::result::Result<(), InvokeError> + 'a;
-
-/// A write refused for authority on an EXISTING object the caller may not read is answered as
-/// an absent object is (`NotFound`), the same as `GET`; a reader who may not write keeps the
-/// honest `Forbidden`. Decided inside the check that refuses, so the body and timing of the two
-/// cases do not differ.
-pub(crate) fn hide_unreadable(
-    effective: &EffectivePolicy<'_>,
-    principal: &Principal,
-    current: &BTreeMap<String, String>,
-    err: InvokeError,
-) -> InvokeError {
-    if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-        InvokeError::NotFound
-    } else {
-        err
-    }
-}
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
 /// reserved system field, a shared-scoped member. They are answered `403` whether or not the
@@ -7249,7 +7360,8 @@ mod tests {
     }
 
     /// Review R2: creation admission runs BEFORE the birth refusal at the call, so a
-    /// creator the governing anchor denies gets a forbidden, never the prefix oracle.
+    /// creator the governing anchor denies gets that refusal (`not-found` where the anchor
+    /// refuses their read as well), never the prefix oracle.
     #[test]
     fn issue_327_anchor_denied_creator_gets_forbidden_not_the_birth_refusal() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -7263,7 +7375,10 @@ mod tests {
                 "ws/1/connectors/new", &empty, &empty, "ws/1/connectors/new", who, "k", true,
             )
         };
-        assert!(matches!(check(&bob()), Err(Deny::Forbidden(_))), "denied creator must see forbidden");
+        assert!(
+            matches!(check(&bob()), Err(Deny::Refused { ref code, .. }) if code == "not-found"),
+            "a denied creator must see the anchor's refusal, not the birth rule"
+        );
         assert!(matches!(check(&alice()), Err(Deny::Refused { .. })), "admitted creator hits the birth rule");
     }
 

@@ -968,9 +968,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // marked anchor, the runs-as-caller must be admitted by the
                     // anchor's `write` policy; with no anchor and the ADR-0085 gate
                     // on, a verb can never self-anchor (verbs never write `$policy`,
-                    // R2) so the create refuses. Drop the whole write if denied
-                    // (best-effort commit). No-op when governed-tree-admitted /
-                    // gate off / already owned.
+                    // R2) so the create refuses. The call itself refused such a
+                    // write already (`creation_gate_at_call`); this recheck under
+                    // the object lock is the race backstop (the anchor or the
+                    // object changed since), and drops the whole write if denied.
+                    // No-op when governed-tree-admitted / gate off / already owned.
                     // restact#375: an EXISTING ownerless object (legacy data, no
                     // `$owner`) is held to the same anchor admission, as on the data
                     // plane; a no-op without a governing anchor.
@@ -1827,16 +1829,6 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
-        // secrets-mount object; refused here, at the call (the commit-time recheck
-        // is the race backstop), so the guest sees the error rather than silently
-        // losing the invocation's write set.
-        if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
-            return Err(ie(
-                "forbidden",
-                format!("'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"),
-            ));
-        }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
@@ -1862,8 +1854,22 @@ impl HostState {
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
                     // The same shaping the direct write applies: a non-reader is
-                    // answered as for an absent object.
-                    .map_err(|e| data::hide_unreadable(&effective, &self.principal, &buf.attrs, e))
+                    // answered as the same write is at a free path.
+                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, e))
+                })
+                // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
+                // secrets-mount object; refused here, at the call (the commit-time
+                // recheck is the race backstop), so the guest sees the error rather
+                // than silently losing the invocation's write set. After the
+                // authorization gates, so a caller refused those is answered by them.
+                .and_then(|()| {
+                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                        Err(InvokeError::Forbidden(format!(
+                            "'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                        )))
+                    } else {
+                        Ok(())
+                    }
                 })
                 // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
                 // AFTER the authorization gates (no existence oracle for the prefix),

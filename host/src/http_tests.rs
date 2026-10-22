@@ -5227,9 +5227,8 @@ async fn governed_creation_atomic_foreign_create_refuses_ungoverned() {
 
 /// The non-atomic buffered BOUND `object.set` commit path (ADR-0035-adjacent,
 /// the conditional-consistency default) also honors ADR-0085: a bound verb
-/// creating its own (ungoverned) backing object via `obj.set` has the write
-/// silently dropped (best-effort, per-key commit — not a trap), while the same
-/// shape under a governed anchor lands normally.
+/// creating its own (ungoverned) backing object via `obj.set` is refused at the
+/// call, while the same shape under a governed anchor lands normally.
 #[tokio::test]
 async fn governed_creation_bound_set_create_refuses_ungoverned() {
     let st = match js_governed_state() {
@@ -5249,14 +5248,14 @@ async fn governed_creation_bound_set_create_refuses_ungoverned() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    // The invocation itself succeeds (best-effort commit, not a trap) but the
-    // bound object is never actually created — the create was dropped.
+    // The refusal is raised at the call (the guest sees `forbidden`), never an Ok
+    // followed by a write dropped at commit; the object is not created.
     let (s, b) = post_as(&st, "/v1/zzz/never/seen:make", &alice, b"").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(
         get_as(&st, "/v1/zzz/never/seen", &alice).await.0,
         StatusCode::NOT_FOUND,
-        "the bound create was silently dropped (ungoverned, gate on)"
+        "the refused bound create made nothing (ungoverned, gate on)"
     );
 
     // Under a governed anchor, the same shape lands.
@@ -22522,17 +22521,21 @@ async fn put_blob_to_a_readable_unwritable_object_is_403() {
     assert!(get_as(&st, "/v1/p/shared", &alice).await.1.contains("\"v\""), "unchanged");
 }
 
-/// A `$policy` write by a non-reader to a marked anchor they cannot read answers as the plain
-/// write to the same anchor does (and as an absent object does): no anchor detail, no 403.
+/// A plain write by a non-reader to a marked anchor they cannot read answers as the same write at
+/// an absent path (here the governed-creation refusal); a `$policy` write, which an absent path
+/// would accept, is `not-found` and names no anchor.
 #[tokio::test]
 async fn policy_put_on_an_unreadable_marked_anchor_answers_as_absent() {
     let (st, alice, bob) = governed_private_state().await;
     assert_eq!(get_as(&st, "/v1/ws", &bob).await.0, StatusCode::NOT_FOUND, "the anchor is unreadable to bob");
     let plain = answer(&st, req_as("PUT", "ws", &bob, "application/json", br#"{"k":"mine"}"#), "ws").await;
-    assert_eq!(plain.status, StatusCode::NOT_FOUND, "the plain write is already answered as absent");
-    let seize = br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
-    let policy = answer(&st, req_as("PUT", "ws", &bob, "application/json", seize), "ws").await;
-    assert_eq!(policy, plain, "a $policy write must not reveal the anchor to a non-reader");
+    let plain_absent = answer(&st, req_as("PUT", "wsnone", &bob, "application/json", br#"{"k":"mine"}"#), "wsnone").await;
+    assert_eq!(plain_absent.status, StatusCode::FORBIDDEN, "the free-path baseline: {}", plain_absent.body);
+    assert_eq!(plain.status, plain_absent.status, "{}", plain.body);
+    assert_eq!(plain.body.replace("'ws'", "'<P>'"), plain_absent.body.replace("'wsnone'", "'<P>'"), "the plain write is answered as at a free path");
+    let rewrite_policy = br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+    let policy = answer(&st, req_as("PUT", "ws", &bob, "application/json", rewrite_policy), "ws").await;
+    assert_eq!(policy.status, StatusCode::NOT_FOUND, "a $policy write must not reveal the anchor to a non-reader: {}", policy.body);
     assert!(!policy.body.to_lowercase().contains("anchor"), "no anchor detail: {}", policy.body);
     assert_eq!(get_as(&st, "/v1/ws/priv", &alice).await.0, StatusCode::OK, "governance untouched");
     assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob was not admitted");
@@ -24191,12 +24194,13 @@ async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent(
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "declare the shared member: {}", String::from_utf8_lossy(&b));
-    for (what, body) in [
-        ("shared-scoped member", br#"{"value":"x","tagx":"1"}"# as &[u8]),
-        ("host-managed field", br#"{"value":"x","$bogus":"1"}"#),
+    for (what, body, status) in [
+        ("shared-scoped member", br#"{"value":"x","tagx":"1"}"# as &[u8], StatusCode::FORBIDDEN),
+        // The mount PUT refuses a `$`-member beside `value` outright (400), whatever is stored.
+        ("host-managed field", br#"{"value":"x","$bogus":"1"}"#, StatusCode::BAD_REQUEST),
     ] {
         let absent = answer(&st, req_as("PUT", R3_OTHER_SLOT, &bob, "application/json", body), R3_OTHER_SLOT).await;
-        assert_eq!(absent.status, StatusCode::FORBIDDEN, "{what}: absent baseline {}", absent.body);
+        assert_eq!(absent.status, status, "{what}: absent baseline {}", absent.body);
         let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
         assert_eq!(hidden, absent, "{what}: the same answer for an existing slot and an absent one");
     }

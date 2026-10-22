@@ -103,6 +103,13 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
         InvokeError::Refused { code, detail } if code == crate::wasm_exec::MALFORMED_PRECONDITION => {
             problem(StatusCode::BAD_REQUEST, "invalid-input", detail, object_path)
         }
+        // The 404 of a write or delete names object data, as a read's does.
+        InvokeError::NotFound => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no object data at /v1/{object_path}"),
+            object_path,
+        ),
         e => invoke_error_to_problem(object_path, e),
     }
 }
