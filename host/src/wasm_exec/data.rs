@@ -3932,6 +3932,45 @@ mod tests {
         assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
     }
 
+    /// restact#580 (d): a reconcile converges the registry on the store, and a verb that
+    /// is in the store is never dropped from the registry. A deploy on this node that commits
+    /// and indexes after the reconcile read its snapshot must survive the reconcile; an entry
+    /// the store never had is still dropped.
+    #[test]
+    fn reload_all_keeps_a_verb_deployed_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("early:run", &demo, deploy_opts()).expect("early deploy");
+        node.ctx.registry.insert("ghost", "boo", verb_with_prop(inherit_pdef("x", "y")));
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.deploy("late:run", &racer_demo, deploy_opts()).expect("deploy racing the reconcile");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1, "the racing deploy must have run inside the reconcile");
+        assert!(
+            store.deployments().expect("store").iter().any(|r| r.route == "late:run"),
+            "the racing deploy is in the store"
+        );
+        assert_eq!(
+            node.resolve_kind("late:run"),
+            Some(VerbKind::Action),
+            "a verb that is in the store must not be dropped by a concurrent reconcile"
+        );
+        assert_eq!(node.resolve_kind("early:run"), Some(VerbKind::Action));
+        assert!(node.resolve_kind("ghost:boo").is_none(), "an entry the store never had is still dropped");
+    }
+
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
     /// `registry.insert` + `notify_registry_change` path an ordinary redeploy
     /// takes (D4's own text: "a direct write would leave PG peer nodes serving

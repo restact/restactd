@@ -183,7 +183,7 @@ start_two() { # $1... extra env for both hosts
   ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
+  env "$@" ${PG_B_URL:+RESTACT_DATABASE_URL="$PG_B_URL"} RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
   local hb=$!; PG_PIDS+=("$hb")
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
   # replaced/cleaned (they're killed by port, not job control).
@@ -1011,6 +1011,72 @@ else
   case "$out" in *memory-limit*) ok "node A: the 507 names memory-limit" ;; *) bad "node A one-over body: ${out:0:300}" ;; esac
   case "$out" in *6291456*) ok "node A: the 507 names the limit" ;; *) bad "node A one-over body lacks the limit: ${out:0:300}" ;; esac
   case "$out" in *"compiled verb"*) ok "node A: the 507 points at compiled verbs" ;; *) bad "node A one-over body lacks the pointer: ${out:0:300}" ;; esac
+fi
+
+# ============================================================================
+# Phase P: every node converges on the stored verb registry, whatever happens to its LISTEN
+# connection or to one notification (restact#580). A change that reaches the store without a
+# notification the node receives (a NOTIFY sent while its listener was reconnecting, a failed
+# pg_notify, a failed single-route reload) is modelled by editing the `deployments` row directly:
+# no notification exists for it, so only a reconcile can bring a node to it. Node B runs with its
+# own application_name so its LISTEN backend can be picked out in pg_stat_activity.
+say "Phase P: nodes converge on the stored registry after a lost notification (restact#580)"
+pg_sql() { # one SQL statement -> stdout, unaligned
+  if [ -n "$PG_CONTAINER" ]; then
+    docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
+  else
+    psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  fi
+}
+# bob invokes the (execute=public) function verb on a node; 200 = still allowed.
+resync_code() { code_of -H "Authorization: Bearer $BOB" "$1/v1/resync:echo"; }
+not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "$c"; }
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1; then
+  bad "Phase P needs docker (throwaway postgres) or psql on PATH to edit the store directly"
+else
+  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
+  # own LISTEN connection was re-established can heal it.
+  for sub in reconnect periodic; do
+    truncate_all
+    if [ "$sub" = reconnect ]; then iv=3600; else iv=2; fi
+    start_two RESTACT_PG_RESYNC_INTERVAL_SECS=$iv || exit 2
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "rs:"+i;}' \
+      "$A/v1/modules?verb=resync:echo&kind=function&lang=text/javascript&exec=public&$WALL"
+    setup_ok "Phase P ($sub) setup: deploy resync:echo on A" || continue
+    poll_eq 200 resync_code "$B" || { bad "Phase P ($sub) setup: bob cannot invoke resync:echo on B (HTTP $POLL_GOT)"; continue; }
+    ok "P/$sub: execute=public verb is invokable by bob on B"
+    # B's listener is up and its start-up reconcile has run: a slow boot must not let that first
+    # reconcile read the revoked row and heal the case for the wrong reason.
+    listening() { pg_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%'"; }
+    poll_ge 1 listening || { bad "P/$sub: node B never showed a LISTEN backend (got '$POLL_GOT')"; continue; }
+    sleep 3
+    # The revoke: reaches the store, sends no notification.
+    n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record, '{execute}', '[\"owner\"]') WHERE route = 'resync:echo'")
+    [ "$n" = "UPDATE 1" ] && ok "P/$sub: execute grant revoked in the store ($n)" || { bad "P/$sub: store edit did not hit one row: '$n'"; continue; }
+    # The edit sent no notification, so B has not applied it (this fails loudly if a later
+    # change makes the edit notify, which would turn the case into a vacuous pass).
+    sleep 1
+    c=$(resync_code "$B")
+    [ "$c" = 200 ] && ok "P/$sub: B has not applied the unnotified revoke yet (HTTP $c)" \
+      || { [ "$sub" = reconnect ] && bad "P/$sub: B applied the revoke with no notification and no reconnect (HTTP $c); the case proves nothing"; }
+    if [ "$sub" = reconnect ]; then
+      killed=$(pg_sql "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%') t")
+      [ "${killed:-0}" -ge 1 ] 2>/dev/null && ok "P/reconnect: terminated B's LISTEN backend ($killed)" \
+        || { bad "P/reconnect: found no LISTEN backend for node B to terminate (got '$killed')"; continue; }
+    fi
+    if poll_eq ok not_200 "$B"; then
+      ok "P/$sub: B converged on the revoked execute grant (bob now HTTP $(resync_code "$B"))"
+    else
+      bad "P/$sub: B still serves bob after ${POLL_CAP}s (HTTP $(resync_code "$B")); a node must converge on the stored policy"
+    fi
+    # The owner keeps access: convergence applies the stored policy, it does not empty the registry.
+    c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1/resync:echo")
+    [ "$c" = 200 ] && ok "P/$sub: the owner still invokes the verb on B after the reconcile (HTTP $c)" \
+      || bad "P/$sub: the owner got HTTP $c on B (want 200): a reconcile dropped a stored verb"
+  done
+  PG_B_URL=""
 fi
 
 # ============================================================================

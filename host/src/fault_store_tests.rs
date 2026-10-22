@@ -26,11 +26,13 @@ pub(crate) struct FaultStore {
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    snapshots_hooked: AtomicUsize,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0) })
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -49,6 +51,16 @@ impl FaultStore {
     /// must make none).
     pub(crate) fn blob_reads(&self) -> usize {
         self.blob_reads.load(Ordering::SeqCst)
+    }
+    /// Arm a one-shot hook that runs right AFTER the next `deployments()` snapshot is read and
+    /// BEFORE it is returned: it models a deploy on this node committing between a reconcile's
+    /// snapshot and the reconcile's use of it.
+    pub(crate) fn after_next_deployments_snapshot(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_snapshot.lock().unwrap() = Some(f);
+    }
+    /// How many times the armed snapshot hook actually ran.
+    pub(crate) fn snapshot_hooks_run(&self) -> usize {
+        self.snapshots_hooked.load(Ordering::SeqCst)
     }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
@@ -70,7 +82,15 @@ impl Store for FaultStore {
         self.inner.get_blob(a)
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        let snap = self.inner.deployments()?;
+        let hook = self.after_snapshot.lock().unwrap().take();
+        if let Some(f) = hook {
+            self.snapshots_hooked.fetch_add(1, Ordering::SeqCst);
+            f();
+        }
+        Ok(snap)
+    }
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
