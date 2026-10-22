@@ -49,7 +49,12 @@ fn publish(host: &HostProc, name: &str) -> u16 {
 /// Status and the problem body's `restact_code` for a publish attempt.
 fn publish_body(host: &HostProc, name: &str) -> (u16, String) {
     match http().post(&format!("{}/v1/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()) {
-        Ok(r) => (r.status().as_u16(), String::new()),
+        Ok(mut r) => {
+            let code = r.status().as_u16();
+            let v: serde_json::Value =
+                serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
+            (code, v["restact_code"].as_str().unwrap_or("").to_string())
+        }
         Err(e) => panic!("request failed: {e}"),
     }
 }
