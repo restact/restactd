@@ -6,6 +6,8 @@ restactd is pre-1.0 software. The contract that compiled verbs depend on is froz
 
 - The WIT package `rest-act:plugin@0.1.0`. Its declarations do not change, and new capabilities are added beside it, so a verb compiled today keeps linking. See [WIT interfaces](../reference/wit.md#stability).
 
+See also [Stability and versioning](stability.md), [Limits, and when not to use restactd](limits.md) and the [Glossary](../reference/glossary.md).
+
 ## What is checked
 
 The HTTP core follows the draft specification and is checked by the conformance suite: the `/v1/<object>:<verb>` addressing grammar, the function and action methods (`GET` and `POST`), the data plane for objects, problem-document errors, and the discovery document at `/.well-known/restact`. No tagged release promises it yet.

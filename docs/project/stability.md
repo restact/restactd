@@ -1,0 +1,39 @@
+# Stability and versioning
+
+restactd is pre-1.0 and has no tagged release yet. This page says which parts you can build on and which can still change. [Status and roadmap](status.md) gives the short version.
+
+## What does not break
+
+### Compiled verbs
+
+The WIT package `rest-act:plugin@0.1.0` is frozen: an existing declaration is never removed or changed. A new capability arrives as an addition in the same package, and the host binds the superset of every world, so a verb compiled today keeps linking on a later host. The guarantee runs one way. A verb that imports a newer interface will not link on an older host, so check the feature token first. The rules are on the [WIT interfaces](../reference/wit.md#stability) page.
+
+### Discovery
+
+An optional behaviour is advertised as a token in `service.features`, and a new capability gets a new token. A client checks for the token before it relies on the behaviour, so a host that lacks a feature is never mistaken for one that has it. The tokens are listed in [Feature flags in discovery](../reference/features.md).
+
+## What can change before 1.0
+
+- The HTTP management and admin routes and the shape of verb descriptors, outside the protocol's core.
+- The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
+- Environment variable names and defaults in [Configuration](../configuration.md).
+
+The core (the addressing grammar, the function and action methods, the data plane, problem documents and discovery) follows the draft specification and is checked by the [conformance suite](../reference/conformance.md). The draft itself is not an adopted standard and can change.
+
+## Stored data and upgrades
+
+### Filesystem store
+
+The data directory holds a `format.json` file naming the layout, currently `restact-fsstore/1`. A host refuses to open a directory whose stamp names another format or cannot be parsed. A directory with data but no stamp is adopted and stamped on first open.
+
+### PostgreSQL
+
+The schema migrations are embedded in the binary and run at boot, once, under a database lock, so several nodes can start together. They only move forward: there are no down migrations.
+
+### Downgrades
+
+Downgrades are not supported. Take a backup before you upgrade (see [Storage and scaling](../operate/storage.md#back-up)), and restore it if you need to go back to an older release.
+
+## Which releases get fixes
+
+Before 1.0, only the latest release gets fixes. Until the first release is tagged, that means the `main` branch. Report a vulnerability as [SECURITY.md](../../SECURITY.md) describes.
