@@ -45,8 +45,8 @@ pub async fn mock_once(
 /// Serves `responses` in order over that many sequential connections (each still
 /// sent with `connection: close`, so `reqwest` opens a fresh connection per request
 /// rather than reusing a keep-alive socket) — for tests exercising a
-/// discover-then-call sequence, e.g. `list_resources`/`read_resource`, which fetch
-/// discovery before ever making their data-plane call.
+/// discover-then-call sequence, e.g. a listing or a read, which fetches
+/// discovery before ever making its data-plane call.
 pub async fn mock_sequence(
     responses: Vec<(u16, String, &'static [u8])>,
 ) -> (String, tokio::task::JoinHandle<Vec<CapturedRequest>>) {

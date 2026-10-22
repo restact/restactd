@@ -89,7 +89,7 @@ pub fn drop_empty_segments(object: &str) -> String {
 }
 
 /// A refused route, as a typed error so a caller can answer it as the caller's own input
-/// problem (an MCP adapter can return a tool error a model can read) instead of an internal
+/// problem (a front end can report it as bad input) instead of an internal
 /// error.
 #[derive(Debug)]
 pub struct UnsafeRoute(pub String);

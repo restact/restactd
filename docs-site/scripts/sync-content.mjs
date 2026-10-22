@@ -300,7 +300,7 @@ function frontmatter({ title, description }, entry) {
 
 const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'BridgeComponents' || k === 'ClientCoreComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
 
-/** Context, containers, host overview, host groups, restact-mcp, deployment. */
+/** Context, containers, host overview, host groups, restact-mcp then the client core it builds on, deployment. */
 export function orderViews(keys) {
   return [...keys].sort((a, b) => VIEW_RANK(a) - VIEW_RANK(b) || a.localeCompare(b));
 }

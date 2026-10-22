@@ -1477,6 +1477,18 @@ fn permissive_schema() -> Arc<JsonObject> {
 mod tests {
     use super::*;
 
+    /// A deadline overrun names the variable that sets it; any other error is its own text.
+    #[test]
+    fn host_err_text_names_the_timeout_variable_only_for_a_timeout() {
+        let timed_out = anyhow::Error::new(restact::host::RequestTimedOut {
+            after: std::time::Duration::from_secs(7),
+        });
+        let text = host_err_text(&timed_out);
+        assert!(text.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{text}");
+        assert!(text.contains("7s"), "{text}");
+        assert_eq!(host_err_text(&anyhow::anyhow!("connection refused")), "connection refused");
+    }
+
     /// Build a `HostDiscovery` with no OpenAPI schemas — the M0–M4-compat shape most
     /// tests in this module want (schema-enrichment tests below construct their own
     /// `SchemaIndex` and pass `Some(&index)` explicitly instead of using this helper).

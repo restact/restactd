@@ -93,7 +93,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
-                bearer = component "bearer" "The second bearer source: the Authorization header of an incoming Streamable HTTP request, read per request." "Rust module" "Component"
+                bearer = component "bearer" "The caller's own bearer, taken in preference to the one from the environment: the Authorization header of an incoming…" "Rust module" "Component"
                 blobs = component "blobs" "Blob tools: file-root confinement for the bytes a blob tool reads or writes." "Rust module" "Component"
                 bridge = component "bridge" "The MCP server handler that is the whole bridge." "Rust module" "Component"
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
@@ -104,7 +104,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
-                route = component "route" "Applies the client core's route checks to tool arguments and turns a refusal into a tool error." "Rust module" "Component"
+                route = component "route" "Applies the client core's route checks to tool arguments. A refused route comes back as an MCP invalid_params error…" "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
@@ -124,8 +124,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         restactd.host -> restactd.store "Reads and writes"
         conformance -> restactd.host "Checks" "HTTP"
         agent -> mcp.bridge "Calls tools" "MCP"
-        mcp.bridge -> cli.core "Uses" "Rust crate"
-        cli.core -> restactd.host "Calls verbs" "HTTP"
+        mcp.bridge -> restactd.host "Calls verbs" "HTTP"
+        mcp.bridge -> cli.core "Builds on" "Rust crate"
+        mcp.bridge -> cli.core.host "Calls the host through" "Rust crate"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"

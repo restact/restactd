@@ -375,10 +375,12 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   if (conf) rel.push(`conformance -> restactd.host "Checks" "HTTP"`);
   if (hasMcp) {
     rel.push(`agent -> mcp.bridge "Calls tools" "MCP"`);
-    if (hasCli) rel.push(`mcp.bridge -> cli.core "Uses" "Rust crate"`);
-    else rel.push(`mcp.bridge -> restactd.host "Calls verbs" "HTTP"`);
+    rel.push(`mcp.bridge -> restactd.host "Calls verbs" "HTTP"`);
+    if (hasCli) {
+      rel.push(`mcp.bridge -> cli.core "Builds on" "Rust crate"`);
+      rel.push(`mcp.bridge -> cli.core.host "Calls the host through" "Rust crate"`);
+    }
   }
-  if (hasCli) rel.push(`cli.core -> restactd.host "Calls verbs" "HTTP"`);
   for (const r of rel) L.push(`${pad(2)}${r}`);
   L.push('');
   for (const e of hostEdges) L.push(`${pad(2)}${e.id} = restactd.host.${e.a} -> restactd.host.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);

@@ -3654,6 +3654,33 @@ mod tests {
         hold.abort();
     }
 
+    /// A resource read whose host never answers fails with a message that names the
+    /// variable setting the deadline, same as the tool paths.
+    #[tokio::test]
+    async fn read_resource_timeout_names_the_timeout_variable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let err = server
+            .read_resource_impl(&format!("{url}/v1/docs/a"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
+            "{}",
+            err.message
+        );
+        hold.abort();
+    }
+
     // --- M9 task 2: deploy_verb options through the bridge (DESIGN.md D23) --------------
 
     /// A host that serves an empty discovery and accepts any module POST.

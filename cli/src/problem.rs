@@ -7,8 +7,8 @@
 use serde_json::{json, Value};
 
 /// Truncate non-JSON error bodies before embedding them in a synthesized problem, so a
-/// misbehaving upstream returning megabytes of HTML doesn't get relayed whole into the
-/// MCP tool-call response. `pub(crate)` — `host::discover`'s own failure message
+/// misbehaving upstream returning megabytes of HTML doesn't get relayed whole to the
+/// caller. `pub(crate)` — `host::discover`'s own failure message
 /// reuses this exact limit for the same reason (a discovery fetch that fails with a
 /// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
 pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
@@ -23,7 +23,7 @@ pub struct Problem {
     pub restact_verb: Option<String>,
     /// The full Problem Details JSON object — either what the host sent, or (for a
     /// non-problem+json error) the synthesized equivalent. Kept around so a caller can
-    /// hand it back verbatim (an MCP adapter returns it as `structured_content`).
+    /// hand it back verbatim (a front end can return it as structured content).
     pub raw: Value,
 }
 

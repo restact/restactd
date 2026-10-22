@@ -3,8 +3,8 @@
 //! (runs-as-caller end to end), and it holds no authority of its own.
 //!
 //! `HostClient::with_bearer` is a zero-cost *borrowed view* (`HostCall`) carrying a
-//! per-request bearer override (an MCP server takes it from its transport's own
-//! `Authorization` header) — no per-request client rebuild, no interior
+//! per-request bearer override (a server front end can take it from the incoming
+//! request's own `Authorization` header) — no per-request client rebuild, no interior
 //! mutability. `HostClient`'s own HTTP methods (`invoke`, `read_object`, ...) are
 //! private and take the resolved bearer explicitly; `HostCall` is the only way to
 //! reach them, so `with_bearer(None)` falls back to `self.bearer`, the default the
@@ -90,10 +90,9 @@ pub enum Invocation {
         status: u16,
         body: Value,
         // True iff the raw response bytes actually parsed as JSON; false when `body`
-        // is the synthesized `$raw` fallback below. `invoke`'s callers (`call_tool`)
-        // ignore this via `..` — it exists for `read_object`'s callers (`resources`),
-        // which need to know whether the object read genuinely produced JSON before
-        // deciding the MCP resource content's `mime_type`.
+        // is the synthesized `$raw` fallback below. Callers of `invoke` can ignore this
+        // via `..`; it exists for callers of `read_object`, which need to know whether
+        // the object read genuinely produced JSON before deciding how to present it.
         is_json: bool,
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
         /// `get_verb` returns it so an agent can pass it back as `if_match` (ADR-0108 D8).
@@ -138,7 +137,7 @@ impl HostClient {
     }
 
     /// `GET {base}/.well-known/restact` — the discovery manifest this client builds
-    /// its whole tool catalog from (see CLAUDE.md's MCP↔REST:ACT mapping). Every
+    /// everything else it does from. Every
     /// caller (production and test) goes through `with_bearer`/`HostCall` (see
     /// `with_bearer` below) — this method (and its siblings below: `invoke`,
     /// `read_object`, `list_objects`, `put_code`, `post_module`, `delete_code`) is
@@ -194,9 +193,9 @@ impl HostClient {
     /// `GET {base}/v1/<path_and_query>` — the object data-plane read (draft
     /// §Addressing; `docs/http-api.md` "Object collection (GET /v1)").
     /// `path_and_query` is appended after `/v1/` completely verbatim, including any
-    /// query string: the MCP resource URI a `read_resource` call carries in IS the
-    /// object's real URL (see `resources::parse_uri`), so whatever followed `/v1/` in
-    /// that URI is exactly what the host should see; the client never interprets it.
+    /// query string: a caller that addresses objects by their real URL can pass
+    /// whatever followed `/v1/` in it, and the host sees exactly that; the client never
+    /// interprets it.
     async fn read_object(
         &self,
         path_and_query: &str,
@@ -246,8 +245,8 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// The host's base URL, no trailing slash — used to build/parse MCP resource URIs,
-    /// which are the object's real URL under this host (see `resources::build_uri`).
+    /// The host's base URL, no trailing slash — so a caller can build or parse an
+    /// object's real URL under this host.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -256,9 +255,9 @@ impl HostClient {
     /// `docs/http-api.md` "Data plane (the noun)"): an upsert-merge of `value`'s
     /// string-valued fields into the object's existing stored properties (creating the
     /// object if it doesn't exist), honoring per-property write ACL and `final`. Sibling
-    /// to `read_object`'s GET and
-    /// `delete_object` below, none of which touch a verb's `:code`/`:policy`/... property
-    /// surface the way `put_code`/`post_module`/`delete_code` do.
+    /// to `read_object`'s GET and `delete_object` below, none of which touch a verb's
+    /// `:code`/`:policy`/... property surface the way `put_code`/`post_module`/
+    /// `delete_code` do.
     async fn put_object(
         &self,
         path: &str,
@@ -300,15 +299,14 @@ impl HostClient {
     }
 
     /// `PUT {base}/v1/<route>/code` — redeploy an EXISTING route's source (management
-    /// surface bridging `deploy_verb`; draft §Addressing + ADR-0010). `Content-Type` is
-    /// the source language (`application/wasm`/absent = component, anything else = a
-    /// source-language token for a host interpreter tier; an unregistered language
-    /// 415s) — verbatim, no client-side validation, since the host is authoritative on
-    /// which languages it accepts (see `forge` module doc). Only ever called once
-    /// `forge::deploy_impl` has confirmed `route` already exists in fresh discovery;
-    /// `route` is interpolated into the path raw, same as `invoke`'s own `/v1/<route>`
-    /// (it's a path segment here, not a query value, so `.query()`'s encoding doesn't
-    /// apply).
+    /// surface; draft §Addressing + ADR-0010). `Content-Type` is the source language
+    /// (`application/wasm`/absent = component, anything else = a source-language token
+    /// for a host interpreter tier; an unregistered language 415s) — verbatim, no
+    /// client-side validation, since the host is authoritative on which languages it
+    /// accepts. A caller should have confirmed in fresh discovery that `route` already
+    /// exists; `route` is interpolated into the path raw, same as `invoke`'s own
+    /// `/v1/<route>` (it's a path segment here, not a query value, so `.query()`'s
+    /// encoding doesn't apply).
     async fn put_code(
         &self,
         route: &str,
@@ -571,7 +569,7 @@ impl HostClient {
     }
 }
 
-/// Per-request header options `if_match` -> `If-Match`,
+/// Per-request header options: `if_match` -> `If-Match`,
 /// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
 /// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -598,7 +596,7 @@ pub const VERB_REFERENCE_DEPLOYMENT: &str = "verb-reference-deployment";
 impl RequestOptions {
     /// `Err(message)` naming the unadvertised feature when an option needs one the host's
     /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
-    /// of which ANY one makes `If-Match` honoured on the route the calling tool writes (the
+    /// of which ANY one makes `If-Match` honoured on the route being written (the
     /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
     /// on `POST /v1/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
     /// no feature token: the host's discovery advertises none for it, and a host that ignores

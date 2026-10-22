@@ -27,11 +27,10 @@ pub struct DiscoveryDoc {
     pub verbs: Vec<RouteEntry>,
 }
 
-// `features` is read by `has_feature`; the
-// other fields (consistency, object binding, accessor dispatch, accepted source
-// languages, ...) aren't read by anything yet. Modeled fully against the OpenAPI
-// schema anyway (see module doc) so a later milestone that DOES need them doesn't
-// have to touch the parser again.
+// `features` is read by `has_feature`; the other fields (consistency, object binding,
+// accessor dispatch, accepted source languages, ...) aren't read by anything yet. They
+// are modeled fully against the OpenAPI schema anyway (see module doc) so a caller that
+// needs them doesn't have to touch the parser again.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
