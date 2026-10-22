@@ -514,7 +514,8 @@ is `400` only for a caller who may read the object. `If-Match` is evaluated firs
 
 On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
 write lock after the write-authority check (RFC 9110 section 13.2.1): a caller who may not write the object
-gets `403`, never a `412` that shows it exists, and never a `400` for a malformed header or for a precondition the secrets mount does not support. `If-None-Match: *` makes the write create-only: it creates
+gets `403`, never a `412` that shows it exists, and never a `400` for a malformed header or for a
+precondition the secrets mount does not support. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none

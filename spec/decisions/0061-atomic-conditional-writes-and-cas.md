@@ -188,7 +188,8 @@ values and the secrets mount), for `DELETE`, and for `GET`. The rules:
   gates and, for `DELETE`, before the backend purge and under the same lock.
 - **One parser.** `GET`, `PUT` and `DELETE` share a parser (`preconditions.rs`). Repeated lines combine as one comma
   list; a value that is not `*` or a list of quoted entity-tags, `*` mixed with tags, and non-visible-ASCII
-  bytes are `400 invalid-input`. A header is never ignored silently.
+  bytes are `400 invalid-input`. On these plain data-plane routes a precondition header is never ignored:
+  it is honoured or refused.
 - **`GET`.** Preconditions apply only where the response without them would be 2xx or `412` (section
   13.2.1). A well-formed non-matching `If-Match` on a readable object is `412`; a matching `If-None-Match`
   is `304`; an absent or unreadable object is the plain `404`.
@@ -197,7 +198,8 @@ values and the secrets mount), for `DELETE`, and for `GET`. The rules:
   `GET` serves, and `If-None-Match: *` on an existing object is `412`.
 
 The executor takes the parsed preconditions on three write methods: `object_put` for JSON values,
-`object_put_blob` for binary values, and `object_delete`. The secrets mount's `PUT` and `DELETE` take them too. No new feature token: `atomic-conditional` already covers the data plane.
+`object_put_blob` for binary values, and `object_delete`. The secrets mount's `PUT` and `DELETE` take
+them too. No new feature token: `atomic-conditional` already covers the data plane.
 
 ## Channel reach
 
