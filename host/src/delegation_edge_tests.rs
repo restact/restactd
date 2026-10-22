@@ -931,10 +931,10 @@ async fn d7_embedder_custom_routes_are_refused() {
         let forged = forge(&alice, &bob, "no-such-grant");
         bound(&get(forged).await, &format!("[{n}] unknown-grant delegated token on a custom route"));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran for a failing delegated token");
-        // Control: an ordinary token that fails authentication still reaches the
-        // handler as anonymous, as before.
+        // An ordinary token that fails authentication is a plain 401, as on /v1.
         let c = get("not-a-token".to_string()).await;
-        assert_eq!(c.status, StatusCode::OK, "[{n}] an invalid ordinary bearer is unchanged: {}", c.text);
+        assert_eq!(c.status, StatusCode::UNAUTHORIZED, "[{n}] an invalid ordinary bearer is 401: {}", c.text);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran for an invalid bearer");
     }
 }
 

@@ -14622,8 +14622,8 @@ async fn mediated_call_refuses_an_anonymous_caller() {
 async fn mediated_call_refuses_an_unverifiable_bearer() {
     let app = egress_probe_app(egress_state(true));
     let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body, "egress-denied");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.contains("egress-denied"), "the handler must not run: {body}");
 }
 
 /// The whole chain over the real route surface, as the connector's owner: the

@@ -368,11 +368,12 @@ verb/management arm — never management's own routes, sub-token minting, MCP, o
 authenticating call site, which ignore inbound context entirely): a **non-anonymous** principal's
 `traceparent` is adopted as the exported root's PARENT — the whole request's trace exports under
 the inbound trace id, and `restact.trace.parent_source=remote` is recorded on the root. Every other
-case (anonymous, an authentication error swallowed to anonymous, or a per-root buffer overflow
+case (anonymous, or a per-root buffer overflow
 downgrading an attempted grant) is a LINK only — the root keeps its own local trace id, links to
 the inbound context, and `restact.trace.parent_source=local`. A malformed `traceparent` (wrong
 version, non-hex, wrong length, an all-zero id, or trailing data) is ignored entirely — neither a
-parent nor a link, never an error. `tracestate` and `baggage` are never read. A `202` kickoff's
+parent nor a link, never an error. A request whose credential fails verification is refused `401`
+before any of this (on a custom route as on `/v1`) and neither parents nor links. `tracestate` and `baggage` are never read. A `202` kickoff's
 `http.server` ends at the response; its background continuation is a NEW trace that links
 (`follows_from`, never a parent) back to the kickoff. `OTEL_TRACES_SAMPLER_ARG`'s ratio applies to
 the host's own generated id in every case — except that a span carrying a LOCAL (not remote)

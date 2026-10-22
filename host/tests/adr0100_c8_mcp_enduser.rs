@@ -169,8 +169,8 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
 /// /.well-known/demo-webfinger`, `RESTACT_DEMO_NATIVE=1`) exports
 /// `enduser.id` = the raw subject on its records: on at least one span of its
 /// trace, and on every exported log record of its trace. Negative controls on
-/// the same host: an anonymous and a forged-bearer (auth ERROR → anonymous,
-/// `lib.rs` `custom_route_handler`) request carry no `enduser.id` anywhere.
+/// the same host: an anonymous request and a forged-bearer one (refused `401`
+/// in `custom_route_handler`) carry no `enduser.id` anywhere.
 ///
 /// Today the span half already holds (the custom route authenticates under a
 /// `restact.auth` span, `authenticate_in_span`) — this is a regression guard
@@ -191,16 +191,16 @@ fn c8_custom_route_authenticated_request_exports_enduser_id() {
     let mut host = c8_support::start_host(&env);
     let tok = bearer();
     let forged = c8_support::forged_bearer();
-    let wf = |who: &str, auth: Option<&str>| {
+    let wf = |who: &str, auth: Option<&str>, want: u16| {
         let url = format!("{}/.well-known/demo-webfinger?resource=acct:{who}", host.base);
         let h = auth.map(|a| format!("Bearer {a}"));
         let hs: Vec<(&str, &str)> = h.iter().map(|v| ("Authorization", v.as_str())).collect();
         let r = send("GET", &url, &hs, None);
-        assert_eq!(r.status, 200, "harness: webfinger ({who}) must answer 200: {}", r.body);
+        assert_eq!(r.status, want, "harness: webfinger ({who}) must answer {want}: {}", r.body);
     };
-    wf("authed", Some(&tok));
-    wf("anon", None);
-    wf("forged", Some(&forged));
+    wf("authed", Some(&tok), 200);
+    wf("anon", None, 200);
+    wf("forged", Some(&forged), 401);
     let reqs = collect(&stub, &mut host);
 
     let all = spans(&reqs);
