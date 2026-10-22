@@ -271,30 +271,19 @@ pub trait Executor: Send + Sync {
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
-    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
-    /// against the object's caller-readable ETag INSIDE the write lock (ADR-0061,
-    /// feature `atomic-conditional`) so two racing conditional writers resolve to
-    /// exactly one success + one `PreconditionFailed` (412). `None` = unconditional.
+    /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
+    /// feature `atomic-conditional`; restact#182), evaluated against the object's
+    /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
+    /// gate (RFC 9110 13.2.2: a caller who may not write gets `403`, never `412`), so
+    /// two racing conditional writers resolve to exactly one success + one
+    /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
+    /// `None` = unconditional.
     fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`object_put`](Self::object_put) with the data-plane `If-None-Match`
-    /// precondition too (restact#182): `*` makes the write create-only, a validator
-    /// list refuses when a member matches the current ETag. Evaluated under the same
-    /// write lock as `if_match` (`If-Match` first, RFC 9110 §13.2.2) and after the
-    /// write authorization gate, so a caller who may not write gets `403`, not `412`.
-    fn object_put_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
-        if_none_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
@@ -319,23 +308,16 @@ pub trait Executor: Send + Sync {
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
     /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
+    /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
+    /// the current ETag (a blob's is its content hash, as `GET` serves) under the
+    /// write lock after the write authorization gate.
     fn object_put_blob(
         &self,
         object_path: &str,
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<bool, InvokeError>;
-
-    /// [`object_put_blob`](Self::object_put_blob) with `create_only` (`If-None-Match: *`,
-    /// restact#182): an existing object is refused `PreconditionFailed`.
-    fn object_put_blob_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        create_only: bool,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
@@ -506,7 +488,9 @@ pub trait Executor: Send + Sync {
     /// no-op; the in-process executor tallies it.
     fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 
-    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `value`
+    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
+    /// is `If-None-Match: *` (restact#182): an existing slot is refused
+    /// `PreconditionFailed` before the backend is touched. `value`
     /// forwards to the configured backend and is zeroized; the persisted
     /// object write carries metadata only. Callers (`data_plane.rs`) invoke
     /// this ONLY when the request path matches the configured mount
@@ -520,6 +504,7 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
+        create_only: bool,
     ) -> Result<bool, InvokeError>;
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the

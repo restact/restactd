@@ -1970,7 +1970,9 @@ pub(crate) fn verb_allowed_methods(
 }
 
 /// Attach `Allow` to a `405` that lacks one, from [`verb_allowed_methods`], so the
-/// header on the error is exactly what `OPTIONS` reports for the same path.
+/// header on the error is exactly what `OPTIONS` reports for the same path. A
+/// method on a verb that is not deployed is a `404`, the answer `OPTIONS` gives
+/// for it: there is no resource to list methods for.
 pub(crate) fn with_allow_on_405(
     state: &Arc<AppState>,
     route: &str,
@@ -1978,10 +1980,16 @@ pub(crate) fn with_allow_on_405(
     mut resp: Response,
 ) -> Response {
     if resp.status() == StatusCode::METHOD_NOT_ALLOWED && !resp.headers().contains_key(axum::http::header::ALLOW) {
-        if let Some(methods) = verb_allowed_methods(state, route, property) {
-            if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
-                resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+        match verb_allowed_methods(state, route, property) {
+            Some(methods) => {
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
+                    resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+                }
             }
+            None if property.is_none() => {
+                return problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route);
+            }
+            None => {}
         }
     }
     resp

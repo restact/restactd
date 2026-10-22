@@ -162,6 +162,32 @@ the attempts must throw, or the verb returns as if it had committed.
 - Coverage: `scripts/cas-test.sh` (both backends) and conformance `OPT/ATOMICCOND-01/02` (gated on
   `atomic-conditional`).
 
+## Data-plane preconditions: one rule for every object write
+
+The HTTP data plane evaluates `If-Match` and `If-None-Match` for every object `PUT`: JSON values, binary
+values and the secrets mount. The rules:
+
+- **Inside the coordinator section.** Both headers are checked under the same per-object lock that
+  serializes the write (`with_locks`: a process mutex, or a PostgreSQL advisory lock across nodes), so
+  `If-None-Match: *` is an atomic create-only write and racing first-creates resolve to one `204` and the
+  rest `412`.
+- **After the authority check (RFC 9110 section 13.2.2).** The write-authority gates, including the
+  governed-tree creation gate, run first. A caller who may not write gets `403` for either header, never a
+  `412` that would reveal whether the object exists. `If-Match` is then evaluated before `If-None-Match`.
+- **The ETag is the current representation's.** For a JSON object it is the hash of the caller-readable
+  property map; for a binary value it is the content hash `GET` serves. `If-Match` compares strongly,
+  `If-None-Match` weakly. The secrets mount has no readable value and so no ETag: it accepts only
+  `If-None-Match: *` (refused `412` when the slot exists, before the backend is touched); anything else is
+  `400`.
+- **One parser.** `GET` and `PUT` share a parser (`preconditions.rs`). Repeated lines combine as one comma
+  list; a value that is not `*` or a list of quoted entity-tags, `*` mixed with tags, and non-visible-ASCII
+  bytes are `400 invalid-input`. A header is never ignored silently.
+- **`GET`.** A well-formed non-matching `If-Match` (or any `If-Match` on an absent or unreadable object) is
+  `412`; a matching `If-None-Match` is `304`.
+
+The executor exposes one write method per representation, `object_put` and `object_put_blob`, each taking
+the parsed preconditions. No new feature token: `atomic-conditional` already covers the data plane.
+
 ## Channel reach
 
 `If-Match` applies on the HTTP data plane; `set-at-if` on the verb `object` capability (js-runner

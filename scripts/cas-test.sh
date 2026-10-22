@@ -132,7 +132,7 @@ matrix() {
   body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
   code "[$p] create-only blob PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
   code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/v1/co/blob"
-  local cn=8 cf cdir ci cwin=0 cref=0 cc cpids=()
+  local cn=8 cdir ci cwin=0 cref=0 cc cpids=()
   cdir="$(mktemp -d "${TMPDIR:-/tmp}/cas-co.XXXXXX")"
   for ci in $(seq 1 "$cn"); do
     curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data "{\"w\":\"w$ci\"}" "$B/v1/co/race" >"$cdir/$ci" &

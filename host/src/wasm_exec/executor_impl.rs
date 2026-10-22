@@ -180,19 +180,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put(self, object_path, principal, incoming, if_match)
-    }
-    fn object_put_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: BTreeMap<String, String>,
-        if_match: Option<&str>,
-        if_none_match: Option<&str>,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_cond(self, object_path, principal, incoming, if_match, if_none_match)
+        WasmtimeExecutor::object_put(self, object_path, principal, incoming, pre)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -215,18 +205,9 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes)
-    }
-    fn object_put_blob_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        create_only: bool,
-    ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_blob_cond(self, object_path, principal, content_type, bytes, create_only)
+        WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
     }
     fn object_get_blob(
         &self,
@@ -302,8 +283,9 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: BTreeMap<String, String>,
+        create_only: bool,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other)
+        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, create_only)
     }
     fn secret_mount_delete(
         &self,

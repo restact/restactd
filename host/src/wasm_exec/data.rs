@@ -107,29 +107,18 @@ impl WasmtimeExecutor {
     }
 
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation
-    /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`].
+    /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`]. `pre` is the
+    /// data-plane `If-Match` / `If-None-Match` pair, evaluated against the blob's
+    /// ETag under the object's write lock after the write authorization gate.
     pub fn object_put_blob(
         &self,
         path: &str,
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes)
-    }
-
-    /// [`object_put_blob`](Self::object_put_blob) with `create_only` (`If-None-Match: *`,
-    /// restact#182): refused `PreconditionFailed` when the object exists, decided
-    /// under the object's write lock after the write authorization gate.
-    pub fn object_put_blob_cond(
-        &self,
-        path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        create_only: bool,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob_cond(path, principal, content_type, bytes, create_only)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
@@ -188,18 +177,20 @@ impl WasmtimeExecutor {
     /// the caller's quota. Held under the object's per-key lock so the
     /// read-modify-write is atomic.
     ///
-    /// `if_match` is the optional data-plane `If-Match` precondition (a `*` or a
-    /// comma-list of ETag validators, RFC 9110 §13.1.1): when present it is
-    /// evaluated against the object's caller-readable representation INSIDE the
-    /// write lock (ADR-0061), so a matching-ETag write and the check that gated it
-    /// are one atomic compare-and-swap — two racing conditional PUTs resolve to one
-    /// `NO_CONTENT` and one `PreconditionFailed` (412), never two silent successes.
+    /// `pre` carries the data-plane `If-Match` / `If-None-Match` preconditions
+    /// (`None` = unconditional). They are evaluated against the object's
+    /// caller-readable representation INSIDE the write lock, after the write
+    /// authorization gates (RFC 9110 13.2.2: a caller who may not write gets `403`,
+    /// never a `412` that would reveal whether the object exists), so the check and
+    /// the write it guards are one atomic compare-and-swap (ADR-0061): two racing
+    /// conditional PUTs resolve to one `NO_CONTENT` and one `PreconditionFailed`
+    /// (412), and `If-None-Match: *` is a create-only write.
     pub fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
@@ -217,37 +208,8 @@ impl WasmtimeExecutor {
         // `write_object_props_pre` (below), not here — that core also backs the
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
-        self.object_put_cond(object_path, principal, incoming, if_match, None)
-    }
-
-    /// [`object_put`](Self::object_put) with the data-plane `If-None-Match`
-    /// precondition as well (restact#182): `*` is a create-only write, a validator
-    /// list refuses on a match. Both are evaluated under the same write lock as
-    /// `if_match`, `If-Match` first (RFC 9110 §13.2.2).
-    pub fn object_put_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: BTreeMap<String, String>,
-        if_match: Option<&str>,
-        if_none_match: Option<&str>,
-    ) -> std::result::Result<bool, InvokeError> {
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden(
-                "object path is empty or uses the reserved '@' namespace".into(),
-            ));
-        }
-        let pre = match (if_match, if_none_match) {
-            (None, None) => None,
-            (Some(m), None) => Some(WritePrecondition::IfMatch(m.to_string())),
-            (None, Some(n)) => Some(WritePrecondition::IfNoneMatch(n.to_string())),
-            (Some(m), Some(n)) => Some(WritePrecondition::IfMatchAndNoneMatch {
-                if_match: m.to_string(),
-                if_none_match: n.to_string(),
-            }),
-        };
         self.ctx
-            .write_object_props_pre(object_path, principal, incoming, pre)
+            .write_object_props_pre(object_path, principal, incoming, pre.map(WritePrecondition::Http))
     }
 
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
@@ -622,6 +584,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         value: Zeroizing<Vec<u8>>,
         other: BTreeMap<String, String>,
+        create_only: bool,
     ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
@@ -709,6 +672,16 @@ impl WasmtimeExecutor {
 filled: delete and recreate the slot as the anchor owner"
                         .into(),
                 ));
+            }
+
+            // `If-None-Match: *` (restact#182): create-only. After every
+            // authorization gate above (RFC 9110 13.2.2) and before any backend
+            // I/O, so a refused write never rotates the backend. The mount's
+            // values are never readable, so there is no ETag to compare.
+            if create_only && !was_created {
+                return Err(InvokeError::PreconditionFailed(format!(
+                    "If-None-Match: * refused, /v1/{object_path} already exists"
+                )));
             }
 
             // Authorized — now forward `value` to the backend (D1/R1).
@@ -1500,10 +1473,11 @@ impl ExecCtx {
                 WriteFlags { policy_write_authorized, pending_create: false },
             )?;
             drop(effective);
-            // `If-None-Match` (restact#182): after the authorization gates, so an
-            // unauthorized caller never learns whether the object exists.
-            if let Some(pre) = &precondition {
-                self.check_if_none_match(object_path, principal, &fresh, pre)?;
+            // Data-plane `If-Match` / `If-None-Match` (ADR-0061, restact#182): after
+            // the authorization gates, so an unauthorized caller never learns
+            // whether the object exists (RFC 9110 13.2.2).
+            if let Some(WritePrecondition::Http(pre)) = &precondition {
+                self.check_http_preconditions(object_path, principal, &fresh, pre)?;
             }
             // ADR-0094 amendment item 6: an object CREATED under the declared
             // connector prefix must be born governed — its creating write
@@ -1592,20 +1566,7 @@ impl ExecCtx {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_blob_cond(path, principal, content_type, bytes, false)
-    }
-
-    /// [`object_put_blob`](Self::object_put_blob) with `create_only`: when set, an
-    /// existing object (any stored data) is refused `PreconditionFailed`, checked
-    /// under the write lock after the object-level write gate (restact#182).
-    pub(crate) fn object_put_blob_cond(
-        &self,
-        path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        create_only: bool,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
@@ -1673,10 +1634,10 @@ impl ExecCtx {
                     "'{caller}' may not write '{path}'"
                 )));
             }
-            if create_only && !created {
-                return Err(InvokeError::PreconditionFailed(format!(
-                    "If-None-Match: * refused, /v1/{path} already exists"
-                )));
+            // `If-Match` / `If-None-Match` against the blob ETag, after the two
+            // authorization gates above (RFC 9110 13.2.2).
+            if let Some(pre) = &pre {
+                self.check_http_preconditions(path, principal, &attrs, pre)?;
             }
             // ADR-0094 amendment item 6, the binary half: a blob PUT carries no
             // `$policy` at all, so an object born under the declared connector
@@ -2438,9 +2399,8 @@ impl ExecCtx {
         pre: &WritePrecondition,
     ) -> std::result::Result<(), InvokeError> {
         match pre {
-            WritePrecondition::IfNoneMatch(_) => Ok(()),
-            WritePrecondition::IfMatch(want)
-            | WritePrecondition::IfMatchAndNoneMatch { if_match: want, .. } => {
+            WritePrecondition::Http(_) => Ok(()),
+            WritePrecondition::IfMatch(want) => {
                 // The ETag is over the CALLER-READABLE representation (the same view
                 // `GET`/`object_get` serves), so `If-Match` here means exactly what it
                 // meant in the old handler-level check — just now under the lock.
@@ -2468,42 +2428,60 @@ impl ExecCtx {
         }
     }
 
-    /// The `If-None-Match` half of a write precondition (restact#182), evaluated
-    /// under the object's write lock AFTER the write authorization gate (see
-    /// [`WritePrecondition::IfNoneMatch`]). `*` refuses when the object exists (any
-    /// stored data, the same test as `was_created`); a validator list refuses when a
-    /// member matches the current caller-readable ETag. Absent object: always passes.
-    pub(crate) fn check_if_none_match(
+    /// The caller-visible ETag of the object's current representation, or `None`
+    /// when it is absent or not readable by `principal`. A binary value's ETag is
+    /// its content hash (what `GET` serves); a JSON object's is over the
+    /// caller-readable property map.
+    fn current_etag(
         &self,
         object_path: &str,
         principal: &Principal,
         current: &BTreeMap<String, String>,
-        pre: &WritePrecondition,
-    ) -> std::result::Result<(), InvokeError> {
-        let want = match pre {
-            WritePrecondition::IfNoneMatch(w)
-            | WritePrecondition::IfMatchAndNoneMatch { if_none_match: w, .. } => w,
-            _ => return Ok(()),
-        };
+    ) -> Option<String> {
         if current.is_empty() {
-            return Ok(());
+            return None;
         }
-        let refused = if want.trim() == "*" {
-            true
-        } else {
-            match self.read_object_from_attrs(object_path, current, principal) {
-                Some(attrs) => {
-                    let tag = crate::data_plane::object_etag(&attrs);
-                    want.split(',')
-                        .any(|t| t.trim().trim_start_matches("W/") == tag)
-                }
-                None => false,
+        if let Some(sha) = current.get("$blob") {
+            return self
+                .object_read_allowed(object_path, current, principal)
+                .then(|| format!("\"{sha}\""));
+        }
+        self.read_object_from_attrs(object_path, current, principal)
+            .map(|attrs| crate::data_plane::object_etag(&attrs))
+    }
+
+    /// Evaluate the data-plane `If-Match` / `If-None-Match` pair against the
+    /// object's freshly reloaded `current` attrs, `If-Match` first (RFC 9110
+    /// 13.2.2). Called only inside the object's write lock and only AFTER the write
+    /// authorization gates, so an unauthorized caller never learns whether the
+    /// object exists. `If-Match` is a strong comparison and an absent or unreadable
+    /// object satisfies none; `If-None-Match: *` refuses when the object has any
+    /// stored data, a tag list refuses when a member weakly matches the current ETag.
+    pub(crate) fn check_http_preconditions(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+    ) -> std::result::Result<(), InvokeError> {
+        let etag = self.current_etag(object_path, principal, current);
+        if let Some(want) = &pre.if_match {
+            if !etag.as_deref().is_some_and(|t| want.admits_strong(t)) {
+                return Err(InvokeError::PreconditionFailed(format!(
+                    "If-Match did not match the current state of /v1/{object_path}"
+                )));
             }
-        };
-        if refused {
-            return Err(InvokeError::PreconditionFailed(format!(
-                "If-None-Match matched the current state of /v1/{object_path}"
-            )));
+        }
+        if let Some(want) = &pre.if_none_match {
+            let refused = match want {
+                crate::EntityTags::Star => !current.is_empty(),
+                tags => etag.as_deref().is_some_and(|t| tags.matches_weak(t)),
+            };
+            if refused {
+                return Err(InvokeError::PreconditionFailed(format!(
+                    "If-None-Match matched the current state of /v1/{object_path}"
+                )));
+            }
         }
         Ok(())
     }
@@ -2920,16 +2898,12 @@ pub(crate) enum WritePrecondition {
     /// satisfy `want` (a `*`, or a comma-list of validators — RFC 9110 §13.1.1).
     /// An absent (or read-denied) object satisfies no validator → `PreconditionFailed`.
     IfMatch(String),
-    /// Data-plane `If-None-Match` on a write (RFC 9110 §13.1.2): `*` makes the write
-    /// create-only (refused `PreconditionFailed` when the object exists); a validator
-    /// list is refused when any member matches the object's current caller-readable
-    /// ETag (weak comparison). Unlike the others it is evaluated AFTER the write
-    /// authorization gate, so a caller who may not write the object gets `403`, never
-    /// a `412` that would reveal whether it exists.
-    IfNoneMatch(String),
-    /// Both headers on one write: `If-Match` is evaluated first (RFC 9110 §13.2.2),
-    /// then, if it passes, `If-None-Match`.
-    IfMatchAndNoneMatch { if_match: String, if_none_match: String },
+    /// The data-plane `If-Match` / `If-None-Match` pair on a write (RFC 9110
+    /// 13.1.1, 13.1.2). Unlike the host-internal `IfMatch` above it is evaluated
+    /// AFTER the write authorization gates (RFC 9110 13.2.2), so a caller who may
+    /// not write the object gets `403`, never a `412` that would reveal whether it
+    /// exists. `If-Match` runs first, then `If-None-Match`.
+    Http(crate::Preconditions),
     /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
     /// value (as `get-at` returns) must equal `expected` (`None` = the property is
     /// currently absent).
@@ -4241,7 +4215,7 @@ mod tests {
         // A matching validator commits.
         let mut b = BTreeMap::new();
         b.insert("v".to_string(), "2".to_string());
-        exec.object_put("box/1", &anon, b, Some(&good))
+        exec.object_put("box/1", &anon, b, Some(crate::Preconditions::if_match_value(&good)))
             .expect("matching If-Match commits");
         assert_eq!(
             exec.object_get("box/1", &anon).unwrap().get("v").map(String::as_str),
@@ -4251,7 +4225,7 @@ mod tests {
         // The old validator is now stale → 412, and the write is NOT applied.
         let mut c = BTreeMap::new();
         c.insert("v".to_string(), "3".to_string());
-        let err = exec.object_put("box/1", &anon, c, Some(&good)).unwrap_err();
+        let err = exec.object_put("box/1", &anon, c, Some(crate::Preconditions::if_match_value(&good))).unwrap_err();
         assert!(
             matches!(err, InvokeError::PreconditionFailed(_)),
             "stale If-Match → PreconditionFailed, got {err:?}"
@@ -4265,10 +4239,10 @@ mod tests {
         // `If-Match: *` on an existing object succeeds; on an absent one → 412.
         let mut d = BTreeMap::new();
         d.insert("v".to_string(), "4".to_string());
-        exec.object_put("box/1", &anon, d, Some("*")).expect("* matches existing");
+        exec.object_put("box/1", &anon, d, Some(crate::Preconditions::if_match_value("*"))).expect("* matches existing");
         let mut e = BTreeMap::new();
         e.insert("v".to_string(), "x".to_string());
-        let err = exec.object_put("absent/1", &anon, e, Some("*")).unwrap_err();
+        let err = exec.object_put("absent/1", &anon, e, Some(crate::Preconditions::if_match_value("*"))).unwrap_err();
         assert!(matches!(err, InvokeError::PreconditionFailed(_)), "* on absent → 412");
     }
 
@@ -4903,7 +4877,7 @@ mod tests {
                         let tag = crate::data_plane::object_etag(&cur);
                         let mut next = BTreeMap::new();
                         next.insert("n".to_string(), (n + 1).to_string());
-                        match exec.object_put("ctr/1", &who, next, Some(&tag)) {
+                        match exec.object_put("ctr/1", &who, next, Some(crate::Preconditions::if_match_value(&tag))) {
                             Ok(_) => break,
                             Err(InvokeError::PreconditionFailed(_)) => continue,
                             Err(e) => panic!("unexpected error: {e:?}"),
@@ -5206,12 +5180,12 @@ mod tests {
         // structurally unavailable to it, so an ungoverned blob create always
         // refuses under the gate; a governed one proceeds under rule 5 unaffected.
         let exec = exec_governed();
-        match exec.object_put_blob("zzz/blob", &bob(), "application/octet-stream", vec![1, 2, 3]) {
+        match exec.object_put_blob("zzz/blob", &bob(), "application/octet-stream", vec![1, 2, 3], None) {
             Err(InvokeError::Forbidden(_)) => {}
             other => panic!("ungoverned blob create must refuse under the gate, got {other:?}"),
         }
         seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))]);
-        exec.object_put_blob("ws/blob", &bob(), "application/octet-stream", vec![4, 5, 6])
+        exec.object_put_blob("ws/blob", &bob(), "application/octet-stream", vec![4, 5, 6], None)
             .expect("a governed-anchor blob create is unaffected by the gate");
     }
 
@@ -5816,7 +5790,7 @@ mod tests {
     #[test]
     fn secret_mount_put_never_persists_the_value() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(SENTINEL.to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(SENTINEL.to_vec()), BTreeMap::new(), false)
             .expect("create");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert!(!attrs.contains_key("value"), "no 'value' key ever lands in storage");
@@ -5834,7 +5808,7 @@ mod tests {
     fn secret_mount_put_create_stamps_version_timestamps_and_birth_policy() {
         let (exec, _backend) = exec_secrets();
         let created = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         assert!(created, "first put is a creation");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -5858,11 +5832,11 @@ mod tests {
     #[test]
     fn secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         let before = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         let rotated = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
             .expect("rotate");
         assert!(!rotated, "a second put on an existing reference is a rotation, not a creation");
         let after = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -5878,7 +5852,7 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         let mut other = BTreeMap::new();
         other.insert("label".to_string(), "Stripe live key".to_string());
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), other)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), other, false)
             .expect("create");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert_eq!(attrs.get("label").map(String::as_str), Some("Stripe live key"));
@@ -5889,10 +5863,10 @@ mod tests {
     #[test]
     fn secret_mount_put_is_owner_gated_after_birth() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
         // Metadata (e.g. `version`) is not readable by bob either — born
@@ -5906,10 +5880,10 @@ mod tests {
     #[test]
     fn secret_mount_put_refused_write_never_calls_the_backend() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         assert_eq!(backend.put_calls(), 1);
-        let _ = exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new());
+        let _ = exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false);
         assert_eq!(backend.put_calls(), 1, "the refused rotation must not have reached the backend");
     }
 
@@ -5921,7 +5895,7 @@ mod tests {
         let (exec, backend) = exec_secrets();
         backend.set_fail(true);
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .unwrap_err();
         assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
         assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "no partial object was created");
@@ -5941,7 +5915,7 @@ mod tests {
         exec.set_governed_creation(true);
         exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
         exec.set_secrets_backend(MockBackend::new());
-        exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("D6.1: a mediated creation self-anchors under the gate");
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("bob"));
     }
@@ -5963,7 +5937,7 @@ mod tests {
             &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
         );
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .unwrap_err();
         assert!(
             matches!(err, InvokeError::Forbidden(_)),
@@ -5971,7 +5945,7 @@ mod tests {
         );
         assert!(exec.object_owner(MOUNT_PATH).is_none(), "the refused create must not exist");
         // The anchor's OWNER may.
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("D6.2: the anchor owner may create");
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
     }
@@ -5993,7 +5967,7 @@ mod tests {
         );
         seed(&exec, MOUNT_PATH, "alice", &[]); // the legacy empty slot: owner, no $policy
         let created = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("owner fills her own slot");
         assert!(!created, "the object already existed: not a creation");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -6005,7 +5979,7 @@ mod tests {
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert!(!rec.inherit, "unmarked, like every birth policy");
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, got {err:?}");
     }
@@ -6020,12 +5994,12 @@ mod tests {
             let (exec, backend) = exec_secrets();
             seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
             let err = exec
-                .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+                .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
                 .unwrap_err();
             assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
             assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"), "no stamp for a non-owner");
             assert!(backend.versions.lock().unwrap().is_empty(), "backend untouched");
-            exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
                 .expect("the slot's own owner fills it");
             assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"));
         });
@@ -6041,7 +6015,7 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
         seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("owner rotates");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert_eq!(attrs.get("$policy"), Some(&explicit), "an explicit policy is never replaced");
@@ -6072,9 +6046,9 @@ mod tests {
     fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
         let lines = capture_audit_lines(|| {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
                 .expect("create");
-            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
                 .expect("rotate");
         });
         let ops: Vec<String> =
@@ -6137,7 +6111,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_purges_backend_then_removes_the_reference() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
         exec.secret_mount_delete(MOUNT_PATH, &alice()).expect("owner may delete");
@@ -6151,7 +6125,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_is_idempotent_on_a_crashed_half_delete() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         // Simulate the crash: the backend was already purged directly, but the
         // reference is still present (the half-delete this method must complete).
@@ -6164,7 +6138,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_backend_failure_leaves_the_reference_untouched() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         backend.set_fail(true);
         let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
@@ -6178,7 +6152,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_denies_a_stranger_as_not_found() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
             .expect("create");
         let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
@@ -6216,6 +6190,7 @@ mod tests {
             &alice(),
             Zeroizing::new(b"v1".to_vec()),
             BTreeMap::new(),
+            false,
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
@@ -6299,6 +6274,7 @@ mod tests {
             &alice(),
             Zeroizing::new(b"v1".to_vec()),
             BTreeMap::new(),
+            false,
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
@@ -7802,7 +7778,7 @@ mod tests {
             let h = sc.spawn(|| {
                 let mut inc = BTreeMap::new();
                 inc.insert("v".to_string(), "loser".to_string());
-                let r = exec.object_put_cond(path, &alice(), inc, None, Some("*"));
+                let r = exec.object_put(path, &alice(), inc, Some(crate::Preconditions::create_only()));
                 done.store(true, Ordering::SeqCst);
                 r
             });

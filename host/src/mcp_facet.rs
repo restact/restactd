@@ -577,7 +577,7 @@ impl RestactMcpServer {
             &Method::GET,
             principal,
             Bytes::new(),
-            None,
+            crate::Preconditions::default(),
             None,
             None,
             false,

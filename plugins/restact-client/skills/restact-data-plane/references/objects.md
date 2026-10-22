@@ -50,6 +50,10 @@ verb's `object.set`.
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
 `PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
 does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
+Both headers work the same on JSON values, binary values (the `ETag` is the content hash) and
+`GET`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`. A caller who may
+not write gets `403`, never `412`. A secrets-mount value has no `ETag`: only `If-None-Match: *`
+is accepted there (`If-Match` is `400`).
 
 ## Binary values (features `binary-values` / `object-binary`)
 

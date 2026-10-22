@@ -5,5 +5,5 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-- `PUT` with `If-None-Match: *` is a create-only write on objects (JSON and binary), atomic under the object lock: an existing object returns `412` (#182). Every `405` carries an `Allow` header matching `OPTIONS` for the path (#245).
+- `PUT` with `If-None-Match: *` is a create-only write on objects (JSON, binary and the secrets mount), atomic under the object lock: an existing object returns `412` (#182). `If-Match` and `If-None-Match` on the data plane share one parser (`400` when malformed, repeated lines combined), apply to `GET` and `PUT` alike, and are evaluated after the write-authority check, so a caller who may not write gets `403`, never `412`. Every `405` carries an `Allow` header matching `OPTIONS` for the path, and a method on an undeployed verb is `404` (#245).
 - Editor types for script verbs: `sdk/js/restact.d.ts` and `sdk/python/restact.pyi`, checked against `wit/` and the runners by `make check-verb-types` (#483).

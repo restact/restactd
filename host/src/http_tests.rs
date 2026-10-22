@@ -6029,7 +6029,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
 
     let png = b"\x89PNG\r\n\x1a\nbits".to_vec();
     let created = exec
-        .object_put_blob("media/logo", &anon, "image/png", png.clone())
+        .object_put_blob("media/logo", &anon, "image/png", png.clone(), None)
         .expect("put blob");
     assert!(created, "first write creates the object");
     let (ct, back) = exec.object_get_blob("media/logo", &anon).expect("get blob");
@@ -7059,13 +7059,13 @@ fn binary_object_value_honors_read_and_write_policy() {
     let exec = WasmtimeExecutor::new(store).expect("build");
 
     let png = b"\x89PNGdata".to_vec();
-    exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone())
+    exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None)
         .expect("owner write ok");
     assert!(exec.object_get_blob("media/x", &subj("alice")).is_some());
     assert!(exec.object_get_blob("media/x", &subj("bob")).is_none(), "read-denied");
     assert!(
         matches!(
-            exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3]),
+            exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
             Err(crate::wasm_exec::InvokeError::Forbidden(_))
         ),
         "write-denied"

@@ -35,6 +35,7 @@ pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse}
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
+pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
@@ -79,6 +80,7 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
 mod oidc;
@@ -471,7 +473,7 @@ impl RouteExecutor {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes)
+        self.inner.object_put_blob(path, principal, content_type, bytes, None)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -4051,13 +4053,26 @@ async fn handle_v1_inner(
             let delegated = deleg.is_some();
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
-            let if_match = header_str(&headers, IF_MATCH).map(String::from);
-            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
+            // One parser for the data plane's `If-Match` / `If-None-Match`: a
+            // malformed value is a 400, never silently ignored.
+            let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
+                match Preconditions::from_headers(&headers) {
+                    Ok(p) => p,
+                    Err(InvalidPrecondition(m)) => {
+                        let resp = problem(StatusCode::BAD_REQUEST, "invalid-input", m, &path);
+                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                        return resp;
+                    }
+                }
+            } else {
+                Preconditions::default()
+            };
+            let delete_if_match = header_str(&headers, IF_MATCH).map(String::from);
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, delete_if_match, content_type, delegated)
                 })
             })
             .await

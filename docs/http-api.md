@@ -473,7 +473,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), or a concurrent management write |
-| `412` | precondition (`If-Match` ETag) failed |
+| `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
@@ -500,18 +500,34 @@ authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients 
 curl -i -X GET -H 'If-None-Match: *' localhost:8080/v1/docs:summarize/code   # -> 304
 ```
 
-A failed `If-Match` precondition returns `412`. On a PUT to an object, `If-None-Match: *` makes the write
-create-only: it creates the object when none exists and returns `412` when one does, and the check and the
-write are one atomic step, so of several concurrent first-creates exactly one wins. This applies to JSON and
-binary values alike. An `If-None-Match` list of validators on a PUT returns `412` when one matches the
-object's current `ETag` and proceeds otherwise. With both headers, `If-Match` is evaluated first, then
-`If-None-Match` (RFC 9110 section 13.2.2). The write-authority check comes before either `If-None-Match`
-test, so a caller who may not write the object gets `403`, never a `412` that shows it exists.
+A failed `If-Match` precondition returns `412`. On the object data plane (`GET` and `PUT /v1/<obj>`) both
+headers go through one parser: repeated header lines combine as one comma list, `*` cannot be mixed with
+entity-tags, and a value that is not a quoted entity-tag or contains bytes outside visible ASCII is
+`400 invalid-input`. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
+compares weakly.
+
+On a `GET`, a well-formed `If-Match` that does not match the current `ETag` (or any `If-Match` on an
+object that is absent or not readable by the caller) is `412`, and a matching `If-None-Match` (including
+`*` on an existing object) is `304`. `If-Match` is evaluated first.
+
+On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
+write lock after the write-authority check (RFC 9110 section 13.2.2): a caller who may not write the object
+gets `403`, never a `412` that shows it exists. `If-None-Match: *` makes the write create-only: it creates
+the object when none exists and returns `412` when one does, and the check and the write are one atomic
+step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
+`412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
+matches. For a binary value the `ETag` is the content hash that `GET` serves. With both headers, `If-Match`
+is evaluated first. A secrets-mount value is never readable and has no `ETag`, so there only
+`If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); `If-Match` or any
+other `If-None-Match` is `400 invalid-input`.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
-the mismatch is a wrong method on a verb, on a verb property, or on a plain object. On the verb plane, `If-Match` beyond `PUT …/code`
-and create-only `If-None-Match: *` on `POST /v1/modules` need the `verb-conditional-requests`
-feature (see [Verb properties](#verb-properties) and [Deploy a verb](#deploy-a-verb)).
+the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
+that is not deployed is `404`, the same answer `OPTIONS` gives.
+
+On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
+need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
+[Deploy a verb](#deploy-a-verb)).
 
 ### Idempotency
 

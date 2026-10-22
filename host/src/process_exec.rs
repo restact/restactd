@@ -781,19 +781,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming, if_match)
-    }
-    fn object_put_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
-        if_none_match: Option<&str>,
-    ) -> Result<bool, InvokeError> {
-        self.inner.object_put_cond(object_path, principal, incoming, if_match, if_none_match)
+        self.inner.object_put(object_path, principal, incoming, pre)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -804,8 +794,9 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
+        create_only: bool,
     ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(object_path, principal, value, other)
+        self.inner.secret_mount_put(object_path, principal, value, other, create_only)
     }
     fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError> {
         self.inner.secret_mount_delete(object_path, principal)
@@ -832,20 +823,11 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         // Data plane runs in the parent (shared store), so delegate to the in-process
         // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes)
-    }
-    fn object_put_blob_cond(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        content_type: &str,
-        bytes: Vec<u8>,
-        create_only: bool,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.inner.object_put_blob_cond(object_path, principal, content_type, bytes, create_only)
+        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
     }
     fn object_get_blob(
         &self,
