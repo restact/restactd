@@ -240,6 +240,14 @@ smoke: ## spike-smoke: ~290-assertion security spine (set RESTACT_REQUIRE_JS=1 R
 conformance: ## Full conformance suite, both executor backends (in-process + process-isolation)
 	./scripts/conformance-test.sh
 
+.PHONY: cli-test
+cli-test: ## The `restact` CLI skeleton: context/discover/exit codes/--version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
+	./scripts/cli-test.sh
+
+.PHONY: check-cli-buildinfo
+check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486; the implementer adds it to STATIC_GATES)
+	./scripts/check-cli-buildinfo.sh
+
 .PHONY: auth-test
 auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, runs-as-caller)
 	./scripts/auth-test.sh
