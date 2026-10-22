@@ -116,3 +116,22 @@ impl Client {
         Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, body })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_setup_route_is_blocked_and_look_alikes_are_not() {
+        for r in SETUP_ROUTES {
+            for suffix in ["", "/policy", "/meta", "?x=1"] {
+                assert!(is_setup_route(&format!("/v1/{r}{suffix}")), "{r}{suffix} must be a setup route");
+            }
+        }
+        assert!(is_setup_route("/v1/conf/%7Bid%7D:item"));
+        for r in ["conf:keep", "conf:c10", "conf:runner", "conf:born"] {
+            assert!(!is_setup_route(&format!("/v1/{r}")), "{r} is not deployed by setup");
+            assert!(!is_setup_route(&format!("/v1/{r}/policy")), "{r}/policy is not deployed by setup");
+        }
+    }
+}
