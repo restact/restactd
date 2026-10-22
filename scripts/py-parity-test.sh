@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+# Python-tier parity with the JavaScript tier: the object capability methods and the
+# caller identity accessors a JavaScript verb has, a Python verb has too, with the same
+# semantics.
+#
+# Until this suite the Python runner bridged none of `obj.path()` (feature
+# `object-self-path`), `obj.query()` (`verb-object-query`), `obj.set_at_if()`
+# (`object-cas`), `caller.invoker()` (`identity-invoker`) or `caller.actor()`
+# (`identity-actor`): calling one raised a NameError-shaped 422. The cells below are the Python
+# twins of `self-path-test.sh`, `query-test.sh` and `cas-test.sh`, and of the invoker/actor
+# checks in the conformance runner, and assert the same observable results:
+#   (1) path: the CONCRETE invoked object, never the route pattern; `None` exactly when there
+#       is no bound object (unbound, `object=deny`), each with a positive control; a real
+#       address (feeds `get_at`/`query`/`set_at`); per frame under composition; concrete under
+#       accessor dispatch and in a lifecycle hook; unchanged by `runs_as=owner`;
+#   (2) query: the page shape (`objects[].path/properties/orderValue`, `cursor` null when
+#       exhausted), prefix scoping, ordering, predicate, keyset pagination, the sealed cursor
+#       (forgery refused as `invalid-input`, a catchable error across composition), the
+#       host-clamped limit, no `$`-bookkeeping in rows, and ACL parity under HS256 auth
+#       (a non-owner sees neither the row nor an oracle through a predicate);
+#   (3) set_at_if: create-if-absent (None and omitted expected), a matching swap, a stale swap
+#       surfacing `precondition-failed` as 412 and as a catchable error, a retry-loop appender
+#       that loses nothing under concurrency, at most one winner of two racing swaps;
+#   (4) identity: `caller.invoker()` is `None` unless deployed `?invoker=1`, then names the real
+#       caller under `runs_as=owner`; `caller.actor()` is `None` without delegation;
+#   (5) every cell on both executor backends (in-process and `RESTACT_ISOLATION=process`).
+# Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-py-parity.log"
+PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
+PY='Content-Type: text/x-python'
+CAP=1000   # MAX_VERB_QUERY_LIMIT (host/src/wasm_exec/data.rs), as in query-test.sh
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+exact() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+start_host() {
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-py-parity.XXXXXX")"
+  # An authenticated host defaults to strict binding; the fixtures deploy onto absent objects.
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
+}
+
+# deploy DESC VERB KIND SRC [extra query]   (the route is URL-encoded by the caller where it has {id})
+dep() { local d="$1" verb="$2" kind="$3" src="$4"; shift 4; code "$d" 201 "${AUTH[@]}" -X POST -H "$PY" --data-binary "$src" "$B/v1/modules?verb=$verb&kind=$kind&lang=text/x-python&$WALL$*"; }
+AUTH=()
+
+# ---- the verbs under test (Python twins of the JS ones) ----------------------
+WHERE='def invoke(i):
+    return {"p": obj.path()}'
+ADDR='def invoke(i):
+    me = obj.path()
+    kids = []
+    for o in obj.query({"prefix": me + "/", "limit": 50})["objects"]:
+        kids.append(o["path"])
+    return {"me": me, "title": obj.get_at(me, "title"), "kids": kids}'
+STAMP='def invoke(i):
+    obj.set_at("witness/" + i, "saw", obj.path())
+    return "ok"'
+INNER='def invoke(i):
+    return obj.path()'
+OUTER='def invoke(i):
+    return {"outer": obj.path(), "inner": compose("inner/i9:report", "")}'
+HOOK='def invoke(i):
+    obj.set_at("hookwitness", "saw", obj.path())
+    return "ok"'
+
+Q_ONE='import json
+def invoke(i):
+    return obj.query(json.loads(i) if i else {})'
+Q_SHAPE='import json
+def invoke(i):
+    p = obj.query(json.loads(i) if i else {})
+    return {"n": len(p["objects"]), "more": p["cursor"] is not None}'
+Q_WALK='import json
+def invoke(i):
+    o = json.loads(i)
+    cur = None
+    allp = []
+    guard = 0
+    while True:
+        o["cursor"] = cur
+        p = obj.query(o)
+        for r in p["objects"]:
+            allp.append(r["path"])
+        cur = p["cursor"]
+        guard += 1
+        if cur is None or guard >= 500:
+            break
+    uniq = len(set(allp))
+    return {"n": len(allp), "uniq": uniq, "pages": guard, "first": allp[0], "last": allp[-1]}'
+Q_CUR='import json
+def invoke(i):
+    return obj.query(json.loads(i) if i else {})["cursor"]'
+Q_CHILD='def invoke(i):
+    return obj.query({"prefix": "t/rows/", "limit": 5, "cursor": {"orderValue": "0004", "path": "t/rows/0004"}})'
+Q_PARENT='def invoke(i):
+    try:
+        compose("q:child", i)
+        return "no-error"
+    except Exception as e:
+        if "invalid-input" in str(e):
+            return "caught:invalid-input"
+        return "other:" + str(e)'
+
+# create-if-absent when exp is null, otherwise a swap on the old value; a stale `exp` is a 412.
+CAS_SWAP='import json
+def invoke(i):
+    p = json.loads(i)
+    obj.set_at_if("cas/slot", "v", str(p["val"]), p["exp"])
+    return "ok"'
+# the optional fourth argument omitted means "iff absent"
+CAS_OMIT='def invoke(i):
+    obj.set_at_if("cas/omit", "v", i)
+    return "ok"'
+# a stale expectation is catchable, and names its code
+CAS_CATCH='def invoke(i):
+    try:
+        obj.set_at_if("cas/slot", "v", "never", "stale-value")
+        return "no-error"
+    except Exception as e:
+        return "caught:precondition-failed" if "precondition-failed" in str(e) else "other:" + str(e)'
+CAS_APPEND='import json
+def invoke(i):
+    for k in range(50):
+        prev = obj.get_at("cas/list", "items")
+        lst = json.loads(prev or "[]")
+        lst.append(str(i))
+        try:
+            obj.set_at_if("cas/list", "items", json.dumps(lst), prev)
+            return "len:" + str(len(lst))
+        except Exception as e:
+            if "precondition-failed" not in str(e):
+                raise
+    raise Exception("retry exhausted")'
+CAS_CONC=${CAS_APPEND//cas\/list/cas/conc}
+
+q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
+qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+qrefused() {
+  local d="$1" verb="$2" input="$3"; shift 3
+  local out c
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  c="${out##*$'\n'}"
+  case "$out" in
+    *invalid-input*) [ "$c" = 422 ] && ok "$d (422 invalid-input)" || bad "$d — wanted 422, got HTTP $c: '$out'";;
+    *) bad "$d — wanted 422 invalid-input, got HTTP $c: '$out'";;
+  esac
+}
+orderval_of() { sed -n 's/.*"orderValue":"\([^"]*\)".*/\1/p'; }
+
+concurrent_posts() {
+  local route="$1" n="$2" tag="$3" i pids="" pid out
+  out="${TMPDIR:-/tmp}/py-parity-conc.$$"
+  rm -f "$out".*
+  for i in $(seq 1 "$n"); do
+    curl -gs -o /dev/null -w '%{http_code}' -X POST --data "$tag$i" "$B/v1/$route" >"$out.$i" &
+    pids="$pids $!"
+  done
+  for pid in $pids; do wait "$pid"; done
+  for i in $(seq 1 "$n"); do printf '%s ' "$(cat "$out.$i")"; done
+  rm -f "$out".*
+}
+
+path_matrix() {
+  local p="$1"
+  say "[$p] obj.path(): the CONCRETE invoked object, not the route pattern"
+  dep "[$p] deploy sp/{id}:where" 'sp/%7Bid%7D:where' function "$WHERE"
+  dep "[$p] deploy ws/{id}/pages/{id}:deep" 'ws/%7Bid%7D/pages/%7Bid%7D:deep' function "$WHERE"
+  dep "[$p] deploy :rootless (unbound)" ':rootless' function "$WHERE"
+  dep "[$p] deploy sp/{id}:nogrant (object=deny)" 'sp/%7Bid%7D:nogrant' function "$WHERE" '&object=deny'
+  exact "[$p] sp/a1 reads sp/a1" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
+  exact "[$p] sp/b2 reads sp/b2" '{"p":"sp/b2"}' "$B/v1/sp/b2:where"
+  nbody "[$p] the {id} pattern never surfaces" '{id}' "$B/v1/sp/a1:where"
+  exact "[$p] a multi-segment pattern resolves whole" '{"p":"ws/w1/pages/p3"}' "$B/v1/ws/w1/pages/p3:deep"
+  exact "[$p] an unbound verb reads null" '{"p":null}' "$B/v1/:rootless"
+  exact "[$p] object=deny reads null (deny-by-default)" '{"p":null}' "$B/v1/sp/a1:nogrant"
+  exact "[$p] control: bound + granted reads a path" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
+
+  say "[$p] the returned string is a real ADDRESS (get_at / query / set_at)"
+  code "[$p] seed note/n1"           204 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
+  code "[$p] seed note/n1/blocks/b1" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
+  code "[$p] seed note/n1/blocks/b2" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
+  dep "[$p] deploy note/{id}:addr" 'note/%7Bid%7D:addr' function "$ADDR"
+  body "[$p] get_at(self) reads the bound object's own property" '"title":"hello"' "$B/v1/note/n1:addr"
+  body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/v1/note/n1:addr"
+  body "[$p] ...both children"                      '"note/n1/blocks/b2"' "$B/v1/note/n1:addr"
+  dep "[$p] deploy sp/{id}:stamp (action)" 'sp/%7Bid%7D:stamp' action "$STAMP"
+  code "[$p] invoke sp/c3:stamp" 200 -X POST -H 'Content-Type: text/plain' --data 'w1' "$B/v1/sp/c3:stamp"
+  body "[$p] the action wrote its own concrete path" '"saw":"sp/c3"' "$B/v1/witness/w1"
+
+  say "[$p] per FRAME under composition"
+  dep "[$p] deploy inner/{id}:report" 'inner/%7Bid%7D:report' function "$INNER"
+  dep "[$p] deploy outer/{id}:both"   'outer/%7Bid%7D:both'   function "$OUTER" '&calls=inner/i9:report'
+  exact "[$p] each frame reports its own bound object" '{"outer":"outer/o7","inner":"inner/i9"}' "$B/v1/outer/o7:both"
+
+  say "[$p] accessor dispatch and lifecycle hooks see the concrete object"
+  dep "[$p] deploy acc/{id}:get" 'acc/%7Bid%7D:get' function "$WHERE"
+  exact "[$p] GET /v1/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/v1/acc/x1"
+  dep "[$p] deploy hk/{id}:onCreate" 'hk/%7Bid%7D:onCreate' action "$HOOK"
+  code "[$p] PUT hk/z1 (fires onCreate)" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
+  body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/v1/hookwitness"
+}
+
+query_matrix() {
+  local p="$1" i k s cur ov
+  say "[$p] obj.query(): page shape, scoping, ordering, predicate"
+  dep "[$p] deploy q:one"   'q:one'   function "$Q_ONE"
+  dep "[$p] deploy q:shape" 'q:shape' function "$Q_SHAPE"
+  dep "[$p] deploy q:walk"  'q:walk'  function "$Q_WALK"
+  for i in $(seq 0 11); do
+    k="$(printf '%04d' "$i")"
+    case $((i % 3)) in 0) s=A;; 1) s=B;; *) s=C;; esac
+    curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data "{\"ord\":\"$k\",\"slot\":\"$s\"}" "${AUTH[@]}" "$B/v1/t/rows/$k"
+  done
+  qbody  "[$p] rows come back under the prefix"  '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
+  qbody  "[$p] with their property maps"         '"slot":"A"'           q:one '{"prefix":"t/rows/","limit":50}'
+  qbody  "[$p] and the ordering value"           '"orderValue"'         q:one '{"prefix":"t/rows/","limit":50}'
+  qbody  "[$p] exhausted page has cursor null"   '"cursor":null'        q:one '{"prefix":"t/rows/","limit":50}'
+  qnbody "[$p] no \$owner in a row's properties"  '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
+  qnbody "[$p] no \$policy in a row's properties" '$policy'             q:one '{"prefix":"t/rows/","limit":50}'
+  code "[$p] seed a sibling tree" 204 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
+  qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
+  qbody "[$p] ascending starts at 0000"  '{"n":12,"uniq":12,"pages":1,"first":"t/rows/0000","last":"t/rows/0011"}' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":50}'
+  qbody "[$p] descending reverses"       '"first":"t/rows/0011","last":"t/rows/0000"' q:walk '{"prefix":"t/rows/","orderBy":"ord","descending":true,"limit":50}'
+  qbody "[$p] predicate keeps slot=A only" '{"n":4,"uniq":4,"pages":1,"first":"t/rows/0000","last":"t/rows/0009"}' q:walk '{"prefix":"t/rows/","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
+  qbody "[$p] a predicate matching nothing is empty" '"objects":[]' q:one '{"prefix":"t/rows/","predicate":{"key":"slot","value":"ZZ"},"limit":50}'
+  say "[$p] keyset pagination and the sealed cursor"
+  qbody "[$p] pages of 5 cover 12 rows" '{"n":12,"uniq":12,"pages":3,' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":5}'
+  qbody "[$p] pages of 1 cover 12 rows" '{"n":12,"uniq":12,"pages":12,' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":1}'
+  dep "[$p] deploy q:cur"    'q:cur'    function "$Q_CUR"
+  dep "[$p] deploy q:child"  'q:child'  function "$Q_CHILD"
+  dep "[$p] deploy q:parent" 'q:parent' function "$Q_PARENT" '&calls=q:child'
+  dep "[$p] deploy q:nogrant (object=deny)" 'q:nogrant' function "$Q_ONE" '&object=deny'
+  cur="$(q q:cur '{"prefix":"t/rows/","limit":5}')"
+  case "$cur" in *'"path":""'*) ok "[$p] cursor.path is empty";; *) bad "[$p] cursor.path must be \"\", got '$cur'";; esac
+  case "$cur" in *t/rows/*) bad "[$p] cursor.orderValue leaks a row path: '$cur'";; *) ok "[$p] cursor.orderValue names no row";; esac
+  qrefused "[$p] a forged cursor (the plain shape)" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"0004","path":"t/rows/0004"}}'
+  ov="$(printf '%s' "$cur" | orderval_of)"
+  qrefused "[$p] a real order value with a path set" q:one "{\"prefix\":\"t/rows/\",\"limit\":5,\"cursor\":{\"orderValue\":\"$ov\",\"path\":\"x\"}}"
+  qrefused "[$p] an empty cursor" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"","path":""}}'
+  cur="$(q q:cur '{"prefix":"t/rows/","orderBy":"ord","limit":5}')"
+  qbody  "[$p] invocation 2 continues at row 5" 't/rows/0005' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  qnbody "[$p] without repeating row 4"         't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:parent"
+  qbody "[$p] no grant: an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
+  qbody "[$p] no grant: and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
+}
+
+cap_leg() {
+  say "[cap] seed $((CAP + 5)) objects (the cap is $CAP)"
+  seq -f 'big/%04g' 0 $((CAP + 4)) | xargs -P 8 -I{} curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"v":"x"}' "$B/v1/{}"
+  qbody "[cap] chunked walk covers all $((CAP + 5))" "{\"n\":$((CAP + 5)),\"uniq\":$((CAP + 5))," q:walk '{"prefix":"big/","limit":400}'
+  qbody "[cap] limit 0 yields the cap + a cursor"     "{\"n\":$CAP,\"more\":true}" q:shape '{"prefix":"big/","limit":0}'
+  qbody "[cap] an absurd limit clamps to the cap"     "{\"n\":$CAP,\"more\":true}" q:shape '{"prefix":"big/","limit":100000}'
+  qbody "[cap] an omitted limit clamps to the cap"    "{\"n\":$CAP,\"more\":true}" q:shape '{"prefix":"big/"}'
+  qbody "[cap] a within-cap limit is honored exactly" '{"n":250,"more":true}'      q:shape '{"prefix":"big/","limit":250}'
+}
+
+cas_matrix() {
+  local p="$1" n=8 codes c bad5xx=0 got missing="" i
+  say "[$p] obj.set_at_if(): create-if-absent, swap, stale, retry loop"
+  dep "[$p] deploy cas:swap"   'cas:swap'   action "$CAS_SWAP"
+  dep "[$p] deploy cas:omit"   'cas:omit'   action "$CAS_OMIT"
+  dep "[$p] deploy cas:catch"  'cas:catch'  action "$CAS_CATCH"
+  dep "[$p] deploy cas:append" 'cas:append' action "$CAS_APPEND"
+  dep "[$p] deploy cas:conc"   'cas:conc'   action "$CAS_CONC"
+  body "[$p] create-if-absent (expected None)" "ok" -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
+  body "[$p] cas/slot is A"                    '"v":"A"' "$B/v1/cas/slot"
+  body "[$p] a matching-value swap"            "ok" -X POST --data '{"exp":"A","val":"B"}' "$B/v1/cas:swap"
+  code "[$p] a stale expected value is 412"    412  -X POST --data '{"exp":"A","val":"C"}' "$B/v1/cas:swap"
+  body "[$p] cas/slot is still B"              '"v":"B"' "$B/v1/cas/slot"
+  code "[$p] create-if-absent on a present property is 412" 412 -X POST --data '{"exp":null,"val":"Z"}' "$B/v1/cas:swap"
+  body "[$p] the stale swap is catchable and names its code" 'caught:precondition-failed' -X POST --data x "$B/v1/cas:catch"
+  body "[$p] omitted expected is create-if-absent"  "ok" -X POST --data 'first' "$B/v1/cas:omit"
+  code "[$p] and conflicts the second time"        412  -X POST --data 'second' "$B/v1/cas:omit"
+  body "[$p] cas/omit kept the first value"        '"v":"first"' "$B/v1/cas/omit"
+  body "[$p] append #1" "len:1" -X POST --data 'x1' "$B/v1/cas:append"
+  body "[$p] append #2" "len:2" -X POST --data 'x2' "$B/v1/cas:append"
+  body "[$p] append #3" "len:3" -X POST --data 'x3' "$B/v1/cas:append"
+  body "[$p] list holds all three" 'x3' "$B/v1/cas/list"
+  say "[$p] set_at_if under CONCURRENCY (it runs where the verb runs)"
+  codes="$(concurrent_posts cas:conc "$n" c)"
+  for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
+  [ "$bad5xx" = 0 ] && ok "[$p] $n concurrent appenders, no 5xx (codes: $codes)" || bad "[$p] $bad5xx of $n concurrent invocations returned 5xx (codes: $codes)"
+  got="$(curl -gs "$B/v1/cas/conc")"
+  for i in $(seq 1 "$n"); do case "$got" in *"c$i"*) ;; *) missing="$missing c$i";; esac; done
+  [ -z "$missing" ] && ok "[$p] all $n concurrent appends survived" || bad "[$p] lost appends:$missing"
+  local s1 s2 sp1 sp2 sc1 sc2 spair
+  s1="${TMPDIR:-/tmp}/py-parity-sw1.$$"; s2="${TMPDIR:-/tmp}/py-parity-sw2.$$"
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"P"}' "$B/v1/cas:swap" >"$s1" & sp1=$!
+  curl -gs -o /dev/null -w '%{http_code}' -X POST --data '{"exp":"B","val":"Q"}' "$B/v1/cas:swap" >"$s2" & sp2=$!
+  wait "$sp1"; wait "$sp2"
+  sc1="$(cat "$s1")"; sc2="$(cat "$s2")"; rm -f "$s1" "$s2"
+  spair="$(printf '%s\n%s\n' "$sc1" "$sc2" | sort | tr '\n' ' ')"
+  case "$spair" in
+    "200 412 ") ok "[$p] exactly one of two racing swaps won ($sc1 $sc2)";;
+    *) bad "[$p] racing set_at_if writers not {200,412} — got $sc1 $sc2";;
+  esac
+}
+
+identity_matrix() {
+  local p="$1"
+  say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
+  dep "[$p] deploy idn:both" 'idn:both' action 'def invoke(i):
+    return {"actor": caller.actor(), "invoker": caller.invoker()}'
+  exact "[$p] with no delegation and no grant both read None" '{"actor":null,"invoker":null}' -X POST --data x "$B/v1/idn:both"
+}
+
+[ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
+
+say "Build host"
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+
+say "Discovery advertises the feature tokens the Python tier now backs"
+start_host || exit 1
+for t in object-self-path verb-object-query object-cas identity-invoker text/x-python; do
+  body "discovery advertises $t" "$t" "$B/.well-known/restact"
+done
+path_matrix "inproc"
+query_matrix "inproc"
+cap_leg
+cas_matrix "inproc"
+identity_matrix "inproc"
+
+say "runs_as=owner, invoker and ACL parity under HS256 auth"
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "skip: the auth leg needs openssl to mint JWTs"
+else
+  SECRET="py-parity-test-secret-$$-padding-to-32-bytes"
+  b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+    p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+    sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+    printf '%s.%s.%s' "$h" "$p" "$sig"; }
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  A=(-H "Authorization: Bearer $(mint alice)")
+  BOB=(-H "Authorization: Bearer $(mint bob)")
+  AUTH=("${A[@]}")
+
+  # path: the principal switches under runs_as=owner, the bound object does not.
+  dep "alice deploys rao/{id}:where runs_as=owner" 'rao/%7Bid%7D:where' function 'def invoke(i):
+    return {"p": obj.path(), "as": caller.subject()}' '&runs_as=owner&exec=public'
+  exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
+  exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"
+
+  # invoker: the real caller under a switched frame, only with the grant.
+  INV='def invoke(i):
+    return {"subj": caller.subject(), "inv": caller.invoker()}'
+  dep "alice deploys inv:who (runs_as=owner, invoker=1)" 'inv:who' action "$INV" '&exec=public&runs_as=owner&invoker=1'
+  dep "alice deploys inv:whoUngranted (runs_as=owner)"   'inv:whoUngranted' action "$INV" '&exec=public&runs_as=owner'
+  exact "bob triggers alice's granted verb: subject alice, invoker bob" '{"subj":"alice","inv":"bob"}' "${BOB[@]}" -X POST --data x "$B/v1/inv:who"
+  exact "the SAME script without the grant reads invoker None"         '{"subj":"alice","inv":null}'  "${BOB[@]}" -X POST --data x "$B/v1/inv:whoUngranted"
+  # actor: no delegation anywhere, so None, whoever calls.
+  dep "alice deploys act:who" 'act:who' action 'def invoke(i):
+    return {"s": caller.subject(), "a": caller.actor()}' '&exec=public'
+  exact "alice's own call: actor None" '{"s":"alice","a":null}' "${A[@]}"   -X POST --data x "$B/v1/act:who"
+  exact "bob's own bearer: actor None" '{"s":"bob","a":null}'   "${BOB[@]}" -X POST --data x "$B/v1/act:who"
+
+  # query ACL parity: a non-owner neither sees the row nor gets an oracle through a predicate.
+  dep "alice deploys q:one" 'q:one' function "$Q_ONE" '&exec=public'
+  code "alice seeds vault/1" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
+  code "alice seeds vault/3" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"open","$policy":{"read":["public"]}}' "$B/v1/vault/3"
+  qbody  "owner's query sees s1"            '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${A[@]}"
+  qnbody "non-owner's query hides s1"       '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"
+  qnbody "and the private path"             'vault/1'       q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"
+  qbody  "non-owner still sees the public row" '"body":"open"' q:one '{"prefix":"vault/","limit":50}' "${BOB[@]}"
+  qbody  "denied predicate matches nothing" '"objects":[]'  q:one '{"prefix":"vault/","predicate":{"key":"body","value":"s1"},"limit":50}' "${BOB[@]}"
+  qbody  "owner's identical predicate hits" '"path":"vault/1"' q:one '{"prefix":"vault/","predicate":{"key":"body","value":"s1"},"limit":50}' "${A[@]}"
+  AUTH=()
+fi
+
+say "Under process isolation (the capability runs in the worker over the same store)"
+start_host RESTACT_ISOLATION=process || exit 1
+for t in object-self-path verb-object-query object-cas identity-invoker; do
+  body "discovery advertises $t (isolation)" "$t" "$B/.well-known/restact"
+done
+path_matrix "isolation"
+query_matrix "isolation"
+cas_matrix "isolation"
+identity_matrix "isolation"
+
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1

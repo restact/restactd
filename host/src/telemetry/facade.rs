@@ -1838,6 +1838,25 @@ pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
 mod tests {
     use super::*;
 
+    /// restact#309: the `restact.verb.tier` value is a bounded closed set, one value per source
+    /// representation. A Python verb must not be reported as JavaScript.
+    #[test]
+    fn verb_tier_names_each_source_representation() {
+        assert_eq!(verb_tier("application/wasm"), "wasm");
+        assert_eq!(verb_tier("text/javascript"), "js");
+        assert_eq!(verb_tier("text/x-python"), "py");
+    }
+
+    /// restact#309: the tier is a metric/span label, so a caller-chosen media type must never
+    /// mint a new value. Anything outside the three registered representations falls inside
+    /// the same closed set.
+    #[test]
+    fn verb_tier_is_a_closed_set_for_any_input() {
+        for mt in ["", "text/plain", "text/x-python; charset=utf-8", "TEXT/X-PYTHON", "application/x-anything-an-attacker-picks"] {
+            assert!(["wasm", "js", "py"].contains(&verb_tier(mt)), "{mt:?} -> {:?}", verb_tier(mt));
+        }
+    }
+
     #[test]
     fn caller_kind_covers_the_three_shapes() {
         assert_eq!(caller_kind(&Principal::anonymous()), "anonymous");

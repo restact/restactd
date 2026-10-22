@@ -872,4 +872,50 @@ mod tests {
         let m = ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").expect_err("match");
         assert_eq!(m.code, "syntax-error");
     }
+    // restact#454: the runner's own limits must stop these two on a native build, where there is
+    // no wasm Store limiter or stack guard behind them. Under wasm the outer limits trap both;
+    // these pin that the runner reports a catchable Python error instead of relying on them.
+
+    /// The error text of a run that must fail, with the controls that make the failure mean
+    /// something: the same shape of script with small inputs succeeds.
+    fn catchable_error(script: &str) -> String {
+        match run(script.as_bytes(), b"") {
+            Ok(out) => panic!("must fail with a catchable error, returned {} bytes", out.len()),
+            Err(e) => {
+                assert_eq!(e.code, "script-error", "a catchable Python error, not a host fault: {e:?}");
+                e.message
+            }
+        }
+    }
+
+    /// `json.dumps` of a ~60 MB structure exceeds the 24 MiB heap cap: it must raise
+    /// `MemoryError` (as `[0] * 10**9` does) instead of building the string.
+    #[test]
+    fn json_dumps_past_the_heap_cap_raises_memory_error() {
+        let small = run(
+            b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
+            b"",
+        )
+        .expect("control: a small json.dumps must work");
+        assert_eq!(String::from_utf8(small).unwrap(), "320");
+        let msg = catchable_error(
+            "import json\ndef invoke(i):\n    return len(json.dumps([[0] * 1000] * 20000))\n",
+        );
+        assert!(msg.contains("MemoryError"), "wanted a MemoryError, got: {msg}");
+    }
+
+    /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
+    /// or `SyntaxError`), not overflow the native stack in the parser.
+    #[test]
+    fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
+        let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
+        assert_eq!(String::from_utf8(small).unwrap(), "2");
+        // 3,000,000 repetitions of "1+" is 6 MB of source and nests as deep as a left-leaning
+        // binary expression tree.
+        let msg = catchable_error("def invoke(i):\n    return eval('1+' * 3000000 + '1')\n");
+        assert!(
+            ["RecursionError", "MemoryError", "SyntaxError"].iter().any(|k| msg.contains(k)),
+            "wanted a RecursionError, MemoryError or SyntaxError, got: {msg}"
+        );
+    }
 }
