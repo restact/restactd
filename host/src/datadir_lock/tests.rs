@@ -1,28 +1,7 @@
-//! restact#508 / ADR-0125 D1, design case 8: the lock logic against an injected probe.
-//!
-//! These tests are written against a SEAM THAT DOES NOT EXIST YET: a public module
-//! `restactd::datadir_lock` (the implementer makes it `pub`, `#[doc(hidden)]` if preferred, so an
-//! integration test can reach it). They fail to compile until it exists, then pin its behaviour.
-//!
-//! Required surface (names and shapes are the contract; extra items are free):
-//!
-//! ```ignore
-//! pub trait LockProbe { fn try_lock_exclusive(&self, file: &std::fs::File) -> std::io::Result<bool>; }
-//!        // Ok(true) acquired, Ok(false) would block (held elsewhere), Err(_) the filesystem cannot lock
-//! pub struct FlockProbe;                       // the real probe: non-blocking exclusive flock
-//! pub enum ServerLock { Held(DataDirLock), Unlocked { warning: String } }
-//! pub struct DirInUse;                         // Display: "data directory <dir> is in use (<holder>, pid N, since T)"
-//! pub enum OfflineRefusal { Busy(String), Unsupported(String) }
-//! impl OfflineRefusal { pub fn exit_code(&self) -> i32 }   // Busy 6, Unsupported 3 (ADR-0125 D4)
-//! pub fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<ServerLock, DirInUse>;
-//! pub fn acquire_offline(dir: &Path, command: &str, probe: &dyn LockProbe) -> Result<DataDirLock, OfflineRefusal>;
-//! impl DataDirLock { pub fn mark_serving(&self); pub fn mark_stopping(&self); }
-//! ```
-//! `dir` is the data directory; the lock lives at `<dir>/locks/data-dir.lock` and `acquire_*`
-//! creates `locks/` when missing. Run: `cargo test -p restactd --test data_dir_lock_508_probe`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! restact#508 / ADR-0125 D1: the lock logic against an injected probe (design case 8).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::ok_expect)]
 
-use restactd::datadir_lock::{acquire_offline, acquire_server, FlockProbe, LockProbe, ServerLock};
+use super::{acquire_offline, acquire_server, FlockProbe, LockProbe, ServerLock};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;

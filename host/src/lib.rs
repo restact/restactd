@@ -52,6 +52,7 @@ mod checkpoint;
 mod compile_cache;
 mod coordinator;
 mod data_plane;
+mod datadir_lock;
 mod delegation;
 mod provenance;
 mod discovery;
@@ -273,6 +274,9 @@ struct Backends {
     /// once the bus / executor / RegState exist — PostgreSQL only, invoked once after
     /// backend selection + bootstrap.
     listeners: Option<ListenerSpawner>,
+    /// The one-server-per-directory lock (restact#508, ADR-0125 D1); held for the process's
+    /// life, `None` unless the store is a locked filesystem directory.
+    data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
 }
 
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
@@ -305,6 +309,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                         transport.spawn_deployment_listener(exec);
                         transport.spawn_registration_listener(regs);
                     })),
+                    data_dir_lock: None,
                 };
             }
             Err(e) => {
@@ -328,6 +333,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
     // processes, so there would be nothing for a file lock to protect.
     let mut fs_dir: Option<&str> = None;
+    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(std::path::Path::new(dir)));
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
@@ -370,6 +376,39 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
         quotas,
         event_transport: None,
         listeners: None,
+        data_dir_lock,
+    }
+}
+
+/// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
+/// A directory with an interrupted restore's marker, or one another process holds, is fatal.
+/// A filesystem that cannot lock only warns. Parent-only: a worker never calls this and
+/// inherits the descriptor instead.
+fn lock_data_dir(dir: &std::path::Path) -> Option<Arc<datadir_lock::DataDirLock>> {
+    if datadir_lock::restore_marker_present(dir) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
+            dir.display(),
+            datadir_lock::RESTORE_MARKER
+        );
+        std::process::exit(1);
+    }
+    match datadir_lock::acquire_server(dir, &datadir_lock::FlockProbe) {
+        Ok(datadir_lock::ServerLock::Held(lock)) => {
+            if std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") {
+                lock.inherit_across_exec();
+            }
+            Some(Arc::new(lock))
+        }
+        Ok(datadir_lock::ServerLock::Unlocked { warning }) => {
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
+            None
+        }
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1158,6 +1197,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         quotas,
         event_transport,
         listeners,
+        data_dir_lock,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
     // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
     // `off` revokes every stored grant (in the shared store on a multi-node
@@ -1789,13 +1829,24 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
+    if let Some(lock) = &data_dir_lock {
+        lock.mark_serving();
+    }
+    // `data_dir_lock` stays owned by this function, so the directory stays locked until the
+    // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
+    let stopping_lock = data_dir_lock.clone();
     // Connect info: the delegation token endpoints rate-limit per source address
     // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        if let Some(lock) = &stopping_lock {
+            lock.mark_stopping();
+        }
+    })
         .await?;
     println!("shutdown complete");
     Ok(())

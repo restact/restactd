@@ -35,6 +35,16 @@ fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 
 The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 10001: use a named volume, or `chown 10001 ./data` for a bind mount.
 
+### The data directory is in use
+
+```text
+fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
+```
+
+Another restactd holds the lock on `<data-dir>/locks/data-dir.lock`. Stop it, or point this host at its own directory. Under Docker, Kubernetes or systemd a restart policy retries until the old process has exited. A host killed with `SIGKILL` under `RESTACT_ISOLATION=process` leaves its workers holding the lock until they finish. See [Filesystem](storage.md#filesystem).
+
+A directory with a `RESTORE-IN-PROGRESS.json` file also refuses to start, because an earlier `restactd restore` did not finish. Run `restactd restore` to complete or roll it back.
+
 ### Refuses to start over an authentication setting
 
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:

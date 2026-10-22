@@ -24,7 +24,13 @@ The store is content-addressed: verb components and binary values are kept by ha
 
 If the directory cannot be opened (not writable, or a corrupt `deployments.json`, `registrations.json` or `format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
 
-The filesystem store belongs to one host process. Do not point two nodes at the same directory; use PostgreSQL for that.
+The filesystem store belongs to one host process. The host takes an exclusive lock on `locks/data-dir.lock` in the data directory before it opens the store and holds it until it exits, so a second host on the same directory refuses to start:
+
+```text
+fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
+```
+
+The text in that file only names the holder; the lock decides. Process-isolation workers inherit the lock, so the directory stays locked until the last worker of a killed host has exited. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock. Use PostgreSQL to run more than one node.
 
 ### PostgreSQL
 
