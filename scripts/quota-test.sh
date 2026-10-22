@@ -90,6 +90,74 @@ code "after the window elapses -> 200 (recovered, no restart)" 200 -X POST --dat
 code "second call in the new window -> 200" 200 -X POST --data-binary 'echo e' "$B/v1/demo:run"
 code "third call in the new window -> 429 (cap re-enforces)" 429 -X POST --data-binary 'echo f' "$B/v1/demo:run"
 
+# --- Hook metering parity -------------------------------------------------------
+# A lifecycle hook's compute is charged to its REGISTRANT's quota ledger identically on both
+# executor backends, and a registrant already over quota gets no further hook compute on either.
+# The hook here fires from a verb's in-verb `obj.setAt` (the path that runs inside the worker
+# under process isolation), not from a data-plane PUT.
+#
+# (A deploy debits 50M fuel, so the 150M cap fits bob's two deploys and falls to his first hook run.)
+# bob registers an onChange hook that burns fuel; alice's verb writes the hooked object. With a
+# per-principal fuel cap that one hook run exceeds:
+#   (1) control: the first hook run lands (so the hook and the verb write are live);
+#   (2) bob's ledger was charged: bob's own next invocation is 429 quota;
+#   (3) bob is over quota, so a second write by alice does not run the hook again.
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+SECRET="test-secret-$$-padding-to-32-bytes"
+JSH='Content-Type: text/javascript'
+HQ_CAP="${HQ_FUEL_CAP:-150000000}"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { # mint <subject> -> HS256 JWT signed with $SECRET
+  local sub="$1" exp h p sig
+  exp=$(( $(date +%s) + 3600 ))
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JWTs"; exit 2; }
+[ -f "$JS_RUNNER" ] || { echo "this test needs the JS runner ($JS_RUNNER); run scripts/build-js-runner.sh"; exit 2; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
+
+hook_quota_matrix() { # hook_quota_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local data; data="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-hook.XXXXXX")"
+  env RESTACT_DATA_DIR="$data" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" \
+      RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_FUEL="$HQ_CAP" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$data"; return 1; }
+
+  # bob's hook: burn fuel, then count itself on a separate object. bob's other verb is the probe
+  # of his own ledger.
+  local HOOKSRC='function invoke(i){ var x=0; for(var k=0;k<'"${HQ_SPIN:-300000}"';k++){ x=(x+k)%1000003; } var n=parseInt(obj.getAt("hqlog","n")||"0",10)+1; obj.setAt("hqlog","n",String(n)); return String(x); }'
+  local PINGSRC='function invoke(i){ return "pong"; }'
+  local POKESRC='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
+  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PINGSRC" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKESRC" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary 'x' "$B/v1/bobping:ping"
+
+  code "[$p] alice's verb write fires the hook -> 200" 200 -X POST -H "$A" --data-binary 'one' "$B/v1/poke:go"
+  body "[$p] control: the hook ran once (intercept is live)" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
+  code "[$p] the hook's compute was charged to bob: his next invocation is 429" 429 -X POST -H "$Bo" --data-binary 'x' "$B/v1/bobping:ping"
+
+  code "[$p] alice's second write -> 200 (the verb itself is alice's, in quota)" 200 -X POST -H "$A" --data-binary 'two' "$B/v1/poke:go"
+  body "[$p] over-quota registrant: the hook did not run again" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
+  nbody "[$p] ... and the counter never advanced" '"n":"2"' -H "$Bo" "$B/v1/hqlog"
+  rm -rf "$data"
+}
+
+say "Hook metering parity: in-process backend"
+hook_quota_matrix "hook-inproc"
+say "Hook metering parity: process isolation"
+hook_quota_matrix "hook-iso" RESTACT_ISOLATION=process
+grep -q 'per-request worker process' "$LOG" && ok "[hook-iso] worker isolation enabled" || bad "[hook-iso] isolation not enabled (see $LOG)"
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
