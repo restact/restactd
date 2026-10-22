@@ -2535,6 +2535,64 @@ async fn policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto
     );
 }
 
+/// The binding gate's refusal of a caller who may not read the object records the TRUE reason:
+/// a policy denial, not an object-binding one (the response is the absent-object answer, but the
+/// telemetry names why the request was refused). Green today (the answer is a 403 policy denial);
+/// it turns red if the refusal is re-labelled `object-binding` along with its new response.
+async fn hidden_object_deploy_span_reason(binding: crate::policy::ObjectBinding) {
+    require_js_runner!();
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let st = crate::http_tests::mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_as(
+            &st,
+            "/v1/spansHidden",
+            &alice,
+            r#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_as(&st, "/v1/spansHidden", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+
+    let (layer, _guard) = install_capture();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=spansHidden:x&kind=function&lang=text/javascript")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from("function invoke(i){ return i; }"))
+        .unwrap();
+    let (s, b) = send(&st, req).await;
+    assert!(s.is_client_error(), "the deploy must be refused: {s} {b}");
+
+    let policies = layer.spans_named("restact.policy");
+    assert!(!policies.is_empty(), "the binding gate must record a restact.policy span; captured: {:?}", layer.spans());
+    let last = policies.last().unwrap();
+    assert_eq!(last.fields.get("restact.policy.decision").map(String::as_str), Some("deny"), "got {:?}", last.fields);
+    assert_eq!(
+        last.fields.get("restact.policy.reason").map(String::as_str),
+        Some("policy"),
+        "the true reason is a policy denial, not object-binding; got {:?}",
+        last.fields
+    );
+}
+
+#[tokio::test]
+async fn policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidden_object() {
+    hidden_object_deploy_span_reason(crate::policy::ObjectBinding::Strict).await;
+}
+
+#[tokio::test]
+async fn policy_span_records_deny_reason_policy_for_an_auto_create_deploy_onto_a_hidden_object() {
+    hidden_object_deploy_span_reason(crate::policy::ObjectBinding::AutoCreate).await;
+}
+
 /// The object-level WRITE gate (`data.rs:1241`,
 /// "'{caller}' may not write '{path}'") mints a restact.policy span too —
 /// every deny-reason pin above only ever drove a READ gate (or the
