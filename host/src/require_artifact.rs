@@ -128,8 +128,8 @@ mod scrub_tests {
             .filter(|(_, v)| v.is_none())
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
-        let expected: Vec<String> = std::env::vars()
-            .map(|(k, _)| k)
+        let expected: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.to_str().map(str::to_owned))
             .filter(|k| is_per_package_var(k))
             .collect();
         assert!(removed.iter().any(|k| k == "CARGO_PKG_NAME"), "lib tests carry CARGO_PKG_NAME");
