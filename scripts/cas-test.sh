@@ -126,6 +126,24 @@ matrix() {
     *) bad "[$p] racing conditional writers not {204,412} — got $c1 $c2";;
   esac
 
+  say "[$p] If-None-Match: * on object PUT is create-only (restact#182); racing first-creates resolve to one 204 + the rest 412"
+  code "[$p] create-only PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"1"}' "$B/v1/co/1"
+  code "[$p] create-only PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"2"}' "$B/v1/co/1"
+  body "[$p] refused create-only left state"    '"v":"1"' "$B/v1/co/1"
+  code "[$p] create-only blob PUT on absent → 204"   204 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'first' "$B/v1/co/blob"
+  code "[$p] create-only blob PUT on existing → 412" 412 -X PUT -H 'Content-Type: application/octet-stream' -H 'If-None-Match: *' --data-binary 'second' "$B/v1/co/blob"
+  local cn=8 cf cdir ci cwin=0 cref=0 cc
+  cdir="$(mktemp -d "${TMPDIR:-/tmp}/cas-co.XXXXXX")"
+  for ci in $(seq 1 "$cn"); do
+    curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data "{\"w\":\"w$ci\"}" "$B/v1/co/race" >"$cdir/$ci" &
+  done
+  wait
+  for ci in $(seq 1 "$cn"); do cc="$(cat "$cdir/$ci")"; case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac; done
+  rm -rf "$cdir"
+  [ "$cwin" = 1 ] && [ "$cref" = $((cn-1)) ] \
+    && ok "[$p] $cn racing create-only PUTs: one 204, $((cn-1)) × 412" \
+    || bad "[$p] racing create-only PUTs not 1×204 + $((cn-1))×412 — got $cwin×204, $cref×412"
+
   say "[$p] verb-tier CAS via obj.setAtIf"
   code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
   code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"

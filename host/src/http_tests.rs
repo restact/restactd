@@ -21904,3 +21904,265 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
     );
 }
+
+// =========================================================================
+// restact#182 — `If-None-Match: *` on an object PUT is a create-only write
+// restact#245 — a method-mismatch 405 carries `Allow` (RFC 9110 15.5.6)
+// =========================================================================
+
+fn put_json_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (k, v) in extra {
+        rb = rb.header(*k, *v);
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+fn put_blob_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    for (k, v) in extra {
+        rb = rb.header(*k, *v);
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+async fn body_of(state: &Arc<AppState>, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let (s, h, b) = send(state, req).await;
+    let etag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
+    (s, etag, b)
+}
+
+/// `If-None-Match: *` on a PUT to an ABSENT object creates it; the same request
+/// against the now-existing object is `412 precondition-failed` and the stored
+/// representation is untouched (the create-only write, RFC 9110 13.1.2).
+#[tokio::test]
+async fn put_if_none_match_star_is_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+
+    let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"first"}"#, inm)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "create-only on an absent object: {}", String::from_utf8_lossy(&b));
+
+    let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"second"}"#, inm)).await;
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "create-only on an existing object: {text}");
+    assert!(text.contains("precondition-failed"), "{text}");
+
+    let (s, _, b) = body_of(&st, "/v1/co182/a").await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert!(text.contains("first") && !text.contains("second"), "the refused write must change nothing: {text}");
+}
+
+/// A plain PUT (no precondition) keeps replacing, and the refused create-only
+/// write does not poison later unconditional writes.
+#[tokio::test]
+async fn put_without_precondition_still_overwrites_after_refused_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"1"}"#, inm)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"2"}"#, inm)).await.0,
+        StatusCode::PRECONDITION_FAILED,
+        "create-only must refuse an existing object"
+    );
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"3"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, b) = body_of(&st, "/v1/co182/b").await;
+    assert!(String::from_utf8_lossy(&b).contains('3'));
+}
+
+/// The draft's `conditional` text lets a mutating request carry both headers
+/// and says nothing about the pair. `If-Match` (the object must match) and
+/// `If-None-Match: *` (the object must not exist) cannot both hold, so the
+/// stricter reading applies: refused `412` on an existing object even with its
+/// current ETag, and unchanged. (Flagged in the report: the draft is silent.)
+#[tokio::test]
+async fn put_if_match_with_if_none_match_star_is_refused() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/c", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, etag, _) = body_of(&st, "/v1/co182/c").await;
+    let etag = etag.expect("object ETag");
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/c", br#"{"v":"2"}"#, &[("if-match", etag.as_str()), ("if-none-match", "*")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/c").await;
+    assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
+}
+
+/// `If-None-Match: <etag>` (not `*`) on a PUT whose validator does NOT match the
+/// current representation proceeds, under both the RFC reading and today's
+/// behaviour. (The matching-validator case is left open: the draft is silent.)
+#[tokio::test]
+async fn put_if_none_match_other_etag_proceeds() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/d", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/d", br#"{"v":"2"}"#, &[("if-none-match", "\"not-the-current-tag\"")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/d").await;
+    assert!(String::from_utf8_lossy(&b).contains('2'));
+}
+
+/// The binary (blob) PUT is the same noun and the same lost-update hole: a
+/// create-only blob PUT creates once, then is `412` and leaves the bytes alone.
+/// (Blob PUT takes no `If-Match` today; the draft's `binary-values` token says
+/// nothing about preconditions, flagged in the report.)
+#[tokio::test]
+async fn put_blob_if_none_match_star_is_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+    let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"first-bytes", inm)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"second-bytes", inm)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (s, _, b) = body_of(&st, "/v1/co182/blob").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, b"first-bytes");
+}
+
+/// Of N concurrent first-creates with `If-None-Match: *` on one path, exactly
+/// one is `204` and the rest are `412`; the winner's body is what is stored.
+#[tokio::test]
+async fn concurrent_create_only_puts_admit_exactly_one() {
+    let st = fresh_state();
+    let n = 8;
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let st = st.clone();
+        set.spawn(async move {
+            let body = format!(r#"{{"writer":"w{i}"}}"#);
+            let req = put_json_with("/v1/co182/race", body.as_bytes(), &[("if-none-match", "*")]);
+            (i, send(&st, req).await.0)
+        });
+    }
+    let mut winners = Vec::new();
+    let mut refused = 0;
+    while let Some(r) = set.join_next().await {
+        let (i, s) = r.unwrap();
+        match s {
+            StatusCode::NO_CONTENT => winners.push(i),
+            StatusCode::PRECONDITION_FAILED => refused += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!((winners.len(), refused), (1, n - 1), "winners {winners:?}");
+    let (_, _, b) = body_of(&st, "/v1/co182/race").await;
+    assert!(
+        String::from_utf8_lossy(&b).contains(&format!("w{}", winners[0])),
+        "the stored object must be the winner's: {}",
+        String::from_utf8_lossy(&b)
+    );
+}
+
+/// Negative: `If-None-Match: *` is not a way around write authority. A caller
+/// without write access to an existing object gets a refusal (403 or 412, never
+/// a 2xx) and the object is unchanged.
+#[tokio::test]
+async fn create_only_put_does_not_bypass_write_authority() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(
+        put_json_as(&st, "/v1/co182/owned", &alice, br#"{"v":"alice"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/co182/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("if-none-match", "*")
+        .body(Body::from(br#"{"v":"bob"}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert!(
+        s == StatusCode::FORBIDDEN || s == StatusCode::PRECONDITION_FAILED,
+        "a non-owner's create-only PUT on an existing object must be refused, got {s}"
+    );
+    let (s, body) = get_as(&st, "/v1/co182/owned", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("alice") && !body.contains("bob"), "{body}");
+}
+
+// ---- #245 ---------------------------------------------------------------
+
+fn allow_set(h: &HeaderMap) -> Option<std::collections::BTreeSet<String>> {
+    h.get(header::ALLOW).and_then(|v| v.to_str().ok()).map(|v| {
+        v.split(',').map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect()
+    })
+}
+
+/// Send `method` at `uri` (expecting `405`) and `OPTIONS` at the same `uri`; the
+/// 405 must carry an `Allow` equal to what OPTIONS lists (RFC 9110 15.5.6).
+async fn assert_405_allow_matches_options(st: &Arc<AppState>, method: &str, uri: &str) {
+    let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let (s, h, b) = send(st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}: {}", String::from_utf8_lossy(&b));
+    let req = Request::builder().method("OPTIONS").uri(uri).body(Body::empty()).unwrap();
+    let (os, oh, _) = send(st, req).await;
+    assert_eq!(os, StatusCode::NO_CONTENT, "OPTIONS {uri}");
+    let want = allow_set(&oh).expect("OPTIONS reports Allow");
+    assert!(want.contains("OPTIONS"), "OPTIONS lists itself: {want:?}");
+    let got = allow_set(&h)
+        .unwrap_or_else(|| panic!("{method} {uri}: 405 without an Allow header (RFC 9110 15.5.6)"));
+    assert_eq!(got, want, "{method} {uri}: Allow must equal what OPTIONS lists");
+    assert!(!got.contains(&method.to_ascii_uppercase()), "Allow must not list the refused method {method}");
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_a_function_verb_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:fn&kind=function", &demo).await;
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245:fn").await;
+    assert_405_allow_matches_options(&st, "PUT", "/v1/al245:fn").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_an_action_verb_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:act", &demo).await; // default kind: action
+    assert_405_allow_matches_options(&st, "GET", "/v1/al245:act").await;
+    assert_405_allow_matches_options(&st, "DELETE", "/v1/al245:act").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_a_verb_property_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:prop&kind=function", &demo).await;
+    // `meta` is read-only: a write method is a mismatch.
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245:prop/meta").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_an_object_path_carries_allow() {
+    let st = fresh_state();
+    // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245/obj").await;
+}

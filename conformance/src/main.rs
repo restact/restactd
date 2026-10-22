@@ -342,6 +342,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("CORE/METH-03", "§taxonomy", Must, |c| {
         status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
     });
+    // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
+    // methods; OPTIONS on the same path reports the same set.
+    r.run("CORE/METH-05", "§taxonomy", Should, |c| {
+        let bad = c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?;
+        status(&bad, 405)?;
+        let got = bad.allow.clone().ok_or("405 without an Allow header")?;
+        let opt = c.send("OPTIONS", "/v1/conf:wc", &[], None)?;
+        let want = opt.allow.clone().ok_or("OPTIONS without an Allow header")?;
+        let norm = |s: &str| {
+            let mut v: Vec<String> = s.split(',').map(|t| t.trim().to_ascii_uppercase()).collect();
+            v.sort();
+            v
+        };
+        if norm(&got) == norm(&want) {
+            Ok(())
+        } else {
+            Err(format!("405 Allow '{got}' differs from OPTIONS Allow '{want}'"))
+        }
+    });
     r.run("CORE/METH-04", "§taxonomy", Must, |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"echo hi"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "hi"))
@@ -770,6 +789,26 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let wc = fixture("RESTACT_FIX_WC");
         let h = &[("content-type", "application/wasm"), ("if-match", "\"bogus\"")];
         status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
+    });
+
+    // Create-only object write (RFC 9110 13.1.2): `If-None-Match: *` on a PUT to an
+    // absent object creates it; on an existing object it is 412 and changes nothing.
+    r.run("OPT/COND-03", "§Consistency", Optional("conditional-requests"), |c| {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = format!("/v1/conf-co/{}-{uniq}", std::process::id());
+        let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
+        status(&c.send("PUT", &path, h, Some(br#"{"v":"first"}"#))?, 204)?;
+        status(&c.send("PUT", &path, h, Some(br#"{"v":"second"}"#))?, 412)?;
+        let after = c.send("GET", &path, &[], None)?;
+        status(&after, 200)?;
+        contains(&after.body, "first")?;
+        if after.body.contains("second") {
+            return Err("a refused create-only PUT changed the object".into());
+        }
+        Ok(())
     });
 
     // Atomic conditional writes (draft §Consistency, ADR-0061): a server advertising
