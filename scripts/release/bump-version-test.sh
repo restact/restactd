@@ -330,13 +330,16 @@ bump "$D" 0.1.0-rc.1
 D="$(new_fixture pre3 0.1.0-rc.1)"
 expect_fail_untouched "0.1.0-rc.1 -> 0.1.0-rc is refused" "$D" 0.1.0-rc
 # pin: the script's own LC_ALL=C, not the suite's
-if locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8'; then
+if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
   D="$(new_fixture loc 0.1.0-rc.2)"
   OUT="$( cd "$D" && env LC_ALL=en_US.UTF-8 ./scripts/release/bump-version.sh 0.1.0-rc.10 2>&1 )"; RC=$?
   [ "$RC" -eq 0 ] && ok "under LC_ALL=en_US.UTF-8, rc.2 -> rc.10 still compares numerically" || bad "under en_US.UTF-8, rc.2 -> rc.10 compares numerically" "$OUT"
   D="$(new_fixture loc2 0.1.0-1)"
   OUT="$( cd "$D" && env LC_ALL=en_US.UTF-8 ./scripts/release/bump-version.sh 0.1.0-rc 2>&1 )"; RC=$?
   [ "$RC" -eq 0 ] && ok "under LC_ALL=en_US.UTF-8, 0.1.0-1 -> 0.1.0-rc still orders by semver" || bad "under en_US.UTF-8, 0.1.0-1 -> 0.1.0-rc orders by semver" "$OUT"
+  D="$(new_fixture loc3 0.1.0-RC.1)"
+  OUT="$( cd "$D" && env LC_ALL=en_US.UTF-8 ./scripts/release/bump-version.sh 0.1.0-beta.1 2>&1 )"; RC=$?
+  [ "$RC" -eq 0 ] && ok "under LC_ALL=en_US.UTF-8, RC.1 -> beta.1 is an increase (ASCII order)" || bad "under en_US.UTF-8, RC.1 -> beta.1 is an increase" "$OUT"
 else
   ok "(skipped) en_US.UTF-8 is not installed; the internal LC_ALL=C is untested here"
 fi
@@ -353,6 +356,7 @@ D="$(new_fixture badflag)"
 expect_fail_untouched "an unknown flag is refused" "$D" 0.1.0 --frobnicate
 expect_fail_untouched "a malformed --date is refused" "$D" 0.1.0 --date 11/01/2026
 expect_fail_untouched "an impossible --date is refused" "$D" 0.1.0 --date 2026-13-45
+expect_fail_untouched "a day past the end of its month is refused" "$D" 0.1.0 --date 2026-02-30
 # An attacker-controlled version string must not reach a shell or a sed program.
 D="$(new_fixture inject)"
 expect_fail_untouched "a version with shell metacharacters is refused" "$D" '0.1.0;touch INJECTED'
