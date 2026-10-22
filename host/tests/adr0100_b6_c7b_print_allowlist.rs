@@ -121,6 +121,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -1012,7 +1015,7 @@ fn b6c7b_production_print_sites_scans_a_tests_rs_named_file_not_declared_under_c
     // `_tests.rs` but is declared as an ORDINARY `mod plain_tests;` (no
     // `#[cfg(test)]`) must be scanned like any other production file, never
     // excluded by name alone.
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let root = dir.path();
     std::fs::write(root.join("lib.rs"), "mod plain_tests;\n").expect("write lib.rs");
     std::fs::write(root.join("plain_tests.rs"), "pub fn f() { eprintln!(\"leak\"); }\n").expect("write plain_tests.rs");

@@ -201,6 +201,10 @@ Each invocation runs under per-request limits that discovery reports under `defa
 - Unbounded recursion stops with a Python `RecursionError` traceback in a `script-error`.
 - Source is parsed on every invocation, so keep hot scripts small.
 
+## Editor completion and type checks
+
+`obj`, `caller`, `log` and `compose` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides.
+
 ## Next steps
 
 - [Store and query object data](object-data.md): the data plane and what verbs can do with it.

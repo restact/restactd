@@ -30,6 +30,9 @@ mod c8_support;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, ToSocketAddrs as _};
 use std::sync::{Arc, Mutex};
@@ -134,7 +137,7 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
         "application/json",
         r#"{"content":[{"type":"text","text":"hello c8"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
     ));
-    let secrets = tempfile::tempdir().expect("secrets dir");
+    let secrets = private_tempdir::private_tempdir();
     // ADR-0087 D2 refuses a group/world-writable secrets directory; do not
     // depend on the caller's umask.
     {

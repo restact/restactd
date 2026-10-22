@@ -1,0 +1,150 @@
+{
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason.",
+  "version": 1,
+  "functions": {
+    "host.log": {
+      "js": "log",
+      "py": "log"
+    },
+    "compose.invoke": {
+      "js": "compose",
+      "py": "compose"
+    },
+    "event.publish": {
+      "js": "publish",
+      "py": "publish"
+    },
+    "llm.complete": {
+      "js": "llm.complete",
+      "py": null,
+      "exempt": {
+        "py": {
+          "by_design": "ADR-0095 D3 defines llm.complete as a JavaScript-only binding; the py-runner binds no llm global (pinned by the runner's own test)"
+        }
+      }
+    },
+    "identity.subject": {
+      "js": "caller.subject",
+      "py": "caller.subject"
+    },
+    "identity.is-anonymous": {
+      "js": "caller.isAnonymous",
+      "py": "caller.is_anonymous"
+    },
+    "identity.roles": {
+      "js": "caller.roles",
+      "py": "caller.roles"
+    },
+    "identity.scopes": {
+      "js": "caller.scopes",
+      "py": "caller.scopes"
+    },
+    "identity.groups": {
+      "js": "caller.groups",
+      "py": "caller.groups"
+    },
+    "identity.claim": {
+      "js": "caller.claim",
+      "py": "caller.claim"
+    },
+    "identity.invoker": {
+      "js": "caller.invoker",
+      "py": null,
+      "exempt": {
+        "py": {
+          "issue": 264
+        }
+      }
+    },
+    "identity.actor": {
+      "js": "caller.actor",
+      "py": null,
+      "exempt": {
+        "py": {
+          "issue": 264
+        }
+      }
+    },
+    "object.path": {
+      "js": "obj.path",
+      "py": null,
+      "exempt": {
+        "py": {
+          "issue": 321
+        }
+      }
+    },
+    "object.get": {
+      "js": "obj.get",
+      "py": "obj.get"
+    },
+    "object.set": {
+      "js": "obj.set",
+      "py": "obj.set"
+    },
+    "object.get-at": {
+      "js": "obj.getAt",
+      "py": "obj.get_at"
+    },
+    "object.set-at": {
+      "js": "obj.setAt",
+      "py": "obj.set_at"
+    },
+    "object.set-at-if": {
+      "js": "obj.setAtIf",
+      "py": null,
+      "exempt": {
+        "py": {
+          "issue": 321
+        }
+      }
+    },
+    "object.shape": {
+      "js": "obj.shape",
+      "py": "obj.shape"
+    },
+    "object.shape-at": {
+      "js": "obj.shapeAt",
+      "py": "obj.shape_at"
+    },
+    "object.get-bytes": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": {
+          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
+        },
+        "py": {
+          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
+        }
+      }
+    },
+    "object.get-bytes-at": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": {
+          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
+        },
+        "py": {
+          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
+        }
+      }
+    },
+    "object.query": {
+      "js": "obj.query",
+      "py": null,
+      "exempt": {
+        "py": {
+          "issue": 321
+        }
+      }
+    }
+  },
+  "extras": {
+    "js": [
+      "console.log"
+    ],
+    "py": []
+  }
+}

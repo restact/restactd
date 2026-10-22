@@ -3749,7 +3749,6 @@ async fn sse_endpoint_inert_when_events_disabled() {
 /// data stream with a timeout instead of draining the whole body.
 #[tokio::test]
 async fn sse_delivers_replay_and_honors_last_event_id() {
-    use tokio_stream::StreamExt;
     let st = fresh_state();
     // The topic object must exist + be readable (the SSE read-gate).
     assert_eq!(
@@ -3781,21 +3780,12 @@ async fn sse_delivers_replay_and_honors_last_event_id() {
             .unwrap_or("");
         assert!(ct.contains("text/event-stream"), "ct={ct}");
         let mut stream = resp.into_body().into_data_stream();
-        let mut text = String::new();
-        for _ in 0..50 {
-            if text.contains("enter") || text.contains("leave") {
-                // Give the replay a moment to flush both frames, then stop.
-                if text.matches("data:").count() >= 1 && last_event_id.is_some() {
-                    break;
-                }
-                if text.contains("enter") && text.contains("leave") {
-                    break;
-                }
-            }
-            match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
-                Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
-                _ => break,
-            }
+        // Gap replay only needs the later event (the earlier one, if wrongly replayed,
+        // precedes it); a full replay needs both. Poll to a generous deadline (restact#438).
+        let want = if last_event_id.is_some() { "leave" } else { "enter" };
+        let mut text = read_until(&mut stream, want).await;
+        if last_event_id.is_none() && text.contains("enter") && !text.contains("leave") {
+            text.push_str(&read_until(&mut stream, "leave").await);
         }
         text
     }
@@ -3952,21 +3942,44 @@ async fn open_sse(
     (status, resp.into_body().into_data_stream())
 }
 
-/// Poll `stream` until its accumulated text contains `want`, or `polls` timeouts
-/// (100ms each) elapse without a new chunk — whichever comes first.
-async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str, polls: usize) -> String {
+/// Generous bound for a positive SSE wait: a loaded runner may take seconds to deliver a
+/// frame, and the poll returns the moment the frame arrives, so the bound costs nothing
+/// when healthy (restact#438).
+const SSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Poll `stream` until its accumulated text contains `want`. Returns as soon as it does;
+/// gives up only at `SSE_WAIT` (or end of stream), never on a short idle gap.
+async fn read_until(stream: &mut axum::body::BodyDataStream, want: &str) -> String {
     use tokio_stream::StreamExt;
+    let deadline = tokio::time::Instant::now() + SSE_WAIT;
     let mut text = String::new();
-    for _ in 0..polls {
-        if text.contains(want) {
-            break;
-        }
-        match tokio::time::timeout(std::time::Duration::from_millis(100), stream.next()).await {
+    while !text.contains(want) {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
             _ => break,
         }
     }
     text
+}
+
+/// The suppression check: `absent` was published BEFORE this call and must not reach
+/// `stream`. Publishes a `sentinel` frame on `topic` (a topic the subscriber may read),
+/// reads until the sentinel arrives, then drains until the stream is Pending, and returns
+/// everything seen. The exact-topic and subtree channels are merged with a round-robin
+/// `select`, so the sentinel (exact-topic channel) arriving proves nothing about the
+/// subtree arm; the drain polls both arms to Pending (in-process publish fans out
+/// synchronously, so Pending means both are empty). Asserting the sentinel arrived makes
+/// the check fail loudly if the stream machinery is not live.
+async fn read_through_sentinel(
+    st: &Arc<AppState>,
+    stream: &mut axum::body::BodyDataStream,
+    topic: &str,
+) -> String {
+    const SENTINEL: &str = "SENTINEL-438-DONE";
+    st.event_bus.publish(topic, "sentinel", &format!(r#"{{"tag":"{SENTINEL}"}}"#));
+    let text = read_until(stream, SENTINEL).await;
+    assert!(text.contains(SENTINEL), "the sentinel frame must arrive (the stream is live): {text:?}");
+    text + &sse_drain(stream, 200).await
 }
 
 /// Test intent 1 (inherited case, admit) + the base "descendant write reaches a
@@ -4002,7 +4015,7 @@ async fn subtree_delivery_inherited_case_admits_a_reader_the_anchor_allows() {
         "onChange",
         r#"{"event":"onChange","object":"ws1/pages/p1","subject":"alice"}"#,
     );
-    let text = read_until(&mut stream, "ws1/pages/p1", 30).await;
+    let text = read_until(&mut stream, "ws1/pages/p1").await;
     assert!(text.contains("onChange"), "delivers onChange: {text:?}");
     assert!(
         text.contains("\"object\":\"ws1/pages/p1\""),
@@ -4062,8 +4075,7 @@ async fn subtree_delivery_inherited_case_suppresses_a_reader_the_anchor_denies()
         "onChange",
         r#"{"event":"onChange","object":"pub/secret/child","subject":"alice"}"#,
     );
-    // Give the write a moment to (not) arrive, then assert nothing showed up.
-    let text = read_until(&mut stream, "pub/secret/child", 5).await;
+    let text = read_through_sentinel(&st, &mut stream, "pub").await;
     assert!(
         !text.contains("pub/secret/child"),
         "carol may not read pub/secret (own tighter policy) — the write must be suppressed: {text:?}"
@@ -4117,7 +4129,7 @@ async fn subtree_delivery_explicit_own_policy_preserves_the_yesterday_readable_s
         r#"{"event":"onDelete","object":"ws3/note","subject":"alice"}"#,
         Arc::new(pre_attrs),
     );
-    let text = read_until(&mut stream, "onDelete", 30).await;
+    let text = read_until(&mut stream, "onDelete").await;
     assert!(text.contains("onDelete"), "bob still gets the onDelete: {text:?}");
     assert!(text.contains("\"object\":\"ws3/note\""), "{text:?}");
 }
@@ -4170,7 +4182,7 @@ async fn subtree_delivery_explicit_own_policy_never_leaks_a_delete_to_a_principa
         r#"{"event":"onDelete","object":"ws4/secret","subject":"alice"}"#,
         Arc::new(pre_attrs),
     );
-    let text = read_until(&mut stream, "ws4/secret", 5).await;
+    let text = read_through_sentinel(&st, &mut stream, "ws4").await;
     assert!(
         !text.contains("ws4/secret"),
         "carol never had read authority on the secret — its deletion must not leak to her: {text:?}"
@@ -4201,7 +4213,7 @@ async fn non_opted_in_subscriber_stays_byte_identical_and_never_sees_descendant_
         "onChange",
         r#"{"event":"onChange","object":"ws5/pages/p1","subject":"alice"}"#,
     );
-    let text = read_until(&mut stream, "ws5/pages/p1", 5).await;
+    let text = read_through_sentinel(&st, &mut stream, "ws5").await;
     assert!(
         !text.contains("ws5/pages/p1"),
         "a non-opted-in subscriber must never see a descendant write: {text:?}"
@@ -4240,7 +4252,7 @@ async fn an_unrecognized_scope_value_behaves_exactly_like_no_scope() {
         "onChange",
         r#"{"event":"onChange","object":"ws6/pages/p1","subject":"alice"}"#,
     );
-    let text = read_until(&mut stream, "ws6/pages/p1", 5).await;
+    let text = read_through_sentinel(&st, &mut stream, "ws6").await;
     assert!(
         !text.contains("ws6/pages/p1"),
         "an unrecognized scope value must not opt into subtree delivery: {text:?}"
@@ -21371,7 +21383,7 @@ async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
 
     // Control: while bob may read, he receives live events.
     st.event_bus.publish("room/rev", "before", "{\"n\":1}");
-    let b = sse_drain(&mut bob_stream, 400).await;
+    let b = read_until(&mut bob_stream, "before").await;
     assert!(b.contains("before"), "control: bob receives events while he may read: {b:?}");
     let _ = sse_drain(&mut alice_stream, 300).await;
 
@@ -21387,9 +21399,11 @@ async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
     st.event_bus.publish("room/rev", "after", "{\"secret\":\"POST_REVOKE\"}");
 
     // The owner's stream gets it: the intercept is live and the event was published.
-    let a = sse_drain(&mut alice_stream, 600).await;
+    let a = read_until(&mut alice_stream, "event: after").await;
     assert!(a.contains("after"), "alice's stream receives the post-revocation event: {a:?}");
     // The revoked reader's open stream must not.
+    // No sentinel here: the revoked reader's stream is gated for every frame on the topic,
+    // so alice's receipt above is the proof the event was published and the machinery is live.
     let b = sse_drain(&mut bob_stream, 800).await;
     assert!(
         !b.contains("POST_REVOKE") && !b.contains("event: after") && !b.contains("event:after"),
@@ -21429,7 +21443,7 @@ async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
         "onDelete",
         "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"pg-shape-308\"}",
     );
-    let b = sse_drain(&mut bob_stream, 800).await;
+    let b = read_until(&mut bob_stream, "pg-shape-308").await;
     assert!(
         b.contains("pg-shape-308"),
         "a snapshot-less topic-self onDelete must still reach the subscriber: {b:?}"
@@ -21460,11 +21474,11 @@ async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch
     };
     // Snapshot admits public: delivered (control).
     st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", snap("public"));
-    let b = sse_drain(&mut bob_stream, 500).await;
+    let b = read_until(&mut bob_stream, "ADMIT").await;
     assert!(b.contains("ADMIT"), "control: a snapshot that admits bob is delivered: {b:?}");
     // Snapshot owner-only: bob may not have read it, so no frame.
     st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", snap("owner"));
-    let b = sse_drain(&mut bob_stream, 800).await;
+    let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
     assert!(!b.contains("DENY"), "an onDelete whose snapshot denies bob must be suppressed: {b:?}");
 }
 
@@ -21639,15 +21653,13 @@ const BAD_FRAME_NAMES_408: &[&str] = &["x\ny", "x\ry", "x\r\ny", "\n"];
 async fn assert_delivers_then_stays_open_408(stream: &mut axum::body::BodyDataStream, marker: &str, what: &str) {
     use tokio_stream::StreamExt;
     let mut text = String::new();
-    for _ in 0..30 {
-        if text.contains(marker) {
-            break;
-        }
-        match tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+    let deadline = tokio::time::Instant::now() + SSE_WAIT;
+    while !text.contains(marker) {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
             Ok(Some(Err(e))) => panic!("{what}: stream errored: {e}"),
             Ok(None) => panic!("{what}: stream ended before '{marker}' arrived: {text:?}"),
-            Err(_) => {}
+            Err(_) => break,
         }
     }
     assert!(text.contains(marker), "{what}: the valid event after a bad-named one must arrive: {text:?}");
