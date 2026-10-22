@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use restactd::{HostBuilder, RouteContext, RouteError, RouteHandler, RouteResponse};
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;

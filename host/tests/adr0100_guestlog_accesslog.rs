@@ -33,11 +33,9 @@
 //! broken runner build must never look like a passing (silently-skipped)
 //! leg.
 //!
-//! Run with `cd host && umask 022 && cargo test adr0100 -- --test-threads=4`
+//! Run with `cd host && cargo test adr0100 -- --test-threads=4`
 //! (each test spawns its own host on its own ephemeral port, so they are
-//! parallel-safe; `umask 022` is this repo's standing rule — some existing
-//! suites fail under `umask 002` by design, unrelated to this file, but
-//! applying it here matches the house convention in every dispatch brief).
+//! parallel-safe).
 //!
 //! `clippy.toml`'s `allow-*-in-tests` knobs recognize `#[cfg(test)]` unit-test
 //! modules, not a `tests/` integration binary (which `cargo test` never
@@ -49,6 +47,9 @@
 //! mechanism differs for an integration-test crate; no assertion, fixture,
 //! expected string or count below is affected by this line.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -161,7 +162,7 @@ impl HostProc {
     /// UNSETS every ADR-0100 knob this file exercises, so one test's env
     /// never leaks into another's expectations by inheritance from the shell.
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")

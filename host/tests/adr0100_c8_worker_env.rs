@@ -37,6 +37,9 @@ mod c8_support;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::collections::BTreeSet;
 
 use c8_support::{hex32_runs, is_trace_id, jstr, json_lines, run_worker, seed_js_verb, Tp, WorkerRun};
@@ -61,7 +64,7 @@ fn raw_lines(stderr: &str) -> BTreeSet<String> {
 
 #[test]
 fn c8_pin9b_malformed_or_zero_worker_traceparent_is_ignored() {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     if seed_js_verb(data.path(), "c8wenv/{id}:log", "action", LOG_JS).is_none() {
         return;
     }

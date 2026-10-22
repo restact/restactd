@@ -6,6 +6,9 @@
 //! exit 0 or 2 proves it did not boot.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
@@ -30,7 +33,7 @@ fn err(o: &Output) -> String {
 }
 
 fn version_line_of_binary() -> String {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let o = run(&["--version"], d.path());
     assert_eq!(o.status.code(), Some(0), "--version must exit 0; stderr: {}", err(&o));
     out(&o)
@@ -39,7 +42,7 @@ fn version_line_of_binary() -> String {
 #[test]
 fn version_flag_prints_the_build_line() {
     for flag in ["--version", "-V"] {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let o = run(&[flag], d.path());
         assert_eq!(o.status.code(), Some(0), "{flag}: exit 0; stderr: {}", err(&o));
         let stdout = out(&o);
@@ -104,7 +107,7 @@ fn source_build_prints_dev_and_a_real_commit() {
 #[test]
 fn version_and_help_have_no_side_effects() {
     for flag in ["--version", "--help"] {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let o = run(&[flag], d.path());
         assert_eq!(o.status.code(), Some(0), "{flag}: exit 0; stderr: {}", err(&o));
         assert!(!d.path().join("must-not-exist").exists(), "{flag}: data dir must not be created");
@@ -116,7 +119,7 @@ fn version_and_help_have_no_side_effects() {
 #[test]
 fn help_flag_prints_usage() {
     for flag in ["--help", "-h"] {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let o = run(&[flag], d.path());
         assert_eq!(o.status.code(), Some(0), "{flag}: exit 0; stderr: {}", err(&o));
         let stdout = out(&o);
@@ -130,7 +133,7 @@ fn help_flag_prints_usage() {
 #[test]
 fn unknown_arguments_are_usage_errors() {
     for arg in ["--bogus", "-x", "serve", "bogus"] {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let o = run(&[arg], d.path());
         assert_eq!(
             o.status.code(),

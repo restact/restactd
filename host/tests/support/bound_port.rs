@@ -59,6 +59,7 @@
 //! for a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds.
 #![allow(dead_code)]
 
+
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -160,7 +161,7 @@ impl BoundHost {
     /// `"127.0.0.1:<n>"` for the fixed-port control) and block (bounded)
     /// until the boot line appears on stdout.
     pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = crate::private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", bind_literal)

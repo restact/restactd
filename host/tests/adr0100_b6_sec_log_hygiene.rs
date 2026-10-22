@@ -120,11 +120,14 @@
 //! [`WAIT`]; no fixed sleep. A condition that never holds fails the
 //! assertion after the deadline instead of hanging.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_sec_log_hygiene -- --test-threads=4` (add `--features openbao`
 //! for the P-4 pins).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -239,7 +242,7 @@ struct HostProc {
 
 impl HostProc {
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let path = data.path().to_path_buf();
         let mut h = Self::start_at(&path, extra_env);
         h._owned = Some(data);
@@ -424,7 +427,7 @@ fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
 /// `(exit code, stderr, stdout)`. The reader threads are joined, so both
 /// captures are complete when the assertion reads them.
 fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let port = free_port();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
@@ -1349,7 +1352,7 @@ const FORGED_ROUTE_ESC: &str = "c7s\\x0afatal\\x20c7sforged:go";
 /// First boot: deploy one JS verb at `FORGED_ROUTE` (the deploy answers
 /// 201 -- F-1), stop. Returns the store dir and the record's `sha256`.
 fn store_with_forged_route(runner: &Path) -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     {
         let host = HostProc::start_at(
             dir.path(),
@@ -2323,7 +2326,7 @@ mod openbao {
     const MOUNT: &str = "ws/{ws}/secrets/{name}";
 
     fn make_token_file() -> (tempfile::TempDir, String) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir::private_tempdir();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2666,7 +2669,7 @@ const STORED_NUMBER_SENTINEL: &str = "8675309424242";
 /// holding `content` (the `adr0100_b6_c7b_final_sites.rs` seeded-store
 /// shape).
 fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("blobs")).expect("mkdir blobs");
     std::fs::write(
         dir.path().join("format.json"),

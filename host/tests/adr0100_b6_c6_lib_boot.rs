@@ -159,7 +159,7 @@
 //! presence control (a second host differing ONLY in `RESTACT_LOG`, review
 //! B6-c5.md's m-1 pattern).
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c6_lib_boot -- --test-threads=4` (no js-runner is required for
 //! any test in this file -- none of these sites need a deployed verb except
 //! the worker-stdout pin, which drives a trivial `text/javascript` action
@@ -170,6 +170,9 @@
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -231,7 +234,7 @@ impl HostProc {
     /// AFTER the default `RESTACT_DATA_DIR`, so a caller can override it
     /// (e.g. to point at a pre-made unwritable directory).
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -299,7 +302,7 @@ impl HostProc {
     /// only so `Self`'s shape matches `start`'s, and so this process's own
     /// `TempDir` guard still cleans up after itself the same way).
     fn start_without_data_dir(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -402,7 +405,7 @@ impl Drop for HostProc {
 /// sleeping a fixed 50ms, which can truncate the captured stderr under gate
 /// load).
 fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (this function's own doc comment
@@ -511,7 +514,7 @@ fn data_dir_open_fatal_second_line() -> &'static str {
 /// warning-and-continue.
 #[test]
 fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
-    let parent = tempfile::tempdir().expect("tempdir");
+    let parent = private_tempdir::private_tempdir();
     let locked = parent.path().join("locked");
     std::fs::create_dir(&locked).expect("create locked dir");
     #[cfg(unix)]
@@ -564,7 +567,7 @@ fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
 #[test]
 fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite() {
     const SENTINEL: &str = "SENTINEL-BOOT-FATAL-CORRUPT-4d21";
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let manifest_path = data.path().join("deployments.json");
     let corrupt = format!(
         r#"[{{"route":"z:z","kind":"action","sha256":"z","fuel":"{SENTINEL}","memory_bytes":1,"wall_clock_ms":1}}]"#
@@ -614,7 +617,7 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
 #[test]
 fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot(
 ) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let manifest_path = data.path().join("deployments.json");
     std::fs::write(&manifest_path, b"not json at all").expect("seed a corrupt deployments.json");
     let data_dir = data.path().display().to_string();
@@ -648,7 +651,7 @@ fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_even
 #[test]
 fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite() {
     const SENTINEL: &str = "SENTINEL-BOOT-FATAL-CORRUPT-REGS-7f13";
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let regs_path = data.path().join("registrations.json");
     let corrupt = format!(
         r#"[{{"id":"z","kind":"schedule","owner":"anonymous","target":"z:z","interval_seconds":"{SENTINEL}","created_at_unix":0,"last_fired_unix":0}}]"#
@@ -695,7 +698,7 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
 /// `fsstore_refuses_foreign_format`-style store.rs coverage.
 #[test]
 fn b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero() {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("format.json"), b"not json at all")
         .expect("seed an unparseable format.json");
     let data_dir = data.path().display().to_string();
@@ -965,7 +968,7 @@ fn lock_establishment_fatal_second_line() -> &'static str {
 /// `.position(...)` lookups below panic outright.
 #[test]
 fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("locks"), b"not a directory").expect("seed a regular `locks` file");
     let data_dir = data.path().display().to_string();
     let (code, stderr) = run_to_exit(
@@ -1002,7 +1005,7 @@ fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
 /// B-2 fix item 1's JSON twin: both lines, `ERROR`/`restact.boot`.
 #[test]
 fn b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_boot() {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     std::fs::write(data.path().join("locks"), b"not a directory").expect("seed a regular `locks` file");
     let data_dir = data.path().display().to_string();
     let (code, stderr) = run_to_exit(
@@ -1233,7 +1236,7 @@ struct PipedHostProc {
 
 impl PipedHostProc {
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")

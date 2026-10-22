@@ -30,6 +30,9 @@ mod c7a_host;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::io::Write;
 use std::process::Stdio;
 use std::time::Duration;
@@ -173,7 +176,7 @@ const TOUCH_JS: &str = r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#
 fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     let Some(runner) = require_js_runner() else { return };
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
 
     // Seed: deploy the verb through a normal (no-endpoint) server, prove it
     // runs, then stop that server so the worker owns the data dir alone.

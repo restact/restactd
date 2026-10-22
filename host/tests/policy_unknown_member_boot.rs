@@ -8,8 +8,11 @@
 //! rejects every reserved name, so neither can carry one. Spawns the REAL
 //! `restactd` binary under both executor backends.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test policy_unknown_member_boot`.
+//! Run with `cargo test -p restactd --test policy_unknown_member_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -101,7 +104,7 @@ impl Drop for Guard {
 
 /// Run `f` against a fresh host under `isolation`, then stop it.
 fn with_host(isolation: Option<&str>, f: impl FnOnce(u16)) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), isolation);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
