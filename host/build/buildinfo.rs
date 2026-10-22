@@ -102,7 +102,7 @@ pub fn version_token(release: Option<&str>, pkg: &str) -> Result<String, String>
     }
     if rel != pkg {
         return Err(format!(
-            "RESTACT_RELEASE_VERSION is {rel} but the restactd crate version is {pkg}; bump host/Cargo.toml or fix the tag"
+            "RESTACT_RELEASE_VERSION is {rel} but the restactd crate version is {pkg}; bump the version in the root Cargo.toml with scripts/release/bump-version.sh, or fix the tag"
         ));
     }
     Ok(rel.to_string())
