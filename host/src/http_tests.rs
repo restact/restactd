@@ -24388,3 +24388,184 @@ async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() 
         }
     }
 }
+
+// =========================================================================
+// restact#598: a definition never outlives its anchor, even when a
+// verb-property write overlaps the coupled DELETE
+// =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum PropWrite {
+    Policy,
+    Code,
+    Props,
+    Rollback,
+}
+
+const ALL_PROP_WRITES: [PropWrite; 4] = [PropWrite::Policy, PropWrite::Code, PropWrite::Props, PropWrite::Rollback];
+
+struct AnchorFx {
+    st: Arc<AppState>,
+    fs: Arc<crate::fault_store_tests::FaultStore>,
+    alice: String,
+    /// The URL spelling of the defining route, e.g. `o1:v` or `o1/%7Bid%7D:w`.
+    url_route: String,
+    /// The stored route, e.g. `o1:v` or `o1/{id}:w`.
+    route: String,
+    demo_sha: String,
+    demo: Vec<u8>,
+}
+
+/// Object `o1` (alice's) with one verb defined at it, exactly (`o1:v`) or as a pattern
+/// (`o1/{id}:w`), whose history holds two entries so a rollback has a target.
+async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Option<AnchorFx> {
+    let demo = read_artifact(DEMO)?;
+    let wc = read_artifact(WC)?;
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/o1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    let (route, url_route, q) = if pattern {
+        ("o1/{id}:w", "o1/%7Bid%7D:w", "verb=o1/%7Bid%7D:w&kind=action")
+    } else {
+        ("o1:v", "o1:v", "verb=o1:v&kind=action")
+    };
+    let (s, b) = upload_as(&st, &format!("{q}&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
+    assert_eq!(put_code_as(&st, &format!("/v1/{url_route}/code"), &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+    Some(AnchorFx { st, fs, alice, url_route: url_route.into(), route: route.into(), demo_sha, demo })
+}
+
+async fn prop_write(fx: &AnchorFx, w: PropWrite) -> StatusCode {
+    let base = format!("/v1/{}", fx.url_route);
+    match w {
+        PropWrite::Policy => {
+            put_json_as(&fx.st, &format!("{base}/policy"), &fx.alice, br#"{"write":"public"}"#).await
+        }
+        PropWrite::Code => put_code_as(&fx.st, &format!("{base}/code"), &fx.alice, &fx.demo).await,
+        PropWrite::Props => {
+            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"[{"name":"ok"}]"#).await
+        }
+        PropWrite::Rollback => {
+            rollback_as(&fx.st, &format!("{base}/rollback"), &fx.alice, &fx.demo_sha, None, None).await.0
+        }
+    }
+}
+
+/// No definition anchored at `o1` survives, on every surface a client or the store shows.
+async fn assert_no_definition(fx: &AnchorFx, ctx: &str) {
+    assert_eq!(get(&fx.st, "/v1/o1").await.0, StatusCode::NOT_FOUND, "{ctx}: object gone");
+    let (s, b) = get_as(&fx.st, &format!("/v1/{}/meta", fx.url_route), &fx.alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: meta of the definition: {b}");
+    let (_, disc) = get(&fx.st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let in_disc = dv["verbs"].as_array().into_iter().flatten().any(|e| e["route"] == fx.route.as_str());
+    assert!(!in_disc, "{ctx}: discovery still lists {}", fx.route);
+    use crate::store::Store;
+    let stored = fx.fs.deployments().unwrap().iter().any(|r| r.route == fx.route);
+    assert!(!stored, "{ctx}: the store still holds {}", fx.route);
+}
+
+/// Park `w` after it has resolved the verb and before it saves, run the coupled DELETE of
+/// the anchor, release the write, and check the rule. Returns nothing; asserts.
+async fn overlap_case(binding: crate::policy::ObjectBinding, pattern: bool, w: PropWrite) {
+    let Some(fx) = anchor_fx(binding, pattern).await else { return };
+    let ctx = format!("{binding:?} pattern={pattern} write={w:?}");
+    let fx = Arc::new(fx);
+    let park = fx.fs.park_next_put_deployment();
+    let wfx = fx.clone();
+    let write = tokio::spawn(async move { prop_write(&wfx, w).await });
+    let reached = tokio::task::spawn_blocking({
+        let park = park.clone();
+        move || park.wait_reached(std::time::Duration::from_secs(10))
+    })
+    .await
+    .unwrap();
+    assert!(reached, "{ctx}: the write never reached its save (the hook did not fire)");
+
+    let dfx = fx.clone();
+    let mut del = tokio::spawn(async move { delete_as(&dfx.st, "/v1/o1", &dfx.alice).await });
+    // The DELETE either finishes while the write is parked, or waits behind it.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut del).await;
+    let delete_finished_first = early.is_ok();
+    park.release();
+    let write_status = write.await.unwrap();
+    let del_status = match early {
+        Ok(r) => r.unwrap(),
+        Err(_) => del.await.unwrap(),
+    };
+    assert_eq!(del_status, StatusCode::NO_CONTENT, "{ctx}: coupled DELETE");
+    if delete_finished_first {
+        // The delete returned before the write saved: the write must not report success.
+        assert_eq!(
+            write_status,
+            StatusCode::NOT_FOUND,
+            "{ctx}: a write that lost to the DELETE is answered as for an absent verb"
+        );
+    } else {
+        assert!(
+            matches!(write_status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
+            "{ctx}: the write serialized before the DELETE, or found it gone; got {write_status}"
+        );
+    }
+    assert_no_definition(&fx, &ctx).await;
+    // A later write is answered as for a verb that does not exist.
+    assert_eq!(prop_write(&fx, w).await, StatusCode::NOT_FOUND, "{ctx}: a write after the DELETE");
+}
+
+macro_rules! overlap_tests {
+    ($($name:ident, $pname:ident: $w:expr),* $(,)?) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+                overlap_case(binding, false, $w).await;
+            }
+        }
+        /// The same rule for a pattern definition anchored at the object (`o1/{id}:w`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $pname() {
+            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+                overlap_case(binding, true, $w).await;
+            }
+        }
+    )*};
+}
+
+overlap_tests! {
+    coupled_delete_leaves_no_definition_when_a_policy_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_policy_write_overlaps: PropWrite::Policy,
+    coupled_delete_leaves_no_definition_when_a_code_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_code_write_overlaps: PropWrite::Code,
+    coupled_delete_leaves_no_definition_when_a_props_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_props_write_overlaps: PropWrite::Props,
+    coupled_delete_leaves_no_definition_when_a_rollback_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_rollback_overlaps: PropWrite::Rollback,
+}
+
+/// The other order: the write completes first, then the DELETE removes what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        for w in ALL_PROP_WRITES {
+            let Some(fx) = anchor_fx(binding, false).await else { return };
+            let ctx = format!("{binding:?} write={w:?}");
+            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+            assert_no_definition(&fx, &ctx).await;
+        }
+    }
+}
+
+/// A pattern definition anchored at the object goes with it, as an exact one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        let Some(fx) = anchor_fx(binding, true).await else { return };
+        let ctx = format!("{binding:?} pattern");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
+    }
+}
