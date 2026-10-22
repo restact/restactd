@@ -244,34 +244,70 @@ fn malformed_claim_pairs_are_refused() {
 #[test]
 fn a_claim_cannot_override_the_identity_or_time_claims() {
     control_mint_works();
-    for (k, v) in [
-        ("sub", "mallory"),
-        ("exp", "9999999999"),
-        ("aud", "restact-subtoken"),
-        ("prefix", "x"),
-        ("grant", "g1"),
+    for k in [
+        "sub", "exp", "iat", "nbf", "aud", "iss", "prefix", "act", "grant", "roles", "groups",
+        "scope",
     ] {
-        let kv = format!("{k}={v}");
+        let kv = format!("{k}=x");
         let o = mint(&["--sub", "alice", "--claim", &kv]);
-        match o.status.code() {
-            Some(2) => assert_eq!(out(&o), "", "{k}: a refusal prints no token"),
-            Some(0) => {
-                let p = payload(&token_of(&o));
-                assert_eq!(p["sub"], "alice", "{k}: sub stays the --sub value");
-                assert_ne!(
-                    p["exp"],
-                    json!(9_999_999_999u64),
-                    "{k}: exp is not caller-controlled"
-                );
-                assert!(
-                    p.get("aud").is_none(),
-                    "{k}: no aud (sub-token/delegated audience) via --claim"
-                );
-                assert!(p.get("prefix").is_none(), "{k}: no prefix via --claim");
-                assert!(p.get("grant").is_none(), "{k}: no grant via --claim");
-            }
-            other => panic!("{k}: expected exit 0 or 2, got {other:?}"),
-        }
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{k}: refused with exit 2; stdout {:?} stderr {:?}",
+            out(&o),
+            err(&o)
+        );
+        assert_eq!(out(&o), "", "{k}: a refusal prints no token");
+        assert_eq!(
+            err(&o).lines().count(),
+            1,
+            "{k}: one stderr line: {:?}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
+fn hyphen_values_are_allowed_only_on_ttl_so_a_typo_cannot_become_a_subject() {
+    control_mint_works();
+    for args in [
+        &["--role", "admin", "--sub", "--json"][..],
+        &["--sub", "--json"][..],
+        &["--sub", "alice", "--role", "--json"][..],
+    ] {
+        let o = mint(args);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{args:?}: exit 2; stdout {:?} stderr {:?}",
+            out(&o),
+            err(&o)
+        );
+        assert_eq!(out(&o), "", "{args:?}: no token printed");
+    }
+}
+
+#[test]
+fn blank_and_edge_whitespace_subjects_are_refused_but_an_inner_space_is_not() {
+    control_mint_works();
+    assert_refused(&["--sub", " "], "blank subject");
+    assert_refused(&["--sub", " alice"], "leading space");
+    assert_refused(&["--sub", "alice "], "trailing space");
+    let p = payload(&token_of(&mint(&["--sub", "alice smith"])));
+    assert_eq!(p["sub"], "alice smith");
+}
+
+#[test]
+fn a_multibyte_or_overflowing_ttl_is_refused_without_a_panic() {
+    control_mint_works();
+    for bad in ["5\u{e9}", "18446744073709551615s"] {
+        assert_refused(&["--sub", "alice", "--ttl", bad], &format!("--ttl {bad:?}"));
+        let o = mint(&["--sub", "alice", "--ttl", bad]);
+        assert!(
+            !err(&o).contains("panicked"),
+            "--ttl {bad:?}: no panic text: {:?}",
+            err(&o)
+        );
     }
 }
 

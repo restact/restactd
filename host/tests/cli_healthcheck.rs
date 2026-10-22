@@ -91,8 +91,17 @@ fn healthz_on_a_live_host_exits_0_and_is_silent() {
 /// a host on 127.0.0.1 or on ::1 is found whatever the order.
 #[test]
 fn localhost_bind_finds_a_host_on_either_loopback_family() {
+    use std::net::ToSocketAddrs;
     let mut families = vec!["127.0.0.1:0"];
-    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+    let resolves_to_v6 = "localhost:80"
+        .to_socket_addrs()
+        .map(|mut it| it.any(|a| a.ip() == std::net::Ipv6Addr::LOCALHOST))
+        .unwrap_or(false);
+    if resolves_to_v6 {
+        assert!(
+            std::net::TcpListener::bind("[::1]:0").is_ok(),
+            "localhost resolves to ::1 but [::1] cannot be bound"
+        );
         families.push("[::1]:0");
     }
     for fam in families {
@@ -104,17 +113,6 @@ fn localhost_bind_finds_a_host_on_either_loopback_family() {
             &format!("RESTACT_BIND=localhost:<port> against a host on {fam}"),
         );
     }
-}
-
-#[test]
-fn localhost_bind_maps_to_loopback() {
-    let host = live_host();
-    let d = tempfile::tempdir().unwrap();
-    let bind = format!("localhost:{}", host.port.unwrap());
-    assert_silent_success(
-        &run(&["healthcheck"], &bind, d.path()),
-        "RESTACT_BIND=localhost:<port>",
-    );
 }
 
 #[test]
@@ -155,6 +153,13 @@ fn closed_port_exits_1_within_the_timeout_with_one_stderr_line() {
         err(&o)
     );
     assert_one_stderr_line(&o, "closed port");
+    let url = format!("{bind}/healthz");
+    assert_eq!(
+        err(&o).matches(&url).count(),
+        1,
+        "the failure line names the URL once: {:?}",
+        err(&o)
+    );
     assert!(
         took < Duration::from_secs(5),
         "a closed port answers within the 3 s default timeout, took {took:?}"
@@ -420,4 +425,73 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
     let o = run(&["healthcheck"], &format!("[::]:{port}"), d.path());
     assert_silent_success(&o, "RESTACT_BIND=[::]:<port> maps to [::1]");
     assert_eq!(heads.lock().unwrap().len(), 1, "intercept fired");
+}
+
+/// The timeout bounds the TCP connect too (ureq's connect timeout is separate, 30 s by default).
+/// 192.0.2.1 is TEST-NET-1: an unreachable network fails fast, a black hole is cut at the
+/// timeout, and only a connect that ignores `--timeout` runs long. The child gets its own outer
+/// guard so a regression fails in 10 s instead of hanging.
+#[test]
+fn the_timeout_bounds_the_tcp_connect() {
+    let d = tempfile::tempdir().unwrap();
+    let ok = stub(|_| Some(200));
+    assert_silent_success(
+        &run(
+            &["healthcheck", "--timeout", "1s"],
+            &format!("127.0.0.1:{}", ok.port),
+            d.path(),
+        ),
+        "control: --timeout 1s against a prompt server",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .args(["healthcheck", "--timeout", "1s"])
+        .env("RESTACT_BIND", format!("192.0.2.1:{}", free_port()))
+        .env("RESTACT_DATA_DIR", d.path().join("must-not-exist"))
+        .env_remove("RESTACT_JWT_SECRET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restactd");
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t0.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("healthcheck --timeout 1s was still running after 10 s: the connect ignores the timeout");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let took = t0.elapsed();
+    assert_eq!(status.code(), Some(1), "an unreachable address is exit 1");
+    assert!(
+        took < Duration::from_secs(3),
+        "--timeout 1s bounds the whole probe, took {took:?}"
+    );
+}
+
+#[test]
+fn an_overflowing_timeout_is_a_usage_error_not_a_panic() {
+    let host = live_host();
+    let d = tempfile::tempdir().unwrap();
+    control_passes(&host, d.path());
+    let bind = format!("127.0.0.1:{}", host.port.unwrap());
+    for bad in ["18446744073709551615s", "5\u{e9}"] {
+        let o = run(&["healthcheck", "--timeout", bad], &bind, d.path());
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "--timeout {bad:?}: exit 2; stderr {:?}",
+            err(&o)
+        );
+        assert_one_stderr_line(&o, bad);
+        assert!(
+            !err(&o).contains("panicked"),
+            "--timeout {bad:?}: no panic text: {:?}",
+            err(&o)
+        );
+    }
 }

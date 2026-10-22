@@ -35,7 +35,23 @@ mod tests {
         assert_eq!(parse("--ttl", "5m").unwrap().as_secs(), 300);
         assert_eq!(parse("--ttl", "2h").unwrap().as_secs(), 7200);
         assert_eq!(parse("--ttl", "30d").unwrap().as_secs(), 2_592_000);
-        for bad in ["", "0", "0s", "5", "s", "-5m", "+5m", "1.5h", "5 m", "forever", "99999999999999999999d"] {
+        for bad in [
+            "",
+            "0",
+            "0s",
+            "5",
+            "s",
+            "-5m",
+            "+5m",
+            "1.5h",
+            "5 m",
+            "forever",
+            "99999999999999999999d",
+            "5\u{e9}",
+            "\u{e9}",
+            "5m\u{e9}",
+            "18446744073709551615s",
+        ] {
             assert!(parse("--ttl", bad).is_err(), "{bad:?}");
         }
     }

@@ -123,7 +123,8 @@ mod tests {
     fn localhost_yields_every_loopback_address_it_resolves_to() {
         let got = targets("localhost:8080").unwrap();
         assert!(!got.is_empty());
-        assert!(got.iter().all(|a| a.ip().is_loopback() && a.port() == 8080), "{got:?}");
+        let want: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs("localhost:8080").unwrap().collect();
+        assert_eq!(got, want, "every address localhost resolves to, in resolver order");
     }
 
     const T: std::time::Duration = std::time::Duration::from_secs(5);
