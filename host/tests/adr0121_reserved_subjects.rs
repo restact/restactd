@@ -109,7 +109,7 @@ struct Host {
 
 impl Host {
     fn start(isolation: bool, env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("data dir");
+        let data = private_tempdir::private_tempdir();
         let mut child = base_cmd(data.path(), isolation, env).spawn().expect("spawn restactd");
         let out = drain(child.stdout.take().expect("stdout"));
         let err = drain(child.stderr.take().expect("stderr"));
@@ -378,7 +378,7 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
 /// Boot with `env` must exit non-zero on its own with a `fatal:` line naming `needle`;
 /// a host that comes up instead fails the test.
 fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = base_cmd(data.path(), false, env).spawn().expect("spawn");
     let out = drain(child.stdout.take().expect("stdout"));
     let err = drain(child.stderr.take().expect("stderr"));
