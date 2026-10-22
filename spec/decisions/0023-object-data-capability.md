@@ -40,7 +40,8 @@ Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capab
 
 - **Reads/writes the bound object `this`, and reads other objects (`get-at`).** Same
   scope/`final`/ACL semantics as ADR-0020, evaluated against the **runs-as-caller** principal: a
-  read-denied property reads as absent (`none`); a write-ACL denial returns `forbidden`; a write to an
+  read-denied property reads as absent (`none`); a write-ACL denial returns `forbidden`, or
+  `not-found` to a caller who may not read the object (Amendment 2026-10-22); a write to an
   already-set `final` property returns `property-final`. `get-at(path, name)` reads a property of any
   addressable object — an ancestor or any other path — gated by that object's per-property read ACL
   (resolved up its own ancestry via `registry.resolve_property`); an undeclared property defaults to
@@ -128,3 +129,54 @@ cover verbs that render or transform their object's data and read inherited or s
 
 Per-property binary (non-UTF-8) values are not supported by `get`/`set` (whole-object binary values
 exist via `get-bytes`, ADR-0053).
+
+## Amendment (2026-10-22, restact#583): a refused write or delete is not-found to a non-reader
+
+Driven by restact#583. Chris approved the direction on 2026-10-22: a caller who may not read an
+object is answered as if the object were absent, at HTTP and inside verbs. The standard text is the
+draft's new §Representations subsection "Refusing a caller who may not read" (`{#non-reader}`), in
+stackumi/restact-specs branch
+[`spec/583-non-reader-absent`](https://github.com/stackumi/restact-specs/compare/main...spec/583-non-reader-absent),
+a standard change that merges only with Chris's approval. It amends this ADR's write-ACL denial
+answer (`forbidden`, Decision above) and the data-plane `DELETE` answer that rests on it.
+
+- **A1: the rule.** A write to an existing object (data-plane `PUT`/`PATCH`/`POST`, or `set`,
+  `set-at`, `set-at-if`) or a `DELETE` of one, refused because the caller lacks the authority, is
+  answered not-found when the caller may not read the object: HTTP `404` `not-found`, and at the
+  verb tier an `invocation-error` with code `not-found`. "May read" is the object-level `read`
+  decision a data-plane `GET` makes (own `$policy`, else the governing anchor's, else the default).
+  Any missing authority counts: the `write` or `delete` policy, a declared member's ACL, the
+  owner-only `$owner` restatement (ADR-0111), a coupled `DELETE`'s authority over the verbs it
+  removes (ADR-0030). A caller who may read the object gets `forbidden` (`403`). A write or delete
+  the caller is authorized to make is unaffected.
+- **A2: the answer depends on nothing stored.** Its status, problem body or error message, and
+  headers are those of the not-found answer for a path that holds no object. Object-level authority
+  is decided before preconditions (ADR-0061), a `set-at-if` expected value, `final`, the size caps
+  and any backend call (the secrets mount, ADR-0087). A refusal that never depends on stored state
+  keeps its own answer and takes precedence, so it is the same whether or not the object exists: a
+  malformed body, a reserved or `shared`-scoped member, a reserved path, `405`/`415`,
+  `forbidden-side-effect`, the anonymous `401`, and a sub-token's or delegation's own refusal.
+- **A3: every consistency level.** A buffered write (a bound `set`, and any write under
+  `atomic-invocation`, ADR-0046) gets the answer its call returns, from the same authorization check
+  as an unbuffered one.
+- **A4: an absent path keeps the creation rules.** A `DELETE` of an absent object is `404`. A write to
+  a path that holds no object is a creating write: first-writer-owns, ADR-0062's anchor rule
+  (not-found when the creator also may not read the location, else `403`), and ADR-0085's
+  governed-creation `403`.
+
+**Threat model.** A caller that controls a request, or a verb that calls `set-at`/`set-at-if` on
+any path, learns from a refused write or delete no more than a read of the same object tells it.
+Authority is unchanged: nothing is admitted that was refused before; only the answer to a refusal
+differs. **Backends and stores.** The decision is made in the shared write and delete cores that the
+process-isolation worker also runs, over the object's attributes and effective policy, so both
+executor backends and every store (Mem, Fs, PostgreSQL) answer alike. **Channel reach.** HTTP API:
+the data-plane `PUT`/`DELETE` status. Verbsmith bridge: it relays the host's status. Plugins: the
+`restact-data-plane` objects cheat-sheet states the split. No feature token: this is the plain rule
+(no deployments to stay compatible with).
+
+**Residual.** A creating write still shows that a path was free, and the authorization decision's
+cost varies with the governing policy. Under a governing anchor, a caller who may read the location
+but not write it gets `403` for a refused creation and `404` from an object there whose own
+`$policy` denies it read; closing that would change ADR-0062's creation answer and is raised for
+Chris on the spec change. The verb plane under a coupled binding mode (ADR-0030: `403` on an
+existing object, `409` on an absent one under `strict`) is outside this amendment.
