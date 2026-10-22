@@ -151,6 +151,11 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-version
+check-version: ## Guard: bump-version.sh's own tests, then the lockstep version is consistent across manifests, locks and changelogs (restact#523)
+	./scripts/release/bump-version-test.sh
+	./scripts/release/bump-version.sh --check
+
 .PHONY: check-unsafe
 check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
@@ -206,7 +211,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-cargo-manifests check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)

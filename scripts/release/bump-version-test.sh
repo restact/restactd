@@ -8,6 +8,8 @@
 # Portable on purpose (runs on macOS too): no GNU-only flags, no `sed -i`, no `date -d`.
 # No cargo build runs here; the fixture lockfiles are written by hand.
 set -u
+# The expected file lists below are in C-locale sort order; make `sort` agree on any machine.
+export LC_ALL=C
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REAL_ROOT="$(cd "$HERE/../.." && pwd)"

@@ -141,6 +141,8 @@ jobs:
       - uses: ./.github/actions/node-toolchain
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
+      - name: workspace version, locks and changelogs agree (restact#523)
+        run: make check-version
       - name: every Cargo.toml survives `cargo install --git` (restactd#520)
         run: make check-cargo-manifests
       - name: the retired protocol name has not reappeared
