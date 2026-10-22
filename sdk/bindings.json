@@ -49,30 +49,15 @@
     },
     "identity.invoker": {
       "js": "caller.invoker",
-      "py": null,
-      "exempt": {
-        "py": {
-          "issue": 264
-        }
-      }
+      "py": "caller.invoker"
     },
     "identity.actor": {
       "js": "caller.actor",
-      "py": null,
-      "exempt": {
-        "py": {
-          "issue": 264
-        }
-      }
+      "py": "caller.actor"
     },
     "object.path": {
       "js": "obj.path",
-      "py": null,
-      "exempt": {
-        "py": {
-          "issue": 321
-        }
-      }
+      "py": "obj.path"
     },
     "object.get": {
       "js": "obj.get",
@@ -92,12 +77,7 @@
     },
     "object.set-at-if": {
       "js": "obj.setAtIf",
-      "py": null,
-      "exempt": {
-        "py": {
-          "issue": 321
-        }
-      }
+      "py": "obj.set_at_if"
     },
     "object.shape": {
       "js": "obj.shape",
@@ -133,12 +113,7 @@
     },
     "object.query": {
       "js": "obj.query",
-      "py": null,
-      "exempt": {
-        "py": {
-          "issue": 321
-        }
-      }
+      "py": "obj.query"
     }
   },
   "extras": {
