@@ -19886,8 +19886,10 @@ async fn newest_record_beats_stored_alias_deterministically() {
 
 /// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
 /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
+/// Under `strict` the operator, who may not read `alicedata`, gets the answer
+/// for an absent object (restact#583); under `implicit` it gets 403.
 #[tokio::test]
-async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
+async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
         return;
@@ -19908,7 +19910,11 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
             let (d, _, _) = send(&st, req).await;
             assert_eq!(d, StatusCode::CREATED, "{bname} fs={fs}: alice deploys her own verb");
             let x = delete_as(&st, "/v1/alicedata:peek/code", &ops).await;
-            assert_eq!(x, StatusCode::FORBIDDEN, "{bname} fs={fs}: operator DELETE of a non-root verb it does not own");
+            if binding == crate::policy::ObjectBinding::Implicit {
+                assert_eq!(x, StatusCode::FORBIDDEN, "{bname} fs={fs}: operator DELETE of a non-root verb it does not own");
+            } else {
+                assert_eq!(x, StatusCode::CONFLICT, "{bname} fs={fs}: operator DELETE of a non-root verb it does not own");
+            }
             let (m, _) = get_as(&st, "/v1/alicedata:peek/meta", &alice).await;
             assert_eq!(m, StatusCode::OK, "{bname} fs={fs}: the verb is still there");
         }
