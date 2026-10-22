@@ -595,7 +595,7 @@ pub(crate) fn merge_reserved_prefixes(builder: &[String], env: Vec<String>) -> R
 }
 
 /// Is `c` a Unicode format character (general category Cf)? The table has 170 code points,
-/// checked against the Unicode 15.1 database; a pinned test counts them, so a change to the
+/// matches Unicode 15.1 and 17.0 (170 code points in both); a pinned test counts them, so a change to the
 /// table is deliberate.
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c as u32,

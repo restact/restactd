@@ -149,17 +149,36 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
         return;
     }
     for var in ["RESTACT_RESERVED_SUBJECT_PREFIXES", "RESTACT_EXTERNAL_SUBJECT_ALLOW"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
             .env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_JWT_SECRET", SECRET)
             .env_remove("RESTACT_DATABASE_URL")
             .env_remove("RESTACT_DATA_DIR")
             .env(var, std::ffi::OsStr::from_bytes(b"agent:\xff"))
             .stdin(Stdio::null())
-            .output()
-            .expect("run");
-        let e = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{var}: the host booted");
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let _out = drain(child.stdout.take().unwrap());
+        let err = drain(child.stderr.take().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut status = None;
+        while Instant::now() < deadline {
+            if let Ok(Some(st)) = child.try_wait() {
+                status = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if status.is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(150));
+        let e = text(&err);
+        let st = status.unwrap_or_else(|| panic!("{var}: the host booted instead of refusing; stderr:\n{e}"));
+        assert!(!st.success(), "{var}: exit status {st}");
         assert!(e.lines().any(|l| l.contains("fatal:") && l.contains(var)), "{var}: want a fatal line naming it; stderr:\n{e}");
     }
 }
