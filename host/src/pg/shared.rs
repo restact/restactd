@@ -400,6 +400,36 @@ impl QuotaStore for PgQuotaStore {
         })
     }
 
+    fn usage_many(&self, tenants: &[String]) -> std::collections::HashMap<String, (u64, u64)> {
+        let pool = self.backend.pool();
+        let tenants_v = tenants.to_vec();
+        let window = self.window_secs;
+        let r: io::Result<std::collections::HashMap<String, (u64, u64)>> = self.backend.block(async move {
+            // The same expiry rule as `usage`, for every tenant at once.
+            let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+                "SELECT tenant, fuel, calls FROM quota_usage WHERE tenant = ANY($1) \
+                 AND ($2::bigint IS NULL \
+                      OR now() - window_start < make_interval(secs => $2::double precision))",
+            )
+            .bind(&tenants_v)
+            .bind(window)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(rows.into_iter().map(|(t, f, c)| (t, (f.max(0) as u64, c.max(0) as u64))).collect())
+        });
+        r.unwrap_or_else(|e| {
+            // Fail open, like `usage`: the same greppable marker, one line for the whole batch.
+            let n = tenants.len();
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "{} read_failed fail_open=true n={n} err={e}",
+                crate::telemetry::facade::LOG_PG_QUOTA
+            );
+            std::collections::HashMap::new()
+        })
+    }
+
     fn debit(&self, tenant: &str, fuel: u64) {
         let pool = self.backend.pool();
         let tenant_s = tenant.to_string();

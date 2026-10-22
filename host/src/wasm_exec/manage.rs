@@ -552,6 +552,22 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
     }
 
+    /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
+    /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
+    pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
+        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+    }
+
+    /// Every registrant of a deployed lifecycle hook.
+    pub fn hook_owners(&self) -> std::collections::HashSet<String> {
+        self.ctx.registry.hook_owners()
+    }
+
+    /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).
+    pub fn take_hook_usage(&self) -> Vec<(String, u64)> {
+        self.ctx.quotas.take_hook_usage()
+    }
+
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,
     /// e.g. the process-isolation backend that runs the verb in a worker).
     pub fn quota_exceeded(&self, principal: &str) -> Option<crate::quota::QuotaHit> {

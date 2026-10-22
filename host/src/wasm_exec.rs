@@ -563,7 +563,7 @@ pub(crate) fn fire_hook(
     let owner = dv.policy.owner.clone();
     let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
-    if ctx.quotas.is_exceeded(&owner) {
+    if ctx.quotas.hook_refused(&owner) {
         // `owner` is a trusted-identity-header value (ADR-0026 Phase 1): a
         // registrant-chosen label a space in which is already a field
         // boundary to a naive reader (the c7a principal precedent).
@@ -582,23 +582,10 @@ pub(crate) fn fire_hook(
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor);
-    // MOD-C2: charge the hook's compute to the REGISTRANT against this `ctx.quotas`.
-    // This meters correctly when `fire_hook` runs IN the host process:
-    //   * a data-plane PUT/DELETE (`on_object_write`/`on_object_delete` via
-    //     `object_put`/`object_delete`) always does — `ProcessExecutor` delegates
-    //     those to the inner `WasmtimeExecutor`, so it holds even under isolation; and
-    //   * any invocation under the in-process backend.
-    // KNOWN RESIDUAL (backend divergence): a hook triggered by an in-verb capability
-    // write (`object.set`/`set-at` → `persist_object_data`/`write_object_props`) runs
-    // wherever the verb tree runs. Under `RESTACT_ISOLATION=process` that is the WORKER
-    // subprocess, whose `ctx.quotas` is ephemeral (its env-configured caps are stripped
-    // at spawn and its debits don't reach the parent ledger), so such a hook is NOT
-    // charged to the registrant's real quota and the over-quota gate above is inert
-    // there. It stays bounded by the worker wall-clock deadline (`RESTACT_WORKER_
-    // TIMEOUT_MS`), so this is a denial-of-wallet under-count, not an unbounded DoS.
-    // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
-    // side-channel in the worker protocol; tracked as a refinement.
-    ctx.quotas.debit(&owner, consumed);
+    // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
+    // on the real ledger; in a process-isolation worker it is recorded and returned in the
+    // worker's response, and the parent debits it, so the charge is the same on both backends.
+    ctx.quotas.debit_hook(&owner, consumed);
     // ADR-0100 D6: flush any guest-log drops this hook tree accrued (fix
     // round 3, Minor B9: `flush_drops` walks the whole pending map, not a
     // caller-selected tenant, so this call's own attribution comes from
@@ -2979,6 +2966,11 @@ fn invoke_core(
         }
     }
 
+    // A worker past its wasm deadline starts no further frame.
+    if worker_deadline_passed() {
+        return Err(InvokeError::Timeout);
+    }
+
     // Shared budget: cheap early-out if the pool is already drained (skips the
     // compile below). The actual reservation is atomic, just before instantiation.
     if pool.load(Ordering::Acquire) == 0 {
@@ -2994,7 +2986,7 @@ fn invoke_core(
     // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
     // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
     // tracked as a refinement.
-    let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
+    let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
 
@@ -3058,6 +3050,15 @@ fn invoke_core(
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
             let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+                // The clamp is taken here, right before the epoch deadline is armed, after the
+                // component load and snapshot above, and a frame that is already late never starts.
+                if worker_deadline_passed() {
+                    // Nothing ran: the store carries the whole grant back so it is refunded.
+                    let mut store = Store::new(&ctx.engine, state);
+                    let _ = store.set_fuel(grant);
+                    return (Err(InvokeError::Timeout), store);
+                }
+                let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
                 let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
@@ -3081,6 +3082,59 @@ fn invoke_core(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// The instant by which a process-isolation worker must have stopped running wasm, set once
+/// from the parent's request. The parent kills the worker some margin after it, so wasm always
+/// ends first and the response still carries the fuel and hook usage to be charged.
+static WORKER_DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Record the worker's wasm deadline as a unix-epoch millisecond timestamp (the form the parent
+/// sends). A deadline already past makes every frame stop at its first tick.
+pub(crate) fn set_worker_deadline(unix_ms: u64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = WORKER_DEADLINE
+        .set(std::time::Instant::now() + std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms)));
+}
+
+/// Has `at` (a worker deadline, when one is set) been reached by `now`?
+fn deadline_passed(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|at| now >= at)
+}
+
+/// Is this a worker whose wasm deadline has passed? No new frame (root, composed child or
+/// lifecycle hook) may start then, so the worker returns its response before the parent's kill.
+fn worker_deadline_passed() -> bool {
+    deadline_passed(WORKER_DEADLINE.get().copied(), std::time::Instant::now())
+}
+
+/// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
+fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
+    match WORKER_DEADLINE.get() {
+        None => ticks,
+        Some(at) => {
+            let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+            ticks.min(left_ms.div_ceil(tick_ms.max(1)).max(1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_deadline_tests {
+    use super::deadline_passed;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_frame_may_not_start_once_the_worker_deadline_has_passed() {
+        let now = Instant::now();
+        assert!(!deadline_passed(None, now), "no worker deadline: never passed");
+        assert!(!deadline_passed(Some(now + Duration::from_secs(5)), now), "time left: may start");
+        assert!(deadline_passed(Some(now), now), "at the deadline: may not start");
+        assert!(deadline_passed(Some(now - Duration::from_millis(1)), now), "past it: may not start");
+    }
 }
 
 /// Load the per-invocation object-data snapshot for a verb granted `object`

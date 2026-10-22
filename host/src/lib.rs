@@ -172,6 +172,9 @@ mod custom_route_credential_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+/// restact#571: the index load reads each distinct blob at most once.
+#[cfg(test)]
+mod blob_read_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -2837,6 +2840,7 @@ async fn shutdown_signal() {
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
+    hook_allowance: Option<Vec<quota::HookAllowance>>,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -2844,7 +2848,7 @@ fn build_worker_executor(
         .filter(|s| !s.is_empty())
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
-        let quotas = Arc::new(Quotas::from_env());
+        let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key);
@@ -2854,7 +2858,7 @@ fn build_worker_executor(
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
-    let quotas = Arc::new(Quotas::from_env());
+    let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
 }
@@ -2876,7 +2880,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
     // handler Arcs are cheap to clone) so the worker can register the native verbs.
     let builder = builder.clone();
-    let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
+    std::thread::spawn(move || -> anyhow::Result<()> {
         // ADR-0100 C.8 (D9): held for the whole invocation so every span
         // this worker creates gets a real trace id for stderr correlation
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
@@ -2887,7 +2891,10 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
             _ => None,
         };
-        let exec = build_worker_executor(compile_cache)?;
+        if let Some(ms) = req.deadline_unix_ms {
+            wasm_exec::set_worker_deadline(ms);
+        }
+        let exec = build_worker_executor(compile_cache, req.hook_allowance.clone())?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -2921,6 +2928,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
+        let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
         // guest could otherwise steer — via the SAME `facade::invoke_outcome`
@@ -2932,7 +2940,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        Ok(match result {
+        let resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -2942,6 +2950,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 consumed_fuel,
                 events,
                 outcome: None,
+                hook_usage,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -2954,17 +2963,21 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     consumed_fuel,
                     events,
                     outcome: Some(outcome),
+                    hook_usage,
                 }
             }
-        })
+        };
+        // The response goes out before the executor and the telemetry guard are dropped, which
+        // takes a noticeable part of the margin before the parent's kill; a kill that lands
+        // after this point still finds the whole response in the pipe.
+        let json = serde_json::to_vec(&resp)?;
+        let mut out = std::io::stdout();
+        out.write_all(&json)?;
+        out.flush()?;
+        Ok(())
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
-
-    let json = serde_json::to_vec(&resp)?;
-    let mut out = std::io::stdout();
-    out.write_all(&json)?;
-    out.flush()?;
     Ok(())
 }
 

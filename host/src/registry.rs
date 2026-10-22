@@ -490,6 +490,16 @@ impl Registry {
         None
     }
 
+    /// The registrants of every deployed lifecycle hook.
+    pub fn hook_owners(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .read_safe()
+            .iter()
+            .filter(|e| matches!(e.verb.as_str(), "onCreate" | "onChange" | "onDelete"))
+            .map(|e| e.dv.policy.owner.clone())
+            .collect()
+    }
+
     /// Verb descriptors for the discovery document, sorted by route.
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         let mut v: Vec<VerbInfo> = self
