@@ -553,7 +553,7 @@ pub(crate) fn fire_hook(
     let owner = dv.policy.owner.clone();
     let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
-    if ctx.quotas.is_exceeded(&owner) {
+    if ctx.quotas.hook_refused(&owner) {
         // `owner` is a trusted-identity-header value (ADR-0026 Phase 1): a
         // registrant-chosen label a space in which is already a field
         // boundary to a naive reader (the c7a principal precedent).
@@ -572,23 +572,10 @@ pub(crate) fn fire_hook(
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor);
-    // MOD-C2: charge the hook's compute to the REGISTRANT against this `ctx.quotas`.
-    // This meters correctly when `fire_hook` runs IN the host process:
-    //   * a data-plane PUT/DELETE (`on_object_write`/`on_object_delete` via
-    //     `object_put`/`object_delete`) always does — `ProcessExecutor` delegates
-    //     those to the inner `WasmtimeExecutor`, so it holds even under isolation; and
-    //   * any invocation under the in-process backend.
-    // KNOWN RESIDUAL (backend divergence): a hook triggered by an in-verb capability
-    // write (`object.set`/`set-at` → `persist_object_data`/`write_object_props`) runs
-    // wherever the verb tree runs. Under `RESTACT_ISOLATION=process` that is the WORKER
-    // subprocess, whose `ctx.quotas` is ephemeral (its env-configured caps are stripped
-    // at spawn and its debits don't reach the parent ledger), so such a hook is NOT
-    // charged to the registrant's real quota and the over-quota gate above is inert
-    // there. It stays bounded by the worker wall-clock deadline (`RESTACT_WORKER_
-    // TIMEOUT_MS`), so this is a denial-of-wallet under-count, not an unbounded DoS.
-    // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
-    // side-channel in the worker protocol; tracked as a refinement.
-    ctx.quotas.debit(&owner, consumed);
+    // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
+    // on the real ledger; in a process-isolation worker it is recorded and returned in the
+    // worker's response, and the parent debits it, so the charge is the same on both backends.
+    ctx.quotas.debit_hook(&owner, consumed);
     // ADR-0100 D6: flush any guest-log drops this hook tree accrued (fix
     // round 3, Minor B9: `flush_drops` walks the whole pending map, not a
     // caller-selected tenant, so this call's own attribution comes from

@@ -56,6 +56,11 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// Lifecycle-hook registrants already over quota on the parent's ledger. The worker holds
+    /// no caps, so it refuses these registrants' hooks exactly as the in-process gate does.
+    /// Bounded by the number of distinct hook registrants, and only over-quota ones are sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_refused: Vec<String>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -148,6 +153,10 @@ pub struct WireResponse {
     /// same as absent.
     #[serde(default)]
     pub outcome: Option<WireOutcomeTag>,
+    /// Lifecycle-hook compute the worker ran: one `(registrant, fuel)` entry per hook, for the
+    /// parent to debit on its ledger. Carried in the response, never on any other stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_usage: Vec<(String, u64)>,
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -358,6 +367,7 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            hook_refused: self.inner.over_quota_hook_owners(),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -550,6 +560,21 @@ impl ProcessExecutor {
             }
         };
         let consumed = resp.consumed_fuel;
+        // Charge each hook the worker ran to its registrant. The worker is host code, but the
+        // entries are still checked: only a registrant of a deployed hook is debited.
+        if !resp.hook_usage.is_empty() {
+            let owners = self.inner.hook_owners();
+            for (owner, fuel) in &resp.hook_usage {
+                if owners.contains(owner) {
+                    self.inner.quota_debit(owner, *fuel);
+                } else {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "worker hook usage ignored: not a hook registrant"
+                    );
+                }
+            }
+        }
         // Republish the worker's events to the PARENT's bus so SSE subscribers see
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
@@ -1066,6 +1091,7 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            hook_refused: Vec::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();

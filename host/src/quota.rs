@@ -156,6 +156,17 @@ pub struct Quotas {
     usage: Mutex<HashMap<String, Usage>>,
     /// Cross-node ledger (ADR-0050): `Some` on the PostgreSQL backend, else `None`.
     backend: Option<Arc<dyn QuotaStore>>,
+    /// Set only inside a process-isolation worker: the registrants the parent already found
+    /// over quota, and the hook usage this worker accrued for the parent to debit.
+    worker_hooks: Option<WorkerHooks>,
+}
+
+/// A worker's view of lifecycle-hook metering. The worker holds no caps of its own, so the
+/// parent hands it the registrants that are over quota (their hooks do not run) and takes back
+/// one `(registrant, fuel)` entry per hook that ran, to debit on its own ledger.
+struct WorkerHooks {
+    refused: std::collections::HashSet<String>,
+    usage: Mutex<Vec<(String, u64)>>,
 }
 
 impl Quotas {
@@ -173,7 +184,39 @@ impl Quotas {
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
+    }
+
+    /// The ledger of a process-isolation worker: no caps, no tally, but its hooks are gated on
+    /// `refused` and their usage is recorded for the parent ([`Self::take_hook_usage`]).
+    pub fn for_worker(refused: std::collections::HashSet<String>) -> Self {
+        Self {
+            worker_hooks: Some(WorkerHooks { refused, usage: Mutex::new(Vec::new()) }),
+            ..Self::from_env()
+        }
+    }
+
+    /// Would a lifecycle hook registered by `owner` be refused for being over quota?
+    pub fn hook_refused(&self, owner: &str) -> bool {
+        match &self.worker_hooks {
+            Some(w) => w.refused.contains(owner),
+            None => self.is_exceeded(owner),
+        }
+    }
+
+    /// Charge one lifecycle hook's compute to its registrant: against this ledger in the host
+    /// process, or recorded for the parent to debit when running in a worker.
+    pub fn debit_hook(&self, owner: &str, fuel: u64) {
+        match &self.worker_hooks {
+            Some(w) => w.usage.lock_safe().push((owner.to_string(), fuel)),
+            None => self.debit(owner, fuel),
+        }
+    }
+
+    /// The hook usage a worker recorded, drained.
+    pub fn take_hook_usage(&self) -> Vec<(String, u64)> {
+        self.worker_hooks.as_ref().map(|w| std::mem::take(&mut *w.usage.lock_safe())).unwrap_or_default()
     }
 
     /// One startup line echoing the resolved quota posture, plus a warning when
@@ -239,6 +282,7 @@ impl Quotas {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 
@@ -445,6 +489,7 @@ mod tests {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 
@@ -489,6 +534,21 @@ mod tests {
         assert!(q.egress_exceeded("alice").is_some());
     }
 
+    #[test]
+    fn worker_ledger_refuses_listed_registrants_and_records_hook_usage_for_the_parent() {
+        let q = Quotas::for_worker(["bob".to_string()].into_iter().collect());
+        assert!(q.hook_refused("bob"));
+        assert!(!q.hook_refused("alice"));
+        q.debit_hook("alice", 7);
+        q.debit_hook("alice", 3);
+        assert_eq!(q.take_hook_usage(), vec![("alice".to_string(), 7), ("alice".to_string(), 3)]);
+        assert!(q.take_hook_usage().is_empty());
+        // In the host process the same call debits the real ledger.
+        let host = Quotas::for_test(Some(10), None);
+        host.debit_hook("carol", 10);
+        assert!(host.hook_refused("carol"));
+    }
+
     fn quotas_storage(max_storage: Option<u64>) -> Quotas {
         Quotas {
             max_fuel: None,
@@ -500,6 +560,7 @@ mod tests {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 

@@ -2772,6 +2772,7 @@ async fn shutdown_signal() {
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
+    hook_refused: std::collections::HashSet<String>,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -2779,7 +2780,7 @@ fn build_worker_executor(
         .filter(|s| !s.is_empty())
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
-        let quotas = Arc::new(Quotas::from_env());
+        let quotas = Arc::new(Quotas::for_worker(hook_refused));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key);
@@ -2789,7 +2790,7 @@ fn build_worker_executor(
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
-    let quotas = Arc::new(Quotas::from_env());
+    let quotas = Arc::new(Quotas::for_worker(hook_refused));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
 }
@@ -2822,7 +2823,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
             _ => None,
         };
-        let exec = build_worker_executor(compile_cache)?;
+        let exec = build_worker_executor(compile_cache, req.hook_refused.iter().cloned().collect())?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -2856,6 +2857,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
+        let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
         // guest could otherwise steer — via the SAME `facade::invoke_outcome`
@@ -2877,6 +2879,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 consumed_fuel,
                 events,
                 outcome: None,
+                hook_usage,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -2889,6 +2892,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     consumed_fuel,
                     events,
                     outcome: Some(outcome),
+                    hook_usage,
                 }
             }
         })
