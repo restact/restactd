@@ -5505,6 +5505,68 @@ mod tests {
     }
 
     #[test]
+    fn a_bodyless_request_carries_no_framing_headers() {
+        // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
+        for method in ["GET", "DELETE"] {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let r = MediatedRequest::new(CONN, method, "/v1/things");
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(!head.contains("content-length"), "{method} sent framing: {head}");
+            assert!(!head.contains("transfer-encoding"), "{method} sent framing: {head}");
+        }
+    }
+
+    #[test]
+    fn caller_headers_keep_ureq2_value_and_append_semantics() {
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r.headers.push(("x-dup".to_string(), "one".to_string()));
+        r.headers.push(("x-dup".to_string(), "two".to_string()));
+        dispatch(&st, &cfg, &alice(), &r).expect("performed");
+        let head = listener.requests()[0].to_ascii_lowercase();
+        assert!(head.contains("x-dup: one") && head.contains("x-dup: two"), "appended: {head}");
+        // A non-ASCII header value is refused, as ureq 2 did.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r.headers.push(("x-a".to_string(), "caf\u{e9}".to_string()));
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert!(e.to_string().contains("BadHeader"), "{e}");
+        assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn a_refused_connection_is_labelled_connection_failed() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let (st, cfg) = loopback_call(port);
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert!(e.to_string().contains("ConnectionFailed"), "{e}");
+    }
+
+    #[test]
+    fn proxy_environment_variables_are_ignored() {
+        // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            std::env::set_var(k, "http://127.0.0.1:1");
+        }
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        let out = dispatch(&st, &cfg, &alice(), &r);
+        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            std::env::remove_var(k);
+        }
+        out.expect("performed directly, not via the proxy");
+    }
+
+    #[test]
     fn in_flight_exhaustion_is_real_under_concurrency() {
         // M5: the earlier test held the only permit by hand. This one runs two
         // real calls at once against an origin that holds each request open, so
