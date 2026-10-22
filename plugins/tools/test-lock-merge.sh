@@ -100,11 +100,11 @@ expect_bad() { # NAME, content via stdin
 g="$TMP/good"
 expect_bad "empty lock" < <(printf '')
 expect_bad "first stanza missing" < <(tail -n +4 "$g")
-expect_bad "last stanza missing" < <(head -n -3 "$g")
+expect_bad "last stanza missing" < <(sed '$d' "$g" | sed '$d' | sed '$d')
 expect_bad "header without hash" < <(sed '2d' "$g")
 expect_bad "duplicate stanza" < <(head -n 3 "$g"; cat "$g")
 expect_bad "reordered stanzas" < <(sed -n '4,6p' "$g"; sed -n '1,3p' "$g"; tail -n +7 "$g")
-expect_bad "missing trailing blank line" < <(head -n -1 "$g")
+expect_bad "missing trailing blank line" < <(sed '$d' "$g")
 expect_bad "last hash without newline" < <(printf '%s' "$(cat "$g")")
 
 [ "$fails" -eq 0 ] || { echo "test-lock-merge: $fails failure(s)" >&2; exit 1; }

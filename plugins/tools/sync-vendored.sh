@@ -141,6 +141,8 @@ check_lock() {
   # Hashes are current; the file must also be byte-for-byte the current format.
   if ! cmp -s <(render_lock) "$LOCK"; then
     echo "sync-vendored: sources.lock is not in the current format; run --update-lock after reviewing" >&2
+    echo "  (expected lock vs the committed one; review the docs named here):" >&2
+    diff <(render_lock) "$LOCK" >&2
     return 1
   fi
   echo "  sources.lock is current"
