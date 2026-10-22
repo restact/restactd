@@ -354,10 +354,12 @@ start_host || exit 1
 for t in object-self-path verb-object-query object-cas identity-invoker text/x-python; do
   body "discovery advertises $t" "$t" "$B/.well-known/restact"
 done
+# Isolated calls restore every deployed verb in the worker (the runner blob is read once per verb), so a call costs more with each verb deployed;
+# the 8-appender cas cell runs first, while few verbs exist.
+cas_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
 cap_leg
-cas_matrix "inproc"
 identity_matrix "inproc"
 
 say "runs_as=owner, invoker and ACL parity under HS256 auth"
@@ -413,9 +415,9 @@ start_host RESTACT_ISOLATION=process || exit 1
 for t in object-self-path verb-object-query object-cas identity-invoker; do
   body "discovery advertises $t (isolation)" "$t" "$B/.well-known/restact"
 done
+cas_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
-cas_matrix "isolation"
 identity_matrix "isolation"
 
 say "Results: $PASS passed, $FAIL failed"
