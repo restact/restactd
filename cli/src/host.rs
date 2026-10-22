@@ -44,11 +44,32 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
 /// default, since a body cap and tarpit bound are a separate concern from how long an
 /// operator lets a verb run.
 pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    http_client_for(None, timeout)
+}
+
+/// Whether requests to `url` must bypass the ambient proxy environment: a plain `http://`
+/// target would show its bearer token to the proxy in the clear. An `https://` target keeps
+/// reqwest's proxy handling, since CONNECT leaves TLS end to end.
+pub fn bypasses_ambient_proxy(url: &str) -> bool {
+    url.trim_start()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+/// The client for one target: `http_client_with_timeout`, with ambient proxies off when the
+/// target is `http://` (see [`bypasses_ambient_proxy`]).
+pub fn http_client_for(
+    target: Option<&str>,
+    timeout: Duration,
+) -> reqwest::Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-        .build()
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+    if target.is_some_and(bypasses_ambient_proxy) {
+        b = b.no_proxy();
+    }
+    b.build()
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
@@ -127,7 +148,7 @@ impl HostClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
-        let client = http_client_with_timeout(timeout)?;
+        let client = http_client_for(Some(url), timeout)?;
         Ok(HostClient {
             base_url: url.trim_end_matches('/').to_string(),
             bearer,

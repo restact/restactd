@@ -10,13 +10,13 @@ mod context;
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
 use restact::config::{
-    check_plaintext, config_path, credentials_path, load_config, load_credentials,
-    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, TargetInputs,
-    TokenSource,
+    check_config_mode, check_plaintext, config_path, credentials_path, load_config_with_mode,
+    load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials,
+    TargetInputs, TokenSource,
 };
 use restact::discovery::DiscoveryDoc;
 use restact::exit;
-use restact::output::{json_text, sanitize};
+use restact::output::{json_text, sanitize, sanitize_line};
 use serde_json::Value;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -162,7 +162,15 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             if e.use_stderr() {
-                eprint!("{}", e.render());
+                if std::env::args_os().any(|a| a == "--json") {
+                    // Usage errors keep the --json contract: one error document on stdout.
+                    let msg = e.render().to_string();
+                    let first = msg.lines().next().unwrap_or("usage error");
+                    let err = CliError::usage(first.trim_start_matches("error: ").to_string());
+                    out(&format!("{}\n", json_text(&err.envelope(), true)));
+                } else {
+                    eprint!("{}", e.render());
+                }
             } else {
                 out(&e.render().to_string());
             }
@@ -219,9 +227,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
 /// sent before every refusal has had its say.
 fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     let cfg_path = env.config_path();
-    let cfg = match &cfg_path {
-        Some(p) => load_config(p)?,
-        None => ConfigFile::default(),
+    let (cfg, cfg_mode) = match &cfg_path {
+        Some(p) => load_config_with_mode(p)?,
+        None => (ConfigFile::default(), 0o600),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
     parse_server_url(&target.url)?;
@@ -235,6 +243,9 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         _ => Credentials::default(),
     };
     let token = resolve_token(&target, env_token, &creds);
+    if let (Some((_, TokenSource::Stored)), Some(p)) = (&token, &cfg_path) {
+        check_config_mode(p, cfg_mode)?;
+    }
     if let Some((t, _)) = &token {
         context::check_token(t, "the stored token")?;
     }
@@ -270,19 +281,23 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
         ))
     })?;
     let s = &doc.service;
-    let mut h = format!("url:       {base}\n");
+    let line = |v: &str| sanitize_line(v);
+    let mut h = format!("url:       {}\n", line(base));
     h.push_str(&format!(
         "version:   {}\n",
-        s.version.as_deref().unwrap_or("-")
+        line(s.version.as_deref().unwrap_or("-"))
     ));
     h.push_str(&format!(
         "binding:   {}\n",
-        s.object_binding.as_deref().unwrap_or("-")
+        line(s.object_binding.as_deref().unwrap_or("-"))
     ));
-    h.push_str(&format!("features:  {}\n", join_or_dash(&s.features)));
+    h.push_str(&format!(
+        "features:  {}\n",
+        line(&join_or_dash(&s.features))
+    ));
     h.push_str(&format!(
         "languages: {}\n",
-        join_or_dash(&s.accepted_source_languages)
+        line(&join_or_dash(&s.accepted_source_languages))
     ));
     h.push_str(&format!("verbs:     {}\n", doc.verbs.len()));
     const SHOWN: usize = 50;
@@ -299,8 +314,8 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
             .lines()
             .next()
             .unwrap_or("");
-        let desc: String = desc.chars().take(80).collect();
-        h.push_str(&format!("  {}  {kind}  {desc}\n", v.route));
+        let desc: String = line(&desc.chars().take(80).collect::<String>());
+        h.push_str(&format!("  {}  {kind}  {desc}\n", line(&v.route)));
     }
     if doc.verbs.len() > SHOWN {
         h.push_str(&format!(
@@ -308,7 +323,7 @@ fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliErro
             doc.verbs.len() - SHOWN
         ));
     }
-    out(&sanitize(&h));
+    out(&h);
     Ok(())
 }
 

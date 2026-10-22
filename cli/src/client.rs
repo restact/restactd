@@ -6,6 +6,7 @@
 //! can never reach a second origin (cli.md 3.3).
 
 use restact::exit;
+use restact::output::{sanitize_line, sanitize_text};
 use restact::problem::Problem;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -79,10 +80,15 @@ impl Client {
         max_bytes: u64,
         verbose: bool,
     ) -> Result<Client, CliError> {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10).min(timeout))
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        // A plain-http target never goes through an ambient proxy, which would see the bearer.
+        if restact::host::bypasses_ambient_proxy(base) {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .map_err(|e| CliError::usage(format!("cannot build the HTTP client: {e}")))?;
         Ok(Client {
@@ -137,7 +143,9 @@ impl Client {
             return Ok(Reply { body });
         }
         if (300..400).contains(&status) {
-            let to = location.map(|l| format!(" to {l}")).unwrap_or_default();
+            let to = location
+                .map(|l| format!(" to {}", sanitize_line(&l)))
+                .unwrap_or_default();
             let mut e = CliError::new(
                 exit::for_http_status(status),
                 format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
@@ -146,7 +154,19 @@ impl Client {
             return Err(e);
         }
         let problem = Problem::from_http(status, content_type.as_deref(), &body);
-        let mut e = CliError::new(exit::for_http_status(status), problem.summary());
+        // The title is one line; the detail may span lines but is cleaned of bidi and format characters.
+        let head = problem
+            .restact_code
+            .as_deref()
+            .or(problem.title.as_deref())
+            .unwrap_or("unknown");
+        let message = format!(
+            "{} (HTTP {}): {}",
+            sanitize_line(head),
+            problem.status.unwrap_or(0),
+            sanitize_text(problem.detail.as_deref().unwrap_or(""))
+        );
+        let mut e = CliError::new(exit::for_http_status(status), message);
         e.status = Some(status);
         e.problem = Some(problem.raw);
         Err(e)

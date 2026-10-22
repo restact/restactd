@@ -13,7 +13,7 @@ members = ["host", "host/cwasm", "conformance", "cli", "mcp"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]
-# The one lockstep version of restactd, restact-cwasm, restact-conformance and restact-mcp. Change it
+# The one lockstep version of restactd, restact-cwasm, restact-conformance, restact-mcp and restact. Change it
 # with scripts/release/bump-version.sh (docs/project/releasing.md), never by hand.
 version = "0.0.0"
 edition = "2021"

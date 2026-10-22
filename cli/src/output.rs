@@ -16,6 +16,34 @@ pub fn sanitize(s: &str) -> String {
         .collect()
 }
 
+fn is_line_unsafe(c: char) -> bool {
+    is_unsafe(c)
+        || matches!(c, '\n' | '\t')
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+}
+
+/// `s` cleaned for ONE line of human output: everything [`sanitize`] replaces, plus `\n` and
+/// `\t`, the bidi controls (U+202A-U+202E, U+2066-U+2069) and the zero-width and format
+/// characters (U+200B-U+200F, U+2028, U+2029, U+FEFF), each by U+FFFD. A server value cannot
+/// start a line of its own or reorder the text around it.
+pub fn sanitize_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_line_unsafe(c) { '\u{fffd}' } else { c })
+        .collect()
+}
+
+/// `s` with newlines kept (so a multi-line Problem detail stays readable) and each line cleaned
+/// of everything [`sanitize_line`] removes except the newline itself.
+pub fn sanitize_text(s: &str) -> String {
+    s.split('\n')
+        .map(sanitize_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `v` as JSON text that is safe to print: serde_json already escapes the C0 range, and DEL and
 /// the C1 range are escaped here, so the text round-trips to the same value.
 pub fn json_text(v: &Value, pretty: bool) -> String {

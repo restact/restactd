@@ -4,12 +4,12 @@
 use crate::client::CliError;
 use crate::Env;
 use restact::config::{
-    credentials_path, load_config, load_credentials, parse_server_url, save_config,
+    credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config,
     save_credentials, ConfigFile, ContextEntry, Credentials,
 };
-use restact::output::{json_text, sanitize};
+use restact::output::{json_text, sanitize, sanitize_line};
 use serde_json::{json, Value};
-use std::io::Read as _;
+use std::io::{BufRead as _, Read as _};
 use std::path::PathBuf;
 
 /// What a context command prints: human text, or one JSON document under `--json`.
@@ -42,38 +42,41 @@ fn valid_name(name: &str) -> Result<(), CliError> {
     }
 }
 
-/// One line from stdin, without its line ending.
+/// The most a token line may hold, in bytes, line ending excluded.
+const MAX_TOKEN_LINE: u64 = 8192;
+
+/// One line from stdin, without its line ending. A line longer than the limit is refused rather
+/// than truncated.
 fn read_token_line() -> Result<String, CliError> {
     let mut buf = Vec::new();
     std::io::stdin()
-        .take(8192)
-        .read_until_newline(&mut buf)
+        .lock()
+        .take(MAX_TOKEN_LINE + 2)
+        .read_until(b'\n', &mut buf)
         .map_err(|e| CliError::usage(format!("cannot read the token from stdin: {e}")))?;
-    let line = String::from_utf8_lossy(&buf);
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
-}
-
-trait ReadUntilNewline {
-    fn read_until_newline(self, buf: &mut Vec<u8>) -> std::io::Result<()>;
-}
-
-impl<R: std::io::Read> ReadUntilNewline for std::io::Take<R> {
-    fn read_until_newline(self, buf: &mut Vec<u8>) -> std::io::Result<()> {
-        use std::io::BufRead as _;
-        std::io::BufReader::new(self)
-            .read_until(b'\n', buf)
-            .map(|_| ())
+    let body = buf
+        .strip_suffix(b"\n")
+        .map(|b| b.strip_suffix(b"\r").unwrap_or(b))
+        .unwrap_or(&buf);
+    if body.len() as u64 > MAX_TOKEN_LINE {
+        return Err(CliError::usage(
+            "the token read from stdin is longer than 8192 bytes",
+        ));
     }
+    // Never echo what was read: a failed parse names the problem, not the bytes.
+    String::from_utf8(body.to_vec())
+        .map_err(|_| CliError::usage("the token read from stdin is not text"))
 }
 
-/// A token is one line of visible characters; anything else could never be a valid header value.
+/// A token is one non-empty run of visible ASCII (0x21 to 0x7e): anything else could not be a
+/// header value. The token itself is never repeated in the error.
 pub fn check_token(token: &str, what: &str) -> Result<(), CliError> {
     if token.is_empty() {
         return Err(CliError::usage(format!("{what} is empty")));
     }
-    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(CliError::usage(format!(
-            "{what} contains whitespace or control characters"
+            "{what} must be visible ASCII characters with no spaces or control characters"
         )));
     }
     Ok(())
@@ -98,6 +101,19 @@ pub fn add(
         let mut c = load_credentials(&credentials_path(&cfg_path))?;
         c.set(name, &token);
         creds = Some(c);
+    } else if let Some(old) = cfg.contexts.get(name) {
+        // A token belongs to the origin it was stored for: a new origin gets none.
+        if origin_of(&old.url) != origin_of(url) {
+            let mut c = load_credentials(&credentials_path(&cfg_path))?;
+            if c.token(name).is_some() {
+                c.remove(name);
+                eprintln!(
+                    "restact: the URL of context {} changed origin, so its stored token was removed; add one with --token-stdin",
+                    sanitize_line(name)
+                );
+                creds = Some(c);
+            }
+        }
     }
     cfg.contexts.insert(
         name.to_string(),

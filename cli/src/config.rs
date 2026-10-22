@@ -136,46 +136,128 @@ pub fn credentials_path(config: &Path) -> PathBuf {
         .join("credentials.toml")
 }
 
-/// Read `config.toml`; a missing file is an empty config.
-pub fn load_config(path: &Path) -> Result<ConfigFile> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => ConfigFile::parse(&text).with_context(|| path.display().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigFile::default()),
-        Err(e) => Err(anyhow!("{}: {e}", path.display())),
+/// The most a config or credentials file may hold.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// A file opened and read once, with the permission bits of the handle it was read from.
+struct Opened {
+    text: String,
+    mode: u32,
+}
+
+/// Open `path` once, check the handle (a regular file owned by the current user, reached
+/// without following a symlink on the last component), and read it through that handle,
+/// capped at 1 MiB. `Ok(None)` means the file does not exist. The caller checks the mode.
+fn open_checked(path: &Path, what: &str) -> Result<Option<Opened>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // NOFOLLOW refuses a symlink; NONBLOCK keeps a FIFO from blocking the open.
+        opts.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            bail!(
+                "{}: the {what} is a symlink; it must be a regular file, not a link",
+                path.display()
+            )
+        }
+        Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| path.display().to_string())?;
+    if !meta.is_file() {
+        bail!(
+            "{}: the {what} is not a regular file; replace it with a regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            bail!(
+                "{}: the {what} is owned by another user; refusing to read it",
+                path.display()
+            );
+        }
+        meta.mode()
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        bail!("{}: the {what} is larger than 1 MiB", path.display());
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
+    Ok(Some(Opened { text, mode }))
+}
+
+/// Read `config.toml`; a missing file is an empty config. Returns the file's mode with it, for
+/// [`check_config_mode`].
+pub fn load_config_with_mode(path: &Path) -> Result<(ConfigFile, u32)> {
+    match open_checked(path, "config file")? {
+        Some(o) => Ok((
+            ConfigFile::parse(&o.text).with_context(|| path.display().to_string())?,
+            o.mode,
+        )),
+        None => Ok((ConfigFile::default(), 0o600)),
     }
 }
 
-/// Refuse a credentials file other users can read (or that another user owns), as ssh does with
-/// keys. `mode` is the file's `st_mode`; only the permission bits are looked at.
-pub fn check_credentials_mode(mode: u32, owner_is_self: bool) -> Result<()> {
-    if !owner_is_self {
-        bail!("the credentials file is owned by another user; refusing to read it");
-    }
-    if mode & 0o077 != 0 {
+/// Read `config.toml`; a missing file is an empty config.
+pub fn load_config(path: &Path) -> Result<ConfigFile> {
+    load_config_with_mode(path).map(|(c, _)| c)
+}
+
+/// Refuse a config file other users can write when a stored token would be used: whoever can
+/// edit it can point a context at a server of their choosing and collect the token.
+pub fn check_config_mode(path: &Path, mode: u32) -> Result<()> {
+    if mode & 0o022 != 0 {
         bail!(
-            "the credentials file has mode {:o}, which lets other users read it; fix it with `chmod 600` on that file",
+            "{}: the config file has mode {:o}, which lets other users change where your token is sent; fix it with `chmod 600` on that file",
+            path.display(),
             mode & 0o777
         );
     }
     Ok(())
 }
 
-/// Read `credentials.toml` after checking its owner and mode; a missing file is empty.
-pub fn load_credentials(path: &Path) -> Result<Credentials> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Credentials::default()),
-        Err(e) => return Err(anyhow!("{}: {e}", path.display())),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).with_context(|| path.display().to_string())?;
-        let me = rustix::process::geteuid().as_raw();
-        check_credentials_mode(meta.mode(), meta.uid() == me)
-            .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+/// Refuse a credentials file other users can read or write (or that another user owns), as
+/// ssh does with keys. `mode` is the file's `st_mode`; only the permission bits are looked at.
+pub fn check_credentials_mode(mode: u32, owner_is_self: bool) -> Result<()> {
+    if !owner_is_self {
+        bail!("the credentials file is owned by another user; refusing to read it");
     }
-    Credentials::parse(&text).with_context(|| path.display().to_string())
+    if mode & 0o077 != 0 {
+        bail!(
+            "the credentials file has mode {:o}, which lets other users read or change it; fix it with `chmod 600` on that file",
+            mode & 0o777
+        );
+    }
+    Ok(())
+}
+
+/// Read `credentials.toml` after checking its owner and mode on the opened handle; a missing
+/// file is empty.
+pub fn load_credentials(path: &Path) -> Result<Credentials> {
+    let Some(o) = open_checked(path, "credentials file")? else {
+        return Ok(Credentials::default());
+    };
+    check_credentials_mode(o.mode, true).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Credentials::parse(&o.text).with_context(|| path.display().to_string())
 }
 
 /// Create `dir` (and parents) with mode 0700 when missing.
@@ -196,7 +278,7 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 
 /// Write `bytes` to `path` through a temp file in the same directory, so a reader never sees a
 /// half-written file and the final mode is set before any content lands.
-fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(dir)?;
@@ -208,12 +290,10 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if private {
+    {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    let _ = private;
     let result = (|| -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
@@ -228,11 +308,11 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 }
 
 pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<()> {
-    write_atomic(path, cfg.to_toml().as_bytes(), false)
+    write_atomic(path, cfg.to_toml().as_bytes())
 }
 
 pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<()> {
-    write_atomic(path, creds.to_toml().as_bytes(), true)
+    write_atomic(path, creds.to_toml().as_bytes())
 }
 
 // ---- target and token resolution --------------------------------------------------------------
@@ -341,17 +421,33 @@ fn is_loopback(url: &reqwest::Url) -> bool {
 
 /// Parse a server URL: `http` or `https`, a host, and no embedded credentials.
 pub fn parse_server_url(url: &str) -> Result<reqwest::Url> {
-    let u = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid URL {url:?}: {e}"))?;
+    // Errors never repeat the URL, which may carry a password.
+    let u =
+        reqwest::Url::parse(url).map_err(|_| anyhow!("invalid server URL: it does not parse"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        bail!("invalid server URL: credentials in a URL are not supported; use RESTACT_TOKEN or `restact context add --token-stdin`");
+    }
     if !matches!(u.scheme(), "http" | "https") {
-        bail!("invalid URL {url:?}: the scheme must be http or https");
+        bail!("invalid server URL: the scheme must be http or https");
     }
     if u.host_str().is_none() {
-        bail!("invalid URL {url:?}: no host");
+        bail!("invalid server URL: no host");
     }
-    if !u.username().is_empty() || u.password().is_some() {
-        bail!("invalid URL: credentials in a URL are not supported; use RESTACT_TOKEN or `restact context add --token-stdin`");
+    if u.query().is_some() || u.fragment().is_some() {
+        bail!("invalid server URL: a query or fragment is not allowed; give only scheme, host, port and an optional path");
     }
     Ok(u)
+}
+
+/// The scheme, host and port of a server URL, for comparing two contexts' origins. `None` when
+/// the URL does not parse.
+pub fn origin_of(url: &str) -> Option<(String, String, Option<u16>)> {
+    let u = reqwest::Url::parse(url).ok()?;
+    Some((
+        u.scheme().to_string(),
+        u.host_str()?.to_ascii_lowercase(),
+        u.port_or_known_default(),
+    ))
 }
 
 /// Refuse to send a token over plain `http://` to a host that is not the local machine, unless
