@@ -295,6 +295,61 @@ cap_leg() {
   qbody "[cap] a within-cap limit is honored exactly" '{"n":250,"more":true}'      q:shape '{"prefix":"big/","limit":250}'
 }
 
+# Argument validation by the trusted runner: a malformed obj.query / obj.set_at_if call is a
+# catchable `invalid-input` (422 when uncaught); a stale swap is 412; a swap from a function is 403.
+VAL_CATCH='def t(f):
+    try:
+        f()
+        return "ok"
+    except Exception as e:
+        return "invalid-input" if "invalid-input" in str(e) else "other:" + str(e)[:60]
+def invoke(i):
+    return {
+        "limit_neg": t(lambda: obj.query(limit=-1)),
+        "limit_str": t(lambda: obj.query(limit="5")),
+        "descending_int": t(lambda: obj.query(descending=1)),
+        "prefix_int": t(lambda: obj.query(prefix=5)),
+        "predicate_str": t(lambda: obj.query(predicate="a=b")),
+        "predicate_missing": t(lambda: obj.query(predicate={"key": "a"})),
+        "cursor_int": t(lambda: obj.query(cursor=5)),
+        "cursor_missing": t(lambda: obj.query(cursor={"order_value": "x"})),
+        "unknown_kwarg": t(lambda: obj.query(orderBy="x")),
+        "too_many": t(lambda: obj.query("a", None, False, None, 1, None, 7)),
+        "twice": t(lambda: obj.query("a", prefix="b")),
+        "cas_noargs": t(lambda: obj.set_at_if()),
+        "cas_value_int": t(lambda: obj.set_at_if("val/a", "n", 5)),
+        "cas_expected_int": t(lambda: obj.set_at_if("val/a", "n", "v", 5)),
+        "cas_bad_kwarg": t(lambda: obj.set_at_if("val/a", "n", "v", bogus=1)),
+    }'
+VAL_UNCAUGHT='def invoke(i):
+    return obj.query(limit=-1)'
+VAL_STALE='def invoke(i):
+    obj.set_at_if("val/z", "n", "v", "never-written")
+    return "ok"'
+VAL_FNCAS='def invoke(i):
+    obj.set_at_if("val/f", "n", "v")
+    return "ok"'
+
+validation_matrix() {
+  local p="$1" k out
+  say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
+  dep "[$p] deploy val:catch"    'val:catch'    action   "$VAL_CATCH"
+  dep "[$p] deploy val:uncaught" 'val:uncaught' function "$VAL_UNCAUGHT"
+  dep "[$p] deploy val:stale"    'val:stale'    action   "$VAL_STALE"
+  dep "[$p] deploy val:fncas"    'val:fncas'    function "$VAL_FNCAS"
+  out="$(curl -gs -X POST --data x "$B/v1/val:catch")"
+  for k in limit_neg limit_str descending_int prefix_int predicate_str predicate_missing cursor_int cursor_missing \
+           unknown_kwarg too_many twice cas_noargs cas_value_int cas_expected_int cas_bad_kwarg; do
+    case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
+  done
+  code "[$p] an uncaught malformed query is 422"          422 "$B/v1/val:uncaught"
+  body "[$p] ...naming invalid-input"                     '"restact_code":"invalid-input"' "$B/v1/val:uncaught"
+  code "[$p] a stale set_at_if is 412"                    412 -X POST --data x "$B/v1/val:stale"
+  code "[$p] set_at_if from a function verb is 403"       403 "$B/v1/val:fncas"
+  body "[$p] ...naming forbidden-side-effect"             '"restact_code":"forbidden-side-effect"' "$B/v1/val:fncas"
+  nbody "[$p] the refused swap wrote nothing"             '"n":"v"' "$B/v1/val/f"
+}
+
 cas_matrix() {
   local p="$1" n=8 codes c bad5xx=0 got missing="" i
   say "[$p] obj.set_at_if(): create-if-absent, swap, stale, retry loop"
@@ -357,6 +412,7 @@ for t in object-self-path verb-object-query object-cas identity-invoker text/x-p
 done
 # Isolated calls restore every deployed verb in the worker (the runner blob is read once per verb), so a call costs more with each verb deployed;
 # the 8-appender cas cell runs first, while few verbs exist.
+validation_matrix "inproc"
 cas_matrix "inproc"
 path_matrix "inproc"
 query_matrix "inproc"
@@ -416,6 +472,7 @@ start_host RESTACT_ISOLATION=process || exit 1
 for t in object-self-path verb-object-query object-cas identity-invoker; do
   body "discovery advertises $t (isolation)" "$t" "$B/.well-known/restact"
 done
+validation_matrix "isolation"
 cas_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"

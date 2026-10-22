@@ -911,6 +911,68 @@ mod tests {
         );
     }
 
+    /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
+    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. The host
+    /// imports are wasm-only (a native call would abort), so a call that wrongly got past the
+    /// validation would crash this test instead of passing it.
+    #[test]
+    fn malformed_object_calls_raise_invalid_input_before_any_import() {
+        let cases: &[(&str, &str)] = &[
+            ("limit_neg", "obj.query(limit=-1)"),
+            ("limit_huge", "obj.query(limit=2**40)"),
+            ("limit_str", "obj.query(limit='5')"),
+            ("limit_float", "obj.query(limit=5.0)"),
+            ("limit_bool_pos", "obj.query('p', None, False, None, 'x')"),
+            ("descending_int", "obj.query(descending=1)"),
+            ("descending_str", "obj.query(descending='yes')"),
+            ("prefix_int", "obj.query(prefix=5)"),
+            ("prefix_list", "obj.query(['a'])"),
+            ("order_by_int", "obj.query(order_by=7)"),
+            ("order_by_list", "obj.query(order_by=['a'])"),
+            ("predicate_str", "obj.query(predicate='slot=A')"),
+            ("predicate_missing_value", "obj.query(predicate={'key': 'slot'})"),
+            ("predicate_missing_key", "obj.query(predicate={'value': 'A'})"),
+            ("predicate_nonstr_value", "obj.query(predicate={'key': 'slot', 'value': 1})"),
+            ("predicate_nonstr_key", "obj.query(predicate={'key': 1, 'value': 'A'})"),
+            ("predicate_list", "obj.query(predicate=['slot', 'A'])"),
+            ("cursor_int", "obj.query(cursor=5)"),
+            ("cursor_missing_path", "obj.query(cursor={'order_value': 'x'})"),
+            ("cursor_missing_order_value", "obj.query(cursor={'path': 'x'})"),
+            ("cursor_nonstr_member", "obj.query(cursor={'order_value': 1, 'path': 'x'})"),
+            ("cursor_list", "obj.query(cursor=['x', ''])"),
+            ("unknown_kwarg", "obj.query(orderBy='x')"),
+            ("unknown_kwarg_with_valid", "obj.query(limit=1, bogus=2)"),
+            ("too_many_positionals", "obj.query('a', None, False, None, 1, None, 7)"),
+            ("positional_and_kwarg", "obj.query('a', prefix='b')"),
+            ("limit_twice", "obj.query('a', None, False, None, 1, limit=2)"),
+            ("set_at_if_no_args", "obj.set_at_if()"),
+            ("set_at_if_one_arg", "obj.set_at_if('p')"),
+            ("set_at_if_no_value", "obj.set_at_if('p', 'n')"),
+            ("set_at_if_value_int", "obj.set_at_if('p', 'n', 5)"),
+            ("set_at_if_path_int", "obj.set_at_if(1, 'n', 'v')"),
+            ("set_at_if_name_none", "obj.set_at_if('p', None, 'v')"),
+            ("set_at_if_expected_int", "obj.set_at_if('p', 'n', 'v', 5)"),
+            ("set_at_if_expected_list", "obj.set_at_if('p', 'n', 'v', ['x'])"),
+            ("set_at_if_five_positionals", "obj.set_at_if('p', 'n', 'v', None, 'x')"),
+            ("set_at_if_unknown_kwarg", "obj.set_at_if('p', 'n', 'v', bogus=1)"),
+            ("set_at_if_wrong_kwarg_names", "obj.set_at_if('p', key='n', value='v')"),
+            ("set_at_if_positional_and_kwarg", "obj.set_at_if('p', 'n', 'v', path='q')"),
+        ];
+        for (label, call) in cases {
+            // Caught in Python: the exception names the code.
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label}: {out}");
+            // Uncaught: the invocation fails with the same code (a 422 at the HTTP edge).
+            let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+        }
+    }
+
     /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
     #[test]
     fn ambient_authority_names_and_imports_are_refused() {
