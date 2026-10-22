@@ -118,8 +118,8 @@ declare const obj: RestactObj;
 
 /** A chat message sent to a model. */
 interface RestactLlmMessage {
-  /** "user" or "assistant". */
-  role: string;
+  /** The host refuses any other role. */
+  role: "user" | "assistant";
   content: string;
 }
 

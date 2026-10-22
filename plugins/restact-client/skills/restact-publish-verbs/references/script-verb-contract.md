@@ -22,7 +22,7 @@ def invoke(input):
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
 
-## Text in, text out — the #1 authoring trap
+## Text in, and the object-value trap
 
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
   If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
@@ -34,8 +34,7 @@ def invoke(input):
   not `3`; a boolean you stored is the string `"true"` — compare with
   `=== "true"`, never truthiness. Convert explicitly on every read/write.
 - Request input is UTF-8 text (binary input is not preserved). A script can read a stored
-  binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`) and return a
-  `Uint8Array` (JS) or `bytes` (Python) unchanged; for larger values or real
+  binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`); for larger values or heavy
   transforms, author the verb in Rust/wasm.
 
 ## Capability globals

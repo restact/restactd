@@ -15,7 +15,7 @@ The script defines the entry point itself: `def invoke(input): ...`, returning a
 None, or a value that is sent as JSON.
 """
 
-from typing import NamedTuple, Optional
+from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""
@@ -129,15 +129,29 @@ class LlmCompletion:
     model: str
     usage: LlmUsage
 
+class LlmMessage(TypedDict):
+    """One chat message. The host refuses any role other than "user" or "assistant"."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+class LlmRequest(TypedDict):
+    connector: str
+    messages: list[LlmMessage]
+    system: NotRequired[Optional[str]]
+    model: NotRequired[Optional[str]]
+    max_output_tokens: NotRequired[Optional[int]]
+    temperature: NotRequired[Optional[float]]
+
 class Llm:
     """The model capability. The verb needs the llm grant, and it cannot be a function."""
 
-    def complete(self, request: dict, /) -> LlmCompletion:
+    def complete(self, request: LlmRequest, /) -> LlmCompletion:
         """Ask a model for one text completion through a connector.
 
         The dict has `connector` and `messages` (a non-empty list of `{"role", "content"}` dicts),
-        and optionally `system`, `model`, `max_output_tokens` and `temperature`. Raises if the
-        call is refused."""
+        and optionally `system`, `model`, `max_output_tokens` and `temperature`. A role other than
+        "user" or "assistant" is refused. Raises if the call is refused."""
         ...
 
 obj: Obj

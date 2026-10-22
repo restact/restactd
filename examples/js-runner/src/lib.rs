@@ -593,15 +593,25 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
             // the slice and `to_vec()` on the next line: no script runs and `ta` is held. rquickjs
             // 0.14 returns `None` for a detached buffer or an out-of-bounds view, so a stale length
             // is never read.
-            if let Some(b) = unsafe { ta.as_bytes() } {
-                return Ok(b.to_vec());
-            }
+            return match unsafe { ta.as_bytes() } {
+                Some(b) => Ok(b.to_vec()),
+                None => Err(err("script-error", "invoke returned a detached or out-of-bounds buffer")),
+            };
         } else if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
             // SAFETY: as above. The slice is copied immediately, with no JS running and `ab` held;
-            // a detached buffer yields `None`.
-            if let Some(b) = unsafe { ab.as_bytes() } {
-                return Ok(b.to_vec());
-            }
+            // a detached buffer yields `None`, which is a `script-error`.
+            return match unsafe { ab.as_bytes() } {
+                Some(b) => Ok(b.to_vec()),
+                None => Err(err("script-error", "invoke returned a detached or out-of-bounds buffer")),
+            };
+        } else if ctx
+            .globals()
+            .get::<_, Value>("ArrayBuffer")
+            .map(|ctor| obj.is_instance_of(&ctor))
+            .unwrap_or(false)
+        {
+            // `ArrayBuffer::from_object` declines a detached buffer, so it is recognised by class.
+            return Err(err("script-error", "invoke returned a detached or out-of-bounds buffer"));
         }
     }
     match ctx.json_stringify(v).map_err(|e| err("script-error", e.to_string()))? {
@@ -825,25 +835,30 @@ mod tests {
         assert_eq!(out, [2, 3, 4]);
     }
 
-    /// A detached buffer has no bytes to read, so the raw-bytes path declines it and the value takes
-    /// the JSON path, which renders `{}`. It must not crash.
+    /// A detached buffer has no bytes to read: it is a `script-error`, not an empty or `{}` body.
     #[test]
-    fn a_returned_detached_buffer_does_not_crash() {
-        let out = run(b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }", b"");
-        assert_eq!(out.expect("runs"), b"{}");
-        let out = run(b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }", b"");
-        assert_eq!(out.expect("runs"), b"{}");
+    fn a_returned_detached_buffer_is_a_script_error() {
+        for src in [
+            &b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }"[..],
+            &b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }"[..],
+        ] {
+            let e = run(src, b"").expect_err("a detached buffer is refused");
+            assert_eq!(e.code, "script-error");
+            assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
+        }
     }
 
     /// A length-tracking view over a resizable buffer shrunk below the view's offset is out of
-    /// bounds: the same `{}`, and no crash.
+    /// bounds: the same `script-error`.
     #[test]
-    fn a_returned_out_of_bounds_view_does_not_crash() {
-        let out = run(
+    fn a_returned_out_of_bounds_view_is_a_script_error() {
+        let e = run(
             b"function invoke(){ var b = new ArrayBuffer(8, {maxByteLength: 16}); var v = new Uint8Array(b, 6); b.resize(2); return v; }",
             b"",
-        );
-        assert_eq!(out.expect("runs"), b"{}");
+        )
+        .expect_err("an out-of-bounds view is refused");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
     }
 
     /// Everything else is unchanged: a string passes through, a plain array and an object are JSON.

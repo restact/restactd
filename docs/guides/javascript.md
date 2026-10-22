@@ -261,7 +261,7 @@ function invoke(input) {
 | Available | Not available |
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem |
-| `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
+| `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
 | Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
 
 Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB.

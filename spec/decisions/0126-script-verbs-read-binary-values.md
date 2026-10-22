@@ -8,13 +8,13 @@ summary: >-
   and discovery are unchanged.
 ---
 # ADR-0126 — Script verbs read binary values, capped at a quarter of the script heap (restact#559)
-
-Accepted 2026-10-21 (Chris approved D3, D7 and the content-type refusal). Driven by restact#559 and Chris's rulings of the same day: bind `get-bytes`
-and `get-bytes-at` in both runners, in the #558 branch; cap a read at a quarter of the script heap,
-checked before the copy, with an error that names the limit and points at compiled verbs; tie the
-cap to the heap, not to a new setting. Amends ADR-0053 (a script frame's `get-bytes` is capped) and
-ADR-0024/ADR-0025 (the host-runner contract gains the heap constant and a refusal form). No feature
-token (D6). Related: restact#560 (heap follows `mem_mb`), #483 (editor types), #227 (`set-bytes`).
+ Accepted 2026-10-21 (Chris approved D3, D7 and the content-type refusal). Driven by restact#559 and
+Chris's rulings of the same day: bind `get-bytes` and `get-bytes-at` in both runners, in the #558
+branch; cap a read at a quarter of the script heap, checked before the copy, with an error that
+names the limit and points at compiled verbs; tie the cap to the heap, not to a new setting. Amends
+ADR-0053 (a script frame's `get-bytes` is capped) and ADR-0024/ADR-0025 (the host-runner contract
+gains the heap constant and a refusal form). No feature token (D6). Related: restact#560 (heap
+follows `mem_mb`), #483 (editor types), #227 (`set-bytes`).
 
 ## Context
 
@@ -88,7 +88,8 @@ uncaught, it answers `507 memory-limit`, and a composing parent gets that `invoc
 - Stored data cannot carry the tag. It starts with U+0001. A header value cannot hold most control
   characters, but HTAB is legal, so a `Content-Type` is not guaranteed clean on its own;
   `ExecCtx::object_put_blob`, the one funnel for blob writes (data plane, embedding
-  API, #227's future `set-bytes`), refuses a content type with a control character (`invalid-input`). A data-plane `PUT` whose
+  API, #227's future `set-bytes`), refuses a content type with a control character
+(`invalid-input`). A data-plane `PUT` whose
   `Content-Type` holds a tab therefore gets 422.
 
 ### D4 — Code and wording
@@ -106,7 +107,9 @@ beyond "over the limit". Tests match the code, `6291456` and `compiled verb`.
 names its heap `SCRIPT_HEAP_BYTES` (replacing the literal at `lib.rs:91`); the Python runner
 renames `MAX_HEAP_BYTES` to match. A host unit test reads both runner sources (`include_str!`, test
 code only) and fails if either heap or tag differs from the host's, beside the frame pin
-(`frame.rs:53`). The runners never compute the cap. When #560 sizes the heap per verb, the host
+(`frame.rs:53`). The pin covers the heap call sites as well as the constants: it also requires the
+JS runner to size QuickJS with `SCRIPT_HEAP_BYTES` and the Python runner to size monty with it. The
+runners never compute the cap. When #560 sizes the heap per verb, the host
 sends the heap in the frame and sets `script_heap` from the same value, so the cap follows.
 
 ### D6 — Backends, stores and discovery
@@ -125,8 +128,9 @@ host's script tiers; advertising it would need an x-restact schema member, a sta
 `bytes` already does (py-runner `lib.rs:497`), completing ADR-0053's read-time transform.
 Separable; it can ship under its own issue. The runner reads the bytes with `unsafe`
 (`as_bytes`), which is sound here: no JS runs between taking the slice and copying it, and
-rquickjs 0.14 returns `None` for a detached buffer or an out-of-bounds view, which then falls
-through to the JSON path and renders `{}`; runner unit tests pin both cases.
+rquickjs 0.14 returns `None` for a detached buffer or an out-of-bounds view, which the
+runner reports as a `script-error` rather than an empty or `{}` body; runner unit tests pin both
+cases.
 
 ## Alternatives considered
 
