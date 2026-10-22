@@ -1227,8 +1227,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             Err(format!("a leading-wildcard verb must be refused under a coupled mode, got {}; body={}", dep.status, truncate(&dep.body)))
         }
     });
-    // DELETE of an object removes the verbs bound EXACTLY to it, not those matched through an `{id}`
-    // pattern, and leaves every other object's verbs alone.
+    // DELETE of an object removes the verbs bound to it and every definition whose binding path's
+    // deepest concrete ancestor is that object (`objcas/{id}`), and leaves every other object's verbs alone.
     r.run("OPT/OBJBIND-CASCADE", "§Object binding", Optional("object-binding"), |c| {
         let wc = fixture("RESTACT_FIX_WC")?;
         let ct = [("content-type", "application/wasm")];
@@ -1246,8 +1246,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("GET", "/v1/objcas", &[], None)?, 404)?;
         status(&c.send("GET", "/v1/objcas:v/meta", &[], None)?, 404)
             .map_err(|e| format!("the verb bound exactly to the deleted object must be gone: {e}"))?;
-        status(&c.send("GET", "/v1/objcas/%7Bid%7D:w/meta", &[], None)?, 200)
-            .map_err(|e| format!("a verb matched only through an {{id}} pattern is not removed: {e}"))?;
+        status(&c.send("GET", "/v1/objcas/%7Bid%7D:w/meta", &[], None)?, 404)
+            .map_err(|e| format!("a definition anchored at the deleted object must be gone: {e}"))?;
         status(&c.send("GET", "/v1/objcas2:v/meta", &[], None)?, 200)
             .map_err(|e| format!("another object's verb is untouched: {e}"))
     });
