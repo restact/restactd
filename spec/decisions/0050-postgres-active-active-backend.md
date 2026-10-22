@@ -204,6 +204,20 @@ connection is held separately from the query pool.
   so a lost NOTIFY only delays convergence to the next reconnect reconcile). The operator clean-reset
   (ADR-0047) converges the same way: a reset + re-bootstrap on one node re-notifies the bootstrap routes, and user-deployed routes the reset wiped clear on peers at their next reconnect reconcile.
 
+### Convergence bound for the verb registry
+
+Every node converges on the stored deployments and policies within a bounded time, whatever
+happens to its LISTEN connection, to a peer's NOTIFY or to one reload. A node reconciles its whole
+registry (`reload_all`) when its LISTEN connection is re-established, including a short drop the
+driver heals on its own (sqlx's `try_recv` reports it as `Ok(None)`; `recv` would swallow it), and
+every `RESTACT_PG_RESYNC_INTERVAL_SECS` (default 60, minimum 1; `0` is refused at startup, there is
+no off switch). The interval costs one read of the deployments table per node per tick, and it also
+heals a failed `pg_notify` or a failed single-route reload. `reload_all` never drops a verb that is
+in the store: each removal candidate is re-checked against the store (an indexed single-row read)
+before it goes, so a deploy that commits and indexes between the snapshot and the drop survives.
+A reconcile that races a removal on the same node can briefly resurrect the route; the next one
+removes it.
+
 ## Consequences
 
 - N stateless nodes behind a load balancer share writes, fire each schedule/subscription exactly

@@ -155,17 +155,43 @@ struct Entry {
     /// key; the uploaded one shadows the native default at resolution time (so
     /// removing the upload re-exposes the default).
     is_native: bool,
+    /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
+    stamp: u64,
+}
+
+thread_local! {
+    /// While set, an `insert` on this thread leaves an entry that was written locally after the
+    /// floor alone (see [`Registry::with_floor`]).
+    static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
     inner: RwLock<Vec<Entry>>,
+    /// Monotonic write sequence: every insert takes the next value as its entry's stamp.
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl Registry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The current write sequence. A reconcile takes it BEFORE it reads the store: an entry whose
+    /// stamp is above it was written on this node after that read began, so the read is older
+    /// than the entry and must not overwrite or remove it (read-your-writes on the writing node).
+    pub fn mark(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Run `f` with the reconcile floor `floor` (from [`mark`](Self::mark)) set on this thread:
+    /// every `insert` inside `f` skips a same-key entry written after `floor`.
+    pub fn with_floor<R>(&self, floor: u64, f: impl FnOnce() -> R) -> R {
+        let prev = RECONCILE_FLOOR.with(|c| c.replace(Some(floor)));
+        let r = f();
+        RECONCILE_FLOOR.with(|c| c.set(prev));
+        r
     }
 
     /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
@@ -210,8 +236,14 @@ impl Registry {
         // Replace a prior entry of the SAME kind at this key (an upload replaces an
         // upload, a native default replaces a native default), but let an upload and
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
+        if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
+            if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
+                return;
+            }
+        }
         w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
-        w.push(Entry { path, verb, dv: Arc::new(dv), is_native });
+        let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -448,6 +480,15 @@ impl Registry {
         let mut w = self.inner.write_safe();
         let before = w.len();
         w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
+        w.len() != before
+    }
+
+    /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.
+    pub fn remove_exact_unless_newer(&self, object_path: &str, verb: &str, floor: u64) -> bool {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        let before = w.len();
+        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor));
         w.len() != before
     }
 

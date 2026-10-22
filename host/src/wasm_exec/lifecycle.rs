@@ -379,6 +379,8 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
+        // Taken before the store read: an entry this node writes after it is newer than the read.
+        let floor = self.ctx.registry.mark();
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
         // scan `deployments` once per node per deploy.
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
@@ -398,23 +400,30 @@ impl WasmtimeExecutor {
         };
         match rec {
             Some(rec) => {
-                self.index_one(&rec);
+                self.ctx.registry.with_floor(floor, || self.index_one(&rec));
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact(object_path, verb);
+                self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
             }
         }
     }
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every stored
     /// deployment and DROP any in-memory entry the store no longer has. Run by the
-    /// deployment listener on each (re)connect, so a NOTIFY missed during a disconnect
-    /// can't leave a route permanently stale (the control-plane analogue of the event
-    /// catch-up drain).
+    /// deployment listener on each (re)connect and periodically, so a NOTIFY missed
+    /// during a disconnect can't leave a route permanently stale (the control-plane
+    /// analogue of the event catch-up drain).
+    ///
+    /// Read-your-writes: the snapshot is older than anything this node writes while the
+    /// reconcile runs. Entries written after the snapshot began (see `Registry::mark`) are
+    /// neither replaced nor dropped, a drop candidate is re-checked against the store, and a
+    /// route absent from the registry is re-read before it is re-added (a local removal since
+    /// the snapshot must not be undone). A verb that is in the store is never dropped.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_all(&self) {
+        let floor = self.ctx.registry.mark();
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
@@ -430,15 +439,43 @@ impl WasmtimeExecutor {
             Err(_) => return, // unreachable: the Worker role never writes
         };
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
-        // Drop entries the store no longer carries (a peer removed them during a gap).
+        // Drop entries the store no longer carries (a peer removed them during a gap), each
+        // re-checked against the store with an indexed single-row read first.
         for d in self.ctx.registry.descriptors() {
-            if !want.contains(&d.route) {
-                let (object_path, verb) = split_route(&d.route);
-                self.ctx.registry.remove_exact(object_path, verb);
+            if want.contains(&d.route) {
+                continue;
+            }
+            match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
+                Ok(None) => {
+                    let (object_path, verb) = split_route(&d.route);
+                    self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                }
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    let route = crate::egress::escape_field(&d.route);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
+                        "warning: registry reconcile kept '{route}': store re-check failed: {e}"
+                    );
+                }
             }
         }
         for rec in &recs {
-            self.index_one(rec);
+            let (object_path, verb) = split_route(&rec.route);
+            if self.ctx.registry.exists_exact_uploaded(object_path, verb) {
+                self.ctx.registry.with_floor(floor, || self.index_one(rec));
+                continue;
+            }
+            // Not in the registry: new from a peer, or removed here since the snapshot.
+            match self.store.deployment(&crate::registry::canonical_route(&rec.route)) {
+                Ok(Some(fresh)) => {
+                    self.ctx.registry.with_floor(floor, || self.index_one(&fresh));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.ctx.registry.with_floor(floor, || self.index_one(rec));
+                }
+            }
         }
     }
 

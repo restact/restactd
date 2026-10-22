@@ -3971,6 +3971,42 @@ mod tests {
         assert!(node.resolve_kind("ghost:boo").is_none(), "an entry the store never had is still dropped");
     }
 
+    /// restact#579/#580: read-your-writes on the writing node. A policy change and a removal
+    /// that complete after a reconcile read its snapshot are not undone by that (older)
+    /// snapshot when the reconcile applies it.
+    #[test]
+    fn reload_all_does_not_undo_a_local_write_made_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("pol:run", &demo, deploy_opts()).expect("deploy pol");
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy gone");
+        assert!(!node.verb_policy("pol:run").expect("policy").execute.is_empty());
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let mut o = deploy_opts();
+            o.policy.execute.clear();
+            racer.deploy("pol:run", &racer_demo, o).expect("policy change racing the reconcile");
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(
+            node.verb_policy("pol:run").expect("policy").execute.is_empty(),
+            "an older snapshot must not restore a policy this node has since changed"
+        );
+        assert!(node.resolve_kind("gone:run").is_none(), "an older snapshot must not resurrect a removed verb");
+    }
+
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
     /// `registry.insert` + `notify_registry_change` path an ordinary redeploy
     /// takes (D4's own text: "a direct write would leave PG peer nodes serving

@@ -264,6 +264,7 @@ pub struct PgBackends {
 /// Connect the PostgreSQL backend (running migrations once) and build all the backends
 /// over the shared connection backend. Also starts the background prune loop.
 pub fn connect(url: &str) -> io::Result<PgBackends> {
+    let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
     Ok(PgBackends {
@@ -273,7 +274,7 @@ pub fn connect(url: &str) -> io::Result<PgBackends> {
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
-        event_transport: Arc::new(PgEventTransport::new(backend)),
+        event_transport: Arc::new(PgEventTransport::new(backend, resync)),
     })
 }
 
@@ -472,6 +473,32 @@ async fn connect_pool_with_retry(
     Err(last)
 }
 
+/// Default for `RESTACT_PG_RESYNC_INTERVAL_SECS`: one read of the deployments table per
+/// node per minute, which bounds how long a node can serve a stale verb or policy.
+const DEFAULT_RESYNC_INTERVAL_SECS: u64 = 60;
+
+/// Parse `RESTACT_PG_RESYNC_INTERVAL_SECS`: whole seconds, at least 1. There is no "off":
+/// the periodic reconcile is what bounds convergence, so `0` and non-numbers are refused.
+pub(crate) fn resync_interval() -> io::Result<Duration> {
+    match std::env::var("RESTACT_PG_RESYNC_INTERVAL_SECS") {
+        Err(std::env::VarError::NotPresent) => parse_resync_interval(None),
+        Err(e) => Err(io::Error::other(format!("RESTACT_PG_RESYNC_INTERVAL_SECS: {e}"))),
+        Ok(v) => parse_resync_interval(Some(&v)),
+    }
+}
+
+fn parse_resync_interval(raw: Option<&str>) -> io::Result<Duration> {
+    match raw {
+        None => Ok(Duration::from_secs(DEFAULT_RESYNC_INTERVAL_SECS)),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n >= 1 => Ok(Duration::from_secs(n)),
+            _ => Err(io::Error::other(format!(
+                "RESTACT_PG_RESYNC_INTERVAL_SECS must be a whole number of seconds, at least 1 (got '{v}')"
+            ))),
+        },
+    }
+}
+
 /// Parse `RESTACT_PG_ALLOW_PLAINTEXT` (restact#416): `1`/`true`/`on`/`yes` allow;
 /// unset or `0`/`false`/`off`/`no` refuse; anything else is an error.
 fn plaintext_optout() -> io::Result<bool> {
@@ -523,10 +550,20 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{connect_options, run_blocking};
+    use super::{connect_options, parse_resync_interval, run_blocking};
     use sqlx::postgres::PgSslMode;
     use std::io;
     use std::time::Duration;
+
+    #[test]
+    fn resync_interval_defaults_and_refuses_zero_and_junk() {
+        assert_eq!(parse_resync_interval(None).unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_resync_interval(Some(" 5 ")).unwrap(), Duration::from_secs(5));
+        for bad in ["0", "", "abc", "-1", "1.5"] {
+            let e = parse_resync_interval(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("RESTACT_PG_RESYNC_INTERVAL_SECS"), "{bad}: {e}");
+        }
+    }
 
     // `connect_options` reads a process-global env var; serialize the tests that mutate it.
     pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
