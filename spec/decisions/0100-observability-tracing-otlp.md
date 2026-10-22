@@ -449,17 +449,20 @@ Tail sampling is a collector concern.
 **Which resolution decides.** Each principal-resolving handler's own authorizing resolution decides
 parent-vs-link for the requests it serves, and attachment happens once, there. Four call sites serve
 disjoint populations: `custom_route_handler` (embedder routes; the same resolution is the principal
-`RouteContext::mediated_call` spends, and an authentication **error** is swallowed to anonymous, so it
-yields a link, not a parent), `list_objects_handler` (`GET /v1`), `handle_v1_inner` (the data plane),
+`RouteContext::mediated_call` spends, and a credential that fails verification is refused `401` before
+any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /v1`), `handle_v1_inner` (the data plane),
 and the verb-invocation/management arm. Management routes, sub-token minting, MCP and every other
 authenticating site never call the graft decision; an inbound `traceparent` there is inert.
 
 **The rule.** A request whose deciding resolution yields a **non-anonymous** principal has its inbound
-`traceparent` adopted as the exported root's **parent**; every other request (anonymous, or an
-authentication error swallowed to anonymous) records it as a **link** only. `restact.trace.parent_source`
+`traceparent` adopted as the exported root's **parent**; every other request (anonymous) records it
+as a **link** only; a request whose credential fails verification is refused `401` and records neither. `restact.trace.parent_source`
 is `remote` on every adopted parent and `local` otherwise, so a grafted span is a labelled assertion and
 never an invisible forgery. Adopted context is **never echoed**. A malformed `traceparent` is ignored
 entirely (neither parent nor link, never an error).
+
+*Amended 2026-10-21 (restact#419):* a custom route refuses a credential that fails verification with
+the `/v1` `401` before the graft decision, so a failed credential neither parents nor links.
 
 **Graft at export (C.8, R2).** `tracing-opentelemetry` 0.34 starts the OTel span at first enter, so
 `set_parent` always returns `AlreadyStarted` by the time an auth decision exists. The mechanism is

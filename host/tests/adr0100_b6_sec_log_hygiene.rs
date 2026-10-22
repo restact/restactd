@@ -1100,6 +1100,9 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
         ("RESTACT_QUOTA_CALLS", "1"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
         ("RESTACT_OBJECT_BINDING", "implicit"),
+        // The space in the registrant's header value is the point of this test; an
+        // external subject with whitespace is refused by default (restact#325).
+        ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
     assert_eq!(
         host.deploy_js_with(

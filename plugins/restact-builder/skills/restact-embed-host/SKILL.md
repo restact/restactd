@@ -97,7 +97,7 @@ ActivityPub actor/inbox, an OAuth callback) beside `/v1`. The handler is a synch
 `Fn(RouteContext) -> Result<RouteResponse, RouteError>` run on the blocking pool (so it may
 `block_on` outbound I/O). `RouteContext.exec` is a **narrowed** read/query/invoke handle —
 it deliberately omits the control plane, so a route can't reach `reset`/`remove`/`set_policy`.
-**Auth is the handler's concern** (verify HTTP signatures, or use `Principal::anonymous`).
+The host rejects a presented-but-invalid credential with `401` before the handler runs; no credential runs as anonymous. Beyond that, auth is the handler's concern (verify HTTP signatures, or use `Principal::anonymous`). A path at or under `/v1` makes the host refuse to start.
 
 ## Non-negotiable rules
 

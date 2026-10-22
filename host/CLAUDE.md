@@ -18,7 +18,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
-  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; after a successful mutation the
+  ADR-0023; `DELETE` + the coupled-mode verb cascade (`Registry::verbs_anchored_at`: every definition anchored at the object) are ADR-0030/0118; after a successful mutation the
   engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
@@ -104,7 +104,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
   `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants. A
   `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
-  shadows (`most_specific` ranks `(specificity, is_uploaded)`; un-deploying re-exposes the native).
+  shadows (`most_specific` ranks `(rank, is_uploaded)`, `rank` the per-segment literal flags compared from the left; un-deploying re-exposes the native).
   `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
   data plane and `object.get-at`).
 - **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed

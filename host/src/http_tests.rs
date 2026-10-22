@@ -114,6 +114,7 @@ pub(crate) fn mk_state_bound(
         exec,
         jwt_secret: jwt,
         trusted_headers,
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -567,6 +568,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: None,
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -11067,6 +11069,7 @@ fn oidc_state() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: Some(verifier),
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -15103,8 +15106,8 @@ async fn mediated_call_refuses_an_anonymous_caller() {
 async fn mediated_call_refuses_an_unverifiable_bearer() {
     let app = egress_probe_app(egress_state(true));
     let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body, "egress-denied");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.contains("egress-denied"), "the handler must not run: {body}");
 }
 
 /// The whole chain over the real route surface, as the connector's owner: the

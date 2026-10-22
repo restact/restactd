@@ -634,6 +634,33 @@ impl Executor for ProcessExecutor {
     fn withdraw_script_runtime(&self, media_type: &str) {
         self.inner.withdraw_script_runtime(media_type)
     }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_deploy(route, bytes, want_wasm, opts)
+    }
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: crate::wasm_exec::PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.inner.commit_deploy(route, bytes, prepared, opts)
+    }
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError> {
+        self.inner.object_create_held(object_path, principal)
+    }
+    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
+        self.inner.object_fire_created(object_path, principal)
+    }
+    fn object_discard_created(&self, object_path: &str) {
+        self.inner.object_discard_created(object_path)
+    }
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
         self.inner.register_script_runtime(media_type, wasm)
     }
