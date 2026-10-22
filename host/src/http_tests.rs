@@ -22411,16 +22411,70 @@ async fn private_and_shared_state() -> (Arc<AppState>, String, String) {
     (st, alice, bob)
 }
 
-/// DELETE of an object the caller may not read answers like GET and like an absent object.
+/// The whole observable response, normalised so two answers about different paths compare equal
+/// when they say the same thing: status, content type, the SET of other header names (so an
+/// ETag or policy header that one answer carries and the other lacks shows up), and the body
+/// with the request path blanked.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    status: StatusCode,
+    content_type: Option<String>,
+    other_headers: std::collections::BTreeSet<String>,
+    body: String,
+}
+
+async fn answer(state: &Arc<AppState>, req: Request<Body>, path: &str) -> Answer {
+    let (status, h, b) = send(state, req).await;
+    let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from);
+    let other_headers = h
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .filter(|k| !matches!(k.as_str(), "content-length" | "content-type" | "date"))
+        .collect();
+    let body = String::from_utf8_lossy(&b)
+        .replace(&format!("/v1/{path}"), "<P>")
+        .replace(path, "<P>");
+    Answer { status, content_type, other_headers, body }
+}
+
+fn req_as(method: &str, path: &str, token: &str, ctype: &str, body: &[u8]) -> Request<Body> {
+    raw_req(method, &format!("/v1/{path}"), Some(token), ctype, body, &[])
+}
+
+/// A governed state where alice's marked anchor `ws` is owner-only: `ws/priv` exists and bob
+/// cannot read it; `ws/ghost` is truly absent. A non-reader's write to an absent child of an
+/// anchor they cannot read is answered 404 (governed creation), so it is the absent baseline
+/// for a PUT.
+async fn governed_private_state() -> (Arc<AppState>, String, String) {
+    let st = auth_state_governed();
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    (st, alice, bob)
+}
+
+/// DELETE of an object the caller may not read answers like GET and like an absent object:
+/// the same status, problem body and headers.
 #[tokio::test]
 async fn delete_of_an_unreadable_object_is_404_like_get() {
     let (st, alice, bob) = private_and_shared_state().await;
     assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
-    assert_eq!(delete_as(&st, "/v1/p/absent", &bob).await, StatusCode::NOT_FOUND, "absent baseline");
+    let absent = answer(&st, req_as("DELETE", "p/absent", &bob, "", b""), "p/absent").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable = answer(&st, req_as("DELETE", "p/priv", &bob, "", b""), "p/priv").await;
     assert_eq!(
-        delete_as(&st, "/v1/p/priv", &bob).await,
-        StatusCode::NOT_FOUND,
-        "a caller who cannot read the object learns nothing more from DELETE than from GET"
+        unreadable, absent,
+        "a caller who cannot read the object gets the whole absent-object response from DELETE"
     );
     assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.0, StatusCode::OK, "the object is untouched");
 }
@@ -22439,19 +22493,71 @@ async fn put_to_an_unreadable_object_is_404_like_get() {
     assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
 
-/// PATCH of an object the caller may not read answers exactly as for an absent object. (A bare
-/// data object has no PATCH handler, so both answer the same status today; this pins that the two
-/// stay identical.)
+/// A JSON PUT by a non-reader to an existing object answers with the whole response a PUT to an
+/// absent path under the same unreadable governing anchor gets: status, problem body, headers.
 #[tokio::test]
-async fn patch_of_an_unreadable_object_is_404_like_get() {
+async fn put_json_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
+    let (st, alice, bob) = governed_private_state().await;
+    let body = br#"{"k":"mine"}"#;
+    let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/json", body), "ws/ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
+    assert_eq!(unreadable, absent, "PUT must not tell a non-reader the object exists");
+    assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A binary (non-JSON) PUT by a non-reader to an existing object answers exactly as a binary PUT
+/// to an absent path under the same anchor does, and stores nothing.
+#[tokio::test]
+async fn put_blob_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
+    let (st, alice, bob) = governed_private_state().await;
+    let body = b"\x00\x01bob-bytes";
+    let absent =
+        answer(&st, req_as("PUT", "ws/ghost", &bob, "application/octet-stream", body), "ws/ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable =
+        answer(&st, req_as("PUT", "ws/priv", &bob, "application/octet-stream", body), "ws/priv").await;
+    assert_eq!(unreadable, absent, "a binary PUT must not tell a non-reader the object exists");
+    assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A binary PUT by a reader who may not write is an honest 403 (the object is readable to them).
+#[tokio::test]
+async fn put_blob_to_a_readable_unwritable_object_is_403() {
     let (st, alice, bob) = private_and_shared_state().await;
-    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
-    let absent = patch_as(&st, "/v1/p/absent", &bob, br#"{"k":"mine"}"#).await;
-    let status = patch_as(&st, "/v1/p/priv", &bob, br#"{"k":"mine"}"#).await;
-    assert_eq!(
-        status, absent,
-        "PATCH of an object the caller cannot read answers exactly as for an absent object"
-    );
+    assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
+    let r = answer(&st, req_as("PUT", "p/shared", &bob, "application/octet-stream", b"\x01\x02"), "p/shared").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(get_as(&st, "/v1/p/shared", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A `$policy` write by a non-reader to a marked anchor they cannot read answers as the plain
+/// write to the same anchor does (and as an absent object does): no anchor detail, no 403.
+#[tokio::test]
+async fn policy_put_on_an_unreadable_marked_anchor_answers_as_absent() {
+    let (st, alice, bob) = governed_private_state().await;
+    assert_eq!(get_as(&st, "/v1/ws", &bob).await.0, StatusCode::NOT_FOUND, "the anchor is unreadable to bob");
+    let plain = answer(&st, req_as("PUT", "ws", &bob, "application/json", br#"{"k":"mine"}"#), "ws").await;
+    assert_eq!(plain.status, StatusCode::NOT_FOUND, "the plain write is already answered as absent");
+    let seize = br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+    let policy = answer(&st, req_as("PUT", "ws", &bob, "application/json", seize), "ws").await;
+    assert_eq!(policy, plain, "a $policy write must not reveal the anchor to a non-reader");
+    assert!(!policy.body.to_lowercase().contains("anchor"), "no anchor detail: {}", policy.body);
+    assert_eq!(get_as(&st, "/v1/ws/priv", &alice).await.0, StatusCode::OK, "governance untouched");
+    assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob was not admitted");
+}
+
+/// A bare data object has no PATCH handler, so PATCH of an unreadable object and of an absent
+/// one both answer 405; this pins that the two whole responses (status, `Allow`, body) are
+/// identical.
+#[tokio::test]
+async fn patch_of_an_unreadable_object_answers_405_exactly_as_an_absent_one() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    let body = br#"{"k":"mine"}"#;
+    let absent = answer(&st, req_as("PATCH", "p/absent", &bob, "application/json", body), "p/absent").await;
+    assert_eq!(absent.status, StatusCode::METHOD_NOT_ALLOWED, "absent baseline");
+    let unreadable = answer(&st, req_as("PATCH", "p/priv", &bob, "application/json", body), "p/priv").await;
+    assert_eq!(unreadable, absent);
     assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
 
@@ -23330,4 +23436,108 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
     }
     assert_eq!(get_as(&st, "/v1/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
+}
+
+// =========================================================================
+// A verb's `set-at` / `set-at-if` on an object its caller may not read is answered as an absent
+// target is, in every consistency mode; a reader without write access gets `forbidden`.
+// =========================================================================
+
+/// Governed state (so a non-reader's write to an absent path under an unreadable anchor is the
+/// not-found baseline): alice's owner-only anchor `ws` holds `ws/priv`; `ws/shared` is readable
+/// by bob but writable only by the owner. Deploys a public `vt:w` verb whose input is
+/// `<path>`; it `set-at`s (or `set-at-if`s) one property there and reports what the guest saw.
+async fn verb_write_state(atomic: bool, cas: bool) -> Option<(Arc<AppState>, String, String)> {
+    let st = if atomic { js_atomic_governed_state()? } else { js_governed_state()? };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/shared",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let call = if cas { r#"obj.setAtIf(String(i),"x","y",undefined)"# } else { r#"obj.setAt(String(i),"x","y")"# };
+    let src = format!(
+        r#"function invoke(i){{ try {{ {call}; return "wrote"; }} catch(e){{ return "refused:"+String((e&&e.message)||e); }} }}"#
+    );
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=vt:w&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        &src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    Some((st, alice, bob))
+}
+
+async fn verb_write(st: &Arc<AppState>, who: &str, path: &str) -> String {
+    let (s, b) = post_as(st, "/v1/vt:w", who, path.as_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "the verb must not trap: {b}");
+    b
+}
+
+async fn verb_unreadable_write_is_not_found(atomic: bool) {
+    let Some((st, alice, bob)) = verb_write_state(atomic, false).await else { return };
+    assert_eq!(verb_write(&st, &alice, "ws/priv").await, "wrote", "vacuity: the owner may write it");
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
+    let unreadable = verb_write(&st, &bob, "ws/priv").await;
+    assert_eq!(unreadable, absent, "a verb's write to an unreadable object is answered as to an absent one");
+    assert!(
+        !unreadable.contains("sub-verb") && !unreadable.contains("deployed"),
+        "an object write's not-found must not name sub-verbs: {unreadable}"
+    );
+    let shared = verb_write(&st, &bob, "ws/shared").await;
+    assert!(shared.contains("forbidden"), "a reader without write access is forbidden: {shared}");
+    assert!(!shared.contains("not-found"), "{shared}");
+}
+
+#[tokio::test]
+async fn verb_set_at_on_an_unreadable_object_is_not_found() {
+    verb_unreadable_write_is_not_found(false).await;
+}
+
+#[tokio::test]
+async fn verb_set_at_on_an_unreadable_object_is_not_found_atomic_invocation() {
+    verb_unreadable_write_is_not_found(true).await;
+}
+
+/// `set-at-if` is a conditional-consistency feature; under atomic invocation it is refused
+/// before any existence check, so there the two targets must simply answer the same.
+#[tokio::test]
+async fn verb_set_at_if_on_an_unreadable_object_is_not_found() {
+    let Some((st, alice, bob)) = verb_write_state(false, true).await else { return };
+    assert_eq!(verb_write(&st, &alice, "ws/priv").await, "wrote", "vacuity: the owner may write it");
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
+    let unreadable = verb_write(&st, &bob, "ws/priv").await;
+    assert_eq!(unreadable, absent);
+    assert!(!unreadable.contains("sub-verb") && !unreadable.contains("deployed"), "{unreadable}");
+    let shared = verb_write(&st, &bob, "ws/shared").await;
+    assert!(shared.contains("forbidden") && !shared.contains("not-found"), "{shared}");
+}
+
+#[tokio::test]
+async fn verb_set_at_if_gives_the_same_answer_for_unreadable_and_absent_atomic_invocation() {
+    let Some((st, _alice, bob)) = verb_write_state(true, true).await else { return };
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.contains("unsupported-consistency"), "the intercept must fire: {absent}");
+    assert_eq!(verb_write(&st, &bob, "ws/priv").await, absent);
 }

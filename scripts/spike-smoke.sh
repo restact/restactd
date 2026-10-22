@@ -933,6 +933,15 @@ else
     PP="$(d_status -X PATCH "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv")"
     [ "$PA" = "$PP" ] && ok "unreadable object: PATCH answers as for an absent object (HTTP $PP)" \
       || bad "unreadable object: PATCH answered $PP, an absent object $PA"
+    # A binary (non-JSON) PUT is answered as the JSON PUT is: 404, with the same problem body.
+    check_code "unreadable object: binary PUT is 404 like GET" 404 -X PUT "${BH[@]}" \
+      -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/priv"
+    UJ="$(curl -gs -X PUT "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv")"
+    UB="$(curl -gs -X PUT "${BH[@]}" -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/priv")"
+    [ -n "$UJ" ] && [ "$UJ" = "$UB" ] && ok "unreadable object: binary PUT body matches the JSON PUT body" \
+      || bad "unreadable object: binary PUT body differs from the JSON PUT body ($UB vs $UJ)"
+    check_code "readable but not writable: binary PUT is 403" 403 -X PUT "${BH[@]}" \
+      -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/ro"
     check_code "unreadable object: still there for the owner" 200 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/priv"
     check_code "readable object: GET is 200" 200 "${BH[@]}" "$DB/v1/dgspike/ro"
     check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
