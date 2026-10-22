@@ -53,3 +53,48 @@ pub fn missing(class: Artifact, what: &str) {
     }
     eprintln!("  (skip) {what} unavailable");
 }
+
+/// Strip the per-package variables `cargo test` exports to the test process from a NESTED
+/// `cargo build` command (restact#411). Cargo reads them while fingerprinting: ring's build
+/// script declares `rerun-if-env-changed=CARGO_MANIFEST_DIR`, so a child cargo that inherits it
+/// flips ring's fingerprint (so does `OUT_DIR`, which build scripts also watch) against every plain `cargo build`, rebuilding ring, rustls, ureq and
+/// restactd each way. `CARGO_HOME`, `CARGO_TARGET_DIR` and the rustflags variables are kept: they
+/// legitimately shape the build.
+pub fn scrub_nested_cargo_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let Some(k) = k.to_str() else { continue };
+        let per_package = k.starts_with("CARGO_PKG_")
+            || matches!(
+                k,
+                "CARGO_MANIFEST_DIR"
+                    | "CARGO_MANIFEST_PATH"
+                    | "CARGO_CRATE_NAME"
+                    | "CARGO_BIN_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_TARGET_TMPDIR"
+                    | "CARGO_MANIFEST_LINKS"
+                    | "OUT_DIR"
+            )
+            || k.starts_with("CARGO_BIN_EXE_")
+            || k.starts_with("CARGO_CFG_")
+            || k.starts_with("CARGO_FEATURE_");
+        if per_package {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    #[test]
+    fn nested_cargo_build_drops_manifest_dir() {
+        // `cargo test` exports CARGO_MANIFEST_DIR to this process.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let mut cmd = std::process::Command::new("cargo");
+        super::scrub_nested_cargo_env(&mut cmd);
+        let removed = cmd
+            .get_envs()
+            .any(|(k, v)| k == "CARGO_MANIFEST_DIR" && v.is_none());
+        assert!(removed, "CARGO_MANIFEST_DIR must be removed from the nested build");
+    }
+}

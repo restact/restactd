@@ -3305,6 +3305,8 @@ fn host_binary() -> Option<PathBuf> {
                 features.push("otel");
             }
             let mut cmd = std::process::Command::new(env!("CARGO"));
+            // restact#411: cargo test's per-package env would flip ring's fingerprint.
+            crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
             cmd.args(["build", "--bin", "restactd"]);
             if !features.is_empty() {
                 cmd.arg(format!("--features={}", features.join(",")));
