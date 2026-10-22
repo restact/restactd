@@ -140,6 +140,7 @@ done
 code "the 60th extra script verb is deployed" 200 -X POST --data-binary 'x' "$B/v1/many:v60"
 MANY="$(min5)"
 [ ! -s "$BADF" ] && ok "every sampled call returned 200" || bad "a sampled call did not return 200"
+rm -f "$BADF"
 [ "$MANY" -le $(( BASE * 2 + 100 )) ] && ok "call with 60 more verbs deployed ${MANY}ms vs ${BASE}ms before (within 2x)" \
   || bad "call with 60 more verbs deployed took ${MANY}ms vs ${BASE}ms before: cost grows with deployed verbs"
 

@@ -498,8 +498,7 @@ impl WasmtimeExecutor {
     }
 
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
-    /// the record; only a record that predates persisted imports falls back to a
-    /// one-time compile to recover them. The runnable component is compiled on
+    /// the record, which is authoritative. The runnable component is compiled on
     /// first invocation.
     pub(crate) fn index_record(
         &self,
