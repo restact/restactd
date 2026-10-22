@@ -794,12 +794,12 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
-        create_only: bool,
+        pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(object_path, principal, value, other, create_only)
+        self.inner.secret_mount_put(object_path, principal, value, other, pre)
     }
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal)
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(object_path, principal, pre)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(

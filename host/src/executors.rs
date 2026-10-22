@@ -505,12 +505,17 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
-        create_only: bool,
+        pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError>;
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
     /// backend before removing the reference.
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError>;
+    fn secret_mount_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        pre: &crate::Preconditions,
+    ) -> Result<(), InvokeError>;
 }
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates

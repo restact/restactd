@@ -432,12 +432,11 @@ impl WasmtimeExecutor {
                 )));
             }
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
-            // `If-Match` / `If-None-Match` run here, inside the lock, after the
-            // existence and delete-authority gates, so a caller who may not
-            // delete gets `403` and an absent object `404`, never `412`.
-            if let Some(pre) = pre {
-                self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
-            }
+            // `If-Match` / `If-None-Match` run inside the lock, after the
+            // existence, delete-authority and (coupled mode) bound-verb authority
+            // gates, so a caller who may not delete gets `403` and an absent
+            // object `404`, never `400` or `412`.
+            let mut pending_pre = pre;
             // Snapshot NOW: the delete gate above just confirmed this delete
             // proceeds, and `attrs` is exactly the object's state the instant before
             // it is removed — the same instant a `GET` would have read.
@@ -470,6 +469,9 @@ impl WasmtimeExecutor {
                             )));
                         }
                     }
+                }
+                if let Some(pre) = pending_pre.take() {
+                    self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
                 // Authorized: a verb bound to a concrete object has that object AS its
                 // definition path, so the only shared-state key to prune is `@shared/<object>`.
@@ -507,6 +509,9 @@ impl WasmtimeExecutor {
                     }
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
+            }
+            if let Some(pre) = pending_pre {
+                self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).
@@ -577,7 +582,7 @@ impl WasmtimeExecutor {
         principal: &Principal,
         value: Zeroizing<Vec<u8>>,
         other: BTreeMap<String, String>,
-        create_only: bool,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
@@ -667,15 +672,11 @@ filled: delete and recreate the slot as the anchor owner"
                 ));
             }
 
-            // `If-None-Match: *` (restact#182): create-only. After every
+            // The data-plane preconditions (restact#182). After every
             // authorization gate above (RFC 9110 13.2.1) and before any backend
             // I/O, so a refused write never rotates the backend. The mount's
-            // values are never readable, so there is no ETag to compare.
-            if create_only && !was_created {
-                return Err(InvokeError::PreconditionFailed(format!(
-                    "If-None-Match: * refused, /v1/{object_path} already exists"
-                )));
-            }
+            // values are never readable, so only `If-None-Match: *` can apply.
+            check_mount_preconditions(object_path, pre, !was_created)?;
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -746,6 +747,7 @@ filled: delete and recreate the slot as the anchor owner"
         &self,
         object_path: &str,
         principal: &Principal,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
@@ -793,8 +795,23 @@ filled: delete and recreate the slot as the anchor owner"
             crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
             return Err(err);
         }
-        if let Err(e) = backend.delete(object_path) {
-            let err = InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"));
+        // The data-plane preconditions run after the authority checks above and
+        // before the purge, under the object's lock, so a concurrent rotate cannot
+        // slip between the check and the purge. A refusal leaves the secret intact.
+        let purged = self.ctx.coordinator.with_locks(&[object_path], &mut || {
+            if *pre != crate::Preconditions::default() {
+                let current = self
+                    .ctx
+                    .store
+                    .get_attrs(object_path)
+                    .map_err(|e| store_fault(object_path, "read", &e))?;
+                check_mount_preconditions(object_path, pre, !current.is_empty())?;
+            }
+            backend.delete(object_path).map_err(|e| {
+                InvokeError::Unavailable(format!("secrets backend unreachable for '{object_path}': {e}"))
+            })
+        });
+        if let Err(err) = purged {
             crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&err));
             return Err(err);
         }
@@ -2447,9 +2464,11 @@ impl ExecCtx {
     /// object's freshly reloaded `current` attrs, `If-Match` first (RFC 9110
     /// 13.2.2). Called only inside the object's write lock and only AFTER the write
     /// authorization gates, so an unauthorized caller never learns whether the
-    /// object exists. `If-Match` is a strong comparison and an absent or unreadable
-    /// object satisfies none; `If-None-Match: *` refuses when the object has any
-    /// stored data, a tag list refuses when a member weakly matches the current ETag.
+    /// object exists. `If-Match` is a strong comparison: `*` is satisfied by any
+    /// object with stored data, while a tag list needs a representation the caller
+    /// can read, so an absent or unreadable object fails it. `If-None-Match: *`
+    /// refuses when the object has any stored data, a tag list refuses when a member
+    /// weakly matches the current ETag.
     pub(crate) fn check_http_preconditions(
         &self,
         object_path: &str,
@@ -2900,6 +2919,32 @@ impl ExecCtx {
 /// The host-internal `Refused` code for a malformed `If-Match` / `If-None-Match`;
 /// the data plane answers it `400 invalid-input` (it is not a reserved code).
 pub(crate) const MALFORMED_PRECONDITION: &str = "malformed-precondition";
+
+/// The data-plane preconditions for a secrets-mount value, which has no ETag:
+/// `If-None-Match: *` refuses an existing value (`412`); a malformed header, any
+/// `If-Match`, or a tag-list `If-None-Match` is refused `400`. Called only after
+/// the caller's authority is established.
+fn check_mount_preconditions(
+    object_path: &str,
+    pre: &crate::Preconditions,
+    exists: bool,
+) -> std::result::Result<(), InvokeError> {
+    let refuse = |detail: String| InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail };
+    if let Some(m) = &pre.invalid {
+        return Err(refuse(m.clone()));
+    }
+    if pre.if_match.is_some() || (pre.if_none_match.is_some() && !pre.is_create_only()) {
+        return Err(refuse(
+            "a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into(),
+        ));
+    }
+    if pre.is_create_only() && exists {
+        return Err(InvokeError::PreconditionFailed(format!(
+            "If-None-Match: * refused, /v1/{object_path} already exists"
+        )));
+    }
+    Ok(())
+}
 
 /// An atomic write precondition (ADR-0061 CAS), evaluated inside the object's write
 /// lock so the check and the write it guards are one compare-and-swap.
@@ -5803,7 +5848,7 @@ mod tests {
     #[test]
     fn secret_mount_put_never_persists_the_value() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(SENTINEL.to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(SENTINEL.to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert!(!attrs.contains_key("value"), "no 'value' key ever lands in storage");
@@ -5821,7 +5866,7 @@ mod tests {
     fn secret_mount_put_create_stamps_version_timestamps_and_birth_policy() {
         let (exec, _backend) = exec_secrets();
         let created = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         assert!(created, "first put is a creation");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -5845,11 +5890,11 @@ mod tests {
     #[test]
     fn secret_mount_put_rotate_bumps_version_leaves_create_time_and_policy_alone() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         let before = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         let rotated = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("rotate");
         assert!(!rotated, "a second put on an existing reference is a rotation, not a creation");
         let after = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -5865,7 +5910,7 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         let mut other = BTreeMap::new();
         other.insert("label".to_string(), "Stripe live key".to_string());
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), other, false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), other, &crate::Preconditions::default())
             .expect("create");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert_eq!(attrs.get("label").map(String::as_str), Some("Stripe live key"));
@@ -5876,10 +5921,10 @@ mod tests {
     #[test]
     fn secret_mount_put_is_owner_gated_after_birth() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
         // Metadata (e.g. `version`) is not readable by bob either — born
@@ -5893,10 +5938,10 @@ mod tests {
     #[test]
     fn secret_mount_put_refused_write_never_calls_the_backend() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         assert_eq!(backend.put_calls(), 1);
-        let _ = exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false);
+        let _ = exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default());
         assert_eq!(backend.put_calls(), 1, "the refused rotation must not have reached the backend");
     }
 
@@ -5908,7 +5953,7 @@ mod tests {
         let (exec, backend) = exec_secrets();
         backend.set_fail(true);
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
         assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
         assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().is_empty(), "no partial object was created");
@@ -5928,7 +5973,7 @@ mod tests {
         exec.set_governed_creation(true);
         exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
         exec.set_secrets_backend(MockBackend::new());
-        exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("D6.1: a mediated creation self-anchors under the gate");
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("bob"));
     }
@@ -5950,7 +5995,7 @@ mod tests {
             &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
         );
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
         assert!(
             matches!(err, InvokeError::Forbidden(_)),
@@ -5958,7 +6003,7 @@ mod tests {
         );
         assert!(exec.object_owner(MOUNT_PATH).is_none(), "the refused create must not exist");
         // The anchor's OWNER may.
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("D6.2: the anchor owner may create");
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
     }
@@ -5980,7 +6025,7 @@ mod tests {
         );
         seed(&exec, MOUNT_PATH, "alice", &[]); // the legacy empty slot: owner, no $policy
         let created = exec
-            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("owner fills her own slot");
         assert!(!created, "the object already existed: not a creation");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
@@ -5992,7 +6037,7 @@ mod tests {
         assert_eq!(rec.write, vec!["owner".to_string()]);
         assert!(!rec.inherit, "unmarked, like every birth policy");
         let err = exec
-            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, got {err:?}");
     }
@@ -6007,12 +6052,12 @@ mod tests {
             let (exec, backend) = exec_secrets();
             seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
             let err = exec
-                .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+                .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
                 .unwrap_err();
             assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
             assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"), "no stamp for a non-owner");
             assert!(backend.versions.lock().unwrap().is_empty(), "backend untouched");
-            exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
                 .expect("the slot's own owner fills it");
             assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"));
         });
@@ -6028,7 +6073,7 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
         seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("owner rotates");
         let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
         assert_eq!(attrs.get("$policy"), Some(&explicit), "an explicit policy is never replaced");
@@ -6059,9 +6104,9 @@ mod tests {
     fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
         let lines = capture_audit_lines(|| {
             let (exec, _backend) = exec_secrets();
-            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
                 .expect("create");
-            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), false)
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
                 .expect("rotate");
         });
         let ops: Vec<String> =
@@ -6124,10 +6169,10 @@ mod tests {
     #[test]
     fn secret_mount_delete_purges_backend_then_removes_the_reference() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-        exec.secret_mount_delete(MOUNT_PATH, &alice()).expect("owner may delete");
+        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).expect("owner may delete");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_none(), "reference removed");
     }
@@ -6138,12 +6183,12 @@ mod tests {
     #[test]
     fn secret_mount_delete_is_idempotent_on_a_crashed_half_delete() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         // Simulate the crash: the backend was already purged directly, but the
         // reference is still present (the half-delete this method must complete).
         backend.versions.lock().unwrap().remove(MOUNT_PATH);
-        exec.secret_mount_delete(MOUNT_PATH, &alice())
+        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default())
             .expect("idempotent purge lets the crashed half-delete complete");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_none());
     }
@@ -6151,10 +6196,10 @@ mod tests {
     #[test]
     fn secret_mount_delete_backend_failure_leaves_the_reference_untouched() {
         let (exec, backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         backend.set_fail(true);
-        let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).unwrap_err();
         assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_some(), "R5: a failed purge leaves the reference");
     }
@@ -6165,9 +6210,9 @@ mod tests {
     #[test]
     fn secret_mount_delete_denies_a_stranger_as_not_found() {
         let (exec, _backend) = exec_secrets();
-        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), false)
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
-        let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default()).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
         // The reference is untouched.
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_some());
@@ -6176,7 +6221,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_of_a_never_created_reference_is_not_found() {
         let (exec, _backend) = exec_secrets();
-        let err = exec.secret_mount_delete(MOUNT_PATH, &alice()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
     }
 
@@ -6203,11 +6248,11 @@ mod tests {
             &alice(),
             Zeroizing::new(b"v1".to_vec()),
             BTreeMap::new(),
-            false,
+            &crate::Preconditions::default(),
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
-            let err = exec.secret_mount_delete(MOUNT_PATH, &bob()).unwrap_err();
+            let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default()).unwrap_err();
             assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
         });
         assert_eq!(
@@ -6287,11 +6332,11 @@ mod tests {
             &alice(),
             Zeroizing::new(b"v1".to_vec()),
             BTreeMap::new(),
-            false,
+            &crate::Preconditions::default(),
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
-            exec.secret_mount_delete(MOUNT_PATH, &alice())
+            exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default())
                 .expect("owner delete should succeed");
         });
         println!(

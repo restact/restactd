@@ -419,18 +419,6 @@ pub(crate) fn data_plane_op(
                             }
                         }
                     }
-                    // The mount's values are never readable, so there is no ETag to
-                    // compare: only `If-None-Match: *` (create-only) is meaningful.
-                    // Any other precondition is refused rather than ignored.
-                    if !(pre == Preconditions::default() || pre.is_create_only()) {
-                        return problem(
-                            StatusCode::BAD_REQUEST,
-                            "invalid-input",
-                            "a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into(),
-                            object_path,
-                        );
-                    }
-                    let create_only = pre.is_create_only();
                     let tenant = principal.label();
                     if let Some(hit) = state.exec.quota_exceeded(tenant) {
                         return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
@@ -441,13 +429,13 @@ pub(crate) fn data_plane_op(
                         principal,
                         value_bytes,
                         other,
-                        create_only,
+                        &pre,
                     ) {
                         Ok(_was_created) => {
                             state.exec.quota_debit(tenant, 0);
                             empty_response(StatusCode::NO_CONTENT)
                         }
-                        Err(e) => invoke_error_to_problem(object_path, e),
+                        Err(e) => write_error_to_problem(object_path, e),
                     };
                 }
             }
@@ -569,11 +557,11 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::DELETE => {
-            // MOD-C3: honor a conditional DELETE (`If-Match`) — refuse to delete an
-            // object that changed since the client last read it, `412` on mismatch.
-            // ADR-0061 (feature `atomic-conditional`): the ETag check is now threaded
-            // into `object_delete` (as `if_match`) and evaluated INSIDE the same lock
-            // as the existence/policy gate, so a conditional delete and a racing
+            // A conditional DELETE (`If-Match` / `If-None-Match`) refuses to delete an
+            // object whose state does not satisfy the precondition, `412` on a
+            // mismatch. ADR-0061 (feature `atomic-conditional`): `object_delete`
+            // evaluates the precondition INSIDE the same lock as the existence,
+            // policy and bound-verb gates, so a conditional delete and a racing
             // conditional write can't both win.
             // Existence (404) and the object-level delete gate (403, default
             // owner-only via `$policy.delete`; ADR-0031) are enforced inside
@@ -590,9 +578,9 @@ pub(crate) fn data_plane_op(
             // not just `object_delete` with an extra step, so it is dispatched
             // here instead of falling through.
             if mount_match {
-                return match state.exec.secret_mount_delete(object_path, principal) {
+                return match state.exec.secret_mount_delete(object_path, principal, &pre) {
                     Ok(()) => empty_response(StatusCode::NO_CONTENT),
-                    Err(e) => invoke_error_to_problem(object_path, e),
+                    Err(e) => write_error_to_problem(object_path, e),
                 };
             }
             let cascade = state.object_binding.is_coupled();

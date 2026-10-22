@@ -22582,7 +22582,7 @@ async fn if_match_star_works_for_a_write_only_caller() {
     assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
     let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
     assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
-    // And a tag still needs a representation bob can compare: absent is 404 as before.
+    // `If-Match: *` never creates an absent object: the answer is a refusal, not a 2xx.
     let r = send(&st, raw_req("PUT", "/v1/w182/missing", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
     assert_ne!(r.0.as_u16() / 100, 2, "If-Match: * never creates: {}", body_str(&r));
 }
@@ -22753,7 +22753,7 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         Default::default(),
         crate::policy::ObjectBinding::AutoCreate,
     );
-    let (alice, _) = alice_bob();
+    let (alice, bob) = alice_bob();
     assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     // The verb on alice's object is bob's, so alice may delete the object, not the verb.
     let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
@@ -22769,5 +22769,5 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         let r = send(&st, raw_req("DELETE", "/v1/r3proj", Some(&alice), "", b"", hdrs)).await;
         assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
     }
-    assert_eq!(get_as(&st, "/v1/r3proj:v/code", &alice).await.0, StatusCode::OK, "the verb survived");
+    assert_eq!(get_as(&st, "/v1/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
 }

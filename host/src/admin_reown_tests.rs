@@ -1438,10 +1438,10 @@ impl Executor for ConflictExec {
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
     fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
-    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>, create_only: bool) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(p, who, value, other, create_only)
+    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put(p, who, value, other, pre)
     }
-    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who) }
+    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre) }
 }
 
 /// Every `admin reown by` audit line captured so far.

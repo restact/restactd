@@ -283,15 +283,16 @@ impl Executor for WasmtimeExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: BTreeMap<String, String>,
-        create_only: bool,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, create_only)
+        WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, pre)
     }
     fn secret_mount_delete(
         &self,
         object_path: &str,
         principal: &Principal,
+        pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::secret_mount_delete(self, object_path, principal)
+        WasmtimeExecutor::secret_mount_delete(self, object_path, principal, pre)
     }
 }
