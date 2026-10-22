@@ -463,23 +463,66 @@ fn ppid_and_state(pid: u32) -> Option<(u32, char)> {
     Some((ppid, state))
 }
 
+/// Every process with an open descriptor on `path`, as `pid (cmdline)`. The lock is an flock on
+/// that file, so it is free exactly when this is empty.
+fn fd_holders(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        if fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t == path)) {
+            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+            out.push(format!("{pid} ({}) ppid/state {:?}", cmd.trim(), ppid_and_state(pid)));
+        }
+    }
+    out
+}
+
+/// Whether any thread of `pid` is running or runnable (state R).
+fn has_running_thread(pid: u32) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    tasks.flatten().any(|t| {
+        std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| {
+            s.rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next())
+                == Some('R')
+        })
+    })
+}
+
 fn is_alive(pid: u32) -> bool {
     matches!(ppid_and_state(pid), Some((_, st)) if st != 'Z')
 }
 
-fn find_worker_of(parent: u32) -> Option<u32> {
-    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+/// Every worker child of `parent`. A host can have more than one (the spinning call's worker,
+/// and any other that has not exited yet), and each inherits the data-directory lock.
+fn workers_of(parent: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
         };
         if ppid_and_state(pid).is_some_and(|(pp, _)| pp == parent) {
             let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
             if env.windows(15).any(|w| w == b"RESTACT_WORKER=") {
-                return Some(pid);
+                out.push(pid);
             }
         }
     }
-    None
+    out
 }
 
 /// A worker keeps the lock past its parent. A verb spins until its wall budget; the parent is
@@ -512,8 +555,12 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     });
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    let worker = loop {
-        if let Some(w) = find_worker_of(a.pid()) {
+    // Wait for the spinning worker (one of its threads running, state R; the guest may spin on a
+    // thread other than the main one), then take every worker the parent has, so the wait below
+    // covers whichever of them still holds the lock.
+    let workers = loop {
+        let w = workers_of(a.pid());
+        if w.iter().any(|&p| has_running_thread(p)) {
             break w;
         }
         assert!(
@@ -526,8 +573,8 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     };
     a.crash_and_wait();
     assert!(
-        is_alive(worker),
-        "precondition: the worker {worker} must outlive the SIGKILLed parent"
+        workers.iter().any(|&w| is_alive(w)),
+        "precondition: a worker of {workers:?} must outlive the SIGKILLed parent"
     );
 
     expect_refused(
@@ -537,10 +584,25 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    while is_alive(worker) {
+    while workers.iter().any(|&w| is_alive(w)) {
         assert!(
             Instant::now() < deadline,
-            "worker {worker} never exited (wall budget is 15 s)"
+            "a worker of {workers:?} never exited (wall budget is 15 s)"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The workers are gone; the lock is free once no process holds the lock file open. Wait for
+    // that, and name the holders if it never happens, rather than racing the release.
+    let lock = lock_path(d.path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let holders = fd_holders(&lock);
+        if holders.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the lock file is still held 30 s after the workers {workers:?} exited: {holders:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
