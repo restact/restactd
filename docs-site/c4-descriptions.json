@@ -25,11 +25,11 @@
     "problem": "Adapts a host problem response into an MCP tool error.",
     "registrations": "Tools that create and operate schedules and subscriptions.",
     "resources": "Maps the object data plane onto the MCP resource model.",
-    "route": "Applies the client core's route checks to tool arguments. A refused route comes back as an MCP invalid_params error that names the dedicated tools to use, and a refused blob path becomes a tool error.",
+    "route": "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs.",
     "tools": "Builds the MCP tool catalog from the discovery documents of one or more hosts.",
     "transport": "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set.",
     "verb_admin": "The verb administration tools.",
-    "bearer": "The caller's own bearer, taken in preference to the one from the environment: the Authorization header of an incoming Streamable HTTP request, read per request."
+    "bearer": "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's."
   },
   "cli": {
     "discovery": "The model of the discovery document at GET /.well-known/restact.",

@@ -93,7 +93,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
-                bearer = component "bearer" "The caller's own bearer, taken in preference to the one from the environment: the Authorization header of an incoming…" "Rust module" "Component"
+                bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"
                 blobs = component "blobs" "Blob tools: file-root confinement for the bytes a blob tool reads or writes." "Rust module" "Component"
                 bridge = component "bridge" "The MCP server handler that is the whole bridge." "Rust module" "Component"
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
@@ -104,7 +104,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
-                route = component "route" "Applies the client core's route checks to tool arguments. A refused route comes back as an MCP invalid_params error…" "Rust module" "Component"
+                route = component "route" "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
@@ -126,7 +126,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         agent -> mcp.bridge "Calls tools" "MCP"
         mcp.bridge -> restactd.host "Calls verbs" "HTTP"
         mcp.bridge -> cli.core "Builds on" "Rust crate"
-        mcp.bridge -> cli.core.host "Calls the host through" "Rust crate"
+        mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"
@@ -251,9 +251,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
-        cli.core.host -> cli.core.discovery "uses" "" "Minor"
-        cli.core.host -> cli.core.problem "uses" "" "Minor"
-        cli.core.route -> cli.core.discovery "uses" "" "Minor"
+        cli.core.host -> cli.core.discovery "uses"
+        cli.core.host -> cli.core.problem "uses"
+        cli.core.route -> cli.core.discovery "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.problem "uses" "" "Minor"
@@ -314,6 +314,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     views {
         systemContext restactd "SystemContext" {
             include *
+            include agent
             autoLayout tb
         }
         container restactd "Containers" {
@@ -471,7 +472,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component cli.core "ClientCoreComponents" {
             include *
-            exclude "relationship.tag==Minor"
             autoLayout tb
         }
         deployment restactd "Docker" "DockerDeployment" {

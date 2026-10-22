@@ -95,7 +95,7 @@ pub enum Invocation {
         // the object read genuinely produced JSON before deciding how to present it.
         is_json: bool,
         /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
-        /// `get_verb` returns it so an agent can pass it back as `if_match` (ADR-0108 D8).
+        /// A caller can pass it back as `if_match` (ADR-0108 D8).
         etag: Option<String>,
     },
     Problem(Problem),
@@ -137,8 +137,8 @@ impl HostClient {
     }
 
     /// `GET {base}/.well-known/restact` — the discovery manifest this client builds
-    /// everything else it does from. Every
-    /// caller (production and test) goes through `with_bearer`/`HostCall` (see
+    /// everything else it does from.
+    /// Every caller (production and test) goes through `with_bearer`/`HostCall` (see
     /// `with_bearer` below) — this method (and its siblings below: `invoke`,
     /// `read_object`, `list_objects`, `put_code`, `post_module`, `delete_code`) is
     /// `HostCall`'s own private implementation, taking the already-resolved bearer

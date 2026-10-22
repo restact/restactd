@@ -128,8 +128,8 @@ pub fn check_data_path(field: &str, path: &str, hint: &str) -> Result<(), String
     if facet {
         return Err(format!(
             "'{field}' ({path:?}) is not a plain object path: '?', '#' and ':' (even \
-             percent-encoded) begin a verb facet or a metadata channel, which the object \
-             tools never address. Use {hint}"
+             percent-encoded) begin a verb facet or a metadata channel, which a plain \
+             object path never addresses. Use {hint}"
         ));
     }
     if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) {

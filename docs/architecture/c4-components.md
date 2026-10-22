@@ -46,12 +46,12 @@ Modules that serve several concerns: configuration of quotas and limits, telemet
 
 ## restact-mcp components
 
-The MCP bridge is a separate program with its own small set of modules: tool listing and calling, the built-in admin tools and the transports. Discovery reading, route building and the HTTP calls live in the client core below. It turns what the host advertises into tools an AI agent can call.
+The MCP bridge is a separate program with its own small set of modules: tool listing and calling, the built-in admin tools and the transports. Discovery reading, route building and the HTTP calls live in the client core below. The bridge turns what the host advertises into tools an AI agent can call.
 
 <!-- c4:BridgeComponents -->
 
 ## Client core components
 
-The `restact` client core is the library the MCP bridge builds on for every call to a host. A library is not a deployable unit, so the diagram shows the bridge depending on it and no arrow from it to the host. It holds the discovery model, the route builder that refuses unsafe paths, problem parsing and the HTTP client.
+The `restact` client core is the library the MCP bridge builds on for every call to a host. A library is not a deployable unit, so the diagram shows the bridge depending on it and no arrow from it to restactd. It holds the discovery model, the route builder that refuses unsafe paths, problem parsing and the HTTP client.
 
 <!-- c4:ClientCoreComponents -->

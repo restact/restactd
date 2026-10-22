@@ -44,10 +44,10 @@ Layout (tests parse this with regexes, so keep it):
 - `mcp = softwareSystem "restact-mcp"` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
   the modules of `mcp/src` (same module rule as the host, no groups).
 - `cli = softwareSystem "restact client core"` containing `core = container`, iff `cli/Cargo.toml`; core components are
-  the modules of `cli/src` (same module rule, no groups).
+  the modules of `cli/src` (same module rule, no groups; `lib` and `testing` are left out).
 - Relationships, after all declarations, fully qualified: `client|author -> restactd.host`,
   `restactd.host -> <ext>` for each present external, `restactd.host -> restactd.jsRunner|pyRunner`,
-  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> restactd.host` (the process makes the HTTP calls) and, iff cli, `mcp.bridge -> cli.core "Builds on" "Rust crate"` and `mcp.bridge -> cli.core.host "Calls the host through" "Rust crate"` (the second puts the bridge in the core's component view). The core is a library, so it has no edge to the host of its own.
+  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> restactd.host` (the process makes the HTTP calls) and, iff cli, `mcp.bridge -> cli.core "Builds on" "Rust crate"` and `mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"` when the core has a `host` module (the second puts the bridge in the core's component view). The core is a library, so it has no edge to the host of its own.
 - Host components: modules of `host/src`: each `*.rs` file (stem) or each subdirectory (collapsed to one
   module named after the dir). Excluded: `*_tests.rs`, directories `tests/` and `bin/`. Line form
   `<name> = component "<name>" "<desc>" "Rust module"` inside the `host` container, wrapped in
