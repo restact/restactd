@@ -15,8 +15,11 @@
 //! (`RESTACT_DELEGATION=on|off` on the spawn); a worker that re-derived it from
 //! the switch alone would run the stamped code as alice.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test adr0109_delegation_nosign`.
+//! Run with `cargo test -p restactd --test adr0109_delegation_nosign`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -150,7 +153,7 @@ fn run(process: bool) {
     if !runner_available() {
         return;
     }
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let u = std::process::id();
     let (alice, bob) = (format!("alice{u}"), format!("bob{u}"));
     let (at, bt) = (mint(&alice), mint(&bob));

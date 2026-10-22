@@ -19,7 +19,7 @@
 //! the subject's own call -> none; the actor's own bearer -> none; the delegated token ->
 //! bob. The two verbs must agree on every row.
 //!
-//! Run with `umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
+//! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
@@ -33,6 +33,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 use sha2::Sha256;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;

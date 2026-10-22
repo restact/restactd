@@ -82,13 +82,16 @@
 //! matching cluster 1/2's convention and closing the compile-time coupling
 //! this section describes — they are no longer on bare string literals.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c34_mgmt_invoke_egress_llm -- --test-threads=4`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -171,7 +174,7 @@ struct HostProc {
 
 impl HostProc {
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -271,7 +274,7 @@ impl Drop for HostProc {
 /// `scripts/egress-test.sh`'s own header documents), which this turns into a
 /// clear panic instead of a hang.
 fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (see this function's own doc
@@ -329,7 +332,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
 /// `egress_from_env`'s `mount_in_service` gate passes and the WARNING path
 /// (`EgressBoot::On`, not `Fatal`) is what fires for the `:1201` tests.
 fn make_secrets_mount() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, "{}").expect("write secrets.json");
     #[cfg(unix)]

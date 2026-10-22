@@ -10,8 +10,11 @@
 //!   never lets `$HOME/.config/wasmtime/config.toml` redirect compiled code (D1);
 //! - the boot sweep (D6) removes a stale foreign fingerprint directory.
 //!
-//! Run with `umask 022 && CARGO_BUILD_JOBS=3 cargo test -p restactd --test adr0119_compile_cache_boot`.
+//! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd --test adr0119_compile_cache_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -130,11 +133,11 @@ fn cwasm_entries(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn a_missing_or_wrong_sized_operator_key_file_refuses_boot() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let cases: Vec<(&str, Option<usize>)> =
         vec![("missing", None), ("31 bytes", Some(31)), ("4097 bytes", Some(4097)), ("empty", Some(0))];
     for (label, size) in cases {
-        let data = tempfile::tempdir().unwrap();
+        let data = private_tempdir::private_tempdir();
         let kf = tmp.path().join(format!("key-{}", label.replace(' ', "-")));
         if let Some(n) = size {
             std::fs::write(&kf, vec![0x21u8; n]).unwrap();
@@ -166,8 +169,8 @@ fn a_missing_or_wrong_sized_operator_key_file_refuses_boot() {
 
 #[test]
 fn a_valid_operator_key_file_boots_and_no_default_key_is_written() {
-    let tmp = tempfile::tempdir().unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
+    let data = private_tempdir::private_tempdir();
     let kf = tmp.path().join("operator.key");
     std::fs::write(&kf, vec![0x42u8; 48]).unwrap();
     std::fs::set_permissions(&kf, std::fs::Permissions::from_mode(0o400)).unwrap();
@@ -187,11 +190,11 @@ fn a_valid_operator_key_file_boots_and_no_default_key_is_written() {
 
 #[test]
 fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let o = boot(
         data.path(),
         &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())],
@@ -210,7 +213,7 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
 #[test]
 fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() {
     for isolation in ["inprocess", "process"] {
-        let data = tempfile::tempdir().unwrap();
+        let data = private_tempdir::private_tempdir();
         let mut env: Vec<(&str, &str)> = Vec::new();
         if isolation == "process" {
             env.push(("RESTACT_ISOLATION", "process"));
@@ -233,7 +236,7 @@ fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
         require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
         return;
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let home = tmp.path().join("home");
     let redirect = tmp.path().join("wasmtime-redirect");
     std::fs::create_dir_all(home.join(".config/wasmtime")).unwrap();
@@ -243,7 +246,7 @@ fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
     )
     .unwrap();
     let root = tmp.path().join("cc");
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let o = boot(
         data.path(),
         &[
@@ -273,7 +276,7 @@ fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
 
 #[test]
 fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     let stale = root.join("v1/0000000000000000");
     std::fs::create_dir_all(&stale).unwrap();
@@ -287,7 +290,7 @@ fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
     let fresh_entry = fresh.join(format!("{}.cwasm", "cd".repeat(32)));
     std::fs::write(&fresh_entry, b"recent").unwrap();
 
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let o = boot(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], &[], Duration::from_millis(300));
     assert!(matches!(o, Outcome::Served(_)), "boots");
     assert!(!stale.exists(), "the server process sweeps at boot (D6)");
@@ -300,7 +303,7 @@ fn a_worker_process_never_sweeps() {
     // process, not a worker"). It is handed a REAL request carrying the cache root and a key, so it
     // gets past parsing and builds its executor on that root: a wrongly placed sweep would run.
     use std::io::Write;
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     let stale = root.join("v1/0000000000000000");
     std::fs::create_dir_all(&stale).unwrap();
@@ -309,7 +312,7 @@ fn a_worker_process_never_sweeps() {
     std::fs::write(&entry, b"stale").unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
     std::fs::File::options().write(true).open(&entry).unwrap().set_modified(old).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
     // A worker only LOADS the server's page-token key (ADR-0071 A4); stand in for the server's boot.
@@ -415,7 +418,7 @@ fn serve_and_probe(data: &Path, env: &[(&str, &str)], after_up: impl FnOnce()) -
 
 #[test]
 fn a_symlinked_v1_at_boot_never_deletes_outside_the_root() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -431,7 +434,7 @@ fn a_symlinked_v1_at_boot_never_deletes_outside_the_root() {
     std::fs::write(&fresh, b"precious").unwrap();
     std::os::unix::fs::symlink(&victim, root.join("v1")).unwrap();
 
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let r = serve_and_probe(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], || {});
     r.unwrap_or_else(|e| panic!("a planted v1 link must not stop the host: {e}"));
     // The sweep runs before the boot line, so by now it has had its chance.
@@ -448,7 +451,7 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
         return;
     };
     let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     let env = [
         ("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap().to_string()),
@@ -457,7 +460,7 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
     // First boot populates the entry for the demo component.
-    let data1 = tempfile::tempdir().unwrap();
+    let data1 = private_tempdir::private_tempdir();
     let root1 = root.clone();
     let hex1 = hex.clone();
     serve_and_probe(data1.path(), &env, move || {
@@ -476,7 +479,7 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     std::fs::remove_file(&entry).unwrap();
     let st = Command::new("mkfifo").arg(&entry).status().expect("mkfifo");
     assert!(st.success());
-    let data2 = tempfile::tempdir().unwrap();
+    let data2 = private_tempdir::private_tempdir();
     let r = serve_and_probe(data2.path(), &env, || {});
     if let Err(e) = &r {
         // Unblock a stuck reader so nothing outlives the test.
@@ -531,7 +534,7 @@ fn a_very_deep_tree_in_a_stale_fingerprint_dir_does_not_crash_boot() {
     // levels) must not stop or crash boot.
     //
     // The chain stops at the first ENAMETOOLONG (see DEPTH_FLOOR) and must reach the floor.
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -551,7 +554,7 @@ fn a_very_deep_tree_in_a_stale_fingerprint_dir_does_not_crash_boot() {
     std::fs::File::open(stale.join("a")).unwrap().set_modified(old).unwrap();
     std::fs::File::open(&stale).unwrap().set_modified(old).unwrap();
 
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let r = serve_and_probe(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], || {});
     r.unwrap_or_else(|e| panic!("a deep planted tree must not stop or crash the host: {e}"));
     assert!(!leftover.exists(), "the sweep still unlinked the regular files of the stale directory");
@@ -570,14 +573,14 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
         require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm");
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let root = tmp.path().join("cc");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let victim = tmp.path().join("victim");
     std::fs::create_dir(&victim).unwrap();
     std::os::unix::fs::symlink(&victim, root.join("v1")).unwrap();
-    let data = tempfile::tempdir().unwrap();
+    let data = private_tempdir::private_tempdir();
     let stderr = serve_and_probe(
         data.path(),
         &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()), ("RESTACT_DEMO_WASM", demo.to_str().unwrap())],
@@ -606,7 +609,7 @@ fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
         require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
         return;
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = private_tempdir::private_tempdir();
     let start = Arc::new(std::sync::Barrier::new(HOSTS));
     let handles: Vec<_> = (0..HOSTS)
         .map(|i| {

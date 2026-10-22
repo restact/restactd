@@ -5,8 +5,11 @@
 //! confined to its prefix. An unparseable value refuses boot, like the other
 //! boolean switches. Spawns the REAL `restactd` binary.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test sub_token_switch_boot`.
+//! Run with `cargo test -p restactd --test sub_token_switch_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -134,7 +137,7 @@ fn mint(port: u16, tok: &str, prefix: &str) -> (u16, String) {
 
 #[test]
 fn unset_keeps_the_mint_on_and_advertised() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let h = Host::start(data.path(), None);
     assert!(advertises(h.port), "default on: path-scoped-tokens advertised");
     let (s, b) = mint(h.port, &bearer("alice"), "ws/1");
@@ -144,7 +147,7 @@ fn unset_keeps_the_mint_on_and_advertised() {
 #[test]
 fn off_unmounts_the_mint_and_withholds_the_token() {
     for v in ["off", "0", "false"] {
-        let data = tempfile::tempdir().expect("data dir");
+        let data = private_tempdir::private_tempdir();
         let h = Host::start(data.path(), Some(v));
         // The intercept: discovery answered and the host is up, so the 404 below
         // is the unmounted route, not a dead host.
@@ -160,7 +163,7 @@ fn off_unmounts_the_mint_and_withholds_the_token() {
 #[test]
 fn on_spellings_keep_the_mint() {
     for v in ["on", "1", "true"] {
-        let data = tempfile::tempdir().expect("data dir");
+        let data = private_tempdir::private_tempdir();
         let h = Host::start(data.path(), Some(v));
         assert!(advertises(h.port), "{v}: advertised");
         assert_ne!(mint(h.port, &bearer("alice"), "ws/1").0, 404, "{v}: mounted");
@@ -169,7 +172,7 @@ fn on_spellings_keep_the_mint() {
 
 #[test]
 fn an_unparseable_value_refuses_boot() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), Some("maybe"));
     let (_o, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
@@ -196,7 +199,7 @@ fn an_unparseable_value_refuses_boot() {
 
 #[test]
 fn off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let owner = bearer("alice");
     // Mint while on.
     let sub = {
@@ -248,7 +251,7 @@ fn http_ct(port: u16, method: &str, path: &str, bearer: &str, ctype: &str, body:
 /// nothing can be stored or read as an object `tokens/sub`.
 #[test]
 fn off_keeps_the_mint_path_reserved_for_every_method() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let h = Host::start(data.path(), Some("off"));
     let alice = bearer("alice");
     let have_js = runner_path().exists();

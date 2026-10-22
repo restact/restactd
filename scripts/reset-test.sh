@@ -39,6 +39,9 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+# bodyeq DESC WANT curl-args... — HTTP 2xx AND the body is exactly WANT (no substring match).
+bodyeq() { local d="$1" w="$2"; shift 2; local o c g; o="$(curl -gs -w $'\n%{http_code}' "$@")"; c="${o##*$'\n'}"; g="${o%$'\n'*}"
+  case "$c" in 2??) [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted exactly '$w', got '$g'";; *) bad "$d — wanted 2xx, got HTTP $c: '$g'";; esac; }
 nbody(){ local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — must NOT contain *$w*, got '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
@@ -74,7 +77,7 @@ wipe_matrix() {
   body "[$label] discovery advertises admin-reset" 'admin-reset' "$B/.well-known/restact"
   code "[$label] deploy a JS counter" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
     "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
-  body "[$label] counter increments" '1' -X POST "$B/v1/ctr/1:bump"
+  bodyeq "[$label] counter increments" '1' -X POST "$B/v1/ctr/1:bump"
   body "[$label] object data exists" '"n"' "$B/v1/ctr/1"
   body "[$label] object listed" 'ctr/1' "$B/v1"
   # The verb's first obj.set auto-published onCreate to the topic's replay ring.
@@ -89,6 +92,10 @@ wipe_matrix() {
   # Post-bootstrap baseline restored: the bootstrapped demo verb answers again.
   body "[$label] bootstrapped demo:run survives (reseeded)" '4' \
     -X POST --data-binary 'count w x y z' "$B/v1/demo:run"
+  # The JS tier is re-registered by the reset's bootstrap: deploy and invoke a JS verb again.
+  code "[$label] a JS verb deploys after the reset" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
+    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  bodyeq "[$label] the post-reset JS verb runs" '1' -X POST "$B/v1/ctr/1:bump"
   body "[$label] a second reset is idempotent" '"reset":true' -X POST "$B/admin/reset"
 }
 
