@@ -34,8 +34,8 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 
 ##@ Build
 .PHONY: build
-build: ## Build the host binary (debug)
-	cargo build -p restactd
+build: ## Build the host binary and the restact client (debug)
+	cargo build -p restactd -p restact
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
@@ -216,7 +216,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -245,7 +245,7 @@ cli-test: ## The `restact` CLI skeleton: context/discover/exit codes/--version +
 	./scripts/cli-test.sh
 
 .PHONY: check-cli-buildinfo
-check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486; the implementer adds it to STATIC_GATES)
+check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
 	./scripts/check-cli-buildinfo.sh
 
 .PHONY: auth-test
@@ -333,7 +333,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress/cli + mcp black-box suites
 	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
@@ -359,6 +359,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
 	./scripts/egress-test.sh
+	./scripts/cli-test.sh
 	$(MAKE) mcp-black-box
 
 .PHONY: egress-test

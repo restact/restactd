@@ -68,7 +68,7 @@ cli() {
   local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
   while :; do
     case "${1:-}" in
-      -[A-Z]*) unset "E[${1#-}]"; shift ;;
+      -[A-Z][A-Z0-9_][A-Z0-9_]*) unset "E[${1#-}]"; shift ;;
       [A-Z]*=*) E[${1%%=*}]="${1#*=}"; shift ;;
       *) break ;;
     esac
@@ -321,15 +321,15 @@ eq "RESTACT_TOKEN beats the stored token" "Bearer env-token-BBBBBBBB" "$(last_au
 cli --url "http://127.0.0.1:$P1" discover
 rc_is "ad-hoc --url target" 0
 eq "ad-hoc --url: the current context's stored token is NOT sent" "-" "$(last_auth $P1)"
-cli --url "http://127.0.0.1:$P1" RESTACT_TOKEN=env-token-CCCCCCCC discover
+cli RESTACT_TOKEN=env-token-CCCCCCCC --url "http://127.0.0.1:$P1" discover
 eq "ad-hoc --url: RESTACT_TOKEN is sent" "Bearer env-token-CCCCCCCC" "$(last_auth $P1)"
 cli RESTACT_URL="http://127.0.0.1:$P1" discover
 eq "RESTACT_URL is ad-hoc too: the stored token is NOT sent" "-" "$(last_auth $P1)"
-cli --context fx RESTACT_URL="http://127.0.0.1:$DEAD" discover
+cli RESTACT_URL="http://127.0.0.1:$DEAD" --context fx discover
 rc_is "--context beats RESTACT_URL" 0
 cli -v --context fx discover
 all_hasnt "-v never prints the token" "$TOK_FX"
-cli -v RESTACT_TOKEN=env-token-DDDDDDDD discover
+cli RESTACT_TOKEN=env-token-DDDDDDDD -v discover
 all_hasnt "-v never prints the env token" env-token-DDDDDDDD
 cli context use dead
 say "target precedence (3.2): current-context = dead (nothing listens there)"
@@ -342,7 +342,7 @@ cli --url "http://127.0.0.1:$P1" discover;                          rc_is "--url
 cli RESTACT_URL="http://127.0.0.1:$P1" discover;                    rc_is "RESTACT_URL beats current-context" 0
 cli --url "http://127.0.0.1:$P1" --context dead discover;           rc_is "--url beats --context" 0
 cli RESTACT_URL="http://127.0.0.1:$P1" RESTACT_CONTEXT=dead discover; rc_is "RESTACT_URL beats RESTACT_CONTEXT" 0
-cli --context fx RESTACT_CONTEXT=dead discover;                     rc_is "--context beats RESTACT_CONTEXT" 0
+cli RESTACT_CONTEXT=dead --context fx discover;                     rc_is "--context beats RESTACT_CONTEXT" 0
 cli --context nosuch discover;                                      rc_is "--context of an unknown name" 2
 mkdir -p "$TMP/work/.restact"
 for f in config.toml restact.toml .restact.toml .restact/config.toml; do

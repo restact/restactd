@@ -32,8 +32,14 @@
     "bearer": "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's."
   },
   "cli": {
+    "client": "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes.",
+    "config": "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals.",
+    "context": "The context commands: add, use, ls, rm and show.",
     "discovery": "The model of the discovery document at GET /.well-known/restact.",
+    "exit": "The command line's exit codes and the HTTP status mapping.",
     "host": "The HTTP client for one host: all traffic to that host goes through it.",
+    "main": "Entry point: parses arguments, resolves the target and runs the command.",
+    "output": "Cleans server-supplied text before it reaches a terminal.",
     "problem": "RFC 9457 Problem Details with the REST:ACT extension members.",
     "route": "The one safe route and URL builder."
   }

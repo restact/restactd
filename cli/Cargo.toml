@@ -1,19 +1,27 @@
-# The `restact` client core (#486): the protocol-generic HTTP client extracted from the MCP
-# bridge. Library only for now; the `restact` binary arrives with the CLI skeleton.
+# The `restact` client (#486): the protocol-generic HTTP client core extracted from the MCP
+# bridge, plus the `restact` command line (the `cli` feature, on by default). The bridge depends
+# on the library with `default-features = false`, so clap, toml and rustix stay out of its graph.
 #
 # Licence is provisional, inherited from the workspace (TODO(#471)); `publish = false` until
 # the release task decides the crates.io question (#476).
 [package]
 name = "restact"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Client core for REST:ACT hosts: HostClient, discovery, RFC 9457 problems, the safe route builder"
+description = "The REST:ACT command line and client core: HostClient, discovery, RFC 9457 problems, the safe route builder"
+
+[[bin]]
+name = "restact"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [features]
-default = []
+default = ["cli"]
+# The command line: argument parsing, the config and credentials files, the binary itself.
+cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio"]
 # The request-capturing mock host (`restact::testing`). Off by default so the library carries
 # no test-server code; the bridge and this crate's own tests turn it on.
 testing = ["dep:tokio"]
@@ -24,8 +32,15 @@ anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Only the mock host in `restact::testing` uses tokio directly.
+# The mock host in `restact::testing` and the binary's runtime use tokio directly.
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional = true }
+# Argument parsing, trimmed the way restactd's is (no colour, no env feature, no cargo feature).
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"], optional = true }
+toml = { version = "0.9", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# geteuid, for the credentials file's owner check. Already in the tree through wasmtime.
+rustix = { version = "1", default-features = false, features = ["process"], optional = true }
 
 [dev-dependencies]
 # Turns the `testing` feature on for this crate's own unit and integration tests, so
