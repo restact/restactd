@@ -143,6 +143,8 @@ jobs:
         run: make check-toolchain-pin
       - name: every Cargo.toml survives `cargo install --git` (restactd#520)
         run: make check-cargo-manifests
+      - name: script-tier editor types match wit/ and the runners (restactd#483)
+        run: make check-verb-types
       - name: the retired protocol name has not reappeared
         run: make check-old-name
       - name: the host binary is named restactd

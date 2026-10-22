@@ -213,9 +213,108 @@ mkfix pyr-arm-missing; edit "$t/examples/py-runner/src/lib.rs" '"get_at" if meth
 bad "a method arm missing" "py-runner dispatch has no method arm for get_at"
 mkfix pyr-arm-extra; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" if method_call => X,
         "subject" if method_call'
-bad "a method arm the table exempts" "py-runner dispatch has a method arm set_at_if"
+bad "a method arm the table exempts" "py-runner dispatch has an arm set_at_if"
 mkfix pyr-ns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller"' 'lookup.name == "callr"'
 bad "an unbound namespace global" "py-runner does not bind the caller global"
+
+# runner parsing: forms the checker must not miss
+mkfix pyr-or; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if" | "query" if method_call => X,
+        "subject" if method_call'
+bad "an or-pattern dispatch arm" "py-runner dispatch has an arm query"
+mkfix pyr-plain; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" => X,
+        _ => Y,'
+bad "an unguarded dispatch arm" "py-runner dispatch has an arm fetch"
+mkfix pyr-split; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"set_at_if"
+        | "query" if method_call => X,
+        "subject" if method_call'
+bad "a dispatch pattern split across lines" "split across lines"
+mkfix pyr-fnarm; edit "$t/examples/py-runner/src/lib.rs" '_ => Y,' '"fetch" if !method_call => X,
+        _ => Y,'
+bad "a function arm the table lacks" "py-runner dispatch has a function arm fetch"
+mkfix pyr-newns; edit "$t/examples/py-runner/src/lib.rs" 'lookup.name == "caller" {}' 'lookup.name == "caller" {} else if lookup.name == "llm" {}'
+bad "a new namespace global in the py-runner" "py-runner binds the llm global"
+mkfix pyr-orok; edit "$t/examples/py-runner/src/lib.rs" '"subject" if method_call' '"subject" | "subject" if method_call'
+ok "an or-pattern of listed names"
+
+mkfix jsr-prop; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.prop("extra", f)?;'
+bad "a member defined with .prop(" "install_globals uses \`obj.prop\`"
+mkfix jsr-helper; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; add_members(&ctx, &obj)?;'
+bad "a member installed from a helper" "install_globals uses \`obj)\`"
+mkfix jsr-const; edit "$t/examples/js-runner/src/lib.rs" 'obj.set("query", f)?;' 'obj.set("query", f)?; obj.set(NAME, f)?;'
+bad "a const-named member" "install_globals uses \`obj.set\`"
+mkfix jsr-nopublish; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' ''
+bad "the obj global never published" "never publishes the obj global"
+mkfix jsr-wrongpub; edit "$t/examples/js-runner/src/lib.rs" 'g.set("obj", obj)?;' 'g.set("obj", caller)?;'
+bad "obj published from the wrong object" "publishes obj from caller"
+
+# d.ts forms
+mkfix js-fnvar; edit "$t/sdk/js/restact.d.ts" "declare function log(message: string): void;" "declare var log: (message: string) => void;"
+ok "a function-typed var global"
+mkfix js-fnvar-extra; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare var fetch: (u: string) => string;
+declare function invoke"
+bad "an extra function-typed var global" "restact.d.ts declares fetch"
+mkfix js-class; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare class Foo { run(): void }
+declare function invoke"
+bad "a declared class" "restact.d.ts declares Foo"
+mkfix js-extends; edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { sneaky(): void }
+interface ObjectApi extends Base {"
+bad "a member inherited through extends" "restact.d.ts declares obj.sneaky"
+mkfix js-extends-ok; edit "$t/sdk/js/restact.d.ts" "  get(name: string): string | null;
+" ""
+edit "$t/sdk/js/restact.d.ts" "interface ObjectApi {" "interface Base { get(name: string): string | null }
+interface ObjectApi extends Base {"
+ok "a listed member inherited through extends"
+mkfix js-global; edit "$t/sdk/js/restact.d.ts" "declare function invoke" "declare global { var sneaky: number }
+declare function invoke"
+bad "declare global" "not read by the gate"
+
+# pyi forms
+mkfix py-base; edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
+    def sneaky(self) -> None: ...
+class _Obj(_Base):"
+bad "a method inherited from a base class" "restact.pyi declares obj.sneaky"
+mkfix py-base-ok; edit "$t/sdk/python/restact.pyi" "    def get_at(self, path: str, name: str) -> Optional[str]: ..." ""
+edit "$t/sdk/python/restact.pyi" "class _Obj:" "class _Base:
+    def get_at(self, path: str, name: str) -> Optional[str]: ...
+class _Obj(_Base):"
+ok "a listed method inherited from a base class"
+mkfix py-if; edit "$t/sdk/python/restact.pyi" "obj: _Obj" "import sys
+if sys.version_info >= (3, 9):
+    def fetch(u: str) -> str: ...
+obj: _Obj"
+bad "a declaration under a top-level if" "restact.pyi declares fetch"
+mkfix py-if-ok; edit "$t/sdk/python/restact.pyi" "def log(message: str) -> None: ..." "import sys
+if sys.version_info >= (3, 9):
+    def log(message: str) -> None: ...
+else:
+    def log(message: str) -> None: ..."
+ok "a listed declaration under a top-level if"
+mkfix bi-syntax; edit "$t/sdk/python/__builtins__.pyi" "log as log," "log as log ->"
+bad "a __builtins__.pyi that does not parse" "__builtins__.pyi does not parse"
+mkfix bi-if; edit "$t/sdk/python/__builtins__.pyi" "from restact import log as log, obj as obj, caller as caller" "from restact import log as log, obj as obj, caller as caller
+import sys
+if sys.platform == 'x':
+    open = 1"
+bad "a global under an if in __builtins__.pyi" "__builtins__.pyi provides open"
+
+# exemption values
+mkfix ex-empty; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"by_design": "  "}'
+bad "an empty by_design" "needs an integer issue or a by_design reason"
+mkfix ex-bool; edit "$t/sdk/bindings.json" '{"issue": 321}' '{"issue": true}'
+bad "a boolean issue" "needs an integer issue or a by_design reason"
+
+# cannot run (exit 2)
+cant() { local rc=0; python3 -I "$g" "$t" >/dev/null 2>&1 || rc=$?; [ "$rc" -eq 2 ] || { echo "selftest: $1 must exit 2 (got $rc)" >&2; exit 1; }; }
+mkfix no-install; edit "$t/examples/js-runner/src/lib.rs" "fn install_globals" "fn install_other"
+cant "a JS runner without install_globals"
+mkfix no-externals; edit "$t/examples/py-runner/src/lib.rs" "EXTERNALS" "OTHERS"
+cant "a py runner without EXTERNALS"
+mkfix no-dispatch; edit "$t/examples/py-runner/src/lib.rs" "fn dispatch" "fn other"
+cant "a py runner without dispatch"
+mkfix ver2; edit "$t/sdk/bindings.json" '"version": 1' '"version": 2'
+cant "a bindings.json version other than 1"
+mkfix ver-missing; edit "$t/sdk/bindings.json" '"version": 1,' ''
+cant "a bindings.json without a version"
 
 # cannot run
 mkfix no-table; rm "$t/sdk/bindings.json"
