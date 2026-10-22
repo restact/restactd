@@ -75,8 +75,8 @@ impl Client {
             }
             req = req.header(*k, *v);
         }
-        // No body runs as `()`: a `&[]` body would add `content-length: 0` to a GET.
-        let sent = match body.filter(|b| !b.is_empty()) {
+        // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
+        let sent = match body {
             Some(b) => req.body(b).map(|r| self.agent.run(r)),
             None => req.body(()).map(|r| self.agent.run(r)),
         };

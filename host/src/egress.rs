@@ -3157,10 +3157,15 @@ pub(crate) fn send(
             ureq::http::HeaderName::from_bytes(name.as_bytes()),
             ureq::http::HeaderValue::from_str(value),
         ) {
-            // ureq 2 accepted visible ASCII (plus tab) only and appended repeats.
+            // ureq 2 accepted visible ASCII (plus tab) only.
             (Ok(n), Ok(v)) if value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) => {
                 if let Some(h) = request.headers_mut() {
-                    h.append(n, v);
+                    // ureq 2 appended repeated `x-*` headers and replaced any other name.
+                    if name.starts_with("x-") {
+                        h.append(n, v);
+                    } else {
+                        h.insert(n, v);
+                    }
                 }
             }
             _ => return Err(upstream_bad_request("BadHeader")),
@@ -3337,7 +3342,12 @@ fn upstream_reason(e: &ureq::Error) -> String {
         ureq::Error::StatusCode(s) => format!("status {s}"),
         // A refused connect and a failed TLS handshake keep ureq 2's label (the TLS
         // cause is deliberately not distinguished).
-        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+        ureq::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidData
+            ) =>
+        {
             "ConnectionFailed".to_string()
         }
         ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
@@ -5540,6 +5550,16 @@ mod tests {
         dispatch(&st, &cfg, &alice(), &r).expect("performed");
         let head = listener.requests()[0].to_ascii_lowercase();
         assert!(head.contains("x-dup: one") && head.contains("x-dup: two"), "appended: {head}");
+        // ureq 2 appended only `x-*` repeats; any other name keeps the LAST value.
+        let listener2 = Listener::start(ok_reply("{}"), 1);
+        let (st2, cfg2) = loopback_call(listener2.port);
+        let mut r2 = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r2.headers.push(("dup-h".to_string(), "first".to_string()));
+        r2.headers.push(("dup-h".to_string(), "last".to_string()));
+        dispatch(&st2, &cfg2, &alice(), &r2).expect("performed");
+        let head2 = listener2.requests()[0].to_ascii_lowercase();
+        assert_eq!(head2.matches("dup-h:").count(), 1, "replaced, not appended: {head2}");
+        assert!(head2.contains("dup-h: last"), "{head2}");
         // A non-ASCII header value is refused, as ureq 2 did.
         let listener = Listener::start(ok_reply("{}"), 1);
         let (st, cfg) = loopback_call(listener.port);
@@ -5565,17 +5585,34 @@ mod tests {
     #[test]
     fn proxy_environment_variables_are_ignored() {
         // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
-        let listener = Listener::start(ok_reply("{}"), 1);
-        let (st, cfg) = loopback_call(listener.port);
-        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
-            std::env::set_var(k, "http://127.0.0.1:1");
+        // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
+        // absolute-form request) rather than failing by accident against a dead port.
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let origin = Listener::start(ok_reply("{}"), 1);
+        let proxy = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(origin.port);
+        let keys = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
+        let _restore = Restore(keys.iter().map(|k| (*k, std::env::var(k).ok())).collect());
+        for k in keys {
+            std::env::set_var(k, format!("http://127.0.0.1:{}", proxy.port));
         }
         let r = MediatedRequest::new(CONN, "GET", "/v1/things");
-        let out = dispatch(&st, &cfg, &alice(), &r);
-        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
-            std::env::remove_var(k);
-        }
-        out.expect("performed directly, not via the proxy");
+        dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
+        let seen = origin.requests();
+        assert!(seen[0].starts_with("GET /v1/things"), "origin saw a direct request: {}", seen[0]);
+        assert!(proxy.requests().is_empty(), "the proxy was never contacted");
     }
 
     #[test]
@@ -6861,6 +6898,7 @@ mod tests {
         let (st, cfg) = tls_call(origin.port, true);
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+        assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
     }
 
     #[test]
