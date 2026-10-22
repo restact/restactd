@@ -2,6 +2,7 @@
 //! unspecified address mapped to loopback.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 /// A failed probe: the process exit code (1 unhealthy, 2 a configuration or usage error) and the
@@ -70,12 +71,6 @@ fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     }
 }
 
-/// Try `addrs` in order within one overall `timeout`. A failed connection (refused, unreachable,
-/// address not available) moves on to the next address; once a connection is made, that address
-/// decides the result. With a host name, a different process on one of the addresses can answer
-/// in the server's place. No credential is sent, so that is acceptable. The deadline covers the
-/// whole probe: each attempt gets what is left, and when none is left the last failure is
-/// reported.
 #[cfg(test)]
 fn first_connection(
     addrs: Vec<SocketAddr>,
@@ -91,6 +86,12 @@ fn deadline_after(timeout: Duration) -> Result<Instant, Failure> {
     Instant::now().checked_add(timeout).ok_or_else(|| usage("--timeout is too large".into()))
 }
 
+/// Try `addrs` in order within one overall `timeout`. A failed connection (refused, unreachable,
+/// address not available) moves on to the next address; once a connection is made, that address
+/// decides the result. With a host name, a different process on one of the addresses can answer
+/// in the server's place. No credential is sent, so that is acceptable. The deadline covers the
+/// whole probe: each attempt gets what is left, and when none is left the last failure is
+/// reported.
 fn first_connection_by(
     deadline: Instant,
     addrs: Vec<SocketAddr>,
@@ -112,7 +113,7 @@ fn first_connection_by(
 
 /// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
 pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
-    run_with(bind, ready, timeout, targets, |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
+    run_with(bind, timeout, targets, |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
 }
 
 /// `run` with the resolver and the probe injected. The deadline starts before resolution, and the
@@ -121,7 +122,6 @@ pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Fail
 /// stays exit 2.
 fn run_with(
     bind: &str,
-    _ready: bool,
     timeout: Duration,
     resolve: impl FnOnce(&str) -> Result<Vec<SocketAddr>, Failure> + Send + 'static,
     try_addr: impl FnMut(SocketAddr, Duration) -> Probe,
@@ -129,13 +129,21 @@ fn run_with(
     let deadline = deadline_after(timeout)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let owned = bind.to_string();
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().name("healthcheck-resolve".into()).spawn(move || {
         // A send error means the receiver gave up; nothing to do.
         let _ = tx.send(resolve(&owned));
     });
+    if let Err(e) = spawned {
+        return Err(Failure { code: 1, msg: format!("could not start the resolver thread: {e}") });
+    }
     let addrs = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
-        Err(_) => return Err(Failure { code: 1, msg: format!("timed out resolving RESTACT_BIND {bind:?}") }),
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(Failure { code: 1, msg: format!("timed out resolving RESTACT_BIND {bind:?}") })
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(Failure { code: 1, msg: format!("the resolver thread for RESTACT_BIND {bind:?} ended without an answer") })
+        }
     };
     first_connection_by(deadline, addrs, try_addr)
 }
@@ -229,7 +237,6 @@ mod tests {
         let t0 = Instant::now();
         let r = run_with(
             "slow:1",
-            false,
             Duration::from_millis(200),
             |_| {
                 std::thread::sleep(Duration::from_secs(2));
@@ -245,7 +252,6 @@ mod tests {
     fn a_resolver_error_is_exit_2() {
         let r = run_with(
             "bad",
-            false,
             T,
             |_| Err(Failure { code: 2, msg: "no".into() }),
             |_, _| Probe::Decided(Ok(())),

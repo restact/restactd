@@ -20,11 +20,12 @@ pub(super) fn parse(flag: &str, raw: &str) -> Result<Duration, String> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad());
     }
-    let n: u64 = digits.parse().map_err(|_| bad())?;
-    let secs = n.checked_mul(mult).ok_or_else(bad)?;
+    let too_large = || format!("{flag} is too large, the longest is {} seconds, got {raw:?}", u32::MAX);
+    let n: u64 = digits.parse().map_err(|_| too_large())?;
+    let secs = n.checked_mul(mult).ok_or_else(too_large)?;
     // Far past any real use, and short of what `Instant` arithmetic can overflow on.
     if secs > u64::from(u32::MAX) {
-        return Err(bad());
+        return Err(too_large());
     }
     if secs == 0 {
         return Err(format!("{flag} must be greater than zero"));
@@ -53,13 +54,20 @@ mod tests {
             "1.5h",
             "5 m",
             "forever",
-            "99999999999999999999d",
             "5\u{e9}",
             "\u{e9}",
             "5m\u{e9}",
-            "18446744073709551615s",
         ] {
             assert!(parse("--ttl", bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_value_past_the_bound_is_too_large_not_a_grammar_error() {
+        for big in ["99999999999999999999d", "18446744073709551615s", "4294967296s", "49711d"] {
+            let e = parse("--ttl", big).unwrap_err();
+            assert!(e.contains("too large"), "{big:?}: {e}");
+        }
+        assert!(parse("--ttl", "forever").unwrap_err().contains("whole number"));
     }
 }

@@ -1,5 +1,5 @@
 //! restact#505: `restactd healthcheck [--ready] [--timeout D]` (design: oss-readiness cli.md 4.1).
-//! Black-box against the built binary. The target is read from `RESTACT_BIND`, loopback only;
+//! Black-box against the built binary. The target is read from `RESTACT_BIND`, the host and port it names;
 //! exit 0 on a 200, 1 on anything else, 2 on a usage or address error; silent on success and
 //! one stderr line on failure.
 //!
@@ -98,11 +98,11 @@ fn localhost_bind_finds_a_host_on_either_loopback_family() {
         .map(|mut it| it.any(|a| a.ip() == std::net::Ipv6Addr::LOCALHOST))
         .unwrap_or(false);
     if resolves_to_v6 {
-        assert!(
-            std::net::TcpListener::bind("[::1]:0").is_ok(),
-            "localhost resolves to ::1 but [::1] cannot be bound"
-        );
-        families.push("[::1]:0");
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            families.push("[::1]:0");
+        } else {
+            eprintln!("skipping the ::1 iteration: [::1] cannot be bound here");
+        }
     }
     for fam in families {
         let host = BoundHost::start(fam, &[]);
@@ -471,6 +471,17 @@ fn the_timeout_bounds_the_tcp_connect() {
         took < Duration::from_secs(3),
         "--timeout 1s bounds the whole probe, took {took:?}"
     );
+}
+
+#[test]
+fn a_negative_timeout_is_a_usage_error_with_one_stderr_line() {
+    let host = live_host();
+    let d = tempfile::tempdir().unwrap();
+    control_passes(&host, d.path());
+    let bind = format!("127.0.0.1:{}", host.port.unwrap());
+    let o = run(&["healthcheck", "--timeout", "-1s"], &bind, d.path());
+    assert_eq!(o.status.code(), Some(2), "--timeout -1s: exit 2; stderr {:?}", err(&o));
+    assert_one_stderr_line(&o, "--timeout -1s");
 }
 
 #[test]
