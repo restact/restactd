@@ -41,7 +41,7 @@ The image sets these variables, so it works without any:
 
 The container runs as uid 10001. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 10001, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
 
-The image has a `HEALTHCHECK` that requests `/healthz` every 30 seconds.
+The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
 
 > [!WARNING]
 > A host with no authentication configured is open: any caller can deploy, replace and delete verbs. `docker run` as shown is fine on your machine. Before you publish the port anywhere else, set `RESTACT_JWT_SECRET` (or OIDC) as in the example below.
