@@ -194,6 +194,15 @@ say "URL grammar / routing"
 check_code "bare path POST -> 405"  405    -X POST --data-binary x "$B/v1/nocolon"
 check_code "bare path GET (no data) -> 404" 404 -X GET "$B/v1/nocolon"
 check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
+# restact#245: a method-mismatch 405 carries an Allow equal to what OPTIONS lists (RFC 9110 15.5.6).
+_allow_of() { curl -gs -o /dev/null -D - "$@" | awk 'tolower($1)=="allow:"{sub(/^[^:]*: */,""); gsub(/\r/,""); print}'; }
+_ALLOW405="$(_allow_of -X POST --data-binary x "$B/v1/nocolon")"
+_ALLOWOPT="$(_allow_of -X OPTIONS "$B/v1/nocolon")"
+if [ -n "$_ALLOW405" ] && [ "$_ALLOW405" = "$_ALLOWOPT" ]; then ok "bare path 405 Allow matches OPTIONS ($_ALLOW405)"; else bad "bare path 405 Allow '$_ALLOW405' != OPTIONS '$_ALLOWOPT'"; fi
+# restact#182: If-None-Match: * on an object PUT is create-only (first 204, then 412, object unchanged).
+check_code "create-only PUT on an absent object -> 204" 204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"first"}' "$B/v1/co182/smoke"
+check_code "create-only PUT on an existing object -> 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"second"}' "$B/v1/co182/smoke"
+check_nbody "refused create-only PUT left the object unchanged" "second" "$B/v1/co182/smoke"
 check_code "forged Host refused (ADR-0117)" 403 -H 'Host: evil.example' "$B/v1"
 
 say "Upload pipeline (untrusted code)"

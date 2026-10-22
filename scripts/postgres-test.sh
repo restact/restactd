@@ -245,6 +245,30 @@ wait $burst_pids
 n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/race/1" | python3 -c "import sys,json;print(len(json.load(sys.stdin)))" 2>/dev/null)
 [ "$n" = "20" ] && ok "20 concurrent cross-node writes: all 20 fields present (no lost update)" || bad "lost update: $n/20 fields survived"
 
+# 2b. Create-only PUT cross-node (restact#182): 8 racing `If-None-Match: *` first-creates on
+# ONE path, alternating nodes, resolve to exactly one 204 and seven 412s -- the check and the
+# write share the advisory lock, so two nodes cannot both see the object absent.
+codir=$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-co.XXXXXX")
+co_pids=""
+for i in $(seq 1 8); do
+  if [ $((i % 2)) -eq 0 ]; then conode="$A"; else conode="$B"; fi
+  curl -s -m 15 -o /dev/null -w "%{http_code}" -X PUT -H "Authorization: Bearer $ALICE" \
+    -H 'content-type: application/json' -H 'If-None-Match: *' -d "{\"writer\":\"w$i\"}" \
+    "$conode/v1/co182/race" >"$codir/$i" &
+  co_pids="$co_pids $!"
+done
+# shellcheck disable=SC2086
+wait $co_pids
+cwin=0; cref=0
+for i in $(seq 1 8); do
+  cc=$(cat "$codir/$i" 2>/dev/null)
+  case "$cc" in 204) cwin=$((cwin+1));; 412) cref=$((cref+1));; esac
+done
+rm -rf "$codir"
+[ "$cwin" = "1" ] && [ "$cref" = "7" ] \
+  && ok "8 racing cross-node create-only PUTs: one 204, seven 412" \
+  || bad "cross-node create-only race: got ${cwin}x204, ${cref}x412 (want 1x204 + 7x412)"
+
 # 3. Idempotency replay cross-node: key on A, repeat on B -> replay (side effect once).
 r1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$A/v1/counters/idem:increment")
 r2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: ik1" "$B/v1/counters/idem:increment")
@@ -417,7 +441,8 @@ done
   || bad "cross-node deploy: B never saw xnode:echo (last body='$body')"
 
 # Remove on A → the removal propagates → B no longer resolves it (405/404, not 200).
-curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/xnode:echo/code"
+hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/xnode:echo/code"
+setup_ok "Phase D setup: DELETE xnode:echo/code on A"
 gone=""
 for _ in $(seq 1 50); do
   c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/xnode:echo")
@@ -741,7 +766,8 @@ lst=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1" \
 [ "$lst" = "1" ] && ok "object written on A is listed by GET /v1 on B (list_objects)" \
   || bad "object listing: widgets/1 not in B's GET /v1 ($lst)"
 # delete_attrs: DELETE on A removes it cluster-wide.
-curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/widgets/1"
+hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/widgets/1"
+setup_ok "Phase I setup: DELETE widgets/1 on A"
 wgone=""
 for _ in $(seq 1 50); do
   c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/widgets/1")
@@ -751,13 +777,16 @@ done
   || bad "object delete: B still resolves widgets/1"
 # idem_release: a keyed action that TRAPS must RELEASE its claim, so a retry with the same
 # key runs again (not a 409 'in progress'). A trapping JS action gives a deterministic error.
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ throw new Error("nope"); }' "$A/v1/modules?verb=boom:go&kind=action&lang=text/javascript&$WALL"
-ir1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
-ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
-{ [ "$ir2" != "409" ] && [ "$ir2" = "$ir1" ]; } \
-  && ok "failed keyed action releases its idempotency claim; retry re-ran ($ir1 then $ir2, not 409=in-progress)" \
-  || bad "idem_release: first=$ir1 retry=$ir2 (retry must re-run, not 409)"
+boomok=1; setup_ok "Phase I setup: deploy boom:go" || boomok=""
+if [ -n "$boomok" ]; then
+  ir1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
+  ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
+  { [ "$ir2" != "409" ] && [ "$ir2" = "$ir1" ]; } \
+    && ok "failed keyed action releases its idempotency claim; retry re-ran ($ir1 then $ir2, not 409=in-progress)" \
+    || bad "idem_release: first=$ir1 retry=$ir2 (retry must re-run, not 409)"
+fi
 
 # ============================================================================
 # Phase J: admin surfaces on PG (review E + B2) — the operator reset (wipe_all + the
@@ -931,24 +960,44 @@ start_two || exit 2
 rdput() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d "{\"n\":\"1\",\"\$policy\":{\"read\":$1,\"write\":[\"owner\"],\"delete\":[\"owner\"]}}" "$A/v1/rdpg/ws"; }
 rdpost() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $2" --data-binary 'x' "$1/v1/rdpg:run"; }
-rdput '["owner"]' >/dev/null
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+rdsetup=1
+c=$(rdput '["owner"]'); case "$c" in 2??) ;; *) bad "Phase M setup: rdpg/ws PUT on A got HTTP $c (want 2xx)"; rdsetup="";; esac
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript&$WALL"
-curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+setup_ok "Phase M setup: deploy rdpg:run on A" || rdsetup=""
+[ "$HCODE" = 201 ] || { [ -z "$rdsetup" ] || bad "Phase M setup: deploy rdpg:run on A got HTTP $HCODE (want 201)"; rdsetup=""; }
+hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
+setup_ok "Phase M setup: PUT rdpg:run/policy on A" || rdsetup=""
 # Wait for B to hold the verb's readers: policy (not merely the deploy: alice owns the verb and
 # is admitted under the born-owner-only policy too, so an invoke by alice proves nothing).
 rdpol() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/rdpg:run/policy" | grep -c 'readers:rdpg/ws'; }
-poll_ge 1 rdpol || bad "readers setup: B never held the readers:rdpg/ws execute policy (${POLL_CAP}s; last count '$POLL_GOT')"
-c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
-# The object grant is data plane: B sees it on the very next invoke (single immediate read).
-rdput '["owner","sub:bob"]' >/dev/null
-c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"
-rdput '["owner"]' >/dev/null
-c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: revoke on A refuses bob on B immediately ($c)" || bad "readers: revoke on A, B got $c (want 403)"
-rdput '["owner","sub:bob"]' >/dev/null
-curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rdpg/ws"
-c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: object deleted on A fails closed on B ($c)" || bad "readers: deleted object, B got $c (want 403)"
+if [ -z "$rdsetup" ]; then
+  echo "Phase M: setup on A failed (see FAIL lines above); skipping the cross-node assertions"
+elif ! poll_ge 1 rdpol; then
+  bad "readers setup: B never held the readers:rdpg/ws execute policy (${POLL_CAP}s; last count '$POLL_GOT')"
+  echo "  B GET /v1/rdpg:run/policy: HTTP $(code_of -H "Authorization: Bearer $ALICE" "$B/v1/rdpg:run/policy") body: $(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
+  echo "  A GET /v1/rdpg:run/policy: $(curl -s -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/rdpg:run/policy" | tr '\n' ' ' | cut -c1-400)"
+  for lg in "$LOGA" "$LOGB"; do
+    echo "  $lg (NOTIFY|LISTEN|reload|reconcile|warn, last 20):"
+    grep -aiE 'NOTIFY|LISTEN|reload|reconcile|warn' "$lg" 2>/dev/null | tail -20 | cut -c1-300 | sed 's/^/    /'
+  done
+  echo "Phase M: B never converged; skipping the cross-node assertions"
+else
+  c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
+  # The object grant is data plane: B sees it on the very next invoke (single immediate read).
+  c=$(rdput '["owner","sub:bob"]'); case "$c" in 2??) ;; *) bad "Phase M setup: grant PUT on A got HTTP $c (want 2xx)";; esac
+  c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"
+  c=$(rdput '["owner"]'); case "$c" in 2??) ;; *) bad "Phase M setup: revoke PUT on A got HTTP $c (want 2xx)";; esac
+  c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: revoke on A refuses bob on B immediately ($c)" || bad "readers: revoke on A, B got $c (want 403)"
+  rdok=1
+  c=$(rdput '["owner","sub:bob"]'); case "$c" in 2??) ;; *) bad "Phase M setup: re-grant PUT on A got HTTP $c (want 2xx)"; rdok="";; esac
+  hreq -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rdpg/ws"
+  setup_ok "Phase M setup: DELETE rdpg/ws on A" || rdok=""
+  if [ -n "$rdok" ]; then
+    c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: object deleted on A fails closed on B ($c)" || bad "readers: deleted object, B got $c (want 403)"
+  fi
+fi
 
 # ============================================================================
 # Phase N: ADR-0126 (restact#559) — a script verb's binary read cap holds on PostgreSQL, where

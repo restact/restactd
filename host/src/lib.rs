@@ -35,6 +35,7 @@ pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse}
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
+pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
@@ -52,6 +53,7 @@ mod checkpoint;
 mod compile_cache;
 mod coordinator;
 mod data_plane;
+mod datadir_lock;
 mod delegation;
 mod provenance;
 mod discovery;
@@ -79,6 +81,7 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
 mod oidc;
@@ -227,7 +230,7 @@ use discovery::discovery;
 use invoke::{
     cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
 };
-use management::{options_for, property_op, upload_module};
+use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
@@ -273,6 +276,9 @@ struct Backends {
     /// once the bus / executor / RegState exist — PostgreSQL only, invoked once after
     /// backend selection + bootstrap.
     listeners: Option<ListenerSpawner>,
+    /// The one-server-per-directory lock (restact#508, ADR-0125 D1); held for the process's
+    /// life, `None` unless the store is a locked filesystem directory.
+    data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
 }
 
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
@@ -305,6 +311,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                         transport.spawn_deployment_listener(exec);
                         transport.spawn_registration_listener(regs);
                     })),
+                    data_dir_lock: None,
                 };
             }
             Err(e) => {
@@ -328,6 +335,10 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
     // processes, so there would be nothing for a file lock to protect.
     let mut fs_dir: Option<&str> = None;
+    // Decided once, from the parsed environment, and handed to the data-directory lock and the
+    // coordinator alike, so the two cannot disagree about process isolation.
+    let cross_process = env_wants_cross_process_locks(data_dir);
+    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
@@ -336,23 +347,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
-                // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
-                // falling back to an ephemeral MemStore would lose every write at
-                // the next restart, which is data loss disguised as a working
-                // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
-                // corrupt format.json, or a corrupt deployments.json/
-                // registrations.json), matching the bad-RESTACT_DATABASE_URL
-                // precedent above and the lock-establishment fatal pair below.
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
-                );
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
-                );
-                std::process::exit(1);
+                fatal_cannot_open_data_dir(dir, &e);
             }
         },
         None => {
@@ -360,7 +355,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
             Arc::new(MemStore::new())
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -370,7 +365,106 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
         quotas,
         event_transport: None,
         listeners: None,
+        data_dir_lock,
     }
+}
+
+/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// for the store's own open and for the lock file's.
+fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
+    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
+    // falling back to an ephemeral MemStore would lose every write at
+    // the next restart, which is data loss disguised as a working
+    // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
+    // corrupt format.json, or a corrupt deployments.json/
+    // registrations.json), matching the bad-RESTACT_DATABASE_URL
+    // precedent above and the lock-establishment fatal pair below.
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
+    );
+    std::process::exit(1);
+}
+
+/// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
+/// A lock file that cannot be opened is the same fatal as an unopenable data directory, and a
+/// directory another process holds is fatal. The lock comes before the restore-marker check, so a
+/// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
+/// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
+/// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
+/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// it is the cannot-open pair. Parent-only: a worker
+/// never calls this and inherits the descriptor instead.
+fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
+    let path = std::path::Path::new(dir);
+    let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
+        Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
+        Ok(datadir_lock::ServerLock::Unlocked { warning }) => {
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
+            None
+        }
+        // Under process isolation a `locks` directory that cannot be created is the
+        // coordinator's own fatal, in its own words (ADR-0072).
+        // Only a non-directory standing in `locks` goes there; any other failure (a permissions
+        // problem) gets the cannot-open pair and its advice, in both modes.
+        Err(datadir_lock::ServerRefusal::LocksDir(e))
+            if cross_process
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
+            let locks = path.join(coordinator::LOCK_SUBDIR);
+            fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
+        }
+        Err(
+            datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
+        ) => fatal_cannot_open_data_dir(dir, &e),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    if datadir_lock::restore_marker_present(path) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
+            path.display(),
+            datadir_lock::RESTORE_MARKER
+        );
+        std::process::exit(1);
+    }
+    let lock = held?;
+    if cross_process {
+        lock.inherit_across_exec();
+    }
+    Some(Arc::new(lock))
+}
+
+/// Whether this process coordinates object writes with other processes over `data_dir`, read
+/// from `RESTACT_ISOLATION` and `RESTACT_WORKER` (see [`wants_cross_process_locks`]).
+fn env_wants_cross_process_locks(data_dir: Option<&str>) -> bool {
+    let isolation = std::env::var("RESTACT_ISOLATION").ok();
+    let worker = std::env::var("RESTACT_WORKER").ok();
+    wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), data_dir)
+}
+
+/// The fatal pair for cross-process object-write locks that cannot be established (ADR-0072).
+fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot establish cross-process object-write locks: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
+    );
+    std::process::exit(1);
 }
 
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
@@ -395,10 +489,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
 /// The PostgreSQL backend never reaches here (`open_backends` returns on that branch, and
 /// `pg_advisory_lock` already spans processes and nodes). Diagnostics go to **stderr**:
 /// this runs on the `RESTACT_WORKER` path too, where stdout carries only the response.
-fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn Coordinator> {
-    let isolation = std::env::var("RESTACT_ISOLATION").ok();
-    let worker = std::env::var("RESTACT_WORKER").ok();
-    let wanted = wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), fs_dir);
+fn select_fs_coordinator(
+    fs_dir: Option<&str>,
+    wanted: bool,
+    store: Arc<dyn Store>,
+) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
             match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
@@ -409,17 +504,7 @@ fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn
                     );
                     Arc::new(c)
                 }
-                Err(e) => {
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "fatal: cannot establish cross-process object-write locks: {e}"
-                    );
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
-                    );
-                    std::process::exit(1);
-                }
+                Err(e) => fatal_cross_process_locks(&e),
             }
         }
         _ => Arc::new(InProcessCoordinator::new(store)),
@@ -471,7 +556,7 @@ impl RouteExecutor {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes)
+        self.inner.object_put_blob(path, principal, content_type, bytes, None)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -1061,8 +1146,16 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     println!("{}", crate::cli::VERSION_LINE);
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
+    //
+    // `serve` leaves the data-directory lock in this slot instead of dropping it: a verb that
+    // outlived its request keeps writing on a blocking thread until the runtime is dropped, and
+    // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
+    // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
+    let mut data_dir_lock = None;
     let rt = tokio::runtime::Runtime::new()?;
-    let result = rt.block_on(serve(builder));
+    let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    drop(rt);
+    drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).
     // Known cosmetic residual (review C.7b m-5/R2-4, non-blocking, same shape as
     // the pre-existing one for spans): a `spawn_blocking` invocation still running
@@ -1085,7 +1178,10 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
 
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
-async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
+async fn serve(
+    mut builder: HostBuilder,
+    lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
+) -> anyhow::Result<()> {
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -1125,7 +1221,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if host_allowlist.is_any() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
     }
-    let bind_setting = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let bind_setting = bind_setting();
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
@@ -1158,7 +1254,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         quotas,
         event_transport,
         listeners,
+        data_dir_lock,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
+    // directory locked until the runtime is gone.
+    lock_out.clone_from(&data_dir_lock);
     // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
     // `off` revokes every stored grant (in the shared store on a multi-node
     // backend) BEFORE the first request, and a revocation that cannot be
@@ -1789,13 +1889,24 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
+    if let Some(lock) = &data_dir_lock {
+        lock.mark_serving();
+    }
+    // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
+    // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
+    let stopping_lock = data_dir_lock.clone();
     // Connect info: the delegation token endpoints rate-limit per source address
     // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        if let Some(lock) = &stopping_lock {
+            lock.mark_stopping();
+        }
+    })
         .await?;
     println!("shutdown complete");
     Ok(())
@@ -2788,7 +2899,11 @@ fn build_worker_executor(
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
+    let coordinator = select_fs_coordinator(
+        Some(dir.as_str()),
+        env_wants_cross_process_locks(Some(dir.as_str())),
+        store.clone(),
+    );
     let quotas = Arc::new(Quotas::from_env());
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
@@ -3135,7 +3250,20 @@ fn reserve_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
 ///
 /// A later reserved prefix (restact#325) joins here.
 fn reserved_subject_refused(sub: &str) -> bool {
-    sub == ANONYMOUS_SUBJECT || (client_subjects_reserved() && sub.starts_with("client:"))
+    subject_is_reserved(sub, client_subjects_reserved())
+}
+
+/// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes
+/// it, so both read the one definition.
+pub(crate) fn bind_setting() -> String {
+    std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
+}
+
+/// The reservation rule itself, with the `client:` reservation as a parameter. The server passes
+/// [`client_subjects_reserved`]; `restactd token mint` (restact#505) passes `true`, so it never
+/// signs a subject any host that reserves the prefix would refuse.
+pub(crate) fn subject_is_reserved(sub: &str, client_prefix_reserved: bool) -> bool {
+    sub == ANONYMOUS_SUBJECT || (client_prefix_reserved && sub.starts_with("client:"))
 }
 
 /// The host's encoding of the anonymous identity, which no credential may carry.
@@ -4051,13 +4179,20 @@ async fn handle_v1_inner(
             let delegated = deleg.is_some();
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
-            let if_match = header_str(&headers, IF_MATCH).map(String::from);
-            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
+            // One parser for the data plane's `If-Match` / `If-None-Match`. A
+            // malformed value is carried down and refused with a 400 only after
+            // the caller's authority is established (RFC 9110 13.2.1), so a
+            // caller without authority gets the 403/404 it would get anyway.
+            let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
+                Preconditions::from_headers_deferred(&headers)
+            } else {
+                Preconditions::default()
+            };
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated)
                 })
             })
             .await
@@ -4121,7 +4256,10 @@ async fn handle_v1_inner(
         return resp;
     }
 
-    match property {
+    // The 405 sites below (a wrong-method invocation, a method the property does
+    // not support) all get the OPTIONS method set as `Allow`.
+    let allow_prop = property.clone();
+    let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
             // owner-gated, so an anonymous caller may not perform it when auth is
@@ -4223,7 +4361,8 @@ async fn handle_v1_inner(
                 &route,
             ),
         },
-    }
+    };
+    with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
