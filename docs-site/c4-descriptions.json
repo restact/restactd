@@ -4,6 +4,7 @@
     "wasm_exec": "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits.",
     "object_list": "The object-listing endpoint (GET /v1) and its query refinement.",
     "delegation": "The delegation record that rides beside a delegated principal.",
+    "preconditions": "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE.",
     "guest_log": "The guest-log limiter: bounds and escapes what verbs write to the log.",
     "llm": "The dispatch for the llm typed connector.",
     "origin_guard": "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence).",
