@@ -25,11 +25,12 @@ pub(crate) struct FaultStore {
     fail: Mutex<HashSet<String>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
+    blob_reads: AtomicUsize,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -43,6 +44,11 @@ impl FaultStore {
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
         self.fail_query.store(false, Ordering::SeqCst);
+    }
+    /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
+    /// must make none).
+    pub(crate) fn blob_reads(&self) -> usize {
+        self.blob_reads.load(Ordering::SeqCst)
     }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
@@ -59,7 +65,10 @@ impl Store for FaultStore {
         self.inner.get_attrs(p)
     }
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
-    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
+        self.blob_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_blob(a)
+    }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }

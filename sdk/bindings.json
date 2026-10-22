@@ -16,12 +16,7 @@
     },
     "llm.complete": {
       "js": "llm.complete",
-      "py": null,
-      "exempt": {
-        "py": {
-          "by_design": "ADR-0095 D3 defines llm.complete as a JavaScript-only binding; the py-runner binds no llm global (pinned by the runner's own test)"
-        }
-      }
+      "py": "llm.complete"
     },
     "identity.subject": {
       "js": "caller.subject",
@@ -108,28 +103,12 @@
       "py": "obj.shape_at"
     },
     "object.get-bytes": {
-      "js": null,
-      "py": null,
-      "exempt": {
-        "js": {
-          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
-        },
-        "py": {
-          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
-        }
-      }
+      "js": "obj.getBytes",
+      "py": "obj.get_bytes"
     },
     "object.get-bytes-at": {
-      "js": null,
-      "py": null,
-      "exempt": {
-        "js": {
-          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
-        },
-        "py": {
-          "by_design": "binary values are not readable from the script tiers (docs/guides/object-data.md)"
-        }
-      }
+      "js": "obj.getBytesAt",
+      "py": "obj.get_bytes_at"
     },
     "object.query": {
       "js": "obj.query",

@@ -1,6 +1,7 @@
 # REST:ACT reference implementation — Cargo workspace.
 #
 # The workspace contains the native host + the black-box conformance runner, plus
+# `cli` (the `restact` client core, a library the bridge builds on) and
 # `mcp` (the restact-mcp bridge — a pure HTTP client of a REST:ACT host, vendored
 # in-repo so it can evolve alongside the host and ship in the Claude Code plugin;
 # see mcp/CLAUDE.md). Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2`
@@ -8,15 +9,23 @@
 # workspace (different target, different build tool).
 [workspace]
 resolver = "2"
-members = ["host", "host/cwasm", "conformance", "mcp"]
+members = ["host", "host/cwasm", "conformance", "cli", "mcp"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]
+# The one lockstep version of restactd, restact-cwasm, restact-conformance and restact-mcp. Change it
+# with scripts/release/bump-version.sh (docs/project/releasing.md), never by hand.
+version = "0.0.0"
 edition = "2021"
 # Provisional license — conventional Rust dual-license. Confirm before any
 # public release / RFC submission (see /spec/decisions).
 license = "Apache-2.0 OR MIT"
 rust-version = "1.99"
+
+# Exact requirements on the lockstep crates, so a published crate can only build against the
+# same release of its siblings. bump-version.sh keeps them equal to the workspace version.
+[workspace.dependencies]
+restact-cwasm = { path = "host/cwasm", version = "=0.0.0" }
 
 # Security-critical host: encode the invariants we already satisfy so they can't
 # silently rot (BP-H1). The host contains zero `unsafe` and zero panicking calls

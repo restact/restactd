@@ -277,6 +277,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   need(root, 'docs/graft-concepts', true);
   const hasMcp = exists(path.join(root, 'mcp/Cargo.toml'));
   const mcpSrc = hasMcp ? need(root, 'mcp/src', true) : null;
+  const hasCli = exists(path.join(root, 'cli/Cargo.toml'));
+  const cliSrc = hasCli ? need(root, 'cli/src', true) : null;
   if (!wiringPath || !exists(wiringPath)) {
     throw new Error(`graft wiring graph missing: ${wiringPath} (run make graft-build)`);
   }
@@ -338,6 +340,21 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push(`${pad(2)}}`);
 
   let bridgeEdges = [];
+  let cliEdges = [];
+  let cliHasHost = false;
+  if (hasCli) {
+    // `lib` is the crate root and `testing` is test support behind a feature: neither is architecture.
+    const mods = modulesOf(cliSrc, overrides.cli).filter((m) => m.name !== 'lib' && m.name !== 'testing');
+    // Core edges are never Minor: the view has few boxes and each must stay connected.
+    cliEdges = importEdges(wiring, 'cli/src/', new Set(mods.map((m) => m.name)), minCalls).map((e) => ({ ...e, minor: false }));
+    cliHasHost = mods.some((m) => m.name === 'host');
+    L.push('');
+    L.push(`${pad(2)}cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {`);
+    L.push(`${pad(3)}core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {`);
+    for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
+    L.push(`${pad(3)}}`);
+    L.push(`${pad(2)}}`);
+  }
   if (hasMcp) {
     const mods = modulesOf(mcpSrc, overrides.mcp);
     bridgeEdges = importEdges(wiring, 'mcp/src/', new Set(mods.map((m) => m.name)), minCalls);
@@ -362,10 +379,15 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   if (hasMcp) {
     rel.push(`agent -> mcp.bridge "Calls tools" "MCP"`);
     rel.push(`mcp.bridge -> restactd.host "Calls verbs" "HTTP"`);
+    if (hasCli) {
+      rel.push(`mcp.bridge -> cli.core "Builds on" "Rust crate"`);
+      if (cliHasHost) rel.push(`mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"`);
+    }
   }
   for (const r of rel) L.push(`${pad(2)}${r}`);
   L.push('');
   for (const e of hostEdges) L.push(`${pad(2)}${e.id} = restactd.host.${e.a} -> restactd.host.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
+  for (const e of cliEdges) L.push(`${pad(2)}cli.core.${e.a} -> cli.core.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
   for (const e of bridgeEdges) L.push(`${pad(2)}mcp.bridge.${e.a} -> mcp.bridge.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
 
   // Deployment
@@ -400,7 +422,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const dirOf = (key) => VIEW_LAYOUT[key] || DEFAULT_LAYOUT;
   const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
   L.push(`${pad(1)}views {`);
-  L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('SystemContext')}`, `${pad(2)}}`);
+  L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, ...(hasMcp ? [`${pad(3)}include agent`] : []), `${pad(3)}autoLayout ${dirOf('SystemContext')}`, `${pad(2)}}`);
   L.push(`${pad(2)}container restactd "Containers" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('Containers')}`, `${pad(2)}}`);
   L.push(`${pad(2)}component restactd.host "HostComponents" {`, ...(strongNames.length ? strongNames.map((n) => `${pad(3)}include restactd.host.${n}`) : [`${pad(3)}include *`]), `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('HostComponents')}`, `${pad(2)}}`);
   for (const { g, mods } of ordered) {
@@ -423,6 +445,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
     }
   }
   if (hasMcp) L.push(`${pad(2)}component mcp.bridge "BridgeComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('BridgeComponents')}`, `${pad(2)}}`);
+  if (hasCli) L.push(`${pad(2)}component cli.core "ClientCoreComponents" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('ClientCoreComponents')}`, `${pad(2)}}`);
   if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('DockerDeployment')}`, `${pad(2)}}`);
 
   L.push('');

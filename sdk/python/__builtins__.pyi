@@ -2,6 +2,7 @@
 # Place this file in the project's stub path (see sdk/README.md).
 from restact import caller as caller
 from restact import compose as compose
+from restact import llm as llm
 from restact import log as log
 from restact import obj as obj
 from restact import publish as publish

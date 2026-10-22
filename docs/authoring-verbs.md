@@ -174,8 +174,8 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
   `object::get_bytes()`. Because a verb's output is already binary, this suits read-time media
   transforms: an `avatar:get` accessor reads the stored image, transforms it and returns the new
-  bytes. Binary reads are available to compiled verbs; the JavaScript and Python tiers do not
-  bridge them.
+  bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
+  a quarter of the script heap (6 MiB).
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
@@ -364,11 +364,11 @@ which is why the code is folded into the message there.
 
 The JavaScript tier is interpreted, and a few properties follow from that design:
 
-- Text in, text out. A script's `invoke(input)` receives the request input decoded as UTF-8
-  (invalid bytes are replaced lossily, so binary input is not preserved), and its return value is
-  coerced to a text body: a string passes through, an object/array is JSON-stringified, and
-  `null`/`undefined` is an empty body. Compose results are likewise decoded as UTF-8. For binary
-  payloads, author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input decoded as UTF-8
+  (invalid bytes are replaced lossily, so binary input is not preserved). Its return value becomes
+  the body: a `Uint8Array` or `ArrayBuffer` is sent as raw bytes, a string passes through, an
+  object/array is JSON-stringified, and `null`/`undefined` is an empty body. Compose results are
+  decoded as UTF-8. To accept binary input, author the verb in Rust.
 - A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text (including any QuickJS source location) is returned in the RFC 9457
   `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
@@ -447,9 +447,10 @@ at first invoke. Runtime errors still surface at invoke as `script-error`.
 
 The Python tier is interpreted, so the same properties as the JS tier apply:
 
-- Text in, text out. A script's `invoke(input)` receives the request input as a string, and its
-  return value is coerced to a text body: a `str` passes through, a `dict`/`list`/number is
-  JSON-serialized, and `None` is an empty body. For binary payloads, author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input as a string, and its
+  return value becomes the body: `bytes` are sent unchanged, a `str` passes through, a
+  `dict`/`list`/number is JSON-serialized, and `None` is an empty body. To accept binary input,
+  author the verb in Rust.
 - A raised error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
   and treat a script's diagnostics as caller-visible.

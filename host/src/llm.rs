@@ -151,7 +151,8 @@ const ANTHROPIC_PATH: &str = "/v1/messages";
 /// `llm-provider-unsupported`. Exactly one row today.
 const REGISTERED_PROVIDERS: &[&str] = &[ANTHROPIC_MESSAGES_V1];
 
-/// One message turn (D3). `role` is `"user"` or `"assistant"`.
+/// One message turn (D3). `role` is `"user"` or `"assistant"`; the host refuses any other value
+/// as `invalid-input` before a request is built.
 #[derive(Debug, Clone)]
 pub(crate) struct Message {
     pub role: String,
@@ -1153,6 +1154,14 @@ fn build_anthropic_request(
             return Err(EgressError::new(
                 "invalid-input",
                 "temperature must be a finite number".to_string(),
+            ));
+        }
+    }
+    for (i, m) in req.messages.iter().enumerate() {
+        if m.role != "user" && m.role != "assistant" {
+            return Err(EgressError::new(
+                "invalid-input",
+                format!("`messages[{i}].role` must be \"user\" or \"assistant\""),
             ));
         }
     }
@@ -2380,6 +2389,23 @@ mod tests {
         r.temperature = Some(f32::NAN);
         let err = build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).expect_err("NaN refuses");
         assert_eq!(err.code, "invalid-input");
+    }
+
+    #[test]
+    fn a_role_other_than_user_or_assistant_is_refused_before_any_send() {
+        let listener = Listener::start(ok_reply(r#"{}"#));
+        let exec = executor_with(listener.port(), &[]);
+        for bad in ["system", "tool", "", "User"] {
+            let mut r = req(one_message());
+            r.messages[0].role = bad.to_string();
+            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, r).expect_err("bad role refuses");
+            assert_eq!(err.code, "invalid-input", "{bad:?}");
+            assert!(err.detail.contains("messages[0].role"), "{bad:?}: {}", err.detail);
+        }
+        assert!(listener.requests().is_empty(), "a refused role must never reach the provider");
+        let mut r = req(one_message());
+        r.messages[0].role = "assistant".to_string();
+        assert!(build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).is_ok());
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------

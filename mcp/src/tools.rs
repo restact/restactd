@@ -12,11 +12,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bridge::SPEC_URI_BASE;
-use crate::discovery::{DiscoveryDoc, VerbKind};
 use crate::forge::{deserialize_args, require_non_empty};
 use crate::guide;
-use crate::host::{HostCall, Invocation};
+use crate::problem::ProblemExt;
 use crate::openapi::SchemaIndex;
+
+use restact::discovery::{DiscoveryDoc, VerbKind};
+use restact::host::{HostCall, Invocation};
+use restact::route::{is_param_segment, route_matches_template, route_segments, CatalogEntry};
 
 /// MCP tool names are constrained to a much smaller alphabet than REST:ACT routes
 /// (which contain `:` and `/`), so this encoding is one-way: `by_name` in `Catalog`
@@ -176,13 +179,6 @@ pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Valu
 /// before the remainder is forwarded to the host, so the verb itself never sees it.
 pub(crate) const PATH_PARAM_ARG_NAME: &str = "__path";
 
-#[derive(Debug, Clone)]
-pub struct CatalogEntry {
-    pub host: usize,
-    pub route: String,
-    pub kind: VerbKind,
-}
-
 #[derive(Debug, Default)]
 pub struct Catalog {
     pub tools: Vec<Tool>,
@@ -191,94 +187,11 @@ pub struct Catalog {
 
 impl Catalog {
     /// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
-    /// lookup (M8), and (T-fix, 2026-08-13) template-aware: `route` may be either
-    /// exactly what discovery advertises (including a wildcard template like
-    /// `ws/{id}:rowCreate` itself) OR a CONCRETE instantiation of one of discovery's
-    /// wildcard templates (`ws/m11fixture:rowCreate`) — the shape every real caller
-    /// actually has in hand, since nothing calls a literal `{id}` placeholder. Resolution
-    /// order:
-    ///
-    /// 1. An exact `entry.route == route` match always wins outright, even over a
-    ///    template that would also structurally match — a concrete route that happens
-    ///    to also BE one of discovery's advertised entries is never second-guessed.
-    /// 2. Otherwise, every entry whose route is a wildcard template is tried via
-    ///    [`route_matches_template`] (segment-wise: a `{param}` segment matches any one
-    ///    concrete segment, every other segment and the `:verb` tail must match
-    ///    literally). If every matching template agrees on `kind`, that's the answer —
-    ///    which of several structurally-identical templates "actually" owns the route is
-    ///    irrelevant here, since only `kind` (which decides GET vs POST) is returned; the
-    ///    concrete route itself, not any template's spelling, is what a caller forwards
-    ///    to the host. If matching templates DISAGREE on `kind`, the method to use is
-    ///    genuinely unresolvable — refuse (`None`) rather than guess.
-    ///
-    /// A linear scan over `by_name`'s values rather than a second route-keyed map: the
-    /// catalog is rebuilt from scratch on every `tools/list` and holds at most a few
-    /// hundred entries, so a parallel index would be bookkeeping without a measurable
-    /// win.
+    /// lookup (M8). The rules (exact match first, then wildcard templates that agree
+    /// on a kind) live in [`restact::route::kind_for_route`].
     pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
-        if let Some(entry) = self
-            .by_name
-            .values()
-            .find(|entry| entry.host == host && entry.route == route)
-        {
-            return Some(entry.kind);
-        }
-
-        let mut matches = self
-            .by_name
-            .values()
-            .filter(|entry| entry.host == host && route_matches_template(route, &entry.route))
-            .map(|entry| entry.kind);
-        let first = matches.next()?;
-        if matches.all(|kind| kind == first) {
-            Some(first)
-        } else {
-            None
-        }
+        restact::route::kind_for_route(self.by_name.values(), host, route)
     }
-}
-
-/// Split a REST:ACT route into its object segments and verb name (draft §Addressing:
-/// `<object>:<verb>`, where `<object>` may itself contain `/` and is empty for an
-/// unbound verb like `:bulkImport`; the verb name itself never contains `:` or `/`, so
-/// the split is on the LAST `:`). Shared by [`route_matches_template`]'s two route
-/// arguments — both a concrete route and a wildcard template split the same way.
-fn route_segments(route: &str) -> (Vec<&str>, &str) {
-    let (object, verb) = route.rsplit_once(':').unwrap_or((route, ""));
-    let segments = if object.is_empty() {
-        Vec::new()
-    } else {
-        object.split('/').collect()
-    };
-    (segments, verb)
-}
-
-/// Whether `segment` is a wildcard placeholder (`{id}`, `{tableId}`, ...) — the brace
-/// syntax discovery documents and `openapi.rs`'s `SchemaIndex` both already use for a
-/// bound verb's templated object segment (see `openapi.rs`'s module doc). A bare `{}`
-/// (no name) is deliberately NOT treated as a placeholder — it can only ever match a
-/// concrete segment that is *itself* the literal text `{}`.
-fn is_param_segment(segment: &str) -> bool {
-    segment.len() > 2 && segment.starts_with('{') && segment.ends_with('}')
-}
-
-/// Whether `concrete` is a valid instantiation of `candidate` — same segment count,
-/// identical `:verb` tail, and each of `candidate`'s segments either matches `concrete`'s
-/// same-position segment literally or is a `{param}` placeholder (which matches any
-/// single concrete segment, never zero or more than one — REST:ACT routes have no
-/// path-spanning wildcard). `candidate` need not actually contain a placeholder: when it
-/// doesn't, this degrades to plain route equality, so callers may pass any catalog entry
-/// here uniformly without checking for `{` first.
-fn route_matches_template(concrete: &str, candidate: &str) -> bool {
-    let (concrete_segs, concrete_verb) = route_segments(concrete);
-    let (candidate_segs, candidate_verb) = route_segments(candidate);
-    if concrete_verb != candidate_verb || concrete_segs.len() != candidate_segs.len() {
-        return false;
-    }
-    concrete_segs
-        .iter()
-        .zip(candidate_segs.iter())
-        .all(|(c, t)| is_param_segment(t) || c == t)
 }
 
 /// Whether `route` is a wildcard template — i.e. discovery's own spelling, carrying at
@@ -495,7 +408,7 @@ pub fn build_catalog_with_gates(
         host_name: &'a str,
         route: &'a str,
         kind: VerbKind,
-        verb: &'a crate::discovery::VerbDescriptor,
+        verb: &'a restact::discovery::VerbDescriptor,
         schemas: Option<&'a SchemaIndex>,
     }
 
@@ -593,7 +506,7 @@ pub fn build_catalog_with_gates(
         let verb_conditional = docs.iter().any(|hd| {
             hd.doc
                 .service
-                .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS)
+                .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS)
         });
         tools.push(deploy_verb_tool(
             multi_host,
@@ -675,13 +588,26 @@ pub(crate) fn option_refusal(message: &str) -> CallToolResult {
     result
 }
 
+/// The text for a host-call error. A deadline overrun names `RESTACT_MCP_REQUEST_TIMEOUT_SECS`,
+/// the variable that sets the deadline; anything else is the error's own message.
+pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<restact::host::RequestTimedOut>() {
+        Some(timeout) => format!(
+            "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
+             host may still be working on it",
+            timeout.after.as_secs()
+        ),
+        None => err.to_string(),
+    }
+}
+
 /// A host call that failed before an HTTP answer. A deadline overrun
 /// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
 /// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
 /// protocol-level `host call failed`.
 pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
-    if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() {
-        let detail = err.to_string();
+    if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() {
+        let detail = host_err_text(&err);
         let mut result = CallToolResult::structured_error(json!({
             "title": "request timed out",
             "detail": detail,
@@ -703,7 +629,7 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         return Ok(result);
     }
     Err(McpError::internal_error(
-        format!("host call failed: {err}"),
+        format!("host call failed: {}", host_err_text(&err)),
         None,
     ))
 }
@@ -1499,7 +1425,7 @@ fn append_within_cap(base: &str, suffix: &str) -> String {
 }
 
 fn describe(
-    verb: &crate::discovery::VerbDescriptor,
+    verb: &restact::discovery::VerbDescriptor,
     kind: VerbKind,
     route: &str,
     host_name: &str,
@@ -1550,6 +1476,18 @@ fn permissive_schema() -> Arc<JsonObject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deadline overrun names the variable that sets it; any other error is its own text.
+    #[test]
+    fn host_err_text_names_the_timeout_variable_only_for_a_timeout() {
+        let timed_out = anyhow::Error::new(restact::host::RequestTimedOut {
+            after: std::time::Duration::from_secs(7),
+        });
+        let text = host_err_text(&timed_out);
+        assert!(text.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{text}");
+        assert!(text.contains("7s"), "{text}");
+        assert_eq!(host_err_text(&anyhow::anyhow!("connection refused")), "connection refused");
+    }
 
     /// Build a `HostDiscovery` with no OpenAPI schemas — the M0–M4-compat shape most
     /// tests in this module want (schema-enrichment tests below construct their own
@@ -2674,8 +2612,8 @@ mod tests {
 
     // --- M7: host-call impl (against a mock host) --------------------------------------
 
-    use crate::host::mock::mock_once;
-    use crate::host::HostClient;
+    use restact::testing::mock_once;
+    use restact::host::HostClient;
 
     #[tokio::test]
     async fn list_objects_impl_forwards_page_size_and_token() {

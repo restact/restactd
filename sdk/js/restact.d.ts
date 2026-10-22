@@ -18,7 +18,7 @@
 // A function argument given as undefined is not the same as one left out: where a parameter is
 // optional, leave it out.
 //
-// The script defines the entry point itself: function invoke(input: string): string | object | null.
+// The script defines the entry point itself: function invoke(input: string): string | object | Uint8Array | ArrayBuffer | null.
 // It is not declared here, so your own definition does not collide with it.
 
 /** Write one line to the host log at info level. */
@@ -81,6 +81,12 @@ interface RestactQueryPage {
   cursor: RestactQueryCursor | null;
 }
 
+/** A binary value stored on an object: its content type and its bytes. */
+interface RestactBinaryValue {
+  contentType: string;
+  data: Uint8Array;
+}
+
 /** The data of the object the verb is bound to, and of other objects the caller can reach. */
 interface RestactObj {
   /** The concrete path of the object the verb is bound to, or null when it is not bound to one. */
@@ -89,6 +95,10 @@ interface RestactObj {
   get(name: string): string | undefined;
   /** Read a property of another object. Returns undefined if it is absent or not readable. */
   getAt(path: string, name: string): string | undefined;
+  /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
+  getBytes(): RestactBinaryValue | undefined;
+  /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */
+  getBytesAt(path: string): RestactBinaryValue | undefined;
   /** Write a property of the bound object. Throws if the caller may not write it. */
   set(name: string, value: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
@@ -108,8 +118,8 @@ declare const obj: RestactObj;
 
 /** A chat message sent to a model. */
 interface RestactLlmMessage {
-  /** "user" or "assistant". */
-  role: string;
+  /** The host refuses any other role. */
+  role: "user" | "assistant";
   content: string;
 }
 

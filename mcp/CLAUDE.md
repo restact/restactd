@@ -19,6 +19,19 @@ forwards (runs-as-caller end to end). The mapping it implements:
 
 **Current state: all milestones landed** (M0 bridge core → M1 resources → M2 deploy/delete → M3 end-to-end demo → M4 Streamable HTTP transport + auth passthrough + multi-host → M5 cold-start agent affordances → M6 self-discovered OpenAPI resolution, ADR-0054 → M7 data-plane built-in tools + spec-first instructions → M8 static generic invocation, `invoke_verb` → M9 admin plumbing, DESIGN.md D22: opt-in flag matrix, request options, `host_features`, compact output — M9 task 1; `deploy_verb`'s options on new verbs, `created` flag and D12 `llm` warning landed in task 2, D23 (an options redeploy of an existing route is refused); the verb admin tools `get_verb`/`verb_history`/`rollback_verb`/`set_verb_policy`/`set_verb_props`, `get_policy`, the object-tool facet refusal and the ONE safe route builder (`src/route.rs`) landed in task 3, D24 — every tool that puts a route or object path in a URL goes through it, `host.rs`'s `verb_url` re-checks, and a refused route is never encoded; `put_blob`/`get_blob` landed in task 4, D26 — confined to `RESTACT_MCP_FILE_ROOT` by `src/blobs.rs`'s whole-path resolver, every blob object path through `route::check_blob_path`; `create_schedule`/`create_subscription`/`list_registrations`/`delete_registration`/`get_operation` landed in task 5, D27 — registrations are named collections gated on `schedules`/`verb-subscriptions` (never the SSE `event-subscriptions` token), `delete_registration` requires `kind`, writes need `RESTACT_MCP_ALLOW_REGISTRATIONS`; M9's bridge surface is complete; M10, D28 — `get_provenance` reads `?meta=provenance` (listed on `object-provenance`, a read tool, no flag), `boundVia`/`deployedVia` pass through verbatim, and a `delegation-bound` 403 is rendered in `Problem::into_tool_error` as "the permission this session acts under does not allow this; ask the user"); see the README milestone table and DESIGN.md's per-milestone sections for how each landed.
 
+## Layout: the client core and the bridge
+
+The protocol-generic HTTP client lives in the `restact` library (`cli/`, package `restact`), which has no rmcp in its
+dependency tree. `cli/src/host.rs` is `HostClient` (discover, invoke, objects, deploy, verb properties, blobs,
+registrations, the feature constants), `cli/src/discovery.rs` the discovery model, `cli/src/problem.rs` the RFC 9457
+parsing, `cli/src/route.rs` the route rules plus `kind_for_route` over `CatalogEntry`s, and `cli/src/testing.rs`
+the request-capturing mock host (feature `testing`, off by default, `#[doc(hidden)]`; this crate takes it as a
+dev-dependency). This crate keeps everything MCP-specific: `src/route.rs` wraps the core's checks in
+`invalid_params` errors that name the bridge's tools, `src/problem.rs` is `ProblemExt::into_tool_error`,
+`src/bearer.rs` reads the caller's bearer off the rmcp request extensions and hands it to
+`HostClient::with_bearer`, and `Catalog::kind_for_route` calls the core's free function. A protocol-level
+change (a new host call, a discovery field, a route rule) goes in `cli/`; the tool that exposes it goes here.
+
 ## The standard — restact-mcp must stay compliant
 
 restact-mcp exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The spec (draft, concepts, registries) is [stackumi/restact-specs](https://github.com/stackumi/restact-specs/); in this repo:
