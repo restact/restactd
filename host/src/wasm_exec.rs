@@ -4122,6 +4122,8 @@ mod script_blob_read_tests {
                 foreign: BTreeMap::new(),
                 pending_create: false,
                 inherited: BTreeMap::new(),
+                stored_instance: BTreeMap::new(),
+                inherit_checked: HashSet::new(),
             }),
             request: None,
             script_heap,
