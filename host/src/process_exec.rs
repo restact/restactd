@@ -1639,7 +1639,9 @@ mod tests {
             features.push("otel");
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.args(["build", "--bin", "restactd"]);
+        // restact#411: cargo test's per-package env would flip ring's fingerprint.
+        crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
         }
