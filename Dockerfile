@@ -114,10 +114,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
 FROM debian:bookworm-slim AS runtime
 
-# ca-certificates for outbound TLS; curl only for the HEALTHCHECK below.
+# ca-certificates for outbound TLS. The HEALTHCHECK below is restactd itself, so the image
+# carries no curl.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root runtime user. /data (the durable store) is chowned to it; the
@@ -168,7 +168,7 @@ ENV RESTACT_ALLOWED_HOSTS=localhost
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+    CMD ["restactd", "healthcheck"]
 
 # cwd stays /app (WORKDIR) so relative default paths resolve, and repo_doc
 # resolves when RESTACT_BUILTIN_SITE=1 is set (ADR-0106).
