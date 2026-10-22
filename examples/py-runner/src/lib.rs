@@ -612,10 +612,6 @@ fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
     ExtFunctionResult::Error(host_exc("invalid-input", detail.as_ref()))
 }
 
-fn is_none(v: ObjectRef<'_>) -> bool {
-    matches!(unstable::node(v), MontyNode::None)
-}
-
 /// The argument `name`, given positionally at `index` or by keyword. A Python `None`
 /// reads as absent. Both forms at once is an error, as in Python.
 fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
@@ -626,12 +622,12 @@ fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<
 }
 
 /// The value of the string-keyed attribute or dict entry `name` of a dataclass or dict.
-fn member<'a>(o: ObjectRef<'a>, name: &str) -> Option<ObjectRef<'a>> {
+fn attr_member<'a>(o: ObjectRef<'a>, name: &str) -> Option<ObjectRef<'a>> {
     o.pairs()?.into_iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v)
 }
 
 fn str_member(o: ObjectRef<'_>, name: &str, what: &str) -> Result<String, String> {
-    member(o, name)
+    attr_member(o, name)
         .and_then(|v| v.as_str().map(str::to_string))
         .ok_or_else(|| format!("{what} needs a string `{name}`"))
 }
