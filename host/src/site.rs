@@ -69,12 +69,22 @@ pub(crate) async fn site_asset(name: &'static str, ctype: &'static str) -> Respo
     }
 }
 
+/// [`repo_doc_in`] against the process working directory.
+#[cfg(test)]
+pub(crate) async fn repo_doc(uri: Uri) -> Response {
+    repo_doc_in(None, uri).await
+}
+
 /// Serve a curated repository document so the static site's in-repo links
 /// resolve same-origin (the OpenAPI extension, the ADRs, the examples
 /// and conformance sources). Read-only and confined to a
 /// safelist of top-level directories, with a canonicalized containment check —
 /// a request can never escape the repo root via `..` or a symlink.
-pub(crate) async fn repo_doc(uri: Uri) -> Response {
+///
+/// `root` is the repository root: `None` is the process
+/// working directory, which is what the host serves from; `Some(root)` lets a
+/// test serve a fixture tree instead of the live repo.
+pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> Response {
     const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
@@ -87,13 +97,18 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
     {
         return nope();
     }
-    let canon = match std::fs::canonicalize(rel.trim_end_matches('/')) {
+    let rel = rel.trim_end_matches('/');
+    let (target, base) = match &root {
+        Some(r) => (r.join(rel), std::fs::canonicalize(r)),
+        None => (std::path::PathBuf::from(rel), std::env::current_dir()),
+    };
+    let canon = match std::fs::canonicalize(&target) {
         Ok(c) => c,
         Err(_) => return nope(),
     };
-    // The resolved path must stay inside the repo root (current working dir).
-    match std::env::current_dir() {
-        Ok(cwd) if canon.starts_with(&cwd) => {}
+    // The resolved path must stay inside the repo root (current working dir by default).
+    match base {
+        Ok(base) if canon.starts_with(&base) => {}
         _ => return nope(),
     }
     if canon.is_dir() {
@@ -400,6 +415,22 @@ mod tests {
             let resp = repo_doc(path.parse().unwrap()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{why}");
         }
+    }
+
+    #[tokio::test]
+    async fn repo_doc_in_serves_a_fixture_root_and_refuses_symlink_escape() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/a.md"), "fixture").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.md"), root.path().join("docs/leak.md")).unwrap();
+        let r = Some(root.path().to_path_buf());
+        let resp = repo_doc_in(r.clone(), "/docs/a.md".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "fixture");
+        let resp = repo_doc_in(r, "/docs/leak.md".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

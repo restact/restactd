@@ -7,7 +7,7 @@
 //!
 //! Every field is `Option` (serde's automatic behavior for missing keys) or carries
 //! `#[serde(default)]` (for `Vec`s, which serde does NOT default automatically) — the
-//! host is the authority on this shape and may add fields verbsmith doesn't know about
+//! host is the authority on this shape and may add fields restact-mcp doesn't know about
 //! yet, so we deliberately do NOT add `#[serde(deny_unknown_fields)]` anywhere here.
 //! Unknown fields are silently ignored, matching the conformance suite's "small core +
 //! advertised optional features" model: a client must not choke on advertisement of a
@@ -77,7 +77,7 @@ impl ServiceInfo {
     /// Whether the service advertises the given optional feature token (draft
     /// §Conformance). Callers must treat an unadvertised feature as absent — never
     /// assume it works just because the host happens to support it in practice.
-    /// Used by `bridge::VerbsmithServer` to gate `object-listing` (`list_resources`)
+    /// Used by `bridge::BridgeServer` to gate `object-listing` (`list_resources`)
     /// and `data-plane` (`read_resource`); also exercised by its own unit tests below.
     pub fn has_feature(&self, tok: &str) -> bool {
         self.features.iter().any(|f| f == tok)

@@ -62,9 +62,11 @@ fn main() -> anyhow::Result<()> {
 
 `restactd::run(builder)` is the embedding entry point: it opens the configured backends (the same
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
-your `HostBuilder`, bootstraps, and serves. The stock binary is literally
-`fn main() -> anyhow::Result<()> { restactd::run_default() }`; `run_default()` is
-`run(configure_host())` with the default extension set, and both return `anyhow::Result<()>`. Your binary keeps every operational knob in [Configuration](configuration.md).
+your `HostBuilder`, bootstraps, and serves. The stock binary calls `restactd::cli::main()`, which
+parses `--help` and `--version` and then calls `restactd::run_default()`. `run_default()` is
+`run(configure_host())` with the default extension set, and both return `anyhow::Result<()>`.
+Both print the build line on stdout before the host's own boot output (a process-isolation worker
+never prints it). Your binary keeps every operational knob in [Configuration](configuration.md).
 Embedding only adds native verbs and routes and, opt-in, the reference host's own built-in
 static site (`HostBuilder::with_builtin_site()`).
 A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own

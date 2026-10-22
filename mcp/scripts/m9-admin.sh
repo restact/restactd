@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M9 — request plumbing: opt-in flag matrix (DESIGN.md D22), `host_features`, request options
-# (`if_match`, `filter`), `VERBSMITH_REQUEST_TIMEOUT_SECS`, and compact tool output. Written
+# (`if_match`, `filter`), `RESTACT_MCP_REQUEST_TIMEOUT_SECS`, and compact tool output. Written
 # BEFORE the implementation (TDD): task 1's cases were red until it landed; the deploy_verb rounds
 # (run_deploy_round, run_deploy_auth_round) cover M9 task 2.
 #
@@ -20,7 +20,7 @@ require_js_runner
 
 HOSTENV="RESTACT_BIND=127.0.0.1:$M9_PORT"
 
-# rollback_verb is gated by VERBSMITH_ALLOW_DEPLOY, which defaults ON, so it is not absent here;
+# rollback_verb is gated by RESTACT_MCP_ALLOW_DEPLOY, which defaults ON, so it is not absent here;
 # the unit test rollback_verb_follows_allow_deploy pins both directions of that gate.
 GATED_TOOLS='["set_verb_policy","set_verb_props","create_schedule","create_subscription","delete_registration","put_blob","get_blob"]'
 READ_TOOLS='["get_verb","verb_history","get_policy","host_features","list_registrations","get_operation"]'
@@ -39,7 +39,7 @@ is_tool_error() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/nu
 run_default_round() {
   say "M9 — no new flags: every gated tool and argument is absent, reads are present, call-time refusal"
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e --argjson g "$GATED_TOOLS" '
@@ -62,7 +62,7 @@ run_default_round() {
       (.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties) as $p
       | ($p | has("runs_as") or has("invoker") or has("exec")) | not
     ' >/dev/null 2>&1; then
-    ok "deploy_verb schema has no runs_as/invoker/exec without VERBSMITH_ALLOW_VERB_ADMIN"
+    ok "deploy_verb schema has no runs_as/invoker/exec without RESTACT_MCP_ALLOW_VERB_ADMIN"
   else
     bad "deploy_verb schema leaks a verb-admin argument: $BODY"
   fi
@@ -118,9 +118,9 @@ run_flags_round() {
   say "M9 — flags set: gated tools and arguments appear; host_features echoes discovery"
   FILE_ROOT=$(mktemp -d)
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE" \
-    VERBSMITH_ALLOW_VERB_ADMIN=1 VERBSMITH_ALLOW_REGISTRATIONS=true \
-    VERBSMITH_FILE_ROOT="$FILE_ROOT" VERBSMITH_ALLOW_DATA_WRITES=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" \
+    RESTACT_MCP_ALLOW_VERB_ADMIN=1 RESTACT_MCP_ALLOW_REGISTRATIONS=true \
+    RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e --argjson g "$GATED_TOOLS" '
@@ -135,7 +135,7 @@ run_flags_round() {
       (.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties)
       | has("runs_as") and has("invoker") and has("exec")
     ' >/dev/null 2>&1; then
-    ok "deploy_verb schema gains runs_as/invoker/exec with VERBSMITH_ALLOW_VERB_ADMIN"
+    ok "deploy_verb schema gains runs_as/invoker/exec with RESTACT_MCP_ALLOW_VERB_ADMIN"
   else
     bad "deploy_verb schema lacks a verb-admin argument with the flag set: $BODY"
   fi
@@ -163,7 +163,7 @@ run_flags_round() {
 run_options_round() {
   say "M9 — request options: stale if_match surfaces the host's 412; list filter; compact output"
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/call '{"name":"put_object","arguments":{"path":"library/book/1","value":{"title":"Dune","kind":"book"}}}'
   is_tool_error && bad "seed put_object failed: $BODY"
@@ -228,7 +228,7 @@ run_options_round() {
 }
 
 run_timeout_round() {
-  say "M9 — VERBSMITH_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
+  say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
   # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
@@ -238,7 +238,7 @@ run_timeout_round() {
     --data-binary "$SLOW_JS" "$BASE/v1/modules?verb=demo:slow&kind=function&lang=text/javascript&wall_ms=20000&fuel=100000000000")
   [ "$RC" = "201" ] || bad "seed of demo:slow failed (RC=$RC)"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_REQUEST_TIMEOUT_SECS=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_REQUEST_TIMEOUT_SECS=1
   mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:slow"}}'
   if printf '%s' "$BODY" | jq -e '
       .result.isError == true
@@ -260,7 +260,7 @@ run_ifmatch_scope_round() {
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){return {ok:true}}' "$BASE/v1/modules?verb=demo:keep&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:keep failed (RC=$RC)"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
@@ -323,7 +323,7 @@ policy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '.'; }
 run_deploy_round() {
   say "M9 task 2 — deploy_verb options: create, options redeploy refused, created, D12 echo"
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   # --- create with runs_as=owner and invoker, plus a description and a wildcard call edge ---
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"made","kind":"action","source":"function invoke(i){ return {ok:true}; }","runs_as":"owner","invoker":true,"description":"Owns it.","calls":["*:accept"]}}'
@@ -464,7 +464,7 @@ run_withhold_round() {
     "$BASE/v1/modules?verb=demo:fn&kind=function&lang=text/javascript&compose=deny")
   [ "$RC" = "201" ] || bad "seed of demo:fn failed (RC=$RC)"
   PBEFORE=$(policy_of demo:wh)
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"wh","kind":"action","source":"function invoke(i){ return 2; }","wall_ms":1500}}'
   if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
@@ -497,7 +497,7 @@ run_etag_round() {
   [ "$RC" = "201" ] || bad "seed of demo:et failed (RC=$RC)"
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:2}}' "$BASE/v1/demo:et/code")
   [ "$RC" = "204" ] || bad "redeploy of demo:et failed (RC=$RC)"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   call get_verb '{"object":"demo","verb":"et"}'
   local EP EPR EC
@@ -568,7 +568,7 @@ run_deploy_auth_round() {
   PBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
 
   CBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/code")
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$BOB" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_VERB_ADMIN=1
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"co","kind":"function","source":"function invoke(i){ return {ok:2}; }","exec":"public"}}'
   if printf '%s' "$BODY" | jq -e '
       .result.isError == true and ([.result.content[].text] | join(" ") | test("needs read on the verb"))
@@ -604,7 +604,7 @@ run_verb_admin_round() {
   [ "$RC" = "201" ] || bad "seed of demo:adm failed (RC=$RC)"
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary "$V2" "$BASE/v1/demo:adm/code")
   [ "$RC" = "204" ] || bad "redeploy of demo:adm failed (RC=$RC)"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   # --- schema: the props tool takes an array (the host's body), rollback takes the hash triple ---
   mcp_req tools/list '{}'
@@ -819,7 +819,7 @@ run_literal_route_round() {
   req GET "$BASE/.well-known/restact"
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | (index("a%2Fb:pol") != null) and (index("a/b:pol") != null)' >/dev/null 2>&1 \
     || bad "precondition: both the literal and the real route should be listed: $(printf '%s' "$BODY" | jq -c '[.verbs[].route]')"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
   local PA PB
   PA=$(npolicy_of a/b:pol)
   PB=$(npolicy_of demo:pol)
@@ -873,7 +873,7 @@ run_verb_admin_gates_round() {
   PBEFORE=$(npolicy_of demo:gate)
 
   # deploy off, verb-admin on
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DEPLOY=false VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=false RESTACT_MCP_ALLOW_VERB_ADMIN=1
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[].name] as $n | ($n | index("rollback_verb")) == null and ($n | index("set_verb_policy")) != null and ($n | index("set_verb_props")) != null and ($n | index("get_verb")) != null)
@@ -883,8 +883,8 @@ run_verb_admin_gates_round() {
     bad "wrong listing with ALLOW_DEPLOY=false: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
   call rollback_verb '{"object":"demo","verb":"gate","sha256":"abc"}'
-  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("VERBSMITH_ALLOW_DEPLOY"))' >/dev/null 2>&1; then
-    ok "calling rollback_verb anyway is invalid_params naming VERBSMITH_ALLOW_DEPLOY"
+  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("RESTACT_MCP_ALLOW_DEPLOY"))' >/dev/null 2>&1; then
+    ok "calling rollback_verb anyway is invalid_params naming RESTACT_MCP_ALLOW_DEPLOY"
   else
     bad "rollback_verb with deploy off should be refused naming the flag: $BODY"
   fi
@@ -893,7 +893,7 @@ run_verb_admin_gates_round() {
   mcp_stop
 
   # deploy on, verb-admin off
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '([.result.tools[].name] as $n | ($n | index("rollback_verb")) != null and ($n | index("set_verb_policy")) == null and ($n | index("set_verb_props")) == null)' >/dev/null 2>&1; then
     ok "default flags: rollback_verb listed, set_verb_policy/props absent"
@@ -902,9 +902,9 @@ run_verb_admin_gates_round() {
   fi
   for T in 'set_verb_policy|{"object":"demo","verb":"gate","policy":{"execute":["owner"]}}' 'set_verb_props|{"object":"demo","verb":"gate","dataProperties":[]}'; do
     call "${T%%|*}" "${T#*|}"
-    if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("VERBSMITH_ALLOW_VERB_ADMIN"))' >/dev/null 2>&1 \
+    if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("RESTACT_MCP_ALLOW_VERB_ADMIN"))' >/dev/null 2>&1 \
        && [ "$(npolicy_of demo:gate)" = "$PBEFORE" ]; then
-      ok "${T%%|*} with valid arguments and no flag: invalid_params naming VERBSMITH_ALLOW_VERB_ADMIN, nothing changed"
+      ok "${T%%|*} with valid arguments and no flag: invalid_params naming RESTACT_MCP_ALLOW_VERB_ADMIN, nothing changed"
     else
       bad "${T%%|*} should be refused at call time: $BODY"
     fi
@@ -916,7 +916,7 @@ run_verb_admin_gates_round() {
 }
 
 run_source_bound_round() {
-  say "M9 task 3 — get_verb source is bounded by VERBSMITH_MAX_SOURCE_BYTES (over the bound is an error, never a truncation)"
+  say "M9 task 3 — get_verb source is bounded by RESTACT_MCP_MAX_SOURCE_BYTES (over the bound is an error, never a truncation)"
   start_host "$HOSTENV" || exit 1
   local PAD SRC
   PAD=$(printf 'x%.0s' $(seq 1 200))
@@ -925,10 +925,10 @@ run_source_bound_round() {
     "$BASE/v1/modules?verb=demo:big&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:big failed (RC=$RC)"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_MAX_SOURCE_BYTES=64
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_MAX_SOURCE_BYTES=64
   call get_verb '{"object":"demo","verb":"big","source":true}'
-  if printf '%s' "$BODY" | jq -e '.result.isError == true and ([.result.content[].text] | join(" ") | test("VERBSMITH_MAX_SOURCE_BYTES")) and ((.result.structuredContent | has("source")) | not)' >/dev/null 2>&1; then
-    ok "a 250-byte source over VERBSMITH_MAX_SOURCE_BYTES=64 is a tool error naming the knob, with no source in it"
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and ([.result.content[].text] | join(" ") | test("RESTACT_MCP_MAX_SOURCE_BYTES")) and ((.result.structuredContent | has("source")) | not)' >/dev/null 2>&1; then
+    ok "a 250-byte source over RESTACT_MCP_MAX_SOURCE_BYTES=64 is a tool error naming the knob, with no source in it"
   else
     bad "an over-bound source must be a tool error: $BODY"
   fi
@@ -936,10 +936,10 @@ run_source_bound_round() {
   tool_ok && ok "the same verb without source:true is unaffected by the bound" || bad "the bound must only apply to source: $BODY"
   mcp_stop
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_MAX_SOURCE_BYTES=100000
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_MAX_SOURCE_BYTES=100000
   call get_verb '{"object":"demo","verb":"big","source":true}'
   if tool_ok && [ "$(printf '%s' "$BODY" | jq -r '.result.structuredContent.source')" = "$SRC" ]; then
-    ok "a raised VERBSMITH_MAX_SOURCE_BYTES returns the whole source"
+    ok "a raised RESTACT_MCP_MAX_SOURCE_BYTES returns the whole source"
   else
     bad "with the bound raised the source should come back whole: $BODY"
   fi

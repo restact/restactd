@@ -19,6 +19,8 @@ registrations, so every knob below applies unchanged.
 > verb**, and treat undeclared object data as world-writable. This is intentional for the local
 > `127.0.0.1` demo. **Never expose a host beyond localhost without `RESTACT_JWT_SECRET`.**
 
+`restactd --version` prints the build (version, commit, features) and exits; `restactd --help` lists the options. Settings come only from `RESTACT_*` variables, never from arguments.
+
 ## The config decision tree
 
 Six worked profiles, each a superset of the last. Pick the row that matches your exposure.
@@ -96,7 +98,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
   `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET` · `RESTACT_ADMIN_REOWN`. One feature has no
   switch at all: `openapi-document` (`service.openapi` / `GET /openapi.json`, ADR-0054) is generated
-  and served unconditionally by the reference host — useful for a client (or the `verbsmith` MCP
+  and served unconditionally by the reference host — useful for a client (or the `restact-mcp` MCP
   bridge) enriching tool/request schemas from your deployment's live surface. Point
   `RESTACT_OPENAPI_SPEC` at an OpenAPI 3.1 file (ADR-0055) to have that endpoint MERGE in your own
   base document — the only way to get the bare-object data plane documented there, since the

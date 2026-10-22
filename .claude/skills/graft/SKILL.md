@@ -29,9 +29,9 @@ description: This repo is indexed by graft/. Use it to trace what calls a
 >    missed it.
 > 3. **Read the hand-authored concept nodes first for anything architectural.** `graft/INDEX.md`'s
 >    `## Concepts` block lists them: `restact-execution-engine`, `capability-confinement`,
->    `executor-backends`, `discovery-gated-features`, `http-surface`, `verbsmith-bridge`. They
+>    `executor-backends`, `discovery-gated-features`, `http-surface`, `mcp-bridge`. They
 >    cover the seams the wiring graph cannot see (the WIT import boundary into guest code, the
->    worker-subprocess wire, the HTTP hop from verbsmith to the host) and they cite the
+>    worker-subprocess wire, the HTTP hop from restact-mcp to the host) and they cite the
 >    unindexed `.wit`/`.sh`/`.md` files by path. `ask` ranks them (tagged `[concept]`); **`grep` does not
 >    search them.**
 > 4. **`graft build` writes `/graft/` into `.gitignore`.** Here `graft/` is a local cache,

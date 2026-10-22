@@ -42,6 +42,22 @@
       ],
       "exclude": ["spec/*", "docs/design/*"],
       "near_miss": "spec/(draft|concepts|presentation|registries|spike)"
+    },
+    "bridge": {
+      "rules": [
+        {"from": "\\bVerbsmithServer\\b", "to": "BridgeServer"},
+        {"from": "\\bVerbsmith(?=[A-Z])", "to": "Bridge"},
+        {"from": "CARGO_BIN_EXE_verbsmith", "to": "CARGO_BIN_EXE_restact-mcp"},
+        {"from": "VERBSMITH_", "to": "RESTACT_MCP_"},
+        {"from": "verbsmith_", "to": "restact_mcp_"},
+        {"from": "verbsmith-bridge", "to": "mcp-bridge"},
+        {"from": "verbsmith-(?=bootstrap|pins)", "to": "restact-mcp-"},
+        {"from": "verbsmith\\.bridge", "to": "mcp.bridge"},
+        {"from": "\\b[Vv]erbsmith(?=:)", "to": "restact-mcp"},
+        {"from": "\\b[Vv]erbsmith\\b", "to": "restact-mcp"}
+      ],
+      "exclude": ["spec/decisions/*-mcp-bridge-rename*"],
+      "near_miss": "(?i)verbsmith"
     }
   }
 }

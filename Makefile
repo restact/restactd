@@ -20,8 +20,8 @@ CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
-# The verbsmith MCP bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
-# landed milestone — mirrors the old standalone repo's Makefile SUITES list).
+# The restact-mcp bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
+# landed milestone).
 MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance
 
 .DEFAULT_GOAL := help
@@ -156,13 +156,22 @@ check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm;
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
 
+.PHONY: check-cargo-manifests
+check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git, restactd#520)
+	./scripts/check-cargo-manifests-selftest.sh
+	python3 scripts/check-cargo-manifests.py
+
 .PHONY: check-bin-name
 check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --check
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --set bridge --check
+	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
+	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -191,9 +200,13 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
+.PHONY: docker-release-version-test
+docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
+	bash scripts/ci/test-docker-release-version.sh
+
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-cargo-manifests check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -343,26 +356,9 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
-	cargo build -p verbsmith
+mcp-black-box: build ## restact-mcp bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
+	cargo build -p restact-mcp
 	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
-
-.PHONY: tabularasa-test
-tabularasa-test: ## Presentation-verbs demo smoke: view media type + catalog validity + live add-view/add-field (ADR-0056; needs the JS runner)
-	./scripts/tabularasa-test.sh
-
-##@ Presentation-verbs demo (demo/tabularasa — ADR-0056)
-.PHONY: tabularasa
-tabularasa: build-js-runner ## Build + run the tabularasa demo host on :8080 (serves /app); seed it with `make tabularasa-seed`
-	cargo run -p tabularasa
-
-.PHONY: tabularasa-seed
-tabularasa-seed: ## Seed the book library + presentation verbs into a RUNNING tabularasa host (then open http://localhost:8080/app)
-	./scripts/seed-library.sh
-
-.PHONY: tabularasa-demo
-tabularasa-demo: ## The payoff: an agent deploys a new view + adds a field via POST /v1/modules — the client shows both, no client change
-	./scripts/tabularasa-demo.sh
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
@@ -405,17 +401,21 @@ adr-index: ## Regenerate the ADR README index (spec/decisions/README.md)
 	python3 scripts/adr-index.py --write
 
 ##@ Docker
+# The commit `restactd --version` reports; the image build has no .git (restact#478).
+BUILD_COMMIT = $(shell c=$$(git rev-parse HEAD 2>/dev/null) && { git diff --quiet HEAD 2>/dev/null && echo $$c || echo $$c-dirty; })
+DOCKER_COMMIT_ARG := --build-arg RESTACT_BUILD_COMMIT=$(BUILD_COMMIT)
+
 .PHONY: docker-build
 docker-build: ## Build the image $(IMAGE):$(TAG) (both JS + Python tiers)
-	docker build -t $(IMAGE):$(TAG) .
+	docker build $(DOCKER_COMMIT_ARG) -t $(IMAGE):$(TAG) .
 
 .PHONY: docker-build-core
 docker-build-core: ## Build a lighter image with no scripting tiers (fast iteration)
-	docker build --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
+	docker build $(DOCKER_COMMIT_ARG) --build-arg WITH_JS=false --build-arg WITH_PY=false -t $(IMAGE):$(TAG)-core .
 
 .PHONY: docker-build-pg
 docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-0050; tag -pg)
-	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
+	docker build $(DOCKER_COMMIT_ARG) --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site

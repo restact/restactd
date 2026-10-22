@@ -323,7 +323,7 @@ would only re-open the disclosure.
 
 ### Consequences
 
-- Clients that already treated the token as opaque are unaffected: verbsmith, the JS and Rust SDK
+- Clients that already treated the token as opaque are unaffected: restact-mcp, the JS and Rust SDK
   round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
   does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
   `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
@@ -351,7 +351,7 @@ would only re-open the disclosure.
 ### Channel reach
 
 HTTP API: `GET /v1` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
-facet: inherited through `list_objects_op`. verbsmith bridge: forwards the token opaquely,
+facet: inherited through `list_objects_op`. restact-mcp bridge: forwards the token opaquely,
 unchanged. Plugins: the data-plane cheat-sheet says the token is server-issued and refused when
 built; `restact-embed-host`'s `hostbuilder.md` documents the new signatures. JS tier and Rust SDK:
 unchanged round trip. Python tier: no query bridge.

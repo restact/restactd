@@ -1,9 +1,9 @@
-# verbsmith — design notes
+# restact-mcp — design notes
 
 A REST:ACT host already **is** an agent tool-server — its discovery document lists callable
 verbs, its verb kinds already distinguish side-effect-free reads from mutating actions, and its
 capability model already confines what a caller (or a caller's own freshly-deployed code) may do.
-verbsmith adds no authority of its own: it is a **pure HTTP client** that translates MCP's
+restact-mcp adds no authority of its own: it is a **pure HTTP client** that translates MCP's
 discovery/invocation surface onto the standard's own discovery/invocation surface, embedding
 nothing and granting nothing. Its whole authority is the bearer token it forwards — runs-as-caller
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
@@ -24,7 +24,7 @@ landed them — M0 through M8, all landed (see the README milestone table).
 | RFC 9457 problem response | an MCP tool error (`isError: true`), never a protocol-level error |
 
 `tools/list` is the whole bridge in miniature: one GET against a document the host already
-publishes for humans and other clients, reshaped into MCP's tool array. Nothing about verbsmith is
+publishes for humans and other clients, reshaped into MCP's tool array. Nothing about restact-mcp is
 REST:ACT-host-specific beyond the URL it's pointed at — the same binary bridges the reference host,
 sigilverse, or any other conformant server, because discovery is uniform across implementations.
 
@@ -94,7 +94,7 @@ without schema-level validation at least has prose to work from.
 
 ### Degrade, don't fail
 
-verbsmith mirrors `conformance`'s small-core-plus-advertised-features model: an
+restact-mcp mirrors `conformance`'s small-core-plus-advertised-features model: an
 optional feature the host doesn't advertise in discovery is treated as **absent**, not as an error.
 Concretely, this means the bridge never assumes a capability token, a consistency level, or a verb
 property is present just because a sibling demo (sigilverse, moo-code) happens to rely on it — it
@@ -144,7 +144,7 @@ special-case failure, it forwards it.
 - **GET-with-body for function invocation.** Pure functions are invoked with `GET` carrying a JSON
   body, which some intermediaries (proxies, certain HTTP clients) drop. A `?input=`-encoded query
   fallback (the discovery-advertised `query-input` feature exists for exactly this) is deferred
-  until a real remote deployment actually needs it — every environment verbsmith has been run
+  until a real remote deployment actually needs it — every environment restact-mcp has been run
   against so far preserves GET bodies end to end.
 - **Async actions surfaced as synchronous successes.** A `202 Accepted` (an action accepted for
   async processing) is currently returned to the agent as an ordinary successful tool result
@@ -178,7 +178,7 @@ special-case failure, it forwards it.
 
 ### The URI is the object's real URL
 
-A resource's `uri` is exactly `{VERBSMITH_HOST_URL}/v1/{path}` — the same URL a caller would `curl`
+A resource's `uri` is exactly `{RESTACT_MCP_HOST_URL}/v1/{path}` — the same URL a caller would `curl`
 directly, not an opaque or bridge-invented identifier. This mirrors the M0 tool-name encoding
 decision in spirit (encode as little as possible) but goes further: there's nothing *to* encode,
 because MCP resource URIs are arbitrary strings, not a constrained identifier space like tool
@@ -221,11 +221,11 @@ token this section's `GET /v1/<obj>` (bare-object data plane) is actually gated 
 (ADR-0023; see `http-api.md`'s "Data plane (the noun)" section). The bridge reads `data-plane`, not
 `object-data-access`, for `resources/read`.
 
-### `VERBSMITH_PAGE_SIZE`
+### `RESTACT_MCP_PAGE_SIZE`
 
 MCP's `resources/list` has no page-size parameter — only an opaque `cursor` in, an opaque
 `nextCursor` out (the client never chooses a page size). The host's `GET /v1`, by contrast, takes
-an explicit `pageSize` and defaults to 1000 objects per page. `VERBSMITH_PAGE_SIZE` (optional) lets
+an explicit `pageSize` and defaults to 1000 objects per page. `RESTACT_MCP_PAGE_SIZE` (optional) lets
 an operator set the `pageSize` the bridge sends on every `GET /v1`, independent of what any given
 MCP client asks for — mainly so the black-box suite (`scripts/m1-resources.sh`) can force
 multi-page listings deterministically without seeding 1000 objects. The host's `nextPageToken` and
@@ -266,7 +266,7 @@ not that it gets a bespoke unauthorized-read signal (there isn't one to get).
 
 ```
 agent:  resources/read {"uri": "http://host:8080/v1/library/book/1?meta=policy"}
-bridge: validate URI is under VERBSMITH_HOST_URL -> GET /v1/library/book/1?meta=policy
+bridge: validate URI is under RESTACT_MCP_HOST_URL -> GET /v1/library/book/1?meta=policy
 host:   200 OK   {"owner":"anonymous","read":["public"],"write":["owner"],"delete":["owner"]}
 bridge: ReadResourceResult { contents: [{ uri, mimeType: "application/json", text: <body verbatim> }] }
 ```
@@ -313,7 +313,7 @@ below) instead of M0's permissive fallback.
 defaults to `text/javascript` (agent-authored verbs overwhelmingly target the interpreted JS tier;
 see `authoring-verbs.md`), everything else mirrors the host's own deploy parameters one for one
 (`kind` is `function`/`action`; `calls` is the declared call-graph allow-list; `produces` is the
-output media type). There is deliberately no raw-wasm path exposed to `deploy_verb` — verbsmith
+output media type). There is deliberately no raw-wasm path exposed to `deploy_verb` — restact-mcp
 never builds components (see CLAUDE.md's "pure Rust, no wasm target"), so every deploy through the
 bridge is a source-language upload the host's interpreted runtime compiles/parses itself.
 
@@ -340,9 +340,9 @@ This gives a client's schema validator (and a human skimming `tools/list`) the s
 an ordinary JSON Schema-typed tool would offer, exactly where the bridge is in a position to
 provide them.
 
-### `VERBSMITH_ALLOW_DEPLOY`: gated at discovery AND at the call layer
+### `RESTACT_MCP_ALLOW_DEPLOY`: gated at discovery AND at the call layer
 
-Setting `VERBSMITH_ALLOW_DEPLOY` to `false`/`0` removes `deploy_verb`/`delete_verb` from
+Setting `RESTACT_MCP_ALLOW_DEPLOY` to `false`/`0` removes `deploy_verb`/`delete_verb` from
 `tools/list` entirely — an operator running a read/invoke-only bridge in front of an
 otherwise-writable host doesn't want an agent even seeing the forge is possible. But hiding a name
 from discovery is not, by itself, an access control: a client that cached an older `tools/list`,
@@ -353,7 +353,7 @@ deliberately differs from M0's "problems become tool errors" posture: there is n
 here to fail and no host round-trip made at all — the request never left the bridge, the same way
 an unrecognized tool name never reaches the host (M0's "unknown tool" case). Refusing before
 making an HTTP call is also the conservative choice operationally: an operator who set
-`VERBSMITH_ALLOW_DEPLOY=false` specifically to keep a caller from mutating the host's verb catalog
+`RESTACT_MCP_ALLOW_DEPLOY=false` specifically to keep a caller from mutating the host's verb catalog
 should never see a deploy attempt reach the host, gate or no gate.
 
 ### Errors: `deploy_verb`/`delete_verb` follow M0's tool-error posture, not M1's protocol-error one
@@ -410,7 +410,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
   the host does), since the host's own call-graph capability check is already the authoritative
   gate (deny-by-default imports, per CLAUDE.md).
 - **No component/wasm deploy path.** Only source-language uploads are exposed through
-  `deploy_verb` — consistent with verbsmith never building components (CLAUDE.md), but it does mean
+  `deploy_verb` — consistent with restact-mcp never building components (CLAUDE.md), but it does mean
   an operator who wants to deploy a precompiled component still has to do it directly against the
   host, outside the bridge.
 - **`delete_verb` doesn't clean up a route's other properties** (`/policy`, custom data
@@ -425,11 +425,8 @@ M3 adds no new bridge behavior — no `src/` change lands with it. It is the REA
 scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
-forge) rather than introducing a third mapping. (A human-runnable walkthrough of the same scenario,
-`DEMO.md`, accompanied this crate before its move into the restact workspace at `mcp/`; that
-original walkthrough lives on in the archived standalone verbsmith repo's git history, but the demo
-itself is back — adapted for a real book-library corpus rather than the 8-book toy seed below — as
-the workspace root's [`DEMO.md`](../DEMO.md), M7.)
+forge) rather than introducing a third mapping. (A human-runnable walkthrough of the same scenario, adapted for a real book-library corpus
+rather than the 8-book toy seed below, is the workspace root's [`DEMO.md`](../DEMO.md), M7.)
 
 ### The seed data and the gap
 
@@ -516,19 +513,19 @@ agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- clean
 
 | Surface | ← mechanism |
 |---|---|
-| `VERBSMITH_LISTEN` unset | MCP over stdio, byte-identical to M0–M3 |
-| `VERBSMITH_LISTEN=host:port` | MCP's Streamable HTTP transport at `http://host:port/mcp` (rmcp's `StreamableHttpService`, stateful session mode) |
+| `RESTACT_MCP_LISTEN` unset | MCP over stdio, byte-identical to M0–M3 |
+| `RESTACT_MCP_LISTEN=host:port` | MCP's Streamable HTTP transport at `http://host:port/mcp` (rmcp's `StreamableHttpService`, stateful session mode) |
 | a request's own `Authorization: Bearer …` header (HTTP transport only) | overrides every env-configured bearer for that one request — see "Per-request auth passthrough" below |
-| `VERBSMITH_HOSTS=name=url,…` | multi-host: `<name>--<encoded-route>` tool names, `<name>:` resource-name prefixes, `deploy_verb`/`delete_verb`'s optional `host` argument |
+| `RESTACT_MCP_HOSTS=name=url,…` | multi-host: `<name>--<encoded-route>` tool names, `<name>:` resource-name prefixes, `deploy_verb`/`delete_verb`'s optional `host` argument |
 
 ### Streamable HTTP: unset stays stdio, set adds an axum server alongside it
 
-`VERBSMITH_LISTEN` is the only transport knob. Unset, `main.rs` calls `serve(stdio())` exactly as
+`RESTACT_MCP_LISTEN` is the only transport knob. Unset, `main.rs` calls `serve(stdio())` exactly as
 M0 did — no behavioral change, verified by `scripts/m4-transport.sh`'s round 1 (the whole point of
 that round is that it's the *same* stdio coproc client every earlier suite uses, unmodified). Set,
 the bridge instead serves rmcp's `StreamableHttpService` at `/mcp` behind axum
 (`StreamableHttpServerConfig::default()`'s stateful session mode, backed by rmcp's
-`LocalSessionManager`) — one `VerbsmithServer` instance per session, the same handler code path
+`LocalSessionManager`) — one `BridgeServer` instance per session, the same handler code path
 either transport calls into. There is no dual-transport mode: a single bridge process is stdio *or*
 HTTP, never both, since the two only differ in how a JSON-RPC message arrives, not in what the
 bridge does with it.
@@ -559,7 +556,7 @@ only its own** — auth is resolved per HTTP *request*, never bound to the sessi
 `Mcp-Session-Id` identifies. `scripts/m4-transport.sh`'s round 3 reproduces exactly this (assert 7:
 a second identity's bearer, same session, denied distinctly from the first). Mechanically, the
 bridge threads an `Option<&str>` bearer override through `HostClient`'s call surface rather than
-storing it on `VerbsmithServer` — that struct is one-per-*session*, not one-per-*request*, so
+storing it on `BridgeServer` — that struct is one-per-*session*, not one-per-*request*, so
 stashing a per-request bearer there would race under concurrent requests on one session.
 
 ### Bearer resolution order
@@ -568,8 +565,8 @@ Per host call, first match wins:
 
 1. The MCP request's own `Authorization: Bearer <token>` header (HTTP transport only — extracted
    per the mechanism above; never present on stdio).
-2. `VERBSMITH_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
-3. `VERBSMITH_BEARER` (the global fallback, same as M0–M3).
+2. `RESTACT_MCP_BEARER_<NAME>` for the specific host the call is routed to (multi-host only).
+3. `RESTACT_MCP_BEARER` (the global fallback, same as M0–M3).
 4. Anonymous — no `Authorization` header sent to the host at all.
 
 Only Bearer-scheme `Authorization` headers are read; a non-Bearer scheme (`Basic`, `Digest`, …) is
@@ -581,7 +578,7 @@ token. This falls through to step 2/3/4 exactly as if no header had been sent.
 `Mcp-Session-Id` is a routing handle, not a credential, so a stolen session id without its own
 `Authorization` header only ever gets the env-fallback identity (steps 2–4), never a previously
 seen caller's token. The real operational risk is the *opposite* direction: a non-loopback
-`VERBSMITH_LISTEN` combined with a configured `VERBSMITH_BEARER`/`VERBSMITH_BEARER_<NAME>` means
+`RESTACT_MCP_LISTEN` combined with a configured `RESTACT_MCP_BEARER`/`RESTACT_MCP_BEARER_<NAME>` means
 any network caller that simply omits the header acts with that env identity. Operators binding
 non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
@@ -589,10 +586,10 @@ verbatim and never mints, validates, or exchanges tokens itself.
 
 ### Multi-host: naming, routing, and the no-cursor-multiplexing decision
 
-`VERBSMITH_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `VERBSMITH_HOST_URL` entirely
+`RESTACT_MCP_HOSTS=alpha=http://a:8080,beta=http://b:8080` replaces `RESTACT_MCP_HOST_URL` entirely
 when set (names `^[a-zA-Z0-9_-]{1,32}$`; duplicate/empty name or URL is a startup error). **Any**
 named entry — even a single one — switches the bridge into multi-host mode; a bare
-`VERBSMITH_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
+`RESTACT_MCP_HOST_URL` (or the default) stays single-host with zero prefixes anywhere, bit-for-bit
 the M0–M3 behavior. This mirrors M0's "encode as little as possible" posture: multi-host naming is
 additive scaffolding that simply doesn't exist when there's only one (unnamed) host to disambiguate.
 
@@ -614,7 +611,7 @@ additive scaffolding that simply doesn't exist when there's only one (unnamed) h
   host-derived (M2), so there is exactly one of each regardless of host count — prefixing them would
   imply N independent forges when there's only one bridge session forging into whichever host it's
   told to. In multi-host mode their schemas gain an optional `host` string property (default: the
-  first host in `VERBSMITH_HOSTS`'s declaration order); an unrecognized `host` value is rejected as
+  first host in `RESTACT_MCP_HOSTS`'s declaration order); an unrecognized `host` value is rejected as
   invalid params naming the valid host set. Single-host mode's schema is byte-identical to M2's —
   no `host` property appears at all, so a client that validates against a cached single-host schema
   never sees a spurious field.
@@ -631,9 +628,9 @@ additive scaffolding that simply doesn't exist when there's only one (unnamed) h
   persisting composite state of its own (which host contributed which page, in what order, kept
   alive across calls). Rather than build that bridge-side statefulness — the same "don't invent,
   don't assume" posture behind M1's page-size/cursor design — multi-host mode fetches each host's
-  **entire** listing with no `pageSize`/`cursor` forwarded at all, then merges. `VERBSMITH_PAGE_SIZE`
+  **entire** listing with no `pageSize`/`cursor` forwarded at all, then merges. `RESTACT_MCP_PAGE_SIZE`
   and single-host cursor passthrough are completely unaffected in single-host mode; multi-host
-  `resources/list` is simply un-paginated by construction. This is fine for the scale verbsmith
+  `resources/list` is simply un-paginated by construction. This is fine for the scale restact-mcp
   targets (a handful of hosts, each with the same order-of-hundreds object counts M1's fixture
   already assumes) and can be revisited if a real multi-host deployment ever needs paged aggregation.
 - **Multi-host discovery failures fail the whole call**, consistent with `list_tools`'s existing
@@ -683,11 +680,11 @@ host B: 201 Created                                   -- lands on host B, NOT th
   verbatim and forwards it; it does not parse, validate, or cache anything about it (consistent with
   "the bridge holds no authority of its own" — CLAUDE.md). An operator wanting request-level
   authentication *of the MCP transport itself* (as opposed to the REST:ACT bearer it forwards) would
-  need to add that at the axum layer themselves; verbsmith doesn't opinion it.
+  need to add that at the axum layer themselves; restact-mcp doesn't opinion it.
 - **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
   `StreamableHttpServerConfig::default()`'s `allowed_hosts` already restricts to
-  `localhost`/`127.0.0.1`/`::1`; binding `VERBSMITH_LISTEN` to a non-loopback address is supported
-  only with the `VERBSMITH_ALLOW_NONLOOPBACK` acknowledgement (boot refuses without it and warns
+  `localhost`/`127.0.0.1`/`::1`; binding `RESTACT_MCP_LISTEN` to a non-loopback address is supported
+  only with the `RESTACT_MCP_ALLOW_NONLOOPBACK` acknowledgement (boot refuses without it and warns
   once on stderr with it), and the security note above applies — no additional bridge-side hardening (e.g. an explicit
   `allowed_hosts` override surfaced through config) shipped with this milestone.
 
@@ -696,7 +693,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
 ### Why: two clean-room demos, ~6 exploratory round-trips each
 
 M0–M4 gave an agent a technically complete bridge, but two clean-room demo runs (Claude Code
-pointed at nothing but the verbsmith MCP server — no repo, no prior REST:ACT knowledge) showed it
+pointed at nothing but the restact-mcp MCP server — no repo, no prior REST:ACT knowledge) showed it
 burning exploratory round-trips on things that are static, knowable information rather than
 genuine unknowns: what shape a verb's arguments are (every tool advertises
 `{"type":"object","additionalProperties":true}` — SPEC-GAPS (a)), that the forge workflow even
@@ -711,24 +708,24 @@ a resource template, and richer `initialize` instructions.
 
 | MCP surface | ← source |
 |---|---|
-| `tools/list` `inputSchema`/`outputSchema` | operator-supplied OpenAPI 3.1 doc (`VERBSMITH_OPENAPI[_<NAME>]`), matched against the host's own discovery by route+method |
+| `tools/list` `inputSchema`/`outputSchema` | operator-supplied OpenAPI 3.1 doc (`RESTACT_MCP_OPENAPI[_<NAME>]`), matched against the host's own discovery by route+method |
 | `tools/list` `.annotations` | bridge-computed from verb kind (function/action) — no host input |
-| `resources/list`/`resources/read` `verbsmith:guide/authoring` | embedded static markdown (`include_str!`) — bridge-defined, no REST:ACT analogue |
+| `resources/list`/`resources/read` `restact-mcp:guide/authoring` | embedded static markdown (`include_str!`) — bridge-defined, no REST:ACT analogue |
 | `resources/templates/list` | one `restact-object` template per host advertising `data-plane` |
-| `initialize` `instructions` | bridge-defined static text, branching only on `VERBSMITH_ALLOW_DEPLOY` |
+| `initialize` `instructions` | bridge-defined static text, branching only on `RESTACT_MCP_ALLOW_DEPLOY` |
 | `deploy_verb` 422 tool error | gains a hint line naming the guide resource (D8) |
 
-### D1 — `VERBSMITH_OPENAPI`: operator-supplied, loaded once at startup
+### D1 — `RESTACT_MCP_OPENAPI`: operator-supplied, loaded once at startup
 
 REST:ACT verb descriptors carry no declared input shape (SPEC-GAPS (a)) and no host serves a
 runtime-discoverable OpenAPI document today, so M5 makes the doc **operator config**, the same
-posture as every other bridge knob: `VERBSMITH_OPENAPI` (single-host) / `VERBSMITH_OPENAPI_<NAME>`
-(multi-host, mirroring the `VERBSMITH_BEARER_<NAME>` pattern — **no** global fallback, since one
+posture as every other bridge knob: `RESTACT_MCP_OPENAPI` (single-host) / `RESTACT_MCP_OPENAPI_<NAME>`
+(multi-host, mirroring the `RESTACT_MCP_BEARER_<NAME>` pattern — **no** global fallback, since one
 document describes one service, not a fleet default). The value is scheme-sniffed: an
 `http(s)://` URL is fetched once at startup and a fetch failure only **warns and continues**
 unenriched (network is a runtime condition, not a config error); anything else is treated as a
 file path, and an unreadable or unparseable file is a **startup error** (config errors are startup
-errors, matching `VERBSMITH_HOSTS`'s duplicate-name/empty-URL checks). Either way the doc is
+errors, matching `RESTACT_MCP_HOSTS`'s duplicate-name/empty-URL checks). Either way the doc is
 loaded exactly once, before the bridge starts serving — it is operator config, not host state, so
 the no-cache posture that governs `tools/list`/`resources/list` (M0/M1: re-fetch discovery on
 every call) deliberately does **not** apply here. The one consequence worth being explicit about:
@@ -740,7 +737,7 @@ changes on the operator's own deploy cadence, not per-request.
 ### D2 — YAML, because that's what the canonical artifacts are
 
 The REST:ACT ecosystem's own OpenAPI artifacts (`openapi/examples/*.openapi.yaml`) are
-YAML, so `VERBSMITH_OPENAPI` accepts YAML as the primary case (JSON is a YAML superset in the
+YAML, so `RESTACT_MCP_OPENAPI` accepts YAML as the primary case (JSON is a YAML superset in the
 relevant sense, so a `.json` doc parses the same way — the bridge sniffs the first non-whitespace
 byte: `{` routes to `serde_json`, anything else to the YAML parser). This is config-file parsing
 only — never host wire traffic, which stays JSON end to end exactly as M0–M4 left it.
@@ -799,7 +796,7 @@ copy is not worth adding.
 
 ### D6 — the guide resource: embedded static markdown, not a relay of host docs
 
-One resource, `verbsmith:guide/authoring` (`text/markdown`), covers what M3's own development
+One resource, `restact-mcp:guide/authoring` (`text/markdown`), covers what M3's own development
 needed to learn empirically: the host-uniform invocation contract (POST body / GET body-or-`?input=`,
 UTF-8 string in, string/JSON/empty out, how error detail surfaces), the forge workflow end to end,
 the verb-name grammar (camelCase, the reserved accessor/lifecycle-hook names, what the host 400s on
@@ -818,20 +815,20 @@ an explicit residual, not a design gap — see below. The guide is listed in `re
 page alongside whatever host objects exist (even when the host advertises no `object-listing`
 feature at all — a guide that vanished exactly when the object listing degraded to empty would be
 the wrong failure mode for a resource that isn't object data in the first place), and
-`read_resource` recognizes the `verbsmith:` URI scheme **before** attempting to parse a URI as a
+`read_resource` recognizes the `restact-mcp:` URI scheme **before** attempting to parse a URI as a
 host object at all, so a guide read never round-trips through host-URI validation it was never
 meant to satisfy.
 
 ### D7 — `initialize` instructions: what tools/resources mean, plus the forge's async note
 
-The static `instructions` string (branching only on whether `VERBSMITH_ALLOW_DEPLOY` hides the
+The static `instructions` string (branching only on whether `RESTACT_MCP_ALLOW_DEPLOY` hides the
 forge) tells a cold-start agent, in prose, what M0–M4 previously left implicit in scattered tool
 descriptions: that tools are host verbs and the arguments object becomes the verb's input
 directly; that resources are the object data plane, readable via the URI template M5 also adds
 (D10); the forge workflow including the wait-for-`notifications/tools/list_changed`-then-re-list
 sequence a client has to follow to see a just-deployed verb (M2's own mechanism, now stated up
 front instead of only discoverable by noticing the notification arrive); a pointer at
-`verbsmith:guide/authoring` before writing verb source; and the one-line runs-as-caller reminder
+`restact-mcp:guide/authoring` before writing verb source; and the one-line runs-as-caller reminder
 (CLAUDE.md's own framing, restated for the agent rather than the maintainer).
 
 ### D8 — the 422 hint: point a failed deploy at the guide
@@ -839,7 +836,7 @@ front instead of only discoverable by noticing the notification arrive); a point
 `forge::deploy_impl`'s existing problem-to-tool-error mapping (M2) gains one addition: when the
 host's response is a 422 with `restact_code: invalid-source` (or the raw `status` is 422 and the
 code is unavailable), the tool-error text gains a trailing hint line naming
-`verbsmith:guide/authoring`. `structuredContent` is untouched — M2's own asserts (and this
+`restact-mcp:guide/authoring`. `structuredContent` is untouched — M2's own asserts (and this
 milestone's own regression coverage) read `.structuredContent.status`/`.restact_code` directly, so
 the hint lives only in the human/agent-facing text content, never the structured problem document
 an existing client might already be parsing.
@@ -883,7 +880,7 @@ problem-to-tool-error path as any other host refusal; `scripts/m5-affordances.sh
 ### Request-flow trace: an enriched `tools/list`, then the guide
 
 ```
-operator: VERBSMITH_OPENAPI=./service.openapi.yaml   -- loaded once at startup, before serving
+operator: RESTACT_MCP_OPENAPI=./service.openapi.yaml   -- loaded once at startup, before serving
 agent:    tools/list
 bridge:   discover() -> route "demo:greet" (kind function) exists
 bridge:   SchemaIndex.lookup("demo:greet", function) -> Some(RouteSchemas{input, output})
@@ -891,12 +888,12 @@ bridge:   Tool { name: "demo__greet",
                  inputSchema: <requestBody schema, $defs bundled>,
                  outputSchema: <200 response schema>,
                  annotations: { readOnlyHint: true, idempotentHint: true } }
-agent:    resources/read {"uri": "verbsmith:guide/authoring"}
-bridge:   dispatches on the verbsmith: scheme before any host-URI parsing
+agent:    resources/read {"uri": "restact-mcp:guide/authoring"}
+bridge:   dispatches on the restact-mcp: scheme before any host-URI parsing
 bridge:   ReadResourceResult { contents: [{ mimeType: "text/markdown", text: <embedded guide> }] }
 ```
 
-The regression path — the same route, no `VERBSMITH_OPENAPI` set:
+The regression path — the same route, no `RESTACT_MCP_OPENAPI` set:
 
 ```
 agent:  tools/list
@@ -908,7 +905,7 @@ bridge: Tool { name: "demo__greet", inputSchema: {"type":"object","additionalPro
 
 ### Recorded residuals
 
-- **Restart-to-reload.** `VERBSMITH_OPENAPI` is loaded once at startup (D1); editing the file (or
+- **Restart-to-reload.** `RESTACT_MCP_OPENAPI` is loaded once at startup (D1); editing the file (or
   the content behind a URL) takes effect only after the bridge process restarts. Consistent with
   treating the doc as operator config rather than host state, but a real operational cost compared
   to discovery's own always-fresh re-fetch — accepted for this milestone, revisit if a live-reload
@@ -922,7 +919,7 @@ bridge: Tool { name: "demo__greet", inputSchema: {"type":"object","additionalPro
   `200` response schema; nothing re-validates a verb's actual output against it at call time (doing
   so would mean the bridge itself becoming a schema validator/enforcer on host responses, a much
   bigger scope change). A doc that's gone stale relative to a redeployed verb's real output is an
-  operator-config problem, the same category as a stale `VERBSMITH_HOSTS` entry pointing at the
+  operator-config problem, the same category as a stale `RESTACT_MCP_HOSTS` entry pointing at the
   wrong URL — not something the bridge detects on its own.
 - **Relaying a host's own served docs remains an option, not a feature.** Some REST:ACT hosts
   serve human-readable authoring docs at dev-only routes; M5 deliberately does not fetch, merge, or
@@ -939,7 +936,7 @@ bridge: Tool { name: "demo__greet", inputSchema: {"type":"object","additionalPro
 
 ### M5-R2 field-run addendum (2026-07-05/06)
 
-A second clean-room field run (Claude Code, cold, against nothing but the verbsmith MCP server)
+A second clean-room field run (Claude Code, cold, against nothing but the restact-mcp MCP server)
 surfaced three confirmed problems M5 itself didn't catch, triaged by the controller and fixed here
 in one follow-up track:
 
@@ -957,13 +954,13 @@ in one follow-up track:
    demo domain, and the gotchas bullet states the "full object paths" reading explicitly, citing
    the host source read above. Tracked normatively as SPEC-GAPS (i) (the draft itself doesn't say
    which reading is correct).
-2. **The operator-supplied OpenAPI doc was invisible to agents.** M5's `VERBSMITH_OPENAPI` already
+2. **The operator-supplied OpenAPI doc was invisible to agents.** M5's `RESTACT_MCP_OPENAPI` already
    consumes the doc for `tools/list` schema enrichment, but never exposed the doc itself — the
    field agent spent five round-trips brute-forcing object paths by hand while the doc that would
    have named them sat unread in bridge config. Fixed: `openapi::LoadedDoc` (replacing the bare
    `SchemaIndex` `load` used to return) now retains the doc's raw text and sniffed format alongside
-   the derived schema index; `bridge.rs` serves it back as `verbsmith:spec/openapi` (single-host)
-   or `verbsmith:spec/openapi/<name>` (multi-host, one per host with a configured doc) — listed in
+   the derived schema index; `bridge.rs` serves it back as `restact-mcp:spec/openapi` (single-host)
+   or `restact-mcp:spec/openapi/<name>` (multi-host, one per host with a configured doc) — listed in
    `resources/list` beside the guide, read back verbatim with the right `mimeType`
    (`application/yaml`/`application/json`, matching the doc's own sniffed format, never a fixed
    choice).
@@ -971,7 +968,7 @@ in one follow-up track:
    instructions (D7) named the guide and the forge notification, but had no explicit ordering —
    an agent could (and did) start writing verb source before ever listing resources or reading the
    spec doc. Fixed: the instructions now open with a short numbered workflow — (1) list resources
-   and read `verbsmith:spec/openapi` when present, (2) read `verbsmith:guide/authoring` before
+   and read `restact-mcp:spec/openapi` when present, (2) read `restact-mcp:guide/authoring` before
    writing source, (3) deploy/wait-for-`tools/list_changed`/re-list/call (still gated on
    `allow_deploy`, exactly as D7's own forge paragraph always was). The guide's own new "Finding
    your data" section (`src/guide/authoring-core.md`) spells out WHY the ordering matters: some
@@ -988,15 +985,15 @@ to instructions the bridge was already emitting.
 
 ### Why: SPEC-GAPS (c), resolved upstream
 
-M5's `VERBSMITH_OPENAPI[_<NAME>]` (D1 above) closed the schema-enrichment gap the only way it
+M5's `RESTACT_MCP_OPENAPI[_<NAME>]` (D1 above) closed the schema-enrichment gap the only way it
 could at the time: an operator-supplied document, loaded once at bridge startup. SPEC-GAPS (c)
-recorded the residual this left — every operator running verbsmith against a host that already has
+recorded the residual this left — every operator running restact-mcp against a host that already has
 a perfectly good OpenAPI document still had to separately tell the bridge where it was. The
 REST:ACT host now closes that gap upstream: ADR-0054 adds an optional `service.openapi` discovery
 advert (a URI reference resolved against the discovery document's own URL) plus a generated,
 registry-derived document served at `GET /openapi.json` unconditionally. M6 is the bridge-side
 consumer of that advert: `openapi::resolve` (`src/openapi.rs`) replaces the M5 startup-only `load`
-call with a per-host resolution CHAIN, so a bridge with no `VERBSMITH_OPENAPI` configured at all
+call with a per-host resolution CHAIN, so a bridge with no `RESTACT_MCP_OPENAPI` configured at all
 now gets real enrichment anyway, sourced straight from whatever the host itself is willing to
 advertise or serve at the conventional path.
 
@@ -1004,12 +1001,12 @@ advertise or serve at the conventional path.
 
 | MCP surface | ← source |
 |---|---|
-| `tools/list` `inputSchema`/`outputSchema` | (unchanged shape) now ALSO sourced from a host's discovery-advertised `service.openapi` or a conventional `<base>/openapi.json`/`.yaml` probe, when no `VERBSMITH_OPENAPI[_<NAME>]` is configured |
-| `verbsmith:spec/openapi[/name]` (M5-R2) | now backed by whichever document the chain resolved (env, advertised, or probed), not only an operator-supplied one |
+| `tools/list` `inputSchema`/`outputSchema` | (unchanged shape) now ALSO sourced from a host's discovery-advertised `service.openapi` or a conventional `<base>/openapi.json`/`.yaml` probe, when no `RESTACT_MCP_OPENAPI[_<NAME>]` is configured |
+| `restact-mcp:spec/openapi[/name]` (M5-R2) | now backed by whichever document the chain resolved (env, advertised, or probed), not only an operator-supplied one |
 
 ### D11 — the resolution chain: env > discovery-advertised > conventional probe > none
 
-`openapi::resolve` tries, in order, falling through on failure: (1) `VERBSMITH_OPENAPI[_<NAME>]`,
+`openapi::resolve` tries, in order, falling through on failure: (1) `RESTACT_MCP_OPENAPI[_<NAME>]`,
 UNCHANGED from M5 (D1) — a bad file is a startup error, a bad URL warns and degrades, and either
 way this is the WHOLE chain (an operator who configured something explicit gets exactly that, not
 a silent override from elsewhere); (2) the host's discovery-advertised `service.openapi`, joined
@@ -1020,7 +1017,7 @@ advertise one) is not a failure and warrants no warning; (3) a conventional prob
 `<base>/openapi.json` then `<base>/openapi.yaml` — genuinely speculative (most hosts this bridge
 will ever point at are NOT REST:ACT reference hosts and won't have either), so a miss here is
 completely silent; (4) nothing found, the pre-M5 fully-permissive fallback. The chosen source is
-logged to stderr (`verbsmith: host '<name>' OpenAPI document source: ...`) exactly once per
+logged to stderr (`restact-mcp: host '<name>' OpenAPI document source: ...`) exactly once per
 resolution, mirroring M0's existing "log the interesting thing, not every request" posture.
 
 ### D12 — lazy re-resolution: a host that comes up late still gets enriched
@@ -1034,14 +1031,14 @@ the `DiscoveryDoc` `refresh_catalog` already fetched for the catalog itself rath
 discovery twice. The moment a host comes up (or starts advertising/serving a document it didn't
 before), the very next `tools/list` a client makes resolves and caches it — no bridge restart. Once
 resolved, a host's document is never re-fetched or re-validated for the rest of that
-`VerbsmithServer`'s lifetime, the same "resolve once" posture D1 already established for an
+`BridgeServer`'s lifetime, the same "resolve once" posture D1 already established for an
 operator-supplied document — `docs` moved from a plain `Vec` to an `RwLock<Vec<...>>` purely to
 let this ONE transition (`None` → `Some`) happen at runtime; there is no other mutation path. A
 host WITH an env override never gets this retry: env is an explicit, one-time operator decision
 (D11), not a hint to keep probing around.
 
 Under Streamable HTTP (M4), this caching is scoped to one MCP SESSION, not the whole bridge
-process: `transport.rs`'s per-session `VerbsmithServer` factory clones the `docs` vector it
+process: `transport.rs`'s per-session `BridgeServer` factory clones the `docs` vector it
 captured once at `serve()`'s own call time, so a brand new session starts from that same original
 snapshot again, not from whatever a previous session's `refresh_catalog` may have lazily resolved.
 This is consistent with how the tool catalog itself already behaves under this transport (no
@@ -1060,10 +1057,10 @@ asserts presence for exactly this reason, and its round 2 (env override) instead
 non-permissive shape from `scripts/fixtures/m5.openapi.yaml`, precisely because an operator-
 supplied document CAN describe real shapes where the reference host's own generated one cannot yet.
 
-### Request-flow trace: a bridge with no VERBSMITH_OPENAPI, against a host that comes up late
+### Request-flow trace: a bridge with no RESTACT_MCP_OPENAPI, against a host that comes up late
 
 ```
-bridge start: VERBSMITH_HOST_URL=http://host:8080, no VERBSMITH_OPENAPI      -- host is DOWN
+bridge start: RESTACT_MCP_HOST_URL=http://host:8080, no RESTACT_MCP_OPENAPI      -- host is DOWN
 main.rs:      openapi::resolve("default", None, &client)
               -> host.discover() fails (connection refused) -> Ok(None), degrade, don't error
 bridge:       serves stdio fine; docs[0] = None, openapi_env_configured[0] = false
@@ -1091,8 +1088,8 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   process-lifetime caching independent of transport.
 - **Reference-host enrichment stays permissive-shaped (see the empirical note above).** Until
   SPEC-GAPS (a) is resolved upstream (real per-verb input schemas at the host), a bridge with no
-  `VERBSMITH_OPENAPI` pointed at a bare reference host gets `outputSchema`-presence but not
-  genuinely tighter shapes — `VERBSMITH_OPENAPI` remains the way to get a REAL non-permissive
+  `RESTACT_MCP_OPENAPI` pointed at a bare reference host gets `outputSchema`-presence but not
+  genuinely tighter shapes — `RESTACT_MCP_OPENAPI` remains the way to get a REAL non-permissive
   schema today, same as M5.
 - **A malformed `service.openapi` advert degrades exactly like a fetch failure.** `openapi.rs`'s
   `join_against_discovery_url` returning `None` (an unparseable URI reference) and a genuine fetch
@@ -1109,7 +1106,7 @@ the object data plane only as MCP *resources* (`resources/list`/`resources/read`
 *tools*. An agent whose task needed to read or write object data had no `tools/call` path to do it
 — so agents fell back to shelling out to `curl` against the host directly, bypassing the bridge
 (and its bearer-forwarding, runs-as-caller posture) entirely. Separately, even though M5-R2/M6 had
-already wired a `verbsmith:spec/openapi` resource and mentioned it in `initialize`'s instructions,
+already wired a `restact-mcp:spec/openapi` resource and mentioned it in `initialize`'s instructions,
 agents still weren't reading it before acting — the instructions named it as step 1 of a workflow
 that was really about the AUTHORING guide, not about learning the data landscape first. M7 closes
 both gaps together: four new built-in tools bridging the data plane, and a rewritten,
@@ -1146,7 +1143,7 @@ but it does mutate, so it's not read-only); `delete_object` gets `destructiveHin
 All four also get `openWorldHint: false`, same as the forge tools: they only ever act on this
 bridge's configured host(s), never anywhere else.
 
-### D15 — the write gate: `VERBSMITH_ALLOW_DATA_WRITES`, independent of `VERBSMITH_ALLOW_DEPLOY`
+### D15 — the write gate: `RESTACT_MCP_ALLOW_DATA_WRITES`, independent of `RESTACT_MCP_ALLOW_DEPLOY`
 
 `put_object`/`delete_object` are gated the exact same two-layer way `deploy_verb`/`delete_verb`
 already are (`config.rs`'s `allow_deploy` is the template `allow_data_writes` follows verbatim):
@@ -1154,7 +1151,7 @@ layer one, `tools::build_catalog` omits them from `tools/list` entirely when the
 two, `bridge::call_builtin_data_tool_impl` refuses the call even if a client cached an older tool
 list from before the flag was turned off. `list_objects`/`get_object` are never gated — they're
 reads, and hiding a read behind a WRITE-sounding flag name would be confusing. The new flag is
-independent of `VERBSMITH_ALLOW_DEPLOY`: an operator running a read-only demo bridge might still
+independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator running a read-only demo bridge might still
 want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
 want agents mutating seeded data directly), so the two knobs don't imply each other either way.
 
@@ -1175,7 +1172,7 @@ matched bridge-side as before; the rows are the same either way. The bridge fetc
 
 `get_info`'s `instructions` (D7/M5-R2) already named the spec resource and the guide, but as two
 items in an unordered "learn things" preamble rather than an explicit sequence a cold-start agent
-could follow literally. M7 rewrites it as a numbered recipe: (1) read `verbsmith:spec/openapi`
+could follow literally. M7 rewrites it as a numbered recipe: (1) read `restact-mcp:spec/openapi`
 FIRST, when the bridge has one — it documents the service and, when the operator supplied a base
 document (ADR-0055), every data collection's field schema; (2) read/write object data with
 whichever of `list_objects`/`get_object`/`put_object`/`delete_object` are actually available (the
@@ -1192,11 +1189,11 @@ contain.
 
 ```
 agent:  initialize
-bridge: instructions: "1) read verbsmith:spec/openapi FIRST ... 2) read and write object data
+bridge: instructions: "1) read restact-mcp:spec/openapi FIRST ... 2) read and write object data
         with list_objects/get_object/put_object/delete_object ... 3) invoke domain logic ...
         4) read the guide ... 5) forge with deploy_verb ..."
 
-agent:  resources/read verbsmith:spec/openapi         -- learns library/book's field schema
+agent:  resources/read restact-mcp:spec/openapi         -- learns library/book's field schema
 agent:  tools/call list_objects {prefix: "library/book"}
 bridge: GET /v1?pageSize=...  -> host returns a page -> bridge narrows to the "library/book" prefix
 agent:  tools/call get_object {path: "library/book/1"}
@@ -1221,8 +1218,8 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
 
 ### Why: a live field failure the bridge could not see
 
-A downstream field run (tabularasa's M4 live build: a Claude Agent SDK session connected to
-verbsmith against a blank host) deployed seven verbs through `deploy_verb`, then needed to invoke
+A downstream field run (an M4 live build: a Claude Agent SDK session connected to
+restact-mcp against a blank host) deployed seven verbs through `deploy_verb`, then needed to invoke
 its own freshly deployed verbs for self-verification — and could not find any way to do so through
 its MCP tools. It flailed (scratch "test" deploys, `ListMcpResources`) and fell back to code
 review.
@@ -1233,7 +1230,7 @@ what makes this milestone's diagnosis worth recording:
 - after every successful `deploy_verb`/`delete_verb`, `bridge::call_tool` refreshes the catalog
   and fires `notifications/tools/list_changed` on the same session (M2);
 - registration of dynamic verb tools is UNCONDITIONAL — no allowlist, no kind restriction, and
-  neither `VERBSMITH_ALLOW_DEPLOY` nor `VERBSMITH_ALLOW_DATA_WRITES` ever gates a discovered
+  neither `RESTACT_MCP_ALLOW_DEPLOY` nor `RESTACT_MCP_ALLOW_DATA_WRITES` ever gates a discovered
   verb's tool out of the catalog;
 - even a *stale* catalog self-heals: `call_tool` on an unknown name refreshes once and retries
   before failing (M0's refresh policy).
@@ -1279,7 +1276,7 @@ turn a typo into a potentially side-effecting POST.
 
 ### D20 — ungated by design: invocation is not a write knob
 
-`invoke_verb` is present regardless of `VERBSMITH_ALLOW_DEPLOY` and `VERBSMITH_ALLOW_DATA_WRITES`
+`invoke_verb` is present regardless of `RESTACT_MCP_ALLOW_DEPLOY` and `RESTACT_MCP_ALLOW_DATA_WRITES`
 (and dispatchable at the call layer regardless too — there is no gate to enforce in layer two).
 It grants nothing the dynamic verb tools don't already grant: invocation under the caller's own
 forwarded bearer, with the host's execute policy deciding every call — and no existing knob has
@@ -1353,7 +1350,7 @@ way until D23 gave them a body.
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
 **Decision.** Three new opt-in gates, all **default closed** (only `1`/`true`, case-insensitive,
-opens a flag) — the opposite of `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES`, which stay
+opens a flag) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
 default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |
@@ -1370,7 +1367,7 @@ and a call that names either anyway is `invalid_params`. The refusal is checked 
 (`admin_tools::refusal`, `admin_tools::check_deploy_args`): a client that cached an older list, or
 guessed a name, gets the same answer. The registration tools additionally need the host's own
 feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list a tool the host
-cannot serve. `VERBSMITH_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
+cannot serve. `RESTACT_MCP_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
 the catalog; the tasks that read files own the path confinement.
 
 **Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it, and
@@ -1396,7 +1393,7 @@ redeploy) applies them to each. A discovered verb's own tool takes no `idempoten
 arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
 `invoke_verb`.
 
-**Timeout.** `VERBSMITH_REQUEST_TIMEOUT_SECS` (positive integer; `0` or garbage is a startup error)
+**Timeout.** `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (positive integer; `0` or garbage is a startup error)
 replaces the 30 s whole-request deadline for host requests only; the OpenAPI fetch keeps its fixed
 bound. An overrun is a **tool** error that says it timed out (`host::RequestTimedOut`, lifted from
 `reqwest`'s `is_timeout`), not an opaque protocol error, because the host may still be working and
@@ -1551,7 +1548,7 @@ bridge-side, so one rule holds on every path-shaped argument.
 | `get_policy {path, raw?}` | `GET /v1/<path>?meta=policy[&raw=1]` | read, needs `object-policy-read` |
 
 - **`get_verb` source is TEXT**, read from the raw reply (a source that parses as JSON is still a
-  string) and bounded by `VERBSMITH_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
+  string) and bounded by `RESTACT_MCP_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
   counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
   abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
 - **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
@@ -1593,8 +1590,8 @@ once an operator needs a character, with a test that the URL layer addresses it 
 `put_blob {path, file, content_type}` uploads a file as an object's binary value
 (`PUT /v1/<path>`, raw bytes, exact `Content-Type`); `get_blob {path, file, overwrite?, inline?}`
 saves one (`GET /v1/<path>`) and returns `{bytes, contentType, etag}`. Both need
-`VERBSMITH_FILE_ROOT` and the host's `binary-values` (listed only then, and checked against a
-discovery fetch at call time); `put_blob` also needs `VERBSMITH_ALLOW_DATA_WRITES`. Neither takes
+`RESTACT_MCP_FILE_ROOT` and the host's `binary-values` (listed only then, and checked against a
+discovery fetch at call time); `put_blob` also needs `RESTACT_MCP_ALLOW_DATA_WRITES`. Neither takes
 `if_match`.
 
 **The resolver (`blobs.rs`) answers on the whole path, never a prefix** (validators that checked
@@ -1629,7 +1626,7 @@ file: the host stores a body as a binary value only when it is non-empty and not
 (`host/src/data_plane.rs`), and otherwise merges it into the object's properties (or answers a
 misleading 400). The refusal names `application/octet-stream` and `put_object`.
 
-**Bounds.** `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
+**Bounds.** `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
 checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
 what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
 and the read is abandoned the moment it passes the cap; `host.rs`'s `BlobTooLarge`). `inline: true`
@@ -1654,7 +1651,7 @@ Five tools: `create_schedule {target, intervalSeconds}` (`POST /v1/schedules`),
 (`GET /v1/schedules` and/or `/v1/subscriptions`, returning `{schedules?, subscriptions?}`),
 `delete_registration {id, kind}` (`DELETE /v1/{schedules|subscriptions}/<id>`) and
 `get_operation {id}` (`GET /operations/<id>`). The three writes need
-`VERBSMITH_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
+`RESTACT_MCP_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
 only the host feature. Bodies live in `registrations.rs`; `host.rs`'s `registry_request` is the one
 transport call, and every path is a fixed prefix plus a checked piece, so a refusal sends nothing
 (at most the discovery fetch).

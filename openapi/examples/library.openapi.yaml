@@ -245,8 +245,8 @@ components:
   # The data plane stores string-valued properties (scripts/seed-demo.sh PUTs
   # them as strings, including numeric-looking ones); `author`/`series` fields
   # hold the SLUG of another object, not a nested representation — the join is
-  # left to the reader (or a forged verb), same idiom the archived verbsmith
-  # demo used.
+  # left to the reader (or a forged verb), the same idiom as the
+  # demo seeder.
   schemas:
     Book:
       type: object

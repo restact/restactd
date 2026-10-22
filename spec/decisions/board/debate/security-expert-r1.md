@@ -118,7 +118,7 @@ Architect has revived it as A-architect-r1-10.
   - I move from "recommended" to "required on the reference host" for the explicit signal, as
     A-engineer-r1-9 already writes it.
     - It is cheap.
-    - verbsmith's closed header set (`mcp/src/host.rs:555-568`) means an agent bridged with an
+    - restact-mcp's closed header set (`mcp/src/host.rs:555-568`) means an agent bridged with an
       operator bearer cannot invoke the exemption by accident.
     - It turns the Skylab everyday-account case into an explicit act.
     - It is not a boundary against an agent with a shell and the bearer, and I do not claim it

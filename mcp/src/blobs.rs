@@ -23,10 +23,10 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bridge::VerbsmithServer;
+use crate::bridge::BridgeServer;
 use crate::host::{BlobFetch, BlobTooLarge, HostClient, Invocation};
 
-/// `VERBSMITH_MAX_BLOB_BYTES`'s default: the largest file `put_blob` sends (25 MiB).
+/// `RESTACT_MCP_MAX_BLOB_BYTES`'s default: the largest file `put_blob` sends (25 MiB).
 pub(crate) const DEFAULT_MAX_BLOB_BYTES: usize = 25 * 1024 * 1024;
 
 /// The most `get_blob { inline: true }` returns as base64 (64 KiB); larger is refused.
@@ -53,13 +53,13 @@ fn shape(file: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
             Component::ParentDir => {
                 return Err(format!(
                     "the file path {file:?} holds a '..' segment; paths are relative to \
-                     VERBSMITH_FILE_ROOT and may not climb"
+                     RESTACT_MCP_FILE_ROOT and may not climb"
                 ))
             }
             Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
                     "the file path {file:?} is absolute; give a path relative to \
-                     VERBSMITH_FILE_ROOT"
+                     RESTACT_MCP_FILE_ROOT"
                 ))
             }
         }
@@ -73,7 +73,7 @@ fn shape(file: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
 fn canonical_root(root: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(root).map_err(|err| {
         format!(
-            "VERBSMITH_FILE_ROOT ({}) is not usable: {err}",
+            "RESTACT_MCP_FILE_ROOT ({}) is not usable: {err}",
             root.display()
         )
     })
@@ -93,14 +93,14 @@ pub(crate) fn resolve_read(root: &Path, file: &str) -> Result<PathBuf, String> {
     let mut joined = root.clone();
     joined.extend(parts);
     let real = std::fs::canonicalize(&joined)
-        .map_err(|err| format!("cannot read {file:?} under VERBSMITH_FILE_ROOT: {err}"))?;
+        .map_err(|err| format!("cannot read {file:?} under RESTACT_MCP_FILE_ROOT: {err}"))?;
     if !real.starts_with(&root) {
         return Err(format!(
-            "{file:?} resolves outside VERBSMITH_FILE_ROOT (through a symlink)"
+            "{file:?} resolves outside RESTACT_MCP_FILE_ROOT (through a symlink)"
         ));
     }
     let meta = std::fs::metadata(&real)
-        .map_err(|err| format!("cannot read {file:?} under VERBSMITH_FILE_ROOT: {err}"))?;
+        .map_err(|err| format!("cannot read {file:?} under RESTACT_MCP_FILE_ROOT: {err}"))?;
     if !meta.is_file() {
         return Err(format!("{file:?} is not a regular file"));
     }
@@ -139,7 +139,7 @@ pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<
             }
             Err(_) => {
                 return Err(format!(
-                    "the directory for {file:?} does not exist under VERBSMITH_FILE_ROOT; \
+                    "the directory for {file:?} does not exist under RESTACT_MCP_FILE_ROOT; \
                      get_blob never creates directories"
                 ))
             }
@@ -148,7 +148,7 @@ pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<
     let real_parent = std::fs::canonicalize(&parent)
         .map_err(|err| format!("cannot resolve the directory for {file:?}: {err}"))?;
     if !real_parent.starts_with(&root) {
-        return Err(format!("{file:?} resolves outside VERBSMITH_FILE_ROOT"));
+        return Err(format!("{file:?} resolves outside RESTACT_MCP_FILE_ROOT"));
     }
     let target = real_parent.join(name);
     match std::fs::symlink_metadata(&target) {
@@ -184,7 +184,7 @@ fn write_atomically(
         .file_name()
         .ok_or_else(|| "the target has no file name".to_string())?;
     let tmp = parent.join(format!(
-        ".{}.verbsmith-{}.part",
+        ".{}.restact-mcp-{}.part",
         name.to_string_lossy(),
         std::process::id()
     ));
@@ -298,7 +298,7 @@ fn check_content_type(content_type: &str) -> Result<(), String> {
 /// Dispatch `put_blob` / `get_blob`. The caller has already refused a closed gate and an
 /// `if_match`.
 pub(crate) async fn call(
-    server: &VerbsmithServer,
+    server: &BridgeServer,
     name: &str,
     arguments: Option<JsonObject>,
     host: &HostClient,
@@ -306,11 +306,11 @@ pub(crate) async fn call(
 ) -> Result<CallToolResult, McpError> {
     let Some(root) = server.file_root() else {
         return Err(McpError::invalid_params(
-            format!("'{name}' is disabled: VERBSMITH_FILE_ROOT is not set"),
+            format!("'{name}' is disabled: RESTACT_MCP_FILE_ROOT is not set"),
             None,
         ));
     };
-    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+    let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(timed_out),
     };
@@ -341,7 +341,7 @@ pub(crate) async fn call(
                     "file too large",
                     &format!(
                         "{:?} is {size} bytes, over the local cap of {max} bytes \
-                         (VERBSMITH_MAX_BLOB_BYTES); nothing was sent",
+                         (RESTACT_MCP_MAX_BLOB_BYTES); nothing was sent",
                         args.file
                     ),
                 ))
@@ -407,7 +407,7 @@ pub(crate) async fn call(
                     )
                 } else {
                     format!(
-                        "the blob is larger than {cap} bytes (VERBSMITH_MAX_BLOB_BYTES), so it \
+                        "the blob is larger than {cap} bytes (RESTACT_MCP_MAX_BLOB_BYTES), so it \
                          was not downloaded"
                     )
                 };
@@ -489,7 +489,7 @@ mod tests {
     impl Fs {
         fn new() -> Fs {
             let base = std::env::temp_dir().join(format!(
-                "verbsmith-blobs-{}-{}",
+                "restact-mcp-blobs-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::SeqCst)
             ));

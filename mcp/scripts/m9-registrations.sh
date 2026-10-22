@@ -62,7 +62,7 @@ run_schedule_round() {
   start_host "$HOSTENV" "$MIN1" || exit 1
   deploy_js "demo:tick" action "" "" "$TICK_JS"
   is_2xx && ok "seed demo:tick (action that counts its firings in demo.ticks)" || bad "seed demo:tick ($RC): $BODY"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_REGISTRATIONS=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
 
   mcp_req tools/list '{}'
   if has_tool create_schedule && has_tool create_subscription && has_tool list_registrations \
@@ -138,7 +138,7 @@ run_subscription_round() {
   start_host "$HOSTENV" "$MIN1" || exit 1
   deploy_js "demo:react" action "" "" "$REACT_JS"
   is_2xx && ok "seed demo:react (action that sets demo.reacted)" || bad "seed demo:react ($RC): $BODY"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_REGISTRATIONS=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
 
   # ADR-0110: a subscription's topic must already exist and be readable, so create it first
   call put_object '{"path":"rooms/lobby","value":{"title":"Lobby"}}'
@@ -181,7 +181,7 @@ run_operation_round() {
   start_host "$HOSTENV" || exit 1
   deploy_js "demo:slow" action "" "" "$SLOW_JS"
   is_2xx && ok "seed demo:slow" || bad "seed demo:slow ($RC): $BODY"
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   LOC=$(curl -gs -D - -o /dev/null -X POST -H 'Prefer: respond-async' --data-binary 'x' "$BASE/v1/demo:slow" \
     | tr -d '\r' | sed -n 's/^[Ll]ocation: *//p')
@@ -218,11 +218,11 @@ run_operation_round() {
 run_gating_round() {
   say "M9 task 5 — gating: the flag, and the host's own features"
   start_host "$HOSTENV" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if ! has_tool create_schedule && ! has_tool create_subscription && ! has_tool delete_registration \
      && has_tool list_registrations && has_tool get_operation; then
-    ok "without VERBSMITH_ALLOW_REGISTRATIONS the three writes are absent and the two reads are listed"
+    ok "without RESTACT_MCP_ALLOW_REGISTRATIONS the three writes are absent and the two reads are listed"
   else
     bad "flag-off listing wrong: $(tool_names)"
   fi
@@ -236,7 +236,7 @@ run_gating_round() {
 
   # a host without `schedules`: no create_schedule, the rest still served
   start_host "$HOSTENV" RESTACT_DISABLE_SCHEDULES=1 || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_REGISTRATIONS=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
   mcp_req tools/list '{}'
   if ! has_tool create_schedule && has_tool create_subscription && has_tool list_registrations && has_tool delete_registration; then
     ok "on a host without \`schedules\`, create_schedule is absent (subscriptions tools remain)"
@@ -254,7 +254,7 @@ run_gating_round() {
 
   # a host without event delivery: no verb-subscriptions token, so no create_subscription
   start_host "$HOSTENV" RESTACT_DISABLE_EVENTS=1 || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_REGISTRATIONS=true
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
   mcp_req tools/list '{}'
   if ! has_tool create_subscription && has_tool create_schedule; then
     ok "on a host without \`verb-subscriptions\`, create_subscription is absent (create_schedule remains)"

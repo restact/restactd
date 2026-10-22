@@ -46,7 +46,7 @@ All three run under the same limits and reach the same capabilities. [Language t
 | Path | What it is |
 |---|---|
 | `host/` | The restactd server: HTTP surface, sandbox executor, object store and authentication. |
-| `mcp/` | The verbsmith bridge, which serves a host's verbs as MCP tools for AI agents. See [Use restactd from AI agents](../guides/ai-agents.md). |
+| `mcp/` | The restact-mcp bridge, which serves a host's verbs as MCP tools for AI agents. See [Use restactd from AI agents](../guides/ai-agents.md). |
 | `sdk/rust/` | `restact-sdk`, a Rust crate for writing compiled verbs. |
 | `conformance/` | A black-box test suite that runs against any compliant server. See [Conformance suite](../reference/conformance.md). |
 | `examples/` | Example verbs in Rust, plus the JavaScript and Python runners. |
@@ -57,7 +57,7 @@ All three run under the same limits and reach the same capabilities. [Language t
 
 restactd has no tagged release yet, and the HTTP surface may change before 1.0. The WebAssembly interface `rest-act:plugin@0.1.0` only grows, so verbs you compile today keep linking.
 
-The protocol itself is an Internet-Draft in progress, kept in the [restact-specs](https://github.com/stackumi/restact-specs) repository along with the conceptual model and the registries. restactd is one implementation of it.
+The protocol itself is a draft, kept in the [restact-specs](https://github.com/stackumi/restact-specs) repository along with the conceptual model and the registries. restactd is one implementation of it. The draft is written as an Internet-Draft and not yet submitted to the IETF.
 
 ## Next
 

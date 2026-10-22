@@ -4,7 +4,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     model {
         client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"
         author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"
-        agent = person "AI agent" "Drives restactd through the verbsmith MCP bridge." "Person"
+        agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"
         idp = softwareSystem "OIDC provider" "Issues the JWTs the host verifies against its JWKS." "External"
         postgres = softwareSystem "PostgreSQL" "Optional shared object, blob and registry store." "External"
         origins = softwareSystem "External HTTP services" "Origins that verbs reach through mediated egress." "External"
@@ -51,6 +51,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
+                    cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
@@ -80,7 +81,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             store = container "Object store" "Objects and content-addressed blobs, in memory or on disk." "Mem and Fs backends"
         }
 
-        verbsmith = softwareSystem "verbsmith" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
+        mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
                 blobs = component "blobs" "Blob tools: file-root confinement for the bytes a blob tool reads or writes." "Rust module" "Component"
@@ -97,7 +98,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
                 route = component "route" "The safe route and URL builder." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
-                transport = component "transport" "The Streamable HTTP transport, started when VERBSMITH_LISTEN is set." "Rust module" "Component"
+                transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
             }
         }
@@ -114,8 +115,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         restactd.host -> restactd.verbs "Instantiates and calls"
         restactd.host -> restactd.store "Reads and writes"
         conformance -> restactd.host "Checks" "HTTP"
-        agent -> verbsmith.bridge "Calls tools" "MCP"
-        verbsmith.bridge -> restactd.host "Calls verbs" "HTTP"
+        agent -> mcp.bridge "Calls tools" "MCP"
+        mcp.bridge -> restactd.host "Calls verbs" "HTTP"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"
@@ -240,47 +241,47 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
-        verbsmith.bridge.admin_tools -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.admin_tools -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.admin_tools -> verbsmith.bridge.tools "uses" "" "Minor"
-        verbsmith.bridge.blobs -> verbsmith.bridge.bridge "uses" "" "Minor"
-        verbsmith.bridge.blobs -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.admin_tools "uses"
-        verbsmith.bridge.bridge -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.forge "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.guide "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.host "uses"
-        verbsmith.bridge.bridge -> verbsmith.bridge.openapi "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.resources "uses" "" "Minor"
-        verbsmith.bridge.bridge -> verbsmith.bridge.tools "uses"
-        verbsmith.bridge.forge -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.forge -> verbsmith.bridge.host "uses"
-        verbsmith.bridge.forge -> verbsmith.bridge.tools "uses" "" "Minor"
-        verbsmith.bridge.host -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.host -> verbsmith.bridge.problem "uses" "" "Minor"
-        verbsmith.bridge.openapi -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.openapi -> verbsmith.bridge.host "uses"
-        verbsmith.bridge.registrations -> verbsmith.bridge.bridge "uses" "" "Minor"
-        verbsmith.bridge.registrations -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.registrations -> verbsmith.bridge.forge "uses" "" "Minor"
-        verbsmith.bridge.registrations -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.registrations -> verbsmith.bridge.tools "uses" "" "Minor"
-        verbsmith.bridge.resources -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.tools -> verbsmith.bridge.bridge "uses" "" "Minor"
-        verbsmith.bridge.tools -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.tools -> verbsmith.bridge.forge "uses" "" "Minor"
-        verbsmith.bridge.tools -> verbsmith.bridge.guide "uses" "" "Minor"
-        verbsmith.bridge.tools -> verbsmith.bridge.host "uses"
-        verbsmith.bridge.tools -> verbsmith.bridge.openapi "uses" "" "Minor"
-        verbsmith.bridge.transport -> verbsmith.bridge.bridge "uses" "" "Minor"
-        verbsmith.bridge.transport -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.transport -> verbsmith.bridge.openapi "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.bridge "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.discovery "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.forge "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.host "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.problem "uses" "" "Minor"
-        verbsmith.bridge.verb_admin -> verbsmith.bridge.tools "uses" "" "Minor"
+        mcp.bridge.admin_tools -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.admin_tools -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
+        mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
+        mcp.bridge.blobs -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.admin_tools "uses"
+        mcp.bridge.bridge -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.forge "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.guide "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.host "uses"
+        mcp.bridge.bridge -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.resources "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.tools "uses"
+        mcp.bridge.forge -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.forge -> mcp.bridge.host "uses"
+        mcp.bridge.forge -> mcp.bridge.tools "uses" "" "Minor"
+        mcp.bridge.host -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.host -> mcp.bridge.problem "uses" "" "Minor"
+        mcp.bridge.openapi -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.openapi -> mcp.bridge.host "uses"
+        mcp.bridge.registrations -> mcp.bridge.bridge "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.forge "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.tools "uses" "" "Minor"
+        mcp.bridge.resources -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.bridge "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.forge "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.guide "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.host "uses"
+        mcp.bridge.tools -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.transport -> mcp.bridge.bridge "uses" "" "Minor"
+        mcp.bridge.transport -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.transport -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.bridge "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.discovery "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.forge "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.problem "uses" "" "Minor"
+        mcp.bridge.verb_admin -> mcp.bridge.tools "uses" "" "Minor"
 
         deploymentEnvironment "Docker" {
             deploymentNode "restactd image" "Container built from the Dockerfile." "Docker" {
@@ -422,17 +423,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.bootstrap
             include restactd.host.budget
             include restactd.host.checkpoint
+            include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.data_plane
             include restactd.host.delegation
             include restactd.host.events
-            include restactd.host.grants
             include restactd.host.wasm_exec
             exclude r_bootstrap_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
+            include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.keyfile
             include restactd.host.llm
@@ -441,7 +443,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
-            include restactd.host.provenance
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -450,6 +451,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostSupport3" {
             include restactd.host.management
             include restactd.host.process_exec
+            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets
@@ -463,7 +465,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_wasm_exec_sync
             autoLayout tb
         }
-        component verbsmith.bridge "VerbsmithComponents" {
+        component mcp.bridge "BridgeComponents" {
             include *
             exclude "relationship.tag==Minor"
             autoLayout tb

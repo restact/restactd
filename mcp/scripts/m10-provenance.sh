@@ -59,7 +59,7 @@ CAROL=$(mint '{"sub":"carol","exp":9999999999}')
 run_listing_gate_round() {
   say "M10 — get_provenance is listed exactly when the host advertises object-provenance"
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   has_tool get_provenance && ok "against the reference host (advertises object-provenance), get_provenance is listed" \
     || bad "get_provenance missing from tools/list: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
@@ -76,7 +76,7 @@ run_listing_gate_round() {
   # records every request path so "nothing was sent" is asserted black-box
   STUB_LOG=$(mktemp)
   start_stub "\"data-plane\""
-  mcp_start VERBSMITH_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
+  mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
   mcp_req tools/list '{}'
   if has_tool get_provenance; then
     bad "get_provenance must be absent against a host without object-provenance"
@@ -99,7 +99,7 @@ run_listing_gate_round() {
   # safe path (positive control) does reach the host
   : >"$STUB_LOG"
   start_stub "\"data-plane\", \"object-provenance\""
-  mcp_start VERBSMITH_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
+  mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
   call get_provenance '{"path":"rooms/../lobby"}'
   refused_call && ! grep -q "meta=provenance" "$STUB_LOG" \
     && ok "an unsafe path is refused and nothing was sent" \
@@ -155,7 +155,7 @@ run_provenance_round() {
   req PUT "$BASE/v1/rooms/lobby" '{"topic":"edited"}' "$BOB"
   is_2xx && ok "bob (granted write) edits it" || bad "bob's write ($RC): $BODY"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$BOB"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB"
   call get_provenance '{"path":"rooms/lobby"}'
   if tool_ok && printf '%s' "$BODY" | jq -e '
       .result.structuredContent as $p
@@ -172,7 +172,7 @@ run_provenance_round() {
     && ok "the host's own ?meta=provenance agrees" || bad "the host's provenance facet disagrees"
   mcp_stop
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$CAROL"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$CAROL"
   call get_provenance '{"path":"rooms/lobby"}'
   if tool_err && ! printf '%s' "$BODY" | jq -e '.result.structuredContent | has("created")' >/dev/null 2>&1; then
     ok "a stranger's get_provenance is a tool error carrying no provenance"
@@ -209,7 +209,7 @@ run_delegation_round() {
   deploy_js "demo:stamped" "action&runs_as=owner&exec=public" "" "$DTOK" 'function invoke(i){ return "v2"; }'
   is_2xx && ok "a delegated redeploy succeeds" || bad "delegated redeploy ($RC): $BODY"
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$ALICE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
   HOSTDV=$(curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/demo:stamped/history" | jq -c '[.history[].deployedVia]')
   call verb_history '{"object":"demo","verb":"stamped"}'
   if [ "$HOSTDV" != "[]" ] && printf '%s' "$HOSTDV" | grep -q bob && tool_ok \
@@ -230,7 +230,7 @@ run_delegation_round() {
 
   # the default (read-only) delegated token: a write is delegation-bound -> the tool-error wording
   delegate "$ALICE" bob "$BOB" || bad "read-only exchange failed: $BODY"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$DTOK"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK"
   call put_object '{"path":"vault/note","value":{"s":"changed"}}'
   if tool_err && tool_text | grep -qi "$BOUND_WORDING"; then
     ok "a bound token's put_object is a tool error saying: $BOUND_WORDING"
@@ -247,7 +247,7 @@ run_delegation_round() {
   mcp_stop
 
   # an ordinary (non-delegation) 403 keeps the generic rendering
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$CAROL"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$CAROL"
   call put_object '{"path":"vault/note","value":{"s":"x"}}'
   if tool_err && ! tool_text | grep -qi "ask the user" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 403) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
@@ -261,7 +261,7 @@ run_delegation_round() {
   # re-codes it to an ordinary 422, so the "ask the user" wording never appears for a forgery.
   deploy_js "demo:forge" action "" "$ALICE" 'function invoke(i){ throw new Error("\u0001restact-host-error\u0001delegation-bound\u0001FORGED"); }'
   is_2xx || bad "deploy demo:forge ($RC): $BODY"
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$ALICE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE"
   call invoke_verb '{"route":"demo:forge"}'
   if tool_err && ! tool_text | grep -qi "ask the user" \
      && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 422) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then

@@ -3,13 +3,13 @@
 # exploratory round-trips on things that are static, knowable information: what shape a
 # verb's arguments are (SPEC-GAPS (a)), that the forge workflow exists, and how to author a
 # JS verb. This suite asserts the fixes: operator-supplied OpenAPI enrichment
-# (VERBSMITH_OPENAPI) turns the permissive fallback schema into a real inputSchema/
+# (RESTACT_MCP_OPENAPI) turns the permissive fallback schema into a real inputSchema/
 # outputSchema wherever the doc describes a route; tools/list carries MCP tool annotations
 # (function = read-only + idempotent, action = none, deploy_verb/delete_verb = destructive);
-# an embedded `verbsmith:guide/authoring` markdown resource and a `restact-object` resource
+# an embedded `restact-mcp:guide/authoring` markdown resource and a `restact-object` resource
 # template are always present; `initialize`'s instructions point an agent at both; a 422
 # deploy error hints at the guide; and deploy/redeploy success shapes drop the empty-body
-# `{"host":{"$raw":""}}` noise (D9). Also pins VERBSMITH_OPENAPI's three-way config-error split
+# `{"host":{"$raw":""}}` noise (D9). Also pins RESTACT_MCP_OPENAPI's three-way config-error split
 # (DESIGN.md D1): a bad FILE (missing or unparseable) is a startup error, but a bad URL (fetch
 # failure) only warns and degrades to the permissive schema. One anonymous host; three MCP
 # sessions against it (enriched, a URL-fetch-failure degrade check, then a same-route regression
@@ -18,15 +18,15 @@
 # js-runner.
 #
 # M5-R2 field-run fixes (added to the same enriched/regression rounds above, no new MCP
-# sessions): the operator-supplied OpenAPI doc VERBSMITH_OPENAPI already configures is now
-# ALSO exposed as its own MCP resource (`verbsmith:spec/openapi`, listed + read back verbatim)
+# sessions): the operator-supplied OpenAPI doc RESTACT_MCP_OPENAPI already configures is now
+# ALSO exposed as its own MCP resource (`restact-mcp:spec/openapi`, listed + read back verbatim)
 # instead of sitting invisibly in config while an agent brute-forces the object landscape;
 # `initialize`'s instructions gain a numbered workflow step naming that resource; and the
 # guide's `shapeAt` aggregate example (which had children wrong — see SPEC-GAPS (i)) now says
-# "full object paths" explicitly. The no-VERBSMITH_OPENAPI regression round additionally checks
+# "full object paths" explicitly. The no-RESTACT_MCP_OPENAPI regression round additionally checks
 # the spec resource is NOT listed at all.
 #
-# M3 update (ADR-0054, mcp/scripts/m6-advertised-openapi.sh): "no VERBSMITH_OPENAPI" is no longer
+# M3 update (ADR-0054, mcp/scripts/m6-advertised-openapi.sh): "no RESTACT_MCP_OPENAPI" is no longer
 # a full regression to the fully-permissive schema — the reference host unconditionally serves
 # its own generated /openapi.json, which `openapi::resolve`'s chain now finds even with no env
 # override. Round 2 below was updated accordingly (outputSchema present, spec resource listed);
@@ -80,7 +80,7 @@ RECORD_JS='function invoke(input) {
 # pointing the caller at the guide resource.
 BROKEN_JS='function invoke( { return'
 
-# assert_openapi_startup_fails_fast <VERBSMITH_OPENAPI value> <label> -- shared by the
+# assert_openapi_startup_fails_fast <RESTACT_MCP_OPENAPI value> <label> -- shared by the
 # nonexistent-file and unparseable-file startup-error cases (DESIGN.md D1: "an unreadable or
 # unparseable file is a startup error", unlike a URL fetch failure, which only warns). The
 # mcp_start/mcp_req coproc helpers are built around a live JSON-RPC handshake, which a bridge
@@ -89,7 +89,7 @@ BROKEN_JS='function invoke( { return'
 #
 # Empirical finding while validating this suite pre-merge (see the M5-B task report):
 # `</dev/null` here is a trap. Any run of the CURRENT (pre-M5) bridge with /dev/null on stdin
-# exits 1 regardless of VERBSMITH_OPENAPI, simply because rmcp's stdio transport sees immediate
+# exits 1 regardless of RESTACT_MCP_OPENAPI, simply because rmcp's stdio transport sees immediate
 # EOF before an `initialize` request ever arrives ("connection closed: initialize request") — so
 # a naive `</dev/null` + "nonzero -> ok" check would report a false pass for the wrong reason on
 # EVERY bridge build, forever, never actually exercising the config check this assert is
@@ -112,15 +112,15 @@ assert_openapi_startup_fails_fast() {
   fifo=$(mktemp -u)
   mkfifo "$fifo"
   exec 3<>"$fifo"
-  timeout 5 env VERBSMITH_HOST_URL="$BASE" VERBSMITH_OPENAPI="$openapi_val" \
+  timeout 5 env RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$openapi_val" \
     "$VBIN" <&3 >/dev/null 2>&1
   badrc=$?
   exec 3<&-
   rm -f "$fifo"
   if [ "$badrc" -ne 0 ] && [ "$badrc" -ne 124 ]; then
-    ok "VERBSMITH_OPENAPI=$label: bridge exits nonzero at startup, before ever reading stdin (rc=$badrc)"
+    ok "RESTACT_MCP_OPENAPI=$label: bridge exits nonzero at startup, before ever reading stdin (rc=$badrc)"
   else
-    bad "VERBSMITH_OPENAPI=$label should fail startup fast, not hang/succeed (rc=$badrc)"
+    bad "RESTACT_MCP_OPENAPI=$label should fail startup fast, not hang/succeed (rc=$badrc)"
   fi
 }
 
@@ -143,16 +143,16 @@ run_suite() {
   req PUT "$BASE/v1/notes/hello" '{"text":"hi"}'
   if [ "$RC" = 204 ]; then ok "seed notes/hello (204; a plain data object)"; else bad "seed notes/hello ($RC): $BODY"; fi
 
-  ### Round 1 — enriched bridge (VERBSMITH_OPENAPI points at the fixture) ###################
+  ### Round 1 — enriched bridge (RESTACT_MCP_OPENAPI points at the fixture) ###################
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_OPENAPI="$FIXTURE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$FIXTURE"
 
   # 1. initialize instructions point an agent at the guide and at the forge's notification.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.instructions // "") as $i
-      | ($i | contains("verbsmith:guide/authoring")) and ($i | contains("tools/list_changed"))
+      | ($i | contains("restact-mcp:guide/authoring")) and ($i | contains("tools/list_changed"))
     ' >/dev/null 2>&1; then
-    ok "initialize: instructions mention verbsmith:guide/authoring and tools/list_changed"
+    ok "initialize: instructions mention restact-mcp:guide/authoring and tools/list_changed"
   else
     bad "initialize instructions missing pinned substrings ($BODY)"
   fi
@@ -160,11 +160,11 @@ run_suite() {
   # 1b. (M5-R2) initialize instructions ALSO name the spec resource — the new numbered
   # workflow step pointing an agent at it before it starts writing verb source.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      (.result.instructions // "") | contains("verbsmith:spec/openapi")
+      (.result.instructions // "") | contains("restact-mcp:spec/openapi")
     ' >/dev/null 2>&1; then
-    ok "initialize: instructions mention verbsmith:spec/openapi (M5-R2 workflow step)"
+    ok "initialize: instructions mention restact-mcp:spec/openapi (M5-R2 workflow step)"
   else
-    bad "initialize instructions missing verbsmith:spec/openapi ($BODY)"
+    bad "initialize instructions missing restact-mcp:spec/openapi ($BODY)"
   fi
 
   mcp_req tools/list '{}'
@@ -246,12 +246,12 @@ run_suite() {
   # object, on the first page.
   mcp_req resources/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      ([.result.resources[]? | select(.uri=="verbsmith:guide/authoring")]) as $g
+      ([.result.resources[]? | select(.uri=="restact-mcp:guide/authoring")]) as $g
       | ($g | length) == 1
       and ($g[0].mimeType == "text/markdown")
-      and ([.result.resources[]? | select(.uri | startswith("verbsmith:") | not)] | length) >= 1
+      and ([.result.resources[]? | select(.uri | startswith("restact-mcp:") | not)] | length) >= 1
     ' >/dev/null 2>&1; then
-    ok "resources/list: guide (verbsmith:guide/authoring, text/markdown) listed alongside a host object"
+    ok "resources/list: guide (restact-mcp:guide/authoring, text/markdown) listed alongside a host object"
   else
     bad "resources/list guide/object mismatch ($BODY)"
   fi
@@ -259,11 +259,11 @@ run_suite() {
   # 8b. (M5-R2) resources/list: the spec resource is ALSO listed beside the guide, with
   # the pinned single-host URI and a mimeType matching the YAML fixture's sniffed format.
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      ([.result.resources[]? | select(.uri=="verbsmith:spec/openapi")]) as $s
+      ([.result.resources[]? | select(.uri=="restact-mcp:spec/openapi")]) as $s
       | ($s | length) == 1
       and ($s[0].mimeType == "application/yaml")
     ' >/dev/null 2>&1; then
-    ok "resources/list: spec resource (verbsmith:spec/openapi, application/yaml) listed"
+    ok "resources/list: spec resource (restact-mcp:spec/openapi, application/yaml) listed"
   else
     bad "resources/list spec resource mismatch ($BODY)"
   fi
@@ -271,13 +271,13 @@ run_suite() {
   # 9. resources/read of the guide: text/markdown, contains the two literal authoring
   # anchors an agent needs (the entry point and the shape-at idiom), plus the corrected
   # "full object paths" children wording (M5-R2, SPEC-GAPS (i)).
-  mcp_req resources/read '{"uri":"verbsmith:guide/authoring"}'
+  mcp_req resources/read '{"uri":"restact-mcp:guide/authoring"}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.contents[0].mimeType == "text/markdown")
       and (.result.contents[0].text | contains("invoke(input)"))
       and (.result.contents[0].text | contains("shapeAt"))
     ' >/dev/null 2>&1; then
-    ok "resources/read verbsmith:guide/authoring: text/markdown, contains invoke(input) and shapeAt"
+    ok "resources/read restact-mcp:guide/authoring: text/markdown, contains invoke(input) and shapeAt"
   else
     bad "resources/read guide mismatch ($BODY)"
   fi
@@ -287,20 +287,20 @@ run_suite() {
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.contents[0].text | contains("full object paths")
     ' >/dev/null 2>&1; then
-    ok "resources/read verbsmith:guide/authoring: contains the corrected \"full object paths\" wording"
+    ok "resources/read restact-mcp:guide/authoring: contains the corrected \"full object paths\" wording"
   else
     bad "resources/read guide missing the \"full object paths\" wording ($BODY)"
   fi
 
   # 9c. (M5-R2) resources/read of the spec resource returns the operator's doc back
   # verbatim-ish: an x-restact-annotated OpenAPI doc, recognizable by its own markers.
-  mcp_req resources/read '{"uri":"verbsmith:spec/openapi"}'
+  mcp_req resources/read '{"uri":"restact-mcp:spec/openapi"}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.contents[0].mimeType == "application/yaml")
       and (.result.contents[0].text | contains("x-restact"))
       and (.result.contents[0].text | contains("openapi:"))
     ' >/dev/null 2>&1; then
-    ok "resources/read verbsmith:spec/openapi: application/yaml, contains x-restact and openapi:"
+    ok "resources/read restact-mcp:spec/openapi: application/yaml, contains x-restact and openapi:"
   else
     bad "resources/read spec resource mismatch ($BODY)"
   fi
@@ -320,7 +320,7 @@ run_suite() {
   mcp_req tools/call "$(jq -nc --arg src "$BROKEN_JS" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"broken", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
-      && printf '%s' "$BODY" | grep -q "verbsmith:guide/authoring"; then
+      && printf '%s' "$BODY" | grep -q "restact-mcp:guide/authoring"; then
     ok "deploy_verb broken JS source: 422 tool error text carries the guide hint"
   else
     bad "deploy_verb broken JS source hint missing ($BODY)"
@@ -371,38 +371,38 @@ run_suite() {
   # is immediate and deterministic with no real network dependency, sandboxing, or timing
   # sensitivity.
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_OPENAPI="http://127.0.0.1:1/x.yaml"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="http://127.0.0.1:1/x.yaml"
 
   # 14. initialize handshake still completes despite the fetch failure (warn, don't fail).
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e 'has("result")' >/dev/null 2>&1; then
-    ok "VERBSMITH_OPENAPI=http://127.0.0.1:1/x.yaml (refused connection): initialize still completes (warn, don't fail)"
+    ok "RESTACT_MCP_OPENAPI=http://127.0.0.1:1/x.yaml (refused connection): initialize still completes (warn, don't fail)"
   else
-    bad "VERBSMITH_OPENAPI URL fetch failure should still complete initialize, not fail startup ($BODY)"
+    bad "RESTACT_MCP_OPENAPI URL fetch failure should still complete initialize, not fail startup ($BODY)"
   fi
 
   mcp_req tools/list '{}'
 
   # 15. tools/list shows demo__greet with the PERMISSIVE fallback schema — the fetch failure
-  # left nothing to enrich with, so this must look identical to the no-VERBSMITH_OPENAPI-at-all
+  # left nothing to enrich with, so this must look identical to the no-RESTACT_MCP_OPENAPI-at-all
   # regression case (Round 2 below), not merely "not-crashed."
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
       | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema == null)
     ' >/dev/null 2>&1; then
-    ok "VERBSMITH_OPENAPI URL fetch failure: demo__greet keeps the permissive schema (degrade, don't fail)"
+    ok "RESTACT_MCP_OPENAPI URL fetch failure: demo__greet keeps the permissive schema (degrade, don't fail)"
   else
-    bad "VERBSMITH_OPENAPI URL fetch failure should degrade to permissive, not enrich or error ($BODY)"
+    bad "RESTACT_MCP_OPENAPI URL fetch failure should degrade to permissive, not enrich or error ($BODY)"
   fi
 
   mcp_stop
 
-  ### Startup-failure cases — VERBSMITH_OPENAPI pointing at a bad FILE is a config error (D1) ##
+  ### Startup-failure cases — RESTACT_MCP_OPENAPI pointing at a bad FILE is a config error (D1) ##
   # Both the nonexistent-path and unparseable-content cases go through
   # assert_openapi_startup_fails_fast (defined above run_suite): a nonzero, fast (pre-timeout)
-  # exit is the only passing shape, mirroring `VERBSMITH_HOSTS`'s duplicate-name/empty-URL
+  # exit is the only passing shape, mirroring `RESTACT_MCP_HOSTS`'s duplicate-name/empty-URL
   # startup checks.
 
-  # 16. A nonexistent VERBSMITH_OPENAPI file.
+  # 16. A nonexistent RESTACT_MCP_OPENAPI file.
   assert_openapi_startup_fails_fast /nonexistent-m5-openapi.yaml "/nonexistent-m5-openapi.yaml (missing file)"
 
   # 17. A file that EXISTS but doesn't parse as YAML/JSON (the other half of D1's "missing or
@@ -417,7 +417,7 @@ run_suite() {
   assert_openapi_startup_fails_fast "$garbage_file" "$garbage_file (unparseable file)"
   rm -f "$garbage_file"
 
-  ### Round 2 — no VERBSMITH_OPENAPI, same host, same route: NOT a regression to fully
+  ### Round 2 — no RESTACT_MCP_OPENAPI, same host, same route: NOT a regression to fully
   ### permissive anymore (M3/ADR-0054 — see mcp/scripts/m6-advertised-openapi.sh for the
   ### suite dedicated to this): the reference host unconditionally advertises + serves its
   ### own generated /openapi.json, so `openapi::resolve`'s chain finds THAT even with no
@@ -427,31 +427,31 @@ run_suite() {
   ### (the reliable enriched/unenriched signal — see m6's own module doc) where it used to
   ### be absent pre-M3. ###################################################################
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="demo__greet")) as $t
       | ($t.inputSchema.additionalProperties == true) and ($t.outputSchema != null)
     ' >/dev/null 2>&1; then
-    ok "no VERBSMITH_OPENAPI: demo__greet keeps a permissive-SHAPED schema, but outputSchema is now present (enriched from the host's own advertised /openapi.json, M3)"
+    ok "no RESTACT_MCP_OPENAPI: demo__greet keeps a permissive-SHAPED schema, but outputSchema is now present (enriched from the host's own advertised /openapi.json, M3)"
   else
-    bad "no-VERBSMITH_OPENAPI schema check failed ($BODY)"
+    bad "no-RESTACT_MCP_OPENAPI schema check failed ($BODY)"
   fi
 
-  # (M5-R2, superseded by M3) with no VERBSMITH_OPENAPI configured, the spec resource IS
+  # (M5-R2, superseded by M3) with no RESTACT_MCP_OPENAPI configured, the spec resource IS
   # now listed too — it's backed by whichever document `openapi::resolve` landed on for
   # this host (env, advertised, or probed; see bridge.rs's `docs` field), not only an
   # operator-supplied one. Its mimeType is application/json here (the host's generated
-  # document, not the YAML fixture Round 1 configured via VERBSMITH_OPENAPI).
+  # document, not the YAML fixture Round 1 configured via RESTACT_MCP_OPENAPI).
   mcp_req resources/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
-      ([.result.resources[]? | select(.uri=="verbsmith:spec/openapi")]) as $s
+      ([.result.resources[]? | select(.uri=="restact-mcp:spec/openapi")]) as $s
       | ($s | length) == 1
       and ($s[0].mimeType == "application/json")
     ' >/dev/null 2>&1; then
-    ok "no VERBSMITH_OPENAPI: spec resource IS listed anyway (application/json, sourced from the host's own advertised doc, M3)"
+    ok "no RESTACT_MCP_OPENAPI: spec resource IS listed anyway (application/json, sourced from the host's own advertised doc, M3)"
   else
-    bad "no-VERBSMITH_OPENAPI spec resource check failed ($BODY)"
+    bad "no-RESTACT_MCP_OPENAPI spec resource check failed ($BODY)"
   fi
 
   mcp_stop

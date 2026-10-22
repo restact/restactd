@@ -15,7 +15,7 @@ server's advertised `/.well-known/restact` features, so they work against any
 compliant server, not just this repo's reference host.
 
 `restact-client` additionally bundles a live **MCP server** (`.mcp.json` +
-`mcp/verbsmith-bootstrap.sh`, see "MCP bridge" below) — on Claude Code, an
+`mcp/restact-mcp-bootstrap.sh`, see "MCP bridge" below) — on Claude Code, an
 installed `restact-client` gives an agent real `mcp__restact__*` tools against
 whatever server the user points it at, in addition to the HTTP-driven skills.
 
@@ -61,23 +61,23 @@ preserved).
 
 `restact-client` bundles a live MCP server: its
 [`.mcp.json`](restact-client/.mcp.json) points Claude Code at
-[`restact-client/mcp/verbsmith-bootstrap.sh`](restact-client/mcp/verbsmith-bootstrap.sh),
-which resolves a `verbsmith` binary (the `mcp/` crate — see its own README/
+[`restact-client/mcp/restact-mcp-bootstrap.sh`](restact-client/mcp/restact-mcp-bootstrap.sh),
+which resolves a `restact-mcp` binary (the `mcp/` crate — see its own README/
 `mcp/CLAUDE.md`) and `exec`s it as the MCP server. No env is baked into
-`.mcp.json`; `VERBSMITH_HOST_URL` / `VERBSMITH_BEARER` / etc. pass through
+`.mcp.json`; `RESTACT_MCP_HOST_URL` / `RESTACT_MCP_BEARER` / etc. pass through
 from whatever environment Claude Code launches the server in (the bridge's
-own default host is `http://127.0.0.1:8080` when `VERBSMITH_HOST_URL` is
+own default host is `http://127.0.0.1:8080` when `RESTACT_MCP_HOST_URL` is
 unset).
 
-The bootstrap script's resolution order, in `plugins/restact-client/mcp/verbsmith-bootstrap.sh`:
+The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-mcp-bootstrap.sh`:
 
-1. `VERBSMITH_BOOTSTRAP_BIN` env override — if set, `exec` it directly (used
+1. `RESTACT_MCP_BOOTSTRAP_BIN` env override — if set, `exec` it directly (used
    by `scripts/plugins-e2e.sh` and dev checkouts that already have a build;
    skips everything below).
-2. Otherwise, read the pinned release from `verbsmith-pins.env` (below),
+2. Otherwise, read the pinned release from `restact-mcp-pins.env` (below),
    detect the platform's Rust target triple, download
-   `verbsmith-<tag>-<target>.tar.gz` from that GitHub Release into
-   `${XDG_CACHE_HOME:-$HOME/.cache}/restact/verbsmith/<tag>/`, verify it
+   `restact-mcp-<tag>-<target>.tar.gz` from that GitHub Release into
+   `${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact-mcp/<tag>/`, verify it
    against the pinned sha256, and unpack — a cache hit skips the download
    entirely. The repo is private, so the download is authenticated:
    `gh release download` when `gh` is on PATH, else the GitHub API asset
@@ -98,28 +98,28 @@ cold `cargo install` build can take on the order of 30 seconds — see
 [`restact-client/README.md`](restact-client/README.md) for the client-facing
 note (`MCP_TIMEOUT`, reconnect-after-cold-build).
 
-## Release ritual (verbsmith MCP bridge binaries)
+## Release ritual (restact-mcp bridge binaries)
 
 The pin the bootstrap script above reads lives at
-[`restact-client/mcp/verbsmith-pins.env`](restact-client/mcp/verbsmith-pins.env)
+[`restact-client/mcp/restact-mcp-pins.env`](restact-client/mcp/restact-mcp-pins.env)
 (a shell-sourceable file — see its header comment for the full contract) and
 is refreshed by hand after each release, not automatically:
 
 1. Push a `v*` tag. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-   builds `verbsmith` for three targets (linux x86_64/aarch64, macOS
+   builds `restact-mcp` for three targets (linux x86_64/aarch64, macOS
    aarch64, all native — no cross toolchain), packages each as
-   `verbsmith-<tag>-<target>.tar.gz`, and attaches all three tarballs plus one
+   `restact-mcp-<tag>-<target>.tar.gz`, and attaches all three tarballs plus one
    `checksums.txt` to the GitHub Release for that tag.
 2. Run `./plugins/tools/update-mcp-pins.sh <tag>` locally. It downloads the
    release's `checksums.txt` (`gh release download`, falling back to a plain
-   `curl` of the public download URL) and rewrites `verbsmith-pins.env` with
+   `curl` of the public download URL) and rewrites `restact-mcp-pins.env` with
    the tag and one sha256 per target. `--check` verifies the pins file against
    a checksums.txt without writing (used by the fixture test below).
 3. Review the diff (a real sha change per target, plus the new tag) and commit
    it.
 
-**Pre-first-release posture:** `verbsmith-pins.env` ships with
-`VERBSMITH_RELEASE_TAG=""` and every `SHA256_*` empty — the bootstrap script
+**Pre-first-release posture:** `restact-mcp-pins.env` ships with
+`RESTACT_MCP_RELEASE_TAG=""` and every `SHA256_*` empty — the bootstrap script
 reads an empty tag as "no release yet" and always falls back to `cargo
 install --git` (HEAD) until step 2 above has run at least once.
 
@@ -145,8 +145,8 @@ against a locally built host (`make plugins-e2e`):
   `./plugins/tools/sync-vendored.sh --update-lock`.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's scripts through discover → verify → mint → deploy → invoke,
-  including the negative paths, plus (M5) builds `verbsmith` and drives the
-  bootstrap script (via `VERBSMITH_BOOTSTRAP_BIN`, no network download) as an
+  including the negative paths, plus (M5) builds `restact-mcp` and drives the
+  bootstrap script (via `RESTACT_MCP_BOOTSTRAP_BIN`, no network download) as an
   MCP client over stdio — asserting a deployed verb shows up in `tools/list`,
   stdout stays protocol-pure, and tool schemas are enriched from the host's
   own `/openapi.json`.

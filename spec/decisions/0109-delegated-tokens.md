@@ -21,7 +21,7 @@ the decisions and their reasons. Where a section below says "the draft specifies
   ([ADR-0092](0092-path-scoped-sub-tokens.md)): read-only, no second identity, direct reads of stored
   representations only.
 - **So an agent can act only as itself.** A deployment can run an in-app agent that drives the HTTP API under
-  its own principal and a coding-agent plugin that drives it through the verbsmith bridge under a minted
+  its own principal and a coding-agent plugin that drives it through the restact-mcp bridge under a minted
   bearer. Neither can act for the user who asked it to, and the host cannot tell "the agent, for Alice" from
   "the agent". Every trace (`$owner`, verb history `deployedBy`, event `subject`, `enduser.id`) records one
   identity. An agent must be able to act for a user, or the user's outcomes are unreachable through it.
@@ -373,7 +373,7 @@ agent harness's to keep.
 **Refused surfaces in v1** (the bounds cannot be shown to hold there):
 - **SSE subscriptions**: a stream outlives revocation and its read gate runs once at subscribe.
 - **The remote MCP facet** ([ADR-0093](0093-remote-mcp-facet.md)): refused for sub-tokens already; the
-  verbsmith bridge over HTTP is the alternative.
+  restact-mcp bridge over HTTP is the alternative.
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
   not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject matches `RESTACT_ADMIN_RESET`, at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.

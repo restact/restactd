@@ -1,4 +1,4 @@
-//! The `verbsmith:guide/authoring` MCP resource (M5 cold-start affordance): a static
+//! The `restact-mcp:guide/authoring` MCP resource (M5 cold-start affordance): a static
 //! Markdown guide covering the forge workflow, the input/output contract, verb-name
 //! grammar, and worked examples — everything a cold-start agent needs to author and
 //! deploy its own verbs without first reading the draft or the host's docs. Served by
@@ -18,7 +18,7 @@
 /// suite greps for verbatim (see the M5-A brief's pinned surface contract). Referenced
 /// from `bridge.rs` (resource listing/reading), `forge.rs` (the 422 hint), and
 /// `tools.rs` (`deploy_verb`'s description) so all four places share one literal.
-pub(crate) const GUIDE_URI: &str = "verbsmith:guide/authoring";
+pub(crate) const GUIDE_URI: &str = "restact-mcp:guide/authoring";
 
 const CORE: &str = include_str!("guide/authoring-core.md");
 const JS: &str = include_str!("guide/authoring-js.md");
@@ -28,7 +28,7 @@ const JS: &str = include_str!("guide/authoring-js.md");
 /// not rmcp's `ResourceContents::text` default of plain `"text"` (see `bridge.rs`'s
 /// `read_guide_impl`, which sets the same mime type on the actual contents).
 pub(crate) fn resource() -> rmcp::model::Resource {
-    rmcp::model::Resource::new(GUIDE_URI, "verbsmith-authoring-guide")
+    rmcp::model::Resource::new(GUIDE_URI, "restact-mcp-authoring-guide")
         .with_mime_type("text/markdown")
         .with_description(
             "How to author, deploy, and call REST:ACT verbs through this bridge: the \

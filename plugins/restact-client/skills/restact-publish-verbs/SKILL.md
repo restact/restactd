@@ -6,7 +6,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 # Publishing verbs to a REST:ACT server
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
-> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) with
+> `restact` MCP server (the restact-mcp bridge, launched via `.mcp.json`) with
 > built-in `deploy_verb` / `delete_verb` tools (`mcp__restact__deploy_verb` /
 > `mcp__restact__delete_verb`) that wrap the code-management PUT/DELETE below
 > and fire `notifications/tools/list_changed` so a newly deployed verb shows
@@ -17,7 +17,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > `sourceMediaType` from the history entry for a source verb),
 > `set_verb_policy` (`read`/`execute`/`write` only; an absent action keeps its
 > value) and `set_verb_props` (an array); the last two need the operator's
-> `VERBSMITH_ALLOW_VERB_ADMIN`. On a host advertising
+> `RESTACT_MCP_ALLOW_VERB_ADMIN`. On a host advertising
 > `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`
 > and `set_verb_props` take `if_match`, and `deploy_verb` takes
 > `if_none_match: "*"` (create-only). `get_verb` then also returns

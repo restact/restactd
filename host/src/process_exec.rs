@@ -1329,6 +1329,17 @@ mod tests {
         assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
     }
 
+    /// restact#478: the worker is re-exec'd with NO argv (the CLI parse must stay a no-op for
+    /// it; any argument would be a usage error exit 2 in the worker). Pins that contract.
+    #[test]
+    fn the_worker_is_spawned_with_no_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        assert_eq!(pe.worker_command().get_args().count(), 0, "worker takes no argv (restact#478)");
+    }
+
     // ---- restact#255: the worker's store is the PARENT's decision ----------------------
     //
     // A parent on the filesystem/in-memory store hands its worker `RESTACT_DATA_DIR`. If the
@@ -1621,7 +1632,7 @@ mod tests {
     /// invocation, relinking it as a non-postgres binary out from under any
     /// `#[cfg(feature = "postgres")]`-gated integration test that spawns it
     /// afterward (observed: a mid-run relink, the binary then printing
-    /// "built without the `postgres` feature" instead of attempting to
+    /// the non-postgres refusal instead of attempting to
     /// connect). Forwarding this crate's OWN currently-active features
     /// closes that gap -- whatever `cargo test` was invoked with here is
     /// what gets rebuilt, so the two invocations agree. `postgres`/`openbao`

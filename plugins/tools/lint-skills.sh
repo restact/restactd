@@ -12,9 +12,9 @@
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
 # vendored sources.lock is current, (if shellcheck is installed) every
-# plugins/**/*.sh passes shellcheck, and the mcp/verbsmith-pins.env updater's
+# plugins/**/*.sh passes shellcheck, and the mcp/restact-mcp-pins.env updater's
 # fixture test (tools/test-update-mcp-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-verbsmith-bootstrap.sh) pass.
+# decision-logic fixture test (tools/test-restact-mcp-bootstrap.sh) pass.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -182,11 +182,11 @@ fi
 # --- vendored drift sentinels -------------------------------------------------
 "$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
 
-# --- mcp/verbsmith-pins.env updater fixture test (M4) -------------------------
+# --- mcp/restact-mcp-pins.env updater fixture test (M4) -------------------------
 "$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
-"$REPO_ROOT/plugins/tools/test-verbsmith-bootstrap.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-restact-mcp-bootstrap.sh" || FAILURES=$((FAILURES + 1))
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

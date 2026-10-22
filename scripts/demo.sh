@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# demo.sh — one-command local demo tour (the SMALLER demos, not tabularasa).
+# demo.sh — one-command local demo tour.
 #
 # Launches the host with everything its startup bootstrap seeds — the demo verbs
 # (`demo:run` etc.), the JS/Python playground examples (when the runners are
@@ -7,9 +7,6 @@
 # scripts/seed-demo.sh (the DEMO.md corpus: library/book/<n> + derived
 # author/series objects). Then it opens a web browser on the site's demos page
 # and stays in the foreground; Ctrl-C stops the host.
-#
-# For the BIG presentation-verbs demo instead, see scripts/seed-library.sh +
-# scripts/tabularasa-demo.sh — deliberately not part of this script.
 #
 # Env knobs:
 #   DEMO_NO_BROWSER=1   don't open a browser (CI / headless)
@@ -53,7 +50,7 @@ for _ in $(seq 1 50); do
 done
 
 say "starting the host (in-memory store, demo bootstrap; log: $LOG)"
-RESTACT_BUILTIN_SITE=1 RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
+RESTACT_DOCS_DIR=docs RESTACT_BUILTIN_SITE=1 RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
 HOST_PID=$!
 cleanup() {
   kill "$HOST_PID" 2>/dev/null || true

@@ -63,7 +63,7 @@ start_host() {
   local bind_env="RESTACT_OBJECT_BINDING=$mode"
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
   env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
-      RESTACT_RENDER_WASM="$RENDER" "$@" \
+      RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=scripts/fixtures/docs "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -118,8 +118,8 @@ core_smoke() {
   code "[$m] data-plane DELETE -> 204"  204 -X DELETE "$B/v1/cobj"
   code "[$m] GET deleted -> 404"        404 -X GET "$B/v1/cobj"
   if curl -gs "$B/.well-known/restact" | grep -q 'docs:renderHTML'; then
-    hdr  "[$m] renderHTML is text/html" "text/html" -X GET "$B/v1/docs/architecture:renderHTML"
-    body "[$m] renderHTML produces h1"  "<h1" -X GET "$B/v1/docs/architecture:renderHTML"
+    hdr  "[$m] renderHTML is text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
+    body "[$m] renderHTML produces h1"  "<h1" -X GET "$B/v1/docs/render-sample:renderHTML"
   else
     echo "  (skip) [$m] docs:renderHTML not bootstrapped (renderer/docs unavailable)"
   fi

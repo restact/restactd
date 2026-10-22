@@ -1,4 +1,4 @@
-//! Process-level pins for the `VERBSMITH_LISTEN` network-mode lock (hardening item 1).
+//! Process-level pins for the `RESTACT_MCP_LISTEN` network-mode lock (hardening item 1).
 //!
 //! The pure address classification is unit-tested in `src/config.rs`; this file pins
 //! what an operator actually sees: refusal at boot (non-zero exit, names the
@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const ACK: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 const SERVING: &str = "serving MCP over Streamable HTTP";
 
 struct Run {
@@ -23,20 +23,20 @@ struct Run {
 }
 
 fn run(listen: &str, ack: bool) -> Run {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_verbsmith"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-mcp"));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         // Unreachable host: startup tolerates it (lazy re-resolution) and nothing here
         // needs a host.
-        .env("VERBSMITH_HOST_URL", "http://127.0.0.1:1")
-        .env("VERBSMITH_LISTEN", listen)
+        .env("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1")
+        .env("RESTACT_MCP_LISTEN", listen)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if ack {
         cmd.env(ACK, "1");
     }
-    let mut child = cmd.spawn().expect("spawn verbsmith");
+    let mut child = cmd.spawn().expect("spawn restact-mcp");
     let stderr = child.stderr.take().expect("stderr piped");
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -74,7 +74,7 @@ fn run(listen: &str, ack: bool) -> Run {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "verbsmith neither served nor exited: {lines:?}"
+                    "restact-mcp neither served nor exited: {lines:?}"
                 );
             }
         }

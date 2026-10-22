@@ -135,6 +135,21 @@ class RebrandTest(unittest.TestCase):
                 dest = l.split("->")[1].split()[0]
                 self.assertTrue(any(fnmatch.fnmatchcase(dest, g) for g in cfg), dest)
 
+    def test_bridge_set_orders_identifiers_before_bare_name(self):
+        (self.d / "b.md").write_text(
+            "VerbsmithServer VerbsmithConfig VERBSMITH_LISTEN verbsmith_listen verbsmith-bridge "
+            "verbsmith-bootstrap.sh verbsmith-pins.env verbsmith.bridge.x verbsmith:spec/openapi "
+            "CARGO_BIN_EXE_verbsmith cargo build -p verbsmith Verbsmith\n")
+        sh("git", "add", "b.md", cwd=self.d)
+        self.assertEqual(self.run_tool("--set", "bridge", "--check").returncode, 1)
+        self.run_tool("--set", "bridge", "--apply")
+        self.assertEqual(self.read("b.md"),
+            "BridgeServer BridgeConfig RESTACT_MCP_LISTEN restact_mcp_listen mcp-bridge "
+            "restact-mcp-bootstrap.sh restact-mcp-pins.env mcp.bridge.x restact-mcp:spec/openapi "
+            "CARGO_BIN_EXE_restact-mcp cargo build -p restact-mcp restact-mcp\n")
+        self.assertEqual(self.run_tool("--set", "bridge", "--check").returncode, 0)
+        self.assertEqual(self.run_tool("--set", "bridge", "--report").stdout.strip().split()[-1], "0")
+
     def test_crlf_preserved(self):
         self.run_tool("--set", "prose", "--apply")
         self.assertEqual((self.d / "crlf.md").read_bytes(), b"REST:ACT\r\n")

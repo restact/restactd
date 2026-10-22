@@ -117,6 +117,7 @@ mod site;
 mod store;
 mod sub_tokens;
 mod sync;
+pub mod cli;
 /// ADR-0100 — the `tracing` foundation. `pub` (unlike its sibling modules
 /// above) because `telemetry::init`/`TelemetryConfig` are the embedder API
 /// (D1): an embedder that prints its own boot diagnostics before calling
@@ -225,7 +226,7 @@ use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
     octet_response, options_response, problem, problem_value,
 };
-use site::{healthz, repo_doc};
+use site::healthz;
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
@@ -285,10 +286,10 @@ struct Backends {
 
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
-/// backends over one `PgBackend` (requires the `postgres` feature, else a warning +
-/// fallback); else a data dir → durable filesystem; else in-memory (ephemeral); both
-/// with the single-node in-process backends. A bad DB URL is fatal — silently falling
-/// back to a per-node store would split a cluster's state. A data dir that fails to
+/// backends over one `PgBackend` (requires the `postgres` feature; a binary built
+/// without it refuses to start, restact#477); else a data dir → durable filesystem; else
+/// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
+/// fatal — silently falling back to a per-node store would split a cluster's state. A data dir that fails to
 /// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
 /// asked for durability, and falling back to `MemStore` would silently lose every
@@ -326,10 +327,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     }
     #[cfg(not(feature = "postgres"))]
     if pg_url.is_some() {
-        tracing::warn!(
+        tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store"
+            "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL"
         );
+        std::process::exit(1);
     }
     // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
@@ -1103,6 +1105,9 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
         drop(telemetry_guard);
         return result;
     }
+    // The build line: the first stdout line of a serving host (ADR-0100 D3 banner). After the
+    // worker branch so a worker's stdout carries only its response.
+    println!("{}", crate::cli::VERSION_LINE);
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;
@@ -1860,9 +1865,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // ever sees it — this line prints what was BOUND, not what was
     // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
     // port, so printing the literal `:0` back would be a port no caller
-    // could ever dial. Tabularasa is unaffected either way: it has no
-    // parser of this line (readiness uses `/healthz` and discovery) and
-    // every `RESTACT_BIND` it sets is an IP literal.
+    // could ever dial. An embedder that polls `/healthz` and discovery for
+    // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
     // Connect info: the delegation token endpoints rate-limit per source address
@@ -1936,6 +1940,19 @@ pub(crate) fn build_router_assembled(
     custom_routes: Vec<RouteSpec>,
     builtin_site: bool,
     grants_live: bool,
+) -> axum::Router {
+    build_router_rooted(state, custom_routes, builtin_site, grants_live, None)
+}
+
+/// [`build_router_assembled`] with the directory the built-in site's `repo_doc`
+/// fallback serves from. `None` (every production caller) is the process working
+/// directory; tests pass a fixture tree.
+pub(crate) fn build_router_rooted(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    builtin_site: bool,
+    grants_live: bool,
+    repo_root: Option<std::path::PathBuf>,
 ) -> axum::Router {
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
@@ -2068,7 +2085,10 @@ pub(crate) fn build_router_assembled(
     // off" from "no such resource". Both accept any method, like today's
     // `repo_doc`.
     router = if builtin_site {
-        router.fallback(repo_doc)
+        router.fallback(move |uri: axum::http::Uri| {
+            let root = repo_root.clone();
+            async move { site::repo_doc_in(root, uri).await }
+        })
     } else {
         router.fallback(site::not_found)
     };

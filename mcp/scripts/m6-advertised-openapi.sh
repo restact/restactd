@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # M6 — the MCP bridge resolves its OpenAPI enrichment document FROM THE SERVER ITSELF
-# (ADR-0054), instead of relying solely on an operator-supplied VERBSMITH_OPENAPI file/URL (M5).
+# (ADR-0054), instead of relying solely on an operator-supplied RESTACT_MCP_OPENAPI file/URL (M5).
 # `openapi::resolve`'s per-host chain — env override > discovery-advertised `service.openapi` >
 # conventional probe (`<base>/openapi.json` then `.yaml`) > none — means a plain
-# `VERBSMITH_HOST_URL="$BASE"` bridge with NO VERBSMITH_OPENAPI configured now gets real
+# `RESTACT_MCP_HOST_URL="$BASE"` bridge with NO RESTACT_MCP_OPENAPI configured now gets real
 # per-verb schemas anyway, sourced from the reference host's own generated `GET /openapi.json`
 # (which it serves unconditionally; `host/src/openapi_doc.rs`). This suite asserts three things
 # the unit tests (`mcp/src/openapi.rs`, synthetic discovery docs + a mock HTTP server) can't:
-# against a REAL reference host, (1) the no-VERBSMITH_OPENAPI case really does enrich from the
+# against a REAL reference host, (1) the no-RESTACT_MCP_OPENAPI case really does enrich from the
 # advertised doc, (2) an env override still wins when both are available, and (3) a bridge
 # started while the host is down degrades gracefully and then picks up the document on its own,
 # lazily, the moment the host comes up and a client calls tools/list again — no restart needed.
@@ -57,7 +57,7 @@ GREET_JS='function invoke(input) {
 run_suite() {
   say "M6 — the bridge resolves its OpenAPI enrichment doc from the server itself (ADR-0054)"
 
-  ### Round 1 — no VERBSMITH_OPENAPI at all: enrichment sourced from the host's own
+  ### Round 1 — no RESTACT_MCP_OPENAPI at all: enrichment sourced from the host's own
   ### discovery-advertised /openapi.json ######################################################
 
   start_host || exit 1
@@ -82,10 +82,10 @@ run_suite() {
     bad "sanity: GET /openapi.json should serve 200 ($RC)"
   fi
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/list '{}'
-  # 1. demo__greet carries an outputSchema even though NO VERBSMITH_OPENAPI is configured —
+  # 1. demo__greet carries an outputSchema even though NO RESTACT_MCP_OPENAPI is configured —
   # the only source that could have produced one is the host's own discovery-advertised
   # /openapi.json (see the module doc for why outputSchema-present, not schema shape, is the
   # reliable enriched/unenriched signal here).
@@ -93,16 +93,16 @@ run_suite() {
       (.result.tools[] | select(.name=="demo__greet")) as $t
       | $t.outputSchema != null
     ' >/dev/null 2>&1; then
-    ok "no VERBSMITH_OPENAPI: demo__greet is enriched (outputSchema present) from the host's own advertised /openapi.json"
+    ok "no RESTACT_MCP_OPENAPI: demo__greet is enriched (outputSchema present) from the host's own advertised /openapi.json"
   else
-    bad "no VERBSMITH_OPENAPI: demo__greet should be enriched from the discovery-advertised doc ($BODY)"
+    bad "no RESTACT_MCP_OPENAPI: demo__greet should be enriched from the discovery-advertised doc ($BODY)"
   fi
 
   mcp_stop
 
-  ### Round 2 — VERBSMITH_OPENAPI env override still wins over the advertised doc ############
+  ### Round 2 — RESTACT_MCP_OPENAPI env override still wins over the advertised doc ############
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_OPENAPI="$FIXTURE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$FIXTURE"
   mcp_req tools/list '{}'
   # 2. demo__greet's inputSchema matches the FIXTURE's real shape (a `name: string` property) —
   # a shape the host's own generated document (permissive-only, by design) could never produce,
@@ -112,9 +112,9 @@ run_suite() {
       | ($t.inputSchema.additionalProperties != true)
       and ($t.inputSchema.properties.name.type == "string")
     ' >/dev/null 2>&1; then
-    ok "VERBSMITH_OPENAPI env override wins over the discovery-advertised doc (demo__greet gets the fixture's real inputSchema)"
+    ok "RESTACT_MCP_OPENAPI env override wins over the discovery-advertised doc (demo__greet gets the fixture's real inputSchema)"
   else
-    bad "VERBSMITH_OPENAPI env override should win over the advertised doc ($BODY)"
+    bad "RESTACT_MCP_OPENAPI env override should win over the advertised doc ($BODY)"
   fi
   mcp_stop
 
@@ -123,7 +123,7 @@ run_suite() {
   ### Round 3 — host up late: the bridge starts with the host DOWN, degrades gracefully, then
   ### lazily resolves the very moment the host comes up and a client calls tools/list again ###
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   # 3. initialize still completes even though the configured host is unreachable (M3's
   # "host down at startup" edge case: openapi::resolve degrades to no document rather than
   # erroring the whole bridge — see openapi.rs's resolve_no_env_and_host_unreachable_... test).

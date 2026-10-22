@@ -22,7 +22,7 @@
 //!
 //! | Site | Pre-init reachable | Path |
 //! |---|---|---|
-//! | `lib.rs:612` `"restact: register_route ignored -- invalid HTTP method {method:?}"` | **YES** | `HostBuilder::register_route` executes its body IMMEDIATELY when an embedder calls it while building the `HostBuilder` value -- e.g. tabularasa's own `main.rs::build_host_builder()` chains `.register_route(...)` calls BEFORE ever calling `restactd::run(builder)`. `run()` is the ONLY place `telemetry::init` is called (`lib.rs:916`). So an embedder that passes an unparseable HTTP method string to `.register_route` before calling `run` hits this `eprintln!` with NO subscriber installed -- converting it to a `tracing` event would SILENTLY LOSE the diagnostic (a regression from today's always-printed `eprintln!`), exactly the failure mode ruling P warns about. |
+//! | `lib.rs:612` `"restact: register_route ignored -- invalid HTTP method {method:?}"` | **YES** | `HostBuilder::register_route` executes its body IMMEDIATELY when an embedder calls it while building the `HostBuilder` value -- e.g. a downstream embedder's `main.rs` build function chains `.register_route(...)` calls BEFORE ever calling `restactd::run(builder)`. `run()` is the ONLY place `telemetry::init` is called (`lib.rs:916`). So an embedder that passes an unparseable HTTP method string to `.register_route` before calling `run` hits this `eprintln!` with NO subscriber installed -- converting it to a `tracing` event would SILENTLY LOSE the diagnostic (a regression from today's always-printed `eprintln!`), exactly the failure mode ruling P warns about. |
 //! | `lib.rs:620` `"restact: register_route ignored -- unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)"` | **YES** | Same call site (`HostBuilder::register_route`), the sibling branch (`axum::routing::MethodFilter::try_from` fails). Identical pre-init reachability argument as `:612`. |
 //!
 //! **Recommendation applied by this pin file, and BORNE OUT by the landed
@@ -69,7 +69,7 @@
 //! | Site | Level | Target | Why |
 //! |---|---|---|---|
 //! | `lib.rs:257` `"fatal: cannot connect to RESTACT_DATABASE_URL: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `sqlx`'s own connection-error Display (host/library text -- no caller/guest bytes ever reach `open_backends`, which runs only from `serve` (post-init, parent-only: `run_worker` returns before `serve` is ever called, `lib.rs:923-925`)). `#[cfg(feature = "postgres")]`-gated in production, but the site_pin structural check is TEXTUAL (reads the file as text, feature-flag-independent), so it is pinned unconditionally; the PROCESS-LEVEL byte pin below is feature-gated (`#[cfg(feature = "postgres")]`) since the branch is only compiled with that feature. |
-//! | `lib.rs:264` `"warning: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; falling back to the filesystem/in-memory store"` | WARN | `TARGET_BOOT` | Degraded (falls back), not a failure; no interpolation at all -- fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT (no `--features postgres`) build actually compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
+//! | `lib.rs:319` `"fatal: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; use a PostgreSQL build (\`make docker-build-pg\` or \`--features postgres\`) or unset RESTACT_DATABASE_URL"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` (restact#477): an operator who set `RESTACT_DATABASE_URL` asked for the shared store, so a binary that cannot open it refuses rather than falling back. Fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT build compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
 //! | `lib.rs:281-286` (SUPERSEDED by ADR-0100's F-2 amendment, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100's F-2 amendment's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
 //! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
 //! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2, review-B6-c6.md): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
@@ -851,17 +851,18 @@ fn b6c6_json_format_database_url_bogus_fatal_is_an_error_event_on_restact_boot_w
 
 /// The `#[cfg(not(feature = "postgres"))]` sibling of the test above --
 /// exactly ONE of these two compiles for any given `cargo test` invocation.
-/// Without the `postgres` feature, `open_backends`'s postgres branch does
-/// not exist at all (`#[cfg(feature = "postgres")] if let Some(url) = ...`),
-/// so `lib.rs:264`'s fallback warning fires instead, and the host still
-/// boots successfully (never fatal) on the filesystem/in-memory store.
+/// Without the `postgres` feature, `open_backends` refuses (restact#477): an
+/// operator who set `RESTACT_DATABASE_URL` asked for the shared store, and a
+/// silent fallback would run N isolated nodes. Fatal, exit 1.
 #[cfg(not(feature = "postgres"))]
 #[test]
-fn b6c6_database_url_set_without_postgres_feature_warning_byte_identical() {
-    let host = HostProc::start(&[("RESTACT_DATABASE_URL", "postgres://baduser:badpass@127.0.0.1:1/nosuchdb")]);
-    let stderr = host.stderr_text();
-    let expected = "warning: RESTACT_DATABASE_URL is set but this binary was built without the \
-                     `postgres` feature; falling back to the filesystem/in-memory store";
+fn b6c6_database_url_set_without_postgres_feature_fatal_byte_identical() {
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_DATABASE_URL", "postgres://baduser:badpass@127.0.0.1:1/nosuchdb")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "a non-postgres build given RESTACT_DATABASE_URL must refuse boot; stderr:\n{stderr}");
+    let expected = "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1608,8 +1609,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store",
-        level: "warn",
+        fragment: "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL",
+        level: "error",
         target: "TARGET_BOOT",
         args: "",
     },

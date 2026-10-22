@@ -44,8 +44,8 @@ Modules that serve several concerns: configuration of quotas and limits, telemet
 
 <!-- c4:HostSupport* -->
 
-## Verbsmith components
+## restact-mcp components
 
 The MCP bridge is a separate program with its own small set of modules: discovery reading, route building, tool listing and calling, and the transports. It turns what the host advertises into tools an AI agent can call.
 
-<!-- c4:VerbsmithComponents -->
+<!-- c4:BridgeComponents -->

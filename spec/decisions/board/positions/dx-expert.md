@@ -142,7 +142,7 @@ direction.**
   `Refused` codes pass through it (`http_util.rs:72`, `:97`), and the JS runner preserves an
   uncaught host code (`examples/js-runner/src/lib.rs:579-583`). Without a table row,
   `ancestor-claim` is `409` on the data plane and `422` through a verb.
-- Copy: D4 (ADR 131-137) says what the detail must not contain, not what it must. The verbsmith
+- Copy: D4 (ADR 131-137) says what the detail must not contain, not what it must. The restact-mcp
   bridge passes Problem Details through untouched, and its only code hint is for `422`
   (`mcp/src/forge.rs:659-662`), so the `detail` text is all the guidance an agent gets. The strict
   deploy refusal tells users to "create it (PUT /v1/{obj}) before deploying" (`management.rs:383-386`),
@@ -183,7 +183,7 @@ condition.
 definition answered. `GET :verb/code` names the defining object via `Content-Location`
 (`management.rs:1362-1368`), but verbs are born `read: owner` (ADR-0108), so a visitor cannot use
 it. D9 accepts this, and the S5 client pin is the right later fix. I would note in the ADR that
-verbsmith should surface the pin first, since agents are the visitors least able to judge
+restact-mcp should surface the pin first, since agents are the visitors least able to judge
 substituted code.
 
 ## Research questions

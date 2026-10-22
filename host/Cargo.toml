@@ -53,6 +53,9 @@ otel = [
 ]
 
 [dependencies]
+# Command line (restact#478): trimmed to parsing, help, usage and suggestions; no color or
+# terminal-size crates. Kept in step with the restact client CLI.
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 # HTTP surface.
 axum = "0.8"
 http-body-util = "0.1"

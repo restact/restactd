@@ -11,7 +11,7 @@ run against a live host while writing this file; nothing here is aspirational.
 Build the host and the MCP bridge:
 
 ```sh
-cargo build -p restactd -p verbsmith
+cargo build -p restactd -p restact-mcp
 ```
 
 The host needs its JS runner wasm on `RESTACT_JS_RUNNER_WASM` so `text/javascript` verbs can
@@ -42,8 +42,7 @@ bash scripts/seed-demo.sh
 
 ## The advertised OpenAPI
 
-Unlike the archived verbsmith demo (which shipped a hand-written `demo.openapi.yaml` and wired
-`VERBSMITH_OPENAPI` at it), this host generates and serves its own OpenAPI 3.1 document of its
+This host generates and serves its own OpenAPI 3.1 document of its
 LIVE surface, and advertises where to find it (ADR-0054):
 
 ```sh
@@ -84,13 +83,13 @@ NOT document any aggregate verb: the forge loop below only works if the agent ha
 and forge the answer itself.
 
 The bridge's `openapi::resolve` chain (env override → discovery-advertised `service.openapi` →
-conventional `<base>/openapi.json`/`.yaml` probe → none) means no `VERBSMITH_OPENAPI` wiring is
+conventional `<base>/openapi.json`/`.yaml` probe → none) means no `RESTACT_MCP_OPENAPI` wiring is
 needed here at all — a bridge pointed at this host with no configuration discovers this exact
 document on its own and enriches `tools/list` schemas from it wherever it describes a route.
 
 ## Install the plugin
 
-No `v*` release of `verbsmith` exists yet on this checkout, so the bootstrap script's
+No `v*` release of `restact-mcp` exists yet on this checkout, so the bootstrap script's
 pinned-release download path has nothing to fetch, and its `cargo install --git` fallback would
 build from the default branch rather than this one. Point the bootstrap straight at the binary
 you just built — the same short-circuit `scripts/plugins-e2e.sh` uses — **before** launching
@@ -100,14 +99,14 @@ Claude Code:
 # run this INSIDE the restact checkout — the value must be the ABSOLUTE path to
 # the binary built above, and it must hold even if you launch Claude Code from
 # some other directory:
-export VERBSMITH_BOOTSTRAP_BIN="$(pwd)/target/debug/verbsmith"
-ls -l "$VERBSMITH_BOOTSTRAP_BIN"   # sanity: must exist and be executable
+export RESTACT_MCP_BOOTSTRAP_BIN="$(pwd)/target/debug/restact-mcp"
+ls -l "$RESTACT_MCP_BOOTSTRAP_BIN"   # sanity: must exist and be executable
 ```
 
 If the variable points at a path that doesn't exist (the classic mistake: exporting
 `$PWD/...` from a different directory), the MCP server fails to start and Claude Code
 reports `MCP error -32000: Connection closed` / "Failed to reconnect" — the real
-diagnostic (`VERBSMITH_BOOTSTRAP_BIN=... is not an executable file`, plus a hint) is in
+diagnostic (`RESTACT_MCP_BOOTSTRAP_BIN=... is not an executable file`, plus a hint) is in
 the MCP log under `~/.cache/claude-cli-nodejs/<project>/mcp-logs-plugin-restact-client-restact/`.
 
 Then, in Claude Code:

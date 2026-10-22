@@ -16,7 +16,7 @@ every variable, explains the security posture, and gives a production checklist.
 | `RESTACT_BUILTIN_SITE` | *(unset)* | **Stock `restactd` binary only.** Set `1`/`true` (trimmed, case-insensitive; anything else, including a typo, stays off) to mount the built-in static website + playground and the `repo_doc` in-repo-docs fallback. **Off by default** — the reason is the same working-directory disclosure `repo_doc` serves (see [Security](#security)). Read only in `configure_host()`, never by `run()`/`serve()`, so it has **no effect on an embedding binary**, which uses `HostBuilder::with_builtin_site()` in code instead. |
 | `RESTACT_MCP` | *(off)* | Set `1`/`true` to mount the remote MCP facet at `/mcp` and advertise the `mcp-facet` discovery feature; unset, `/mcp` does not exist. Streamable HTTP, stateless (`GET /mcp` returns `405`). Every request authenticates through the ordinary identity chain, so an anonymous-open host serves the facet anonymous-open too; path-scoped sub-tokens and delegated tokens are refused. The tool set is fixed: `invoke_verb`, `list_verbs`, `list_objects`, `get_object` (no raw writes, no deploy). Each tool runs through the same dispatch, policy and quota path as the equivalent HTTP request. `/mcp` enforces `RESTACT_ALLOWED_HOSTS` and refuses a cross-origin `Origin` on every method, as described under `RESTACT_CORS_ALLOW_ORIGIN`. Implemented in `host/src/mcp_facet.rs`. |
 | `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart). **Set, but opening the store or loading its `page-token.key` fails for any reason** (an unwritable directory, or a corrupt `deployments.json`/`registrations.json`/`format.json`) **is a FATAL boot refusal**  — matching a bad `RESTACT_DATABASE_URL` below; it never silently (or loudly) falls back to an ephemeral store, which would lose every write at the next restart. |
-| `RESTACT_DATABASE_URL` | *(unset)* | Enables the optional **PostgreSQL active-active backend** — N stateless nodes behind a load balancer sharing one Postgres. Takes precedence over `RESTACT_DATA_DIR`. **Requires the `postgres` Cargo feature** (else a warning + fallback to the filesystem/in-memory store). A bad URL is fatal. See [Clustering](#clustering--horizontal-scaling-postgresql) for the full `RESTACT_PG_*` knobs. |
+| `RESTACT_DATABASE_URL` | *(unset)* | Enables the optional **PostgreSQL active-active backend** — N stateless nodes behind a load balancer sharing one Postgres. Takes precedence over `RESTACT_DATA_DIR`. **Requires the `postgres` Cargo feature** (a binary built without it refuses to start). A bad URL is fatal. See [Clustering](#clustering--horizontal-scaling-postgresql) for the full `RESTACT_PG_*` knobs. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 **base document** that `GET /openapi.json` merges with the live generated parts on every request: `info."x-restact"` and each verb's `x-restact-verb` always stay live, a path/method the base already documents keeps the operator's own operation object (only its descriptor is refreshed), and everything else — notably the data plane, which the generator never documents on its own — passes through untouched. `.yaml`/`.yml` parses as YAML, anything else as JSON. **Absent → the fully generated document.** A missing file or a syntax error is fatal at startup. See `openapi/examples/library.openapi.yaml` for a worked example. |
 
 ### Clustering / horizontal scaling (PostgreSQL)
@@ -27,7 +27,7 @@ The default host is single-node — all shared state lives in-process. Setting
 so object writes (advisory-lock-serialized — no lost updates), schedules (fire once
 cluster-wide, with failover), idempotency + async operations, quota, and SSE/events all
 span the cluster.
-When unset, or built without the feature, the host uses the filesystem or in-memory store; PostgreSQL is
+When unset, the host uses the filesystem or in-memory store; PostgreSQL is
 a secondary backend, not a replacement. It is a storage/deployment choice and is **not**
 advertised in discovery.
 
@@ -486,6 +486,15 @@ See [Observability](operate/observability.md).
 > `RESTACT_JS_RUNNER_WASM`, built with `scripts/build-js-runner.sh`), `text/x-python`, or as
 > `application/wasm`. An upload with `?lang=text/x-assemblyscript` returns `415`
 > (`unsupported-language`).
+
+## Build-time variables
+
+These are read by the build, never by the running server.
+
+| Variable | Effect |
+|---|---|
+| `RESTACT_BUILD_COMMIT` | The commit `restactd --version` and the first boot line report. 7 to 40 lowercase hex digits, optionally followed by `-dirty`; the build keeps the first 12 digits and fails on any other value. Set it when building where git history is not available, such as the Docker build (`make docker-build` passes it; by hand, `--build-arg RESTACT_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`). Unset, the build reads the commit from the crate's packaging data (`.cargo_vcs_info.json`, as in a build from crates.io), then from git in any profile; with neither it reports `commit=unknown`. |
+| `RESTACT_RELEASE_VERSION` | The version `restactd --version` and the first boot line report. Unset or empty, the version is `dev`. A release build sets it to the tag without its `v` (`0.1.0`, `0.1.0-rc.1`); the build fails unless it is `MAJOR.MINOR.PATCH` with an optional `-prerelease` and equals the version in `host/Cargo.toml`, so a tag cannot ship a binary that reports another version. The Docker build takes it as `--build-arg RESTACT_RELEASE_VERSION=<version>`; the image workflow (`.github/workflows/docker.yml`) passes it on a tag build. |
 
 ## Security
 

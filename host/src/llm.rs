@@ -2618,7 +2618,7 @@ mod tests {
 
     /// I2 (T24b.72 fix round 1): the host keys `bySubject` by the raw invoker
     /// `sub` (`billed_principal.label()`), never a synthesized name.
-    /// Tabularasa's agent principal IS that raw sub —
+    /// A downstream embedder's agent principal IS that raw sub —
     /// `agent:<wsid>:<slug>` (ADR-0023 D5; `ws_budgetCharge.js:300`/`:381`
     /// requires `invoker == that string`) — so a host-mediated LLM call
     /// already lands under the SAME `bySubject` key a consumer-mediated one

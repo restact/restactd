@@ -295,7 +295,7 @@ code "alice PUT code v2 (identity-probe), giving history an entry -> 204" 204 "$
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
 code "alice grants bob an ordinary (non-public) write grant on the verb -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/rbstrict/one:v/policy"
-# The live-confirmed finding (tabularasa M19 T19.40): bob owns neither the
+# A live-confirmed finding: bob owns neither the
 # object nor the verb, but holds a write grant — rollback must succeed under
 # strict object-binding, not 403 on the ancestor-ownership check.
 code "bob POST rollback (write-granted, non-owner, strict binding) -> 204" 204 "${BH[@]}" -X POST \

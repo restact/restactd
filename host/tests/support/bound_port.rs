@@ -215,6 +215,10 @@ impl BoundHost {
         }
     }
 
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout.lock().expect("stdout mutex")).into_owned()
+    }
+
     pub fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.stderr.lock().expect("stderr mutex")).into_owned()
     }

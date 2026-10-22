@@ -1,9 +1,9 @@
 {
   "patterns": [
-    "(?<![\\w&:])#(?:195|213|230|291|292|295|307|310|311|407|409|410|417|418|419)(?![\\w-])",
-    "\\brestactd?#(?:195|213|230|291|292|295|307|310|311|407|409|410|417|418|419)(?!\\w)",
-    "\\b(?:issues|pull)/(?:195|213|230|291|292|295|307|310|311|407|409|410|417|418|419)(?!\\d)",
-    "\\bADR[\\s-]?0?12[01]\\b",
+    "(?<![\\w&:])#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?![\\w-])",
+    "\\brestactd?#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\w)",
+    "\\b(?:issues|pull)/(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\d)",
+    "\\bADRs?[\\s#\\u2010-\\u2015\\u2212-]{0,3}\\d{1,4}\\b",
     "(?<![0-9])012[01]-[a-z]",
     "residual risk",
     "\\borderValue\\b",
@@ -22,5 +22,25 @@
     "\\brestact-specs/(?:issues|pull)/13(?!\\d)",
     "\\bstackumi/(?:[\\w.-]+/)?(?:issues|pull)/687(?!\\d)",
     "\\b(?:restact-specs|stackumi)\\s*#\\s*(?:13|687)\\b"
+  ],
+  "allow": [
+    {
+      "file": "^operate/troubleshooting/index\\.html$",
+      "text": "is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)",
+      "max": 2,
+      "why": "server message quoted verbatim; remove when #425 lands"
+    },
+    {
+      "file": "^operate/troubleshooting/index\\.html$",
+      "text": "a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.",
+      "max": 2,
+      "why": "server message quoted verbatim; remove when #425 lands"
+    },
+    {
+      "file": "^operate/troubleshooting/index\\.html$",
+      "text": "Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)",
+      "max": 2,
+      "why": "server message quoted verbatim; remove when #425 lands"
+    }
   ]
 }

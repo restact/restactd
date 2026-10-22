@@ -14,7 +14,7 @@ sources:
 links:
   - to: http-surface
     relation: relates
-  - to: verbsmith-bridge
+  - to: mcp-bridge
     relation: relates
 ---
 
@@ -28,7 +28,7 @@ under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a f
 unsupported one is a `501`.
 
 **Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the Internet-Draft ([source](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md));
+normative definition is the protocol draft ([source](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md));
 the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
 new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
@@ -37,5 +37,5 @@ new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
 advertised features (an unadvertised optional feature is skipped, not failed;
 `RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
-never reveals more than unauthenticated discovery. Downstream, verbsmith (`mcp/src/discovery.rs`)
+never reveals more than unauthenticated discovery. Downstream, restact-mcp (`mcp/src/discovery.rs`)
 treats unadvertised features as absent too.

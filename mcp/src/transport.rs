@@ -1,5 +1,5 @@
 //! Streamable HTTP transport wiring (M4): only entered from `main.rs` when
-//! `VERBSMITH_LISTEN` is set — the stdio path (M0–M3, still the default) never touches
+//! `RESTACT_MCP_LISTEN` is set — the stdio path (M0–M3, still the default) never touches
 //! this module or its dependencies (axum, rmcp's `transport-streamable-http-server`
 //! feature) at runtime, only at compile time.
 //!
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 
-use crate::bridge::VerbsmithServer;
+use crate::bridge::BridgeServer;
 use crate::host::HostClient;
 use crate::openapi::LoadedDoc;
 
@@ -25,11 +25,11 @@ use crate::openapi::LoadedDoc;
 /// until the process exits (mirrors stdio's `running.waiting()` — this future only
 /// resolves on a listener/serve failure). `hosts`/`host_names`/`multi_host`/
 /// `allow_deploy`/`allow_data_writes`/`page_size`/`docs`/`openapi_env_configured` are
-/// exactly `VerbsmithServer::new`'s own parameters, captured by the session factory
+/// exactly `BridgeServer::new`'s own parameters, captured by the session factory
 /// below; `opt_in` is `with_opt_in`'s `(verb admin, registrations, file root set)`.
 ///
-/// One fresh `VerbsmithServer` per MCP session (the factory closure), NOT a single
-/// shared instance reused across sessions: `VerbsmithServer` itself already documents
+/// One fresh `BridgeServer` per MCP session (the factory closure), NOT a single
+/// shared instance reused across sessions: `BridgeServer` itself already documents
 /// why per-request state (like the bearer override) must never live on the struct
 /// (concurrent requests on one session would race) — this goes one step further and
 /// doesn't even share the struct across sessions, matching the spike's own "one
@@ -39,7 +39,7 @@ use crate::openapi::LoadedDoc;
 /// `docs` (M5, extended M5-R2) is `LoadedDoc`'s own `Clone` (an `Arc`-backed schema map
 /// per route, plus the raw doc text/format), same story; `openapi_env_configured` is a
 /// plain `Vec<bool>`. Note the consequence for M3's lazy re-resolution: each new
-/// session's `VerbsmithServer` starts from THIS closure's captured `docs` snapshot
+/// session's `BridgeServer` starts from THIS closure's captured `docs` snapshot
 /// again, not from whatever a previous session's `refresh_catalog` may have lazily
 /// resolved — "resolve once, cache for the server's lifetime" (see `bridge.rs`'s
 /// `docs` field) means once per SESSION under Streamable HTTP, same as the tool
@@ -62,7 +62,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let service = StreamableHttpService::new(
         move || {
-            let server = VerbsmithServer::new(
+            let server = BridgeServer::new(
                 hosts.clone(),
                 host_names.clone(),
                 multi_host,
@@ -82,11 +82,11 @@ pub async fn serve(
         },
         Arc::new(LocalSessionManager::default()),
         // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS
-        // rebinding protection) — fine for the loopback-listener case `VERBSMITH_
+        // rebinding protection) — fine for the loopback-listener case `RESTACT_MCP_
         // LISTEN` is documented for; a non-loopback bind (which needs the
-        // `VERBSMITH_ALLOW_NONLOOPBACK` acknowledgement, see `config.rs`) would need to
+        // `RESTACT_MCP_ALLOW_NONLOOPBACK` acknowledgement, see `config.rs`) would need to
         // widen this explicitly, which isn't wired up as a separate knob (see the M4 spike
-        // report's security notes) since `VERBSMITH_LISTEN` has no such deployment
+        // report's security notes) since `RESTACT_MCP_LISTEN` has no such deployment
         // story yet.
         StreamableHttpServerConfig::default(),
     );
@@ -94,7 +94,7 @@ pub async fn serve(
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|err| anyhow::anyhow!("binding VERBSMITH_LISTEN address {listen}: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("binding RESTACT_MCP_LISTEN address {listen}: {err}"))?;
     axum::serve(listener, router)
         .await
         .map_err(|err| anyhow::anyhow!("Streamable HTTP server on {listen} failed: {err}"))?;

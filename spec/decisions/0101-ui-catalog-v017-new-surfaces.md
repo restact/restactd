@@ -174,7 +174,7 @@ The registered-node index is unchanged, because no node is added.
   - sends moves without `from`. A server with set-valued group fields refuses those moves, so the result is an `err`, never a silent rewrite.
 - **Residual: a v0.17 client against a pre-v0.17 server.** If that server's move verb refuses unknown input keys, every move fails with `err`.
 - **D4 is not additive in wording.** It is an in-place change to an existing client obligation, as ADR-0074's narrowing was. Nothing changes on the wire, a server cannot observe it, and a pre-v0.17 client stays a conforming v0.16 client.
-- **The in-repo demo client is left as is.** `demo/tabularasa/ui/app.js` keeps `role="button"`. It is a v0-era demonstration that predates every version since v0.2, and it is not a conformance reference.
+- **The in-repo demo client was left as is.** It kept `role="button"`: a v0-era demonstration that predated every version since v0.2 and was not a conformance reference. It was removed from the tree on 2026-10-20 (restact#495).
 - **Servers take on one cost.** A server that groups a board by a set-valued field takes on an atomic read-modify-write per move (the SHOULD in D3).
 - **Clients take on two costs.** A chips editor with create-on-type, and per-placement pending state on boards.
 - **Payload.** `multiselect` repeats `options` per cell, as `select` does today.

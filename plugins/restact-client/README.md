@@ -11,15 +11,15 @@ discovery-first, feature-gated, with the curl sharp edges scripted away.
 ## Bundled MCP server
 
 On Claude Code, installing this plugin also registers a live MCP server named
-`restact` (`.mcp.json` → `mcp/verbsmith-bootstrap.sh`, wrapping the
-`verbsmith` bridge) — so an agent gets real `mcp__restact__*` tools (one per
+`restact` (`.mcp.json` → `mcp/restact-mcp-bootstrap.sh`, wrapping the
+`restact-mcp` bridge) — so an agent gets real `mcp__restact__*` tools (one per
 discovered verb, plus `deploy_verb`/`delete_verb`) and resources (the object
 data plane) against whatever server you configure, no HTTP scripting
 required. Configure it with environment variables where you launch Claude
-Code: `VERBSMITH_HOST_URL` (default `http://127.0.0.1:8080`), `VERBSMITH_BEARER`
+Code: `RESTACT_MCP_HOST_URL` (default `http://127.0.0.1:8080`), `RESTACT_MCP_BEARER`
 (bearer token, if the server has auth on). See
 [`../README.md`](../README.md#mcp-bridge-restact-client) for how the bootstrap
-script resolves a `verbsmith` binary.
+script resolves a `restact-mcp` binary.
 
 **Cold start:** the first launch on a machine with no pinned release
 available for its platform (or before the project's first `v*` release) falls
