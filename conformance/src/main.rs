@@ -230,6 +230,9 @@ fn setup(c: &Client) -> Option<String> {
         }
     };
     let deploy = |q: &str, bytes: &[u8]| {
+        // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
+        let route = q.split('&').next().unwrap_or(q);
+        debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
         let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
         match r {
             Ok(resp) if resp.status == 201 => {}

@@ -132,6 +132,32 @@ fn an_unset_fixture_skips_its_checks_instead_of_exiting_2() {
     );
     assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
     assert_no_fail(&rep);
+    for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ERR-01"] {
+        assert_eq!(rep.tag(id), "PASS", "{id} needs no fixture and must still run: {}", rep.dump());
+    }
+}
+
+/// DEMO set, WC unset: setup is skipped, but a check that deploys its own `conf:*` verb from the
+/// DEMO fixture still runs (it is not blocked behind the skipped setup).
+#[test]
+fn a_self_deploying_check_still_runs_when_setup_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = discovery_doc(json!([]));
+    doc["service"]["features"] = json!(["verb-private-default"]);
+    // Accepts every module deploy and every policy write, like a host that stores the verb.
+    let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
+        (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
+        ("POST", "/v1/modules") => Reply::json(201, json!({})),
+        ("PUT", p) if p.ends_with("/policy") => Reply::empty(204),
+        _ => Reply::json(404, json!({"title": "not found"})),
+    });
+    let demo = dummy_fixture(dir.path(), "demo.wasm");
+    let rep = run_conformance(
+        &srv.base,
+        &[("RESTACT_FIX_DEMO", demo.as_str()), ("RESTACT_TOKEN_ALICE", "a"), ("RESTACT_TOKEN_BOB", "b")],
+    );
+    assert_ne!(rep.tag("AUTHZ/KEEP-ON-REPLACE"), "SKIP", "it deploys conf:keep itself: {}", rep.dump());
+    assert_ne!(rep.tag("AUTHZ/BORN-PRIVATE"), "SKIP", "it deploys conf:born itself: {}", rep.dump());
 }
 
 #[test]

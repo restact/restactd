@@ -121,7 +121,10 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
             // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
             // this runner", and a runner re-registered from a stored verb is not it.
             if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
-                println!("JavaScript runner file {path} not found and RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: JS runner file {path} not found but RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn"
+                );
                 state.exec.withdraw_script_runtime(MEDIA_JS);
             }
             return;
@@ -173,7 +176,10 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
             // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
             // this runner", and a runner re-registered from a stored verb is not it.
             if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
-                println!("Python runner file {path} not found and RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: Python runner file {path} not found but RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn"
+                );
                 state.exec.withdraw_script_runtime(MEDIA_PY);
             }
             return;

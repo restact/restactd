@@ -9,8 +9,20 @@ pub const UNAVAILABLE: &str = "unavailable: ";
 
 /// Routes the fixture setup deploys. With setup skipped (a fixture was unavailable) they do not
 /// exist, so a request to one cannot say anything about the server.
-fn is_setup_route(path: &str) -> bool {
-    ["/v1/conf:", "/v1/conf/", "/v1/:rootping", "/v1/dp-default"].iter().any(|p| path.starts_with(p))
+pub const SETUP_ROUTES: &[&str] = &[
+    "conf:run", "conf:other", "conf:loop", "conf:wc", "conf:tmp", "conf:htmlfn", "conf:greet",
+    "conf:slow", "conf:fan", "conf:c0", "conf:c1", "conf:c2", "conf:c3", "conf:c4", "conf:c5",
+    "conf:c6", "conf:c7", "conf:c8", "dp-default:carry", ":rootping",
+];
+
+pub fn is_setup_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/") else { return false };
+    if rest.starts_with("conf/") {
+        return true;
+    }
+    SETUP_ROUTES.iter().any(|r| {
+        rest.strip_prefix(r).is_some_and(|t| t.is_empty() || !t.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+    })
 }
 
 pub struct Client {
