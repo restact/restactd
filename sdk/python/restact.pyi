@@ -1,7 +1,7 @@
 """Types for the names the REST:ACT Python runner provides to a verb script.
 
 The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
-`log`, `compose`, `publish`, `obj` and `caller` directly. This stub exists so an editor knows them.
+`log`, `compose`, `publish`, `obj`, `llm` and `caller` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
 Property values and verb input are strings. Convert numbers and structures with `str()` and
@@ -15,7 +15,7 @@ The script defines the entry point itself: `def invoke(input): ...`, returning a
 None, or a value that is sent as JSON.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""
@@ -39,6 +39,12 @@ class ObjShape:
     verbs: list[str]
     """Names of the verbs bound to the object."""
 
+class BinaryValue(NamedTuple):
+    """A binary value stored on an object."""
+
+    content_type: str
+    data: bytes
+
 class Obj:
     """The data of the object the verb is bound to, and of other objects the caller can reach.
 
@@ -50,6 +56,14 @@ class Obj:
 
     def get_at(self, path: str, name: str, /) -> Optional[str]:
         """Read a property of another object. Returns None if it is absent or not readable."""
+        ...
+
+    def get_bytes(self, /) -> Optional[BinaryValue]:
+        """Read the bound object's binary value, or None when it has none. Raises if it is over the script read limit; read it from a compiled verb."""
+        ...
+
+    def get_bytes_at(self, path: str, /) -> Optional[BinaryValue]:
+        """Read another object's binary value, or None when it has none or is not readable. Raises if it is over the script read limit."""
         ...
 
     def set(self, name: str, value: str, /) -> None:
@@ -95,5 +109,37 @@ class Caller:
         """One scalar claim from the caller's token, or None when it is not there."""
         ...
 
+class LlmUsage:
+    """The tokens one completion cost."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    estimated_usd_micros: Optional[int]
+    """A cost estimate in millionths of a dollar, or None when the connector has no pricing."""
+    meter_tier: int
+    """How the cost was measured: 0, 1 or 2."""
+
+class LlmCompletion:
+    """A model's answer."""
+
+    text: str
+    """The model's reply. Treat it as untrusted text."""
+    stop_reason: str
+    model: str
+    usage: LlmUsage
+
+class Llm:
+    """The model capability. The verb needs the llm grant, and it cannot be a function."""
+
+    def complete(self, request: dict, /) -> LlmCompletion:
+        """Ask a model for one text completion through a connector.
+
+        The dict has `connector` and `messages` (a non-empty list of `{"role", "content"}` dicts),
+        and optionally `system`, `model`, `max_output_tokens` and `temperature`. Raises if the
+        call is refused."""
+        ...
+
 obj: Obj
+llm: Llm
 caller: Caller

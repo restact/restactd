@@ -127,8 +127,28 @@ Property values are strings. `obj.get` returns `None` when the property is absen
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
+| `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
+
+`get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
 
 The Python tier does not bridge `obj.path()`, `obj.set_at_if()` or `obj.query()`. For those, use [JavaScript](javascript.md) or a [Rust verb](rust.md).
+
+## Ask a model
+
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant and cannot be a `function`. The request is one dict:
+
+```python
+def invoke(input):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "system": "Answer in one sentence.",
+        "messages": [{"role": "user", "content": input}],
+        "max_output_tokens": 200,
+    })
+    return {"text": r.text, "tokens": r.usage.output_tokens}
+```
+
+`connector` and `messages` (a non-empty list of `role`/`content` dicts) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. The result has `.text`, `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
 
 ## Read the caller
 
@@ -203,7 +223,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 ## Editor completion and type checks
 
-`obj`, `caller`, `log` and `compose` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides.
+`obj`, `caller`, `llm`, `log` and `compose` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides.
 
 ## Next steps
 

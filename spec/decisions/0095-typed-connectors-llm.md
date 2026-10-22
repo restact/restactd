@@ -179,7 +179,7 @@ second registration.
 
 **The js-runner binding** is `llm.complete({connector, system, messages, model, maxOutputTokens,
 temperature})` returning `{text, stopReason, model, usage}`; a refusal throws with `.message`
-carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The
+carrying the stable code prefix, exactly as `obj.setAtIf`'s `precondition-failed` does. The py-runner binds the same call as `llm.complete(request)` over a dict with the snake_case members, returning a frozen result with `.text`, `.stop_reason`, `.model` and `.usage`. The
 completion `text` is **opaque untrusted data** to the verb and to everything downstream: the host
 never interprets, parses or executes it, and a verb that renders it does so under the same
 presentation-catalog rules as any other string. The host stamps no provenance on a write that

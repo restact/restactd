@@ -143,7 +143,17 @@ The `obj` object has these methods:
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
+| `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
+
+A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes:
+
+```js
+function invoke(input) {
+  const img = obj.getBytes();
+  return img ? img.data : "";
+}
+```
 
 ## Read the caller
 

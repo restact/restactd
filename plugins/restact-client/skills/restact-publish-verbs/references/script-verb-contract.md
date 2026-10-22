@@ -32,8 +32,10 @@ def invoke(input):
 - **Object property values are strings.** `obj.get("count")` returns `"3"`,
   not `3`; a boolean you stored is the string `"true"` — compare with
   `=== "true"`, never truthiness. Convert explicitly on every read/write.
-- Binary payloads are NOT preserved (lossy UTF-8 decode). For binary, author
-  the verb in Rust/wasm.
+- Request input is UTF-8 text (binary input is not preserved). A script can read a stored
+  binary value up to 6 MiB (`obj.getBytes()` / `obj.get_bytes()`) and return a
+  `Uint8Array` (JS) or `bytes` (Python) unchanged; for larger values or real
+  transforms, author the verb in Rust/wasm.
 
 ## Capability globals
 
@@ -49,6 +51,8 @@ invoker's rights.
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises on ACL denial or a set `final` property |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
+| `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
+| `llm.complete(req)` | `llm.complete(req)` | `llm.complete` | one dict; needs the `llm` grant, not in a `function`; `maxOutputTokens` (JS) is `max_output_tokens` (Python) |
 | `obj.shape()` / `obj.shapeAt(p)` | `obj.shape()` / `obj.shape_at(p)` | `object.shape` | `{properties, children, verbs}` |
 | `caller.subject()` | `caller.subject()` | `identity.subject` | `null`/`None` when anonymous |
 | `caller.isAnonymous()` | `caller.is_anonymous()` | `identity.is-anonymous` | |

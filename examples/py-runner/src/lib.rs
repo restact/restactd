@@ -30,13 +30,17 @@
 //!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` → the
 //!     `identity` interface.
 //!     Read-only and ungated (no grant), like `log`.
+//!   * `obj.get_bytes()` / `obj.get_bytes_at(path)` → `BinaryValue(content_type, data)` or
+//!     `None`, capped by the host (ADR-0126).
+//!   * `llm` is a third host dataclass; `llm.complete(request)` takes one dict and returns a
+//!     frozen result (ADR-0095 D3), gated by the verb's `llm` grant.
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
 #[allow(warnings)]
 mod bindings;
 
 use bindings::rest_act::plugin::host::{log, LogLevel};
-use bindings::rest_act::plugin::{compose, event, identity, object};
+use bindings::rest_act::plugin::{compose, event, identity, llm, object};
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{MontyRun, RunProgress};
@@ -374,9 +378,15 @@ fn opt_string_to_obj(v: Option<String>) -> MontyObject {
 const OBJ_CLASS: u128 = 1;
 const CALLER_CLASS: u128 = 2;
 const SHAPE_CLASS: u128 = 3;
+const LLM_CLASS: u128 = 4;
+const COMPLETION_CLASS: u128 = 5;
+const USAGE_CLASS: u128 = 6;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
+const LLM_INSTANCE: u128 = 0x14;
+const COMPLETION_INSTANCE: u128 = 0x15;
+const USAGE_INSTANCE: u128 = 0x16;
 
 fn host_class(name: &str, id: u128) -> MontyObject {
     MontyObject::class_type(name, MontyUuid::from_u128(id), true, true, [])
@@ -396,6 +406,135 @@ fn caller_dataclass() -> MontyObject {
         MontyUuid::from_u128(CALLER_INSTANCE),
         [],
     )
+}
+
+/// `llm` resolves to this host class instance; `llm.complete(..)` then arrives as a
+/// method-call `FunctionCall` (ADR-0095 D3).
+fn llm_dataclass() -> MontyObject {
+    MontyObject::class_instance(host_class("Llm", LLM_CLASS), MontyUuid::from_u128(LLM_INSTANCE), [])
+}
+
+fn int_of(v: u64) -> MontyObject {
+    MontyObject::int(i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+fn int_attr(name: &str, v: u64) -> (MontyObject, MontyObject) {
+    (MontyObject::string(name), int_of(v))
+}
+
+/// A completion as a frozen dataclass: `.text`, `.stop_reason`, `.model` and `.usage`
+/// (`.input_tokens`, `.output_tokens`, `.cache_read_tokens`, `.estimated_usd_micros` (None
+/// when the connector reports none), `.meter_tier`).
+fn completion_to_monty(c: llm::Completion) -> MontyObject {
+    let u = c.usage;
+    let usage = MontyObject::class_instance(
+        host_class("LlmUsage", USAGE_CLASS),
+        MontyUuid::from_u128(USAGE_INSTANCE),
+        [
+            int_attr("input_tokens", u.input_tokens),
+            int_attr("output_tokens", u.output_tokens),
+            int_attr("cache_read_tokens", u.cache_read_tokens),
+            (
+                MontyObject::string("estimated_usd_micros"),
+                u.estimated_usd_micros.map_or_else(MontyObject::none, int_of),
+            ),
+            int_attr("meter_tier", u64::from(u.meter_tier)),
+        ],
+    );
+    MontyObject::class_instance(
+        host_class("LlmCompletion", COMPLETION_CLASS),
+        MontyUuid::from_u128(COMPLETION_INSTANCE),
+        [
+            (MontyObject::string("text"), MontyObject::string(c.text)),
+            (MontyObject::string("stop_reason"), MontyObject::string(c.stop_reason)),
+            (MontyObject::string("model"), MontyObject::string(c.model)),
+            (MontyObject::string("usage"), usage),
+        ],
+    )
+}
+
+fn is_none(r: ObjectRef<'_>) -> bool {
+    matches!(unstable::node(r), MontyNode::None)
+}
+
+/// The member `name` of a request dict; `None` (Python) counts as left out.
+fn member<'a>(pairs: &[(ObjectRef<'a>, ObjectRef<'a>)], name: &str) -> Option<ObjectRef<'a>> {
+    pairs.iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| *v).filter(|v| !is_none(*v))
+}
+
+/// Read `llm.complete`'s one dict argument into the WIT `completion-request` (the same fields
+/// and rules as the JavaScript binding, in snake_case). A problem is `invalid-input` naming the
+/// field, raised before any host call.
+fn read_completion_request(arg: Option<ObjectRef<'_>>) -> Result<llm::CompletionRequest, String> {
+    let pairs = arg
+        .and_then(|a| a.pairs().filter(|_| a.type_name() == "dict"))
+        .ok_or("`llm.complete` takes one dict argument")?;
+    let string = |name: &str| -> Result<Option<String>, String> {
+        match member(&pairs, name) {
+            None => Ok(None),
+            Some(v) => v.as_str().map(|t| Some(t.to_string())).ok_or(format!("`{name}` must be a string")),
+        }
+    };
+    let connector = string("connector")?.ok_or("`connector` is required")?;
+    let system = string("system")?;
+    let model = string("model")?;
+    let max_output_tokens = match member(&pairs, "max_output_tokens") {
+        None => None,
+        Some(v) => Some(
+            v.as_int()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("`max_output_tokens` must be a non-negative integer when present")?,
+        ),
+    };
+    let temperature = match member(&pairs, "temperature") {
+        None => None,
+        Some(v) => Some(v.as_float().ok_or("`temperature` must be a number when present")? as f32),
+    };
+    let raw = member(&pairs, "messages").ok_or("`messages` is required")?;
+    let raw = raw.items().filter(|_| matches!(raw.type_name(), "list" | "tuple")).ok_or("`messages` must be a list")?;
+    if raw.is_empty() {
+        return Err("`messages` must contain at least one entry".to_string());
+    }
+    let mut messages = Vec::with_capacity(raw.len());
+    for (i, item) in raw.into_iter().enumerate() {
+        let m = item.pairs().filter(|_| item.type_name() == "dict").ok_or(format!("`messages[{i}]` must be a dict"))?;
+        let field = |name: &str| -> Result<String, String> {
+            let v = member(&m, name).ok_or(format!("`messages[{i}].{name}` is required"))?;
+            v.as_str().map(str::to_string).ok_or(format!("`messages[{i}].{name}` must be a string"))
+        };
+        messages.push(llm::Message { role: field("role")?, content: field("content")? });
+    }
+    Ok(llm::CompletionRequest { connector, system, messages, model, max_output_tokens, temperature })
+}
+
+/// `llm.complete(request)`: validate, then one bounded host call.
+fn complete(arg: Option<ObjectRef<'_>>) -> ExtFunctionResult {
+    let request = match read_completion_request(arg) {
+        Ok(r) => r,
+        Err(detail) => return ExtFunctionResult::Error(host_exc("invalid-input", &detail)),
+    };
+    match llm::complete(&request) {
+        Ok(c) => ExtFunctionResult::Return(completion_to_monty(c)),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+/// A binary value (ADR-0126) as the script sees it: `None` is `None`; a content type that
+/// starts with the host-error tag is the host's refusal, raised with its code and detail;
+/// anything else is the named tuple `BinaryValue(content_type, data)`.
+fn binary_result(v: Option<(String, Vec<u8>)>) -> ExtFunctionResult {
+    let Some((content_type, data)) = v else {
+        return ExtFunctionResult::Return(MontyObject::none());
+    };
+    if let Some(rest) = content_type.strip_prefix(HOST_ERR_TAG) {
+        let (code, detail) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+        return ExtFunctionResult::Error(host_exc(code, detail));
+    }
+    ExtFunctionResult::Return(MontyObject::named_tuple(
+        "BinaryValue",
+        ["content_type", "data"],
+        [MontyObject::string(content_type), MontyObject::bytes(data)],
+    ))
 }
 
 /// A Python list of strings (for `caller.roles()` / `caller.scopes()`).
@@ -457,6 +596,8 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
         "get_at" if method_call => {
             ExtFunctionResult::Return(opt_string_to_obj(object::get_at(&as_str(a(0)), &as_str(a(1)))))
         }
+        "get_bytes" if method_call => binary_result(object::get_bytes()),
+        "get_bytes_at" if method_call => binary_result(object::get_bytes_at(&as_str(a(0)))),
         "set" if method_call => match object::set(&as_str(a(0)), &as_str(a(1))) {
             Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
@@ -472,6 +613,8 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
         "shape_at" if method_call => {
             ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a(0)))))
         }
+        // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
+        "complete" if method_call => complete(a(0)),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
         "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
@@ -520,6 +663,8 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
             RunProgress::NameLookup(lookup) => {
                 let result = if lookup.name == "obj" {
                     NameLookupResult::Value(obj_dataclass())
+                } else if lookup.name == "llm" {
+                    NameLookupResult::Value(llm_dataclass())
                 } else if lookup.name == "caller" {
                     NameLookupResult::Value(caller_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {

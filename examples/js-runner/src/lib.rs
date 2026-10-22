@@ -37,8 +37,8 @@ use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
 use rquickjs::{
-    Array, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Runtime, Value,
+    Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
+    Runtime, TypedArray, Value,
 };
 
 struct Component;
@@ -107,6 +107,23 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
 /// Raise a (catchable) JS exception tagging a host-capability error with its code.
 fn throw(ctx: &Ctx, code: &str, message: &str) -> rquickjs::Error {
     Exception::throw_message(ctx, &format!("{HOST_ERR_TAG}{code}\u{1}{message}"))
+}
+
+/// A binary value (ADR-0126) crossing into JS: `None` is `undefined`; a content type that
+/// starts with the host-error tag is the host's refusal and is thrown with its code and detail;
+/// anything else is `{ contentType, data: Uint8Array }`.
+fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::Result<Value<'js>> {
+    let Some((content_type, data)) = v else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    if let Some(rest) = content_type.strip_prefix(HOST_ERR_TAG) {
+        let (code, detail) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+        return Err(throw(ctx, code, detail));
+    }
+    let out = Object::new(ctx.clone())?;
+    out.set("contentType", content_type)?;
+    out.set("data", TypedArray::<u8>::new(ctx.clone(), data)?)?;
+    Ok(out.into_value())
 }
 
 /// An object-shape (ADR-0033) crossing into JS as a plain object
@@ -395,6 +412,18 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |path: String, key: String| object::get_at(&path, &key))?,
     )?;
     obj.set(
+        "getBytes",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            binary_to_js(&ctx, object::get_bytes())
+        })?,
+    )?;
+    obj.set(
+        "getBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Value<'js>> {
+            binary_to_js(&ctx, object::get_bytes_at(&path))
+        })?,
+    )?;
+    obj.set(
         "set",
         Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
@@ -547,14 +576,28 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// Coerce a JS return value to response bytes: a string passes through; an
-/// object/array is JSON-stringified; null/undefined is an empty body.
+/// Coerce a JS return value to response bytes: a string passes through; a `Uint8Array` or
+/// `ArrayBuffer` leaves as its raw bytes (ADR-0126 D7); an object/array is JSON-stringified;
+/// null/undefined is an empty body.
 fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, InvocationError> {
     if v.is_undefined() || v.is_null() {
         return Ok(Vec::new());
     }
     if let Some(s) = v.as_string() {
         return s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string()));
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(ta) = obj.as_typed_array::<u8>() {
+            // SAFETY: the slice is copied before any JS can run.
+            if let Some(b) = unsafe { ta.as_bytes() } {
+                return Ok(b.to_vec());
+            }
+        } else if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
+            // SAFETY: as above.
+            if let Some(b) = unsafe { ab.as_bytes() } {
+                return Ok(b.to_vec());
+            }
+        }
     }
     match ctx.json_stringify(v).map_err(|e| err("script-error", e.to_string()))? {
         Some(s) => s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string())),
