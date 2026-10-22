@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 /// The child half: not a test unless `EMBED_LOCK_CHILD=1`.
 #[test]
 fn host_child() {
@@ -76,7 +79,7 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
     if std::env::var("EMBED_LOCK_CHILD").as_deref() == Ok("1") {
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut a = spawn_child(d.path());
     let deadline = Instant::now() + Duration::from_secs(90);
     while !txt(&a.out).contains("REST:ACT host on http://") {

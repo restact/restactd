@@ -11,6 +11,8 @@
 //! failure). Run: `cargo test -p restactd --test data_dir_lock_508`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
@@ -316,7 +318,7 @@ fn assert_server_holder(dir: &Path, pid: u32) {
 // ---- case 1 ---------------------------------------------------------------------------------
 
 fn second_host_is_refused(env: &[(&str, &str)]) {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let a = boot(d.path(), env);
 
     let err = expect_refused(d.path(), env, "second host on a held directory");
@@ -364,7 +366,7 @@ fn case1_second_host_refused_process_isolation() {
 /// The flock alone decides: empty, torn or non-JSON holder text is still "another holder".
 #[test]
 fn case1_empty_or_garbage_holder_text_still_refuses() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let a = boot(d.path(), INPROC);
     std::fs::create_dir_all(d.path().join("locks")).unwrap();
     for (label, content) in [
@@ -385,7 +387,7 @@ fn case1_empty_or_garbage_holder_text_still_refuses() {
 // ---- case 2 ---------------------------------------------------------------------------------
 
 fn lock_released_at_exit(env: &[(&str, &str)]) {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut a = boot(d.path(), env);
     assert_server_holder(d.path(), a.pid());
     a.stop_and_wait();
@@ -408,7 +410,7 @@ fn case2_lock_released_after_graceful_exit_process_isolation() {
 /// process) and rewrites the text to itself.
 #[test]
 fn case2_stale_text_after_a_crash_does_not_block_and_is_rewritten() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut a = boot(d.path(), INPROC);
     assert_server_holder(d.path(), a.pid());
     a.crash_and_wait();
@@ -427,7 +429,7 @@ fn case2_stale_text_after_a_crash_does_not_block_and_is_rewritten() {
 #[test]
 fn case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone() {
     let runner = require_js_runner!();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let a = boot(
         d.path(),
         &[
@@ -486,7 +488,7 @@ fn find_worker_of(parent: u32) -> Option<u32> {
 #[test]
 fn case4_worker_keeps_the_lock_past_a_killed_parent() {
     let runner = require_js_runner!();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let env = [
         ("RESTACT_ISOLATION", "process"),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
@@ -550,7 +552,7 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
 
 #[test]
 fn case5_in_memory_hosts_take_no_lock() {
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = private_tempdir::private_tempdir();
     let a = match spawn(None, Some(cwd.path()), INPROC) {
         Outcome::Booted(h) => h,
         Outcome::Exited { stderr, .. } => panic!("in-memory host failed to boot:\n{stderr}"),
@@ -577,7 +579,7 @@ fn case5_postgres_host_takes_no_lock() {
         eprintln!("SKIP: RESTACT_DATABASE_URL unset (no PostgreSQL)");
         return;
     };
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     match spawn(
         Some(d.path()),
         None,
@@ -598,7 +600,7 @@ fn case5_postgres_host_takes_no_lock() {
 
 /// `locks/` is not a store artifact: `POST /admin/reset` leaves it (and the held lock) alone.
 fn reset_keeps_the_lock(env: &[(&str, &str)]) {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut env = env.to_vec();
     env.push(("RESTACT_ADMIN_RESET", "public"));
     let a = boot(d.path(), &env);
@@ -630,7 +632,7 @@ fn case6_reset_keeps_the_lock_process_isolation() {
 /// the lock file is live in the data directory, and no snapshot contains `locks/` or the file.
 #[test]
 fn case6_checkpoint_snapshot_does_not_contain_locks() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let a = boot(d.path(), &[("RESTACT_ADMIN_CHECKPOINT", "public")]);
     assert_server_holder(d.path(), a.pid());
     let put = status_body(
@@ -693,7 +695,7 @@ fn case7_restore_in_progress_marker_refuses_boot() {
             Box::new(|p: &Path| std::fs::create_dir(p).unwrap()),
         ),
     ] {
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         make(&marker(d.path()));
         let err = expect_refused(d.path(), INPROC, &format!("marker: {label}"));
         assert!(
@@ -705,7 +707,7 @@ fn case7_restore_in_progress_marker_refuses_boot() {
             "{label}: stderr should say what it found: {err}"
         );
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let h = boot(d.path(), INPROC);
     assert_eq!(h.get("/healthz").0, 200, "control: no marker, host boots");
 }
@@ -749,7 +751,7 @@ fn fatal_open_prefix(dir: &Path) -> String {
 #[test]
 fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
     let runner = require_js_runner!();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let env = [
         ("RESTACT_REQUEST_TIMEOUT_MS", "1500"),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
@@ -790,7 +792,7 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
 fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     use std::io::BufRead;
     let runner = require_js_runner!();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", d.path())
@@ -854,7 +856,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
 fn i1_unopenable_lock_file_is_fatal_not_warn_and_serve() {
     use std::os::unix::fs::PermissionsExt;
     // A directory in the lock file's place (works as root too).
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::create_dir_all(lock_path(d.path())).unwrap();
     let err = expect_refused(d.path(), INPROC, "lock path is a directory");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
@@ -865,7 +867,7 @@ fn i1_unopenable_lock_file_is_fatal_not_warn_and_serve() {
         eprintln!("SKIP: running as root, mode 0444 and mode 000 do not stop root");
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::create_dir_all(d.path().join("locks")).unwrap();
     std::fs::write(lock_path(d.path()), "").unwrap();
     std::fs::set_permissions(lock_path(d.path()), std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -889,7 +891,7 @@ fn i1_unwritable_data_dir_prints_no_cannot_lock_warning() {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
     let _r = Restore(d.path().to_path_buf());
     let err = expect_refused(d.path(), INPROC, "mode 000 data dir");
@@ -904,7 +906,7 @@ fn i1_unwritable_data_dir_prints_no_cannot_lock_warning() {
 /// so only the lock code can refuse this.
 #[test]
 fn locks_path_that_is_a_file_is_the_cannot_open_pair_without_isolation() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::write(d.path().join("locks"), "x").unwrap();
     let err = expect_refused(d.path(), INPROC, "locks is a regular file");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
@@ -926,7 +928,7 @@ fn unwritable_data_dir_under_process_isolation_is_the_cannot_open_pair() {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
     let _r = Restore(d.path().to_path_buf());
     let err = expect_refused(d.path(), &[("RESTACT_ISOLATION", "process")], "mode 000 data dir, isolation");
@@ -938,8 +940,8 @@ fn unwritable_data_dir_under_process_isolation_is_the_cannot_open_pair() {
 /// M1: a symlinked lock file is refused and its target is left alone.
 #[test]
 fn m1_symlinked_lock_file_is_refused_and_target_untouched() {
-    let d = tempfile::tempdir().unwrap();
-    let out = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
+    let out = private_tempdir::private_tempdir();
     let victim = out.path().join("victim.txt");
     let bytes = b"precious line 1\nprecious line 2\n";
     std::fs::write(&victim, bytes).unwrap();
@@ -954,7 +956,7 @@ fn m1_symlinked_lock_file_is_refused_and_target_untouched() {
 /// even when a restore marker exists (a live restore creates the marker under the lock).
 #[test]
 fn m2_busy_check_comes_before_the_restore_marker_check() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let a = boot(d.path(), INPROC);
     std::fs::write(d.path().join("RESTORE-IN-PROGRESS.json"), "{\"from\":\"/snap\"}").unwrap();
     let err = expect_refused(d.path(), INPROC, "live holder plus marker");
@@ -970,7 +972,7 @@ fn m2_busy_check_comes_before_the_restore_marker_check() {
 /// yields one clean busy line.
 #[test]
 fn m4_busy_line_is_one_line_without_control_characters() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     std::fs::create_dir_all(d.path().join("locks")).unwrap();
     let text = serde_json::json!({
         "holder": "evil\nfatal: forged line\u{1b}[2J\u{7}\r",

@@ -8,6 +8,8 @@
 //! control fails and names the cause.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
@@ -78,7 +80,7 @@ fn live_host() -> BoundHost {
 #[test]
 fn healthz_on_a_live_host_exits_0_and_is_silent() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let bind = format!("127.0.0.1:{}", host.port.unwrap());
     assert_silent_success(&run(&["healthcheck"], &bind, d.path()), "healthcheck");
     assert!(
@@ -106,7 +108,7 @@ fn localhost_bind_finds_a_host_on_either_loopback_family() {
     }
     for fam in families {
         let host = BoundHost::start(fam, &[]);
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let bind = format!("localhost:{}", host.port.unwrap());
         assert_silent_success(
             &run(&["healthcheck"], &bind, d.path()),
@@ -118,7 +120,7 @@ fn localhost_bind_finds_a_host_on_either_loopback_family() {
 #[test]
 fn ready_flag_probes_readyz_and_exits_0_on_a_live_host() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let bind = format!("127.0.0.1:{}", host.port.unwrap());
     assert_silent_success(
         &run(&["healthcheck", "--ready"], &bind, d.path()),
@@ -129,7 +131,7 @@ fn ready_flag_probes_readyz_and_exits_0_on_a_live_host() {
 #[test]
 fn unspecified_ipv4_bind_maps_to_loopback() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let bind = format!("0.0.0.0:{}", host.port.unwrap());
     assert_silent_success(
         &run(&["healthcheck"], &bind, d.path()),
@@ -140,7 +142,7 @@ fn unspecified_ipv4_bind_maps_to_loopback() {
 #[test]
 fn closed_port_exits_1_within_the_timeout_with_one_stderr_line() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
     let bind = format!("127.0.0.1:{}", free_port());
     let t0 = Instant::now();
@@ -169,7 +171,7 @@ fn closed_port_exits_1_within_the_timeout_with_one_stderr_line() {
 #[test]
 fn port_zero_is_a_usage_error_exit_2_with_one_stderr_line() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
     let o = run(&["healthcheck"], "127.0.0.1:0", d.path());
     assert_eq!(
@@ -191,7 +193,7 @@ fn port_zero_is_a_usage_error_exit_2_with_one_stderr_line() {
 #[test]
 fn bad_timeout_value_is_a_usage_error() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
     let bind = format!("127.0.0.1:{}", host.port.unwrap());
     let o = run(&["healthcheck", "--timeout", "soon"], &bind, d.path());
@@ -254,7 +256,7 @@ fn heads(s: &Stub) -> Vec<String> {
 
 #[test]
 fn a_non_200_answer_exits_1_with_one_stderr_line() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let ok = stub(|_| Some(200));
     let o = run(
         &["healthcheck"],
@@ -304,7 +306,7 @@ fn a_non_200_answer_exits_1_with_one_stderr_line() {
 
 #[test]
 fn request_shape_is_get_healthz_then_readyz_with_a_loopback_host_and_no_origin() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let s = stub(|_| Some(200));
     let bind = format!("127.0.0.1:{}", s.port);
     assert_silent_success(&run(&["healthcheck"], &bind, d.path()), "healthcheck");
@@ -342,7 +344,7 @@ fn request_shape_is_get_healthz_then_readyz_with_a_loopback_host_and_no_origin()
 
 #[test]
 fn ready_503_is_exit_1_while_plain_healthz_still_passes() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let s = stub(|p| if p == "/readyz" { Some(503) } else { Some(200) });
     let bind = format!("127.0.0.1:{}", s.port);
     assert_silent_success(
@@ -361,7 +363,7 @@ fn ready_503_is_exit_1_while_plain_healthz_still_passes() {
 
 #[test]
 fn a_hung_server_is_cut_at_the_timeout_with_exit_1() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let ok = stub(|_| Some(200));
     assert_silent_success(
         &run(
@@ -421,7 +423,7 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
             );
         }
     });
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let o = run(&["healthcheck"], &format!("[::]:{port}"), d.path());
     assert_silent_success(&o, "RESTACT_BIND=[::]:<port> maps to [::1]");
     assert_eq!(heads.lock().unwrap().len(), 1, "intercept fired");
@@ -433,7 +435,7 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
 /// guard so a regression fails in 10 s instead of hanging.
 #[test]
 fn the_timeout_bounds_the_tcp_connect() {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let ok = stub(|_| Some(200));
     assert_silent_success(
         &run(
@@ -476,7 +478,7 @@ fn the_timeout_bounds_the_tcp_connect() {
 #[test]
 fn a_negative_timeout_is_a_usage_error_with_one_stderr_line() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
     let bind = format!("127.0.0.1:{}", host.port.unwrap());
     let o = run(&["healthcheck", "--timeout", "-1s"], &bind, d.path());
@@ -487,7 +489,7 @@ fn a_negative_timeout_is_a_usage_error_with_one_stderr_line() {
 #[test]
 fn an_overflowing_timeout_is_a_usage_error_not_a_panic() {
     let host = live_host();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
     let bind = format!("127.0.0.1:{}", host.port.unwrap());
     for bad in ["18446744073709551615s", "5\u{e9}"] {

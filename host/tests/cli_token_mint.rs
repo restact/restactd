@@ -5,6 +5,8 @@
 //! refusal of the input and not of an unknown subcommand (which would also exit 2).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
@@ -20,7 +22,7 @@ const SECRET: &str = "cli-mint-test-secret-0123456789abcdef-xyz";
 const OTHER_SECRET: &str = "a-different-secret-0123456789abcdef-qrs";
 
 fn mint_env(args: &[&str], secret: Option<&str>) -> Output {
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(["token", "mint"])
         .args(args)
@@ -368,7 +370,7 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let d = tempfile::tempdir().unwrap();
+        let d = private_tempdir::private_tempdir();
         let bad = OsStr::from_bytes(&[
             0xff, 0xfe, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l',
             b'm', b'n', b'o', b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y', b'z',
@@ -394,7 +396,7 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
 #[test]
 fn a_trusted_sibling_header_without_the_identity_header_is_refused_like_the_server() {
     control_mint_works();
-    let d = tempfile::tempdir().unwrap();
+    let d = private_tempdir::private_tempdir();
     let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .args(["token", "mint", "--sub", "alice"])
         .env("RESTACT_JWT_SECRET", SECRET)
@@ -463,7 +465,7 @@ fn the_secret_never_reaches_stdout_or_stderr_on_any_path() {
 fn host() -> (BoundHost, String) {
     // BoundHost drops its own data dir on return, so a write would find none; give the host one
     // that outlives it (the OS temp cleaner removes it).
-    let data = tempfile::tempdir().unwrap().keep();
+    let data = private_tempdir::private_tempdir().keep();
     let h = BoundHost::start(
         "127.0.0.1:0",
         &[
