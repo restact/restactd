@@ -21,31 +21,13 @@ use serde_json::{json, Value};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whole-request deadline (connect + send + first byte + read) for every outbound HTTP
-/// client this client builds.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// client this client builds, unless the caller sets its own.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Redirect ceiling for every outbound HTTP client this client builds — pinned
 /// explicitly rather than left at reqwest's own default so the ceiling is a visible,
 /// intentional choice instead of a library default that could silently change.
 const MAX_REDIRECTS: usize = 5;
-
-/// The one `reqwest::Client` constructor for the whole client: `HostClient::new` and any
-/// other fetch of a URL the host supplied go through it, so none can fall back to a bare,
-/// timeout-less `Client::builder().build()`. Such a client lets a host-advertised URL
-/// (attacker-influenceable, since it comes from the host verbatim) tarpit the caller
-/// indefinitely or feed it an unbounded redirect chain. A response body cap is a
-/// per-response concern, so each caller enforces its own.
-pub fn http_client() -> reqwest::Result<reqwest::Client> {
-    http_client_with_timeout(REQUEST_TIMEOUT)
-}
-
-/// `http_client` with an operator-chosen whole-request deadline
-/// (the caller sets it). Only the host client uses this; other fetches keep the fixed
-/// default, since a body cap and tarpit bound are a separate concern from how long an
-/// operator lets a verb run.
-pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    http_client_for(None, timeout)
-}
 
 /// Whether requests to `url` must bypass the ambient proxy environment. Only a URL that parses
 /// with an `https` scheme keeps reqwest's proxy handling, since CONNECT leaves TLS end to end;
@@ -86,8 +68,15 @@ pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> Redi
     }
 }
 
-/// The client for one target: `http_client_with_timeout`, with ambient proxies off unless the
-/// target is `https://` (see [`bypasses_ambient_proxy`]).
+/// The one `reqwest::Client` constructor for the whole client: `HostClient` and any other
+/// fetch of a URL the host supplied go through it, so none can fall back to a bare,
+/// timeout-less `Client::builder().build()`. Such a client lets a host-advertised URL
+/// (attacker-influenceable, since it comes from the host verbatim) tarpit the caller
+/// indefinitely or feed it an unbounded redirect chain. A response body cap is a
+/// per-response concern, so each caller enforces its own.
+///
+/// It is built for one target: ambient proxies are off unless the target parses as
+/// `https` (see [`bypasses_ambient_proxy`]), and redirects follow [`redirect_decision`].
 pub fn http_client_for(
     target: Option<&str>,
     timeout: Duration,
