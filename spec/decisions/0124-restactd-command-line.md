@@ -185,9 +185,10 @@ images.
   image, which leaves one tool fewer for anyone who gets code execution in the container.
   `ca-certificates` stays.
 - Name resolution counts against `--timeout`. A resolution that misses the deadline is exit 1,
-  because the host cannot be told apart from a dead one; a resolver error is exit 2. Only `--ttl`
-  and `--timeout` accept a value that starts with `-`, so a negative duration reaches the
-  duration parser and is refused there with exit 2.
+  because the host cannot be told apart from a dead one; a resolver error is exit 2.
+- `--timeout`, like `token mint`'s `--ttl`, takes a separate value that starts with `-`, so a
+  negative duration reaches the duration parser and is refused there with exit 2. Every other
+  option refuses a separate value starting with `-` as a usage error.
 
 `restactd token mint --sub S [--role R]... [--group G]... [--scope S]... [--claim K=V]... [--ttl D] [--json]`
 prints an HS256 bearer token.
@@ -198,8 +199,8 @@ prints an HS256 bearer token.
 - The claims are built with the verifier's claim names and signed with the server's
   `auth::mint_hs256`, so the command and the verifier cannot disagree.
 - These subjects are refused with exit 2: the empty string; `anonymous`, which the host reserves;
-  a subject that is blank or has leading or trailing whitespace; anything starting `client:`, the delegated-client namespace (ADR-0109); anything containing a
-  control or format character.
+  a subject that is blank or has leading or trailing whitespace; anything starting `client:`, the
+  delegated-client namespace (ADR-0109); anything containing a control or format character.
 - `--claim K=V` adds a string claim that a `claim:K=V` matcher reads. A reserved claim name is
   refused with exit 2: `sub`, `exp`, `iat`, `nbf`, `aud`, `iss`, `prefix`, `act`, `grant`,
   `roles`, `groups` and `scope`. An extra claim can never displace an identity, time, sub-token or

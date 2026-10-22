@@ -86,7 +86,7 @@ fn deadline_after(timeout: Duration) -> Result<Instant, Failure> {
     Instant::now().checked_add(timeout).ok_or_else(|| usage("--timeout is too large".into()))
 }
 
-/// Try `addrs` in order within one overall `timeout`. A failed connection (refused, unreachable,
+/// Try `addrs` in order, all before `deadline`. A failed connection (refused, unreachable,
 /// address not available) moves on to the next address; once a connection is made, that address
 /// decides the result. With a host name, a different process on one of the addresses can answer
 /// in the server's place. No credential is sent, so that is acceptable. The deadline covers the
