@@ -6,7 +6,7 @@ The diagram is generated from the repository (see [How the diagrams are made](c4
 
 ## What you are looking at
 
-- People and clients. API clients and applications call the server over HTTP. Verb authors upload verbs to it. AI agents reach it through the verbsmith MCP bridge, which is a client of the same HTTP API.
+- People and clients. API clients and applications call the server over HTTP. Verb authors upload verbs to it. AI agents reach it through the restact-mcp bridge, which is a client of the same HTTP API.
 - restactd. The server itself: it stores objects and verbs and runs verbs in a sandbox. Its internals are the next level down, in [Containers](c4-containers.md).
 - Conformance suite. A black-box test client that checks a host against its discovery document. It appears as an external system that calls the server over HTTP.
 - External systems. The server can use an OpenID Connect identity provider to verify bearer tokens, PostgreSQL as a shared store, a secrets backend for credentials, an OpenTelemetry collector for traces and metrics, and external HTTP origins that it calls on a verb's behalf under an operator allowlist. Each is optional.

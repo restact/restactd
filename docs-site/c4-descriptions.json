@@ -28,7 +28,7 @@
     "resources": "Maps the object data plane onto the MCP resource model.",
     "route": "The safe route and URL builder.",
     "tools": "Builds the MCP tool catalog from the discovery documents of one or more hosts.",
-    "transport": "The Streamable HTTP transport, started when VERBSMITH_LISTEN is set.",
+    "transport": "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set.",
     "verb_admin": "The verb administration tools."
   }
 }

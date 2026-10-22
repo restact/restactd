@@ -1,6 +1,6 @@
 # Use restactd from AI agents
 
-An AI agent can call the verbs on a restactd server as MCP tools, deploy new verbs when it needs one that does not exist, and follow skills that teach it the HTTP API. This guide connects an agent three ways: the MCP endpoint built into the server, the standalone `verbsmith` bridge, and the agent plugins.
+An AI agent can call the verbs on a restactd server as MCP tools, deploy new verbs when it needs one that does not exist, and follow skills that teach it the HTTP API. This guide connects an agent three ways: the MCP endpoint built into the server, the standalone `restact-mcp` bridge, and the agent plugins.
 
 ## Prerequisites
 
@@ -13,8 +13,8 @@ An AI agent can call the verbs on a restactd server as MCP tools, deploy new ver
 | Option | What the agent gets | Runs as |
 |---|---|---|
 | Built-in MCP endpoint (`RESTACT_MCP=1`) | Four fixed tools: list and invoke verbs, list and read objects. No writes, no deploy. | Part of the restactd process |
-| `verbsmith` bridge | One tool per verb on the server, plus tools to deploy, inspect and manage verbs and to read and write object data. | A separate process that is an ordinary HTTP client of the server |
-| Agent plugins | Skills that teach the agent the HTTP API, and the `verbsmith` bridge registered for you in Claude Code. | A skill set plus the bridge |
+| `restact-mcp` bridge | One tool per verb on the server, plus tools to deploy, inspect and manage verbs and to read and write object data. | A separate process that is an ordinary HTTP client of the server |
+| Agent plugins | Skills that teach the agent the HTTP API, and the `restact-mcp` bridge registered for you in Claude Code. | A skill set plus the bridge |
 
 In every case the agent acts with the caller's token, so it can do exactly what that user can do and nothing more.
 
@@ -69,9 +69,9 @@ Each call goes through the same authentication, policy and quota path as the equ
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
-## 2. Use the verbsmith bridge
+## 2. Use the restact-mcp bridge
 
-`verbsmith` is a separate program that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
+`restact-mcp` is a separate program that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
 
 | MCP surface | Comes from |
 |---|---|
@@ -87,15 +87,15 @@ The bridge sends `tools/list_changed` after each deploy, so a verb the agent jus
 Build it from source. It is a binary of the same Cargo workspace:
 
 ```sh
-cargo build -p verbsmith          # produces target/debug/verbsmith
+cargo build -p restact-mcp          # produces target/debug/restact-mcp
 ```
 
 By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
 
 ```sh
-VERBSMITH_HOST_URL=http://127.0.0.1:8080 \
-VERBSMITH_BEARER="$TOKEN" \
-./target/debug/verbsmith
+RESTACT_MCP_HOST_URL=http://127.0.0.1:8080 \
+RESTACT_MCP_BEARER="$TOKEN" \
+./target/debug/restact-mcp
 ```
 
 To register it with Claude Code, add it to a project `.mcp.json`:
@@ -104,10 +104,10 @@ To register it with Claude Code, add it to a project `.mcp.json`:
 {
   "mcpServers": {
     "restact": {
-      "command": "/path/to/verbsmith",
+      "command": "/path/to/restact-mcp",
       "env": {
-        "VERBSMITH_HOST_URL": "http://127.0.0.1:8080",
-        "VERBSMITH_BEARER": "<token>"
+        "RESTACT_MCP_HOST_URL": "http://127.0.0.1:8080",
+        "RESTACT_MCP_BEARER": "<token>"
       }
     }
   }
@@ -118,15 +118,15 @@ The common settings:
 
 | Variable | Effect |
 |---|---|
-| `VERBSMITH_HOST_URL` | The server to bridge. Default `http://127.0.0.1:8080`. |
-| `VERBSMITH_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
-| `VERBSMITH_BEARER` | The token presented to the server. Without it the agent is anonymous. |
-| `VERBSMITH_ALLOW_DEPLOY` | Set `false` to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
-| `VERBSMITH_ALLOW_DATA_WRITES` | Set `false` to hide `put_object` and `delete_object`. |
-| `VERBSMITH_ALLOW_VERB_ADMIN`, `VERBSMITH_ALLOW_REGISTRATIONS` | Off by default. `1` adds tools to set verb policy and to create schedules and subscriptions. |
-| `VERBSMITH_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
+| `RESTACT_MCP_HOST_URL` | The server to bridge. Default `http://127.0.0.1:8080`. |
+| `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
+| `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. |
+| `RESTACT_MCP_ALLOW_DEPLOY` | Set `false` to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
+| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set `false` to hide `put_object` and `delete_object`. |
+| `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. `1` adds tools to set verb policy and to create schedules and subscriptions. |
+| `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 
-Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `VERBSMITH_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `VERBSMITH_ALLOW_NONLOOPBACK`.
+Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `RESTACT_MCP_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `RESTACT_MCP_ALLOW_NONLOOPBACK`.
 
 The bridge has no authority of its own. Whatever the agent deploys runs in the server's sandbox with its capability confinement, metering and quotas.
 
@@ -136,7 +136,7 @@ The repository ships two sets of [Agent Skills](https://agentskills.io). A skill
 
 | Plugin | For an agent that is |
 |---|---|
-| `restact-client` | Using a live server. Skills cover HTTP basics, auth tokens, publishing verbs, the data plane, and schedules and events. It also registers the `verbsmith` bridge as an MCP server in Claude Code. |
+| `restact-client` | Using a live server. Skills cover HTTP basics, auth tokens, publishing verbs, the data plane, and schedules and events. It also registers the `restact-mcp` bridge as an MCP server in Claude Code. |
 | `restact-builder` | Building a system on restactd. Skills cover embedding the host, building applications from verbs, the Rust SDK, conformance, and deployment. |
 
 In Claude Code, add the marketplace from a checkout of the repository and install a plugin:
@@ -155,7 +155,7 @@ For Codex CLI and Cursor, which both read `.agents/skills/`, copy the skills fro
 
 `--check` reports which installed skills are out of date, and `--uninstall` removes them.
 
-On Claude Code, `restact-client` starts the bridge through a script that locates a `verbsmith` binary, so it picks up the same `VERBSMITH_HOST_URL` and `VERBSMITH_BEARER` variables from the environment Claude Code is launched in. The first start can take around 30 seconds if the bridge has to be built. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
+On Claude Code, `restact-client` starts the bridge through a script that locates a `restact-mcp` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. The first start can take around 30 seconds if the bridge has to be built. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
 
 ## Models in verbs
 

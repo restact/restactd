@@ -178,7 +178,7 @@ agents. But it would refuse legitimate crossed pairs that already exist. I do no
   - So the status number is a weak signal to a model, and the detail is the carrier either way.
     Keep 409. My vote does not change.
 - **New, from memo C adjacent fact 9.**
-  - verbsmith sets `output_schema` on dynamic tools from route schemas (`mcp/src/tools.rs:558`).
+  - restact-mcp sets `output_schema` on dynamic tools from route schemas (`mcp/src/tools.rs:558`).
   - Cursor fails an `isError` result whose `structuredContent` does not match that schema, before
     the model sees anything.
   - So a verb-tier `ancestor-claim` reached through a dynamic tool in Cursor never reaches the
@@ -204,7 +204,7 @@ agents. But it would refuse legitimate crossed pairs that already exist. I do no
   that remains. Memo C adjacent fact 6 makes it concrete: the Skylab steward is the maintainer's
   everyday account (`stackumi/docs/deploy.md:826`). An operator who lists that account for D1's
   exemption also exempts its browser and agent sessions on direct requests.
-  - A verbsmith `put_object` is a direct request.
+  - A restact-mcp `put_object` is a direct request.
   - This keeps A-ai-expert-2 as a condition, revised as A-ai-expert-r1-4.
 - **The request signal (A-ai-expert-3), with E10 as precedent.**
   - E10 supports the shape: S3 governance bypass and GCS retention override need both a permission
@@ -212,7 +212,7 @@ agents. But it would refuse legitimate crossed pairs that already exist. I do no
     to privilege-only.
   - Because the draft's exemption is a MAY, the reference host can require the signal with no
     standard change.
-  - verbsmith's closed header set (`mcp/src/host.rs:555-568`) means an agent cannot send it through
+  - restact-mcp's closed header set (`mcp/src/host.rs:555-568`) means an agent cannot send it through
     the bridge.
   - I keep it recommended rather than required (A-ai-expert-r1-5). It is not a boundary against an
     agent with a shell and the operator's bearer, and with REOWN unset (stackumi's default, E2)
@@ -459,7 +459,7 @@ My position on 409 (C4.3) is unchanged. I hold no objection to any motion.
     header. Chris chooses its name.
   - No draft change is needed. The draft's exemption is a MAY, and a host that exempts in fewer
     cases stays conformant.
-  - verbsmith never sends the header (`mcp/src/host.rs:555-568`).
+  - restact-mcp never sends the header (`mcp/src/host.rs:555-568`).
   - An operator request without the header gets the ordinary 409.
   - Precedent is memo B, B6. Its caveat applies: no reference client sends the header by default.
 
@@ -478,7 +478,7 @@ My position on 409 (C4.3) is unchanged. I hold no objection to any motion.
   - D5's client sentence becomes non-normative: "A client that needs the guarantee from a server
     that does not advertise `ancestor-creation-guard` can check each ancestor's creator through
     `?meta=provenance` where `object-provenance` is advertised."
-  - verbsmith's `host_features` result and its startup log flag a host that lacks
+  - restact-mcp's `host_features` result and its startup log flag a host that lacks
     `ancestor-creation-guard` while either:
     - its `service.objectBinding` is `auto-create` or `strict`; or
     - it advertises `object-policy-inheritance`.
@@ -509,7 +509,7 @@ My position on 409 (C4.3) is unchanged. I hold no objection to any motion.
 
 ## Out-of-motion proposals
 
-1. **verbsmith error results (file a bridge issue; this predates ADR-0118).**
+1. **restact-mcp error results (file a bridge issue; this predates ADR-0118).**
    - Omit `structuredContent` on `isError` results, at least for tools that declare an
      `outputSchema` (`mcp/src/tools.rs:558`). rmcp already keeps the raw Problem JSON as a second
      text block.
@@ -520,9 +520,9 @@ My position on 409 (C4.3) is unchanged. I hold no objection to any motion.
      - every client sees the same text.
    - The cost: a programmatic MCP client that reads structured errors loses them. The JSON stays
      available as text.
-2. **When MCP gains a retryable field** (the `toolFailure` prototype, PR #3312; SEP-2643), verbsmith
+2. **When MCP gains a retryable field** (the `toolFailure` prototype, PR #3312; SEP-2643), restact-mcp
    marks `ancestor-claim`, `object-binding` and `delegation-bound` non-retryable.
-3. **verbsmith's `kind_for_route` adopts the D8 order** once it ships, so same-shape templates stop
+3. **restact-mcp's `kind_for_route` adopts the D8 order** once it ships, so same-shape templates stop
    being refused (`mcp/src/tools.rs:219-237`; my F10).
 4. **An optional agent-behaviour eval, not a CI gate.** A scripted session drives a model into
    `ancestor-claim` through `put_object` and a dynamic tool, and records whether it stops, renames

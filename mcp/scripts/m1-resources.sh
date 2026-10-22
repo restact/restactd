@@ -45,7 +45,7 @@ run_anonymous_round() {
 
   # -- resources/list: exactly the 3 seeded book resources ---------------------------------------
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req resources/list '{}'
   local expected actual
@@ -53,14 +53,14 @@ run_anonymous_round() {
     [1,2,3]
     | map({uri: "\($base)/v1/library/book/\(.)", name: "library/book/\(.)", mimeType: "application/json"})
     | sort_by(.uri)')
-  # M5 adds a bridge-defined `verbsmith:guide/authoring` resource, listed alongside every
+  # M5 adds a bridge-defined `restact-mcp:guide/authoring` resource, listed alongside every
   # host's objects on the first page (DESIGN.md M5, D6) — filter it out of every exact-count/
   # exact-list pipeline below so these M1 asserts stay a check on the 3 seeded HOST objects
-  # specifically, not a claim that the guide doesn't exist. `startswith("verbsmith:")` safely
+  # specifically, not a claim that the guide doesn't exist. `startswith("restact-mcp:")` safely
   # discriminates it from a host object's uri, which is always an http(s) URL under $BASE (M1's
-  # "the URI is the object's real URL" design) and never the bridge's own `verbsmith:` scheme.
+  # "the URI is the object's real URL" design) and never the bridge's own `restact-mcp:` scheme.
   actual=$(printf '%s' "$BODY" | jq -c '
-    [.result.resources[]? | select(.uri | startswith("verbsmith:") | not) | {uri, name, mimeType}]
+    [.result.resources[]? | select(.uri | startswith("restact-mcp:") | not) | {uri, name, mimeType}]
     | sort_by(.uri)' 2>/dev/null)
   if [ -z "$MCP_ERR" ] && [ "$actual" = "$expected" ]; then
     ok "resources/list: exactly the 3 book resources (uri, name=path, mimeType=application/json)"
@@ -68,30 +68,30 @@ run_anonymous_round() {
     bad "resources/list shape mismatch: got $actual want $expected ($BODY)"
   fi
 
-  # -- paging: VERBSMITH_PAGE_SIZE=2 exercises host pageSize/nextPageToken <-> MCP cursor/nextCursor
+  # -- paging: RESTACT_MCP_PAGE_SIZE=2 exercises host pageSize/nextPageToken <-> MCP cursor/nextCursor
 
   mcp_stop
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_PAGE_SIZE=2
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_PAGE_SIZE=2
 
   mcp_req resources/list '{}'
   local page1_count page1_cursor page1_uris
   # Same M5-guide filter as above, applied before counting: whether or not the guide happens to
   # occupy a pagination slot on this particular page is a bridge-internal detail this M1 suite
   # doesn't pin — filtering first keeps "2 HOST resources on page 1" true regardless.
-  page1_count=$(printf '%s' "$BODY" | jq '[.result.resources[]? | select(.uri | startswith("verbsmith:") | not)] | length' 2>/dev/null)
+  page1_count=$(printf '%s' "$BODY" | jq '[.result.resources[]? | select(.uri | startswith("restact-mcp:") | not)] | length' 2>/dev/null)
   page1_cursor=$(printf '%s' "$BODY" | jq -r '.result.nextCursor // empty' 2>/dev/null)
-  page1_uris=$(printf '%s' "$BODY" | jq -c '[.result.resources[]? | select(.uri | startswith("verbsmith:") | not) | .uri] | sort' 2>/dev/null)
+  page1_uris=$(printf '%s' "$BODY" | jq -c '[.result.resources[]? | select(.uri | startswith("restact-mcp:") | not) | .uri] | sort' 2>/dev/null)
   if [ -z "$MCP_ERR" ] && [ "$page1_count" = "2" ] && [ -n "$page1_cursor" ]; then
-    ok "resources/list page 1 (VERBSMITH_PAGE_SIZE=2): 2 resources + non-empty nextCursor"
+    ok "resources/list page 1 (RESTACT_MCP_PAGE_SIZE=2): 2 resources + non-empty nextCursor"
   else
     bad "resources/list page 1 (count=${page1_count:-<none>} cursor=${page1_cursor:-<none>}): $BODY"
   fi
 
   mcp_req resources/list "$(jq -nc --arg c "$page1_cursor" '{cursor: $c}')"
   local page2_count page2_cursor page2_uris
-  page2_count=$(printf '%s' "$BODY" | jq '[.result.resources[]? | select(.uri | startswith("verbsmith:") | not)] | length' 2>/dev/null)
+  page2_count=$(printf '%s' "$BODY" | jq '[.result.resources[]? | select(.uri | startswith("restact-mcp:") | not)] | length' 2>/dev/null)
   page2_cursor=$(printf '%s' "$BODY" | jq -r '.result.nextCursor // empty' 2>/dev/null)
-  page2_uris=$(printf '%s' "$BODY" | jq -c '[.result.resources[]? | select(.uri | startswith("verbsmith:") | not) | .uri] | sort' 2>/dev/null)
+  page2_uris=$(printf '%s' "$BODY" | jq -c '[.result.resources[]? | select(.uri | startswith("restact-mcp:") | not) | .uri] | sort' 2>/dev/null)
   if [ -z "$MCP_ERR" ] && [ "$page2_count" = "1" ] && [ -z "$page2_cursor" ]; then
     ok "resources/list page 2 (cursor=<page 1's nextCursor>): remaining 1 resource, no nextCursor"
   else
@@ -185,7 +185,7 @@ run_auth_round() {
     exit 1
   fi
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$WIZ_JWT"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
 
   mcp_req resources/list '{}'
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg uri "$BASE/v1/vault/secret" \
@@ -217,7 +217,7 @@ run_auth_round() {
   # distinct unauthorized error. What this assertion actually protects: the bridge turns an
   # authorization-shaped denial into a clean protocol error and stays alive, not that data-plane
   # reads get their own auth-error channel (they don't, by spec).
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/vault/secret" '{uri: $uri}')"
   if printf '%s' "$MCP_ERR" | jq -e '.code == -32002' >/dev/null 2>&1; then
     ok "resources/read anonymous on a read-restricted object -> JSON-RPC resource-not-found (host masks a denied read as absent, per spec)"

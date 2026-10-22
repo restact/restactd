@@ -4,7 +4,7 @@
 //! to callers — so every tool got the same maximally permissive schema (`tools::
 //! permissive_schema`). An operator who also publishes an OpenAPI document describing
 //! the same service (`openapi/examples/docs.openapi.yaml` is the shape) can
-//! point the bridge at it (`VERBSMITH_OPENAPI[_<NAME>]`, see config.rs) so cold-start
+//! point the bridge at it (`RESTACT_MCP_OPENAPI[_<NAME>]`, see config.rs) so cold-start
 //! agents see real per-verb `inputSchema`/`outputSchema` instead of `{"type":"object",
 //! "additionalProperties":true}` for everything.
 //!
@@ -12,7 +12,7 @@
 //! document at all — `resolve` implements a per-host resolution CHAIN, tried in order,
 //! each step falling through to the next on failure:
 //!
-//! 1. `VERBSMITH_OPENAPI[_<NAME>]` env override (`load`, unchanged) — a bad FILE path
+//! 1. `RESTACT_MCP_OPENAPI[_<NAME>]` env override (`load`, unchanged) — a bad FILE path
 //!    is a startup error, a bad URL warns to stderr and degrades to no document, and
 //!    EITHER WAY the chain stops here (no fallthrough to steps 2-3 — env is an explicit
 //!    operator choice, not a hint).
@@ -31,7 +31,7 @@
 //! its document yet, at startup gets discovered the moment it comes up) — reusing the
 //! discovery document `refresh_catalog` already fetched for the catalog itself, rather
 //! than fetching discovery twice. Once a document resolves it is cached for the
-//! `VerbsmithServer`'s lifetime and never re-fetched (see `bridge.rs`'s `docs` field).
+//! `BridgeServer`'s lifetime and never re-fetched (see `bridge.rs`'s `docs` field).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -54,16 +54,16 @@ pub struct RouteSchemas {
 /// The parsed result of one OpenAPI document: a route+kind -> schemas lookup table.
 /// Built once by `load`/`SchemaIndex::build`, then consulted read-only by `tools::
 /// build_catalog` on every `tools/list` (see `tools::HostDiscovery`). `Clone` because
-/// `transport.rs`'s per-session `VerbsmithServer` factory clones the whole
+/// `transport.rs`'s per-session `BridgeServer` factory clones the whole
 /// bridge-startup state (hosts, names, schemas) per MCP session.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaIndex {
     routes: HashMap<(String, VerbKind), RouteSchemas>,
 }
 
-/// The sniffed wire format of an operator-supplied `VERBSMITH_OPENAPI[_<NAME>]`
+/// The sniffed wire format of an operator-supplied `RESTACT_MCP_OPENAPI[_<NAME>]`
 /// document — carried alongside the raw text in `LoadedDoc` so `bridge.rs`'s
-/// `verbsmith:spec/openapi[/name]` resource (M5-R2) can report the right `mimeType`
+/// `restact-mcp:spec/openapi[/name]` resource (M5-R2) can report the right `mimeType`
 /// without re-sniffing text it already parsed once at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DocFormat {
@@ -83,11 +83,11 @@ impl DocFormat {
     }
 }
 
-/// Everything `load` produces for one configured host's `VERBSMITH_OPENAPI[_<NAME>]`
+/// Everything `load` produces for one configured host's `RESTACT_MCP_OPENAPI[_<NAME>]`
 /// document (M5-R2): the derived `SchemaIndex` `tools::build_catalog` already
 /// consults for `tools/list` enrichment (M5), plus the RAW document text and its
 /// sniffed format, retained so `bridge.rs` can serve the operator's own doc back
-/// verbatim as the `verbsmith:spec/openapi[/name]` resource — the field-run gap this
+/// verbatim as the `restact-mcp:spec/openapi[/name]` resource — the field-run gap this
 /// milestone closes (SPEC-GAPS (c)'s interim, extended): an agent no longer has to
 /// brute-force the object landscape while the doc the operator already gave the
 /// bridge sits unexposed in config. Only ever constructed by `load` on a SUCCESSFUL
@@ -159,7 +159,7 @@ impl SchemaIndex {
                     };
                     if declared_kind.is_some_and(|k| k != method_kind) {
                         eprintln!(
-                            "verbsmith: openapi path '{path}' x-restact-verb declares \
+                            "restact-mcp: openapi path '{path}' x-restact-verb declares \
                              kind '{declared}' but is nested under '{method}' — skipping \
                              derived schemas for this operation"
                         );
@@ -213,14 +213,14 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "verbsmith: openapi path '{path}': requestBody schema has an unresolvable \
+            "restact-mcp: openapi path '{path}': requestBody schema has an unresolvable \
              $ref — skipping derived input schema for this operation"
         );
         None
     })?;
     if !resolved_schema_is_object(&resolved) {
         eprintln!(
-            "verbsmith: openapi path '{path}': requestBody schema is not a JSON object \
+            "restact-mcp: openapi path '{path}': requestBody schema is not a JSON object \
              schema — MCP tool arguments must be an object, skipping derived input \
              schema for this operation"
         );
@@ -277,7 +277,7 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "verbsmith: openapi path '{path}': 200 response schema has an unresolvable \
+            "restact-mcp: openapi path '{path}': 200 response schema has an unresolvable \
              $ref — skipping derived output schema for this operation"
         );
         None
@@ -415,7 +415,7 @@ fn parse_document(text: &str) -> anyhow::Result<Value> {
 /// and any failure (network, non-2xx, unparseable) is a WARN-AND-CONTINUE (`Ok(None)`):
 /// the document is a nice-to-have runtime fetch, and a transient failure to reach it
 /// shouldn't take the whole bridge down. Anything else is treated as a file path;
-/// read/parse failure there is an `Err` — a broken `VERBSMITH_OPENAPI` file path is an
+/// read/parse failure there is an `Err` — a broken `RESTACT_MCP_OPENAPI` file path is an
 /// operator configuration mistake, caught at startup, same posture as this crate's
 /// other config errors (config.rs).
 ///
@@ -433,7 +433,7 @@ pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
             })),
             Err(err) => {
                 eprintln!(
-                    "verbsmith: fetching/parsing OpenAPI document '{value}' failed: {err} — \
+                    "restact-mcp: fetching/parsing OpenAPI document '{value}' failed: {err} — \
                      continuing without derived schemas for this host"
                 );
                 Ok(None)
@@ -540,7 +540,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
     let reference = discovery_doc.service.openapi.as_deref()?;
     let Some(url) = join_against_discovery_url(host_base_url, reference) else {
         eprintln!(
-            "verbsmith: discovery-advertised OpenAPI reference '{reference}' could not be \
+            "restact-mcp: discovery-advertised OpenAPI reference '{reference}' could not be \
              resolved against the discovery URL — falling back to conventional probing"
         );
         return None;
@@ -549,7 +549,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
         Ok(doc) => Some(doc),
         Err(err) => {
             eprintln!(
-                "verbsmith: fetching discovery-advertised OpenAPI document '{url}' failed: \
+                "restact-mcp: fetching discovery-advertised OpenAPI document '{url}' failed: \
                  {err} — falling back to conventional probing"
             );
             None
@@ -583,11 +583,11 @@ pub async fn resolve_from_discovery(
     discovery_doc: &DiscoveryDoc,
 ) -> Option<LoadedDoc> {
     if let Some(doc) = resolve_advertised(host_base_url, discovery_doc).await {
-        eprintln!("verbsmith: host '{host_name}' OpenAPI document source: discovery-advertised");
+        eprintln!("restact-mcp: host '{host_name}' OpenAPI document source: discovery-advertised");
         return Some(doc);
     }
     if let Some(doc) = resolve_probed(host_base_url).await {
-        eprintln!("verbsmith: host '{host_name}' OpenAPI document source: conventional probe");
+        eprintln!("restact-mcp: host '{host_name}' OpenAPI document source: conventional probe");
         return Some(doc);
     }
     None
@@ -595,7 +595,7 @@ pub async fn resolve_from_discovery(
 
 /// The full per-host resolution chain (module doc), run once at startup by `main.rs`
 /// for each configured host. `env_value` is that host's own resolved
-/// `VERBSMITH_OPENAPI[_<NAME>]`, if any (`HostConfig.openapi`); when set, this is the
+/// `RESTACT_MCP_OPENAPI[_<NAME>]`, if any (`HostConfig.openapi`); when set, this is the
 /// WHOLE chain — steps 2-3 are never attempted, matching `load`'s pre-M3 semantics
 /// exactly (a bad file is a startup error via `?`; a bad URL warns and returns `None`,
 /// both untouched by this milestone). When absent, discovery is fetched once here to
@@ -609,7 +609,7 @@ pub async fn resolve(
     if let Some(value) = env_value {
         let doc = load(value).await?;
         eprintln!(
-            "verbsmith: host '{host_name}' OpenAPI document source: env override{}",
+            "restact-mcp: host '{host_name}' OpenAPI document source: env override{}",
             if doc.is_some() { "" } else { " (degraded, no document)" }
         );
         return Ok(doc);
@@ -619,7 +619,7 @@ pub async fn resolve(
         Ok(doc) => doc,
         Err(_) => {
             eprintln!(
-                "verbsmith: host '{host_name}' OpenAPI document source: none yet (host \
+                "restact-mcp: host '{host_name}' OpenAPI document source: none yet (host \
                  unreachable at startup — will retry on the first successful tools/list)"
             );
             return Ok(None);
@@ -629,7 +629,7 @@ pub async fn resolve(
     let doc = resolve_from_discovery(host_name, host.base_url(), &discovery_doc).await;
     if doc.is_none() {
         eprintln!(
-            "verbsmith: host '{host_name}' OpenAPI document source: none (no discovery \
+            "restact-mcp: host '{host_name}' OpenAPI document source: none (no discovery \
              advertisement and no conventional probe hit)"
         );
     }
@@ -1068,7 +1068,7 @@ mod tests {
     async fn load_from_a_file_with_unparseable_content_is_a_startup_error() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
-            "verbsmith-openapi-test-{}.yaml",
+            "restact-mcp-openapi-test-{}.yaml",
             std::process::id()
         ));
         std::fs::write(&path, "paths: [this is not: valid").unwrap();

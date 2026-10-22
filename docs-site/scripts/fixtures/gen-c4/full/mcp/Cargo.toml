@@ -1,3 +1,7 @@
 [package]
-name = "verbsmith"
+name = "fixture-restact-mcp"
 version = "0.1.0"
+
+# A fixture, not a workspace member: its own empty workspace keeps cargo from looking for the root one
+# (restactd#520). The name is prefixed so it never collides with a real crate.
+[workspace]

@@ -1,6 +1,6 @@
 ---
-slug: verbsmith-bridge
-name: 'verbsmith: the MCP bridge as a pure HTTP client of a REST:ACT host'
+slug: mcp-bridge
+name: 'restact-mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
 type: concept
 sources:
   - path: mcp/src/main.rs
@@ -20,9 +20,9 @@ links:
     relation: relates
 ---
 
-# verbsmith: the MCP bridge
+# restact-mcp: the MCP bridge
 
-`mcp/` (crate `verbsmith`) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
+`mcp/` (crate `restact-mcp`) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
 it embeds nothing and grants nothing; its whole authority is the bearer it forwards
 (runs-as-caller end to end). There are NO in-process call edges between `mcp/src` and
 `host/src` — every hop is HTTP, so the wiring graph cannot connect them; this node does.
@@ -35,6 +35,6 @@ object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELET
 through the one safe route builder, `mcp/src/route.rs`.
 
 Rules live in `mcp/CLAUDE.md` (unindexed): the draft wins over host behavior, unadvertised
-features are absent, config is env-only (`VERBSMITH_*`), and a gap in the standard is recorded in
+features are absent, config is env-only (`RESTACT_MCP_*`), and a gap in the standard is recorded in
 `mcp/SPEC-GAPS.md`, never silently worked around. Black-box proof: `mcp/scripts/m*.sh`
 (`make mcp-black-box`).

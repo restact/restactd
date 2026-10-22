@@ -418,7 +418,7 @@ PR #410 and stackumi/restact-specs#13):
 ## Channel reach
 
 Host-side, and identical on every channel: the HTTP API (SSE frames, the 422/403 a verb's publish
-surfaces as), the verbsmith bridge (it passes Problem Details through and does not consume SSE) and
+surfaces as), the restact-mcp bridge (it passes Problem Details through and does not consume SSE) and
 the `plugins/` skills. Edits:
 
 - `docs/http-api.md` §Event streams: `$publisher`, the `gap` data shape, the reserved names.

@@ -121,7 +121,7 @@ pub(crate) fn if_match_refusal(
     None
 }
 
-/// `deploy_verb` arguments that need `VERBSMITH_ALLOW_VERB_ADMIN`.
+/// `deploy_verb` arguments that need `RESTACT_MCP_ALLOW_VERB_ADMIN`.
 pub(crate) const VERB_ADMIN_DEPLOY_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
 
 pub(crate) fn is_admin_tool(name: &str) -> bool {
@@ -134,27 +134,27 @@ pub(crate) fn is_admin_tool(name: &str) -> bool {
 /// (a cached list, a guess), so `bridge::call_tool` asks this again.
 pub(crate) fn refusal(name: &str, gates: &Gates) -> Option<String> {
     let (open, needs) = match name {
-        ROLLBACK_VERB => (gates.allow_deploy, "VERBSMITH_ALLOW_DEPLOY"),
-        SET_VERB_POLICY | SET_VERB_PROPS => (gates.allow_verb_admin, "VERBSMITH_ALLOW_VERB_ADMIN"),
+        ROLLBACK_VERB => (gates.allow_deploy, "RESTACT_MCP_ALLOW_DEPLOY"),
+        SET_VERB_POLICY | SET_VERB_PROPS => (gates.allow_verb_admin, "RESTACT_MCP_ALLOW_VERB_ADMIN"),
         CREATE_SCHEDULE | CREATE_SUBSCRIPTION | DELETE_REGISTRATION => {
-            (gates.allow_registrations, "VERBSMITH_ALLOW_REGISTRATIONS")
+            (gates.allow_registrations, "RESTACT_MCP_ALLOW_REGISTRATIONS")
         }
         PUT_BLOB => {
             if !gates.allow_data_writes {
                 return Some(format!(
-                    "'{name}' is disabled: VERBSMITH_ALLOW_DATA_WRITES=false"
+                    "'{name}' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false"
                 ));
             }
-            (gates.file_root, "VERBSMITH_FILE_ROOT")
+            (gates.file_root, "RESTACT_MCP_FILE_ROOT")
         }
-        GET_BLOB => (gates.file_root, "VERBSMITH_FILE_ROOT"),
+        GET_BLOB => (gates.file_root, "RESTACT_MCP_FILE_ROOT"),
         _ => return None,
     };
     (!open).then(|| format!("'{name}' is disabled: {needs} is not set"))
 }
 
 /// The call-time refusal for `deploy_verb`'s admin-only arguments: naming one without
-/// `VERBSMITH_ALLOW_VERB_ADMIN` is `invalid_params`, whatever `tools/list` showed.
+/// `RESTACT_MCP_ALLOW_VERB_ADMIN` is `invalid_params`, whatever `tools/list` showed.
 pub(crate) fn check_deploy_args(
     arguments: Option<&JsonObject>,
     gates: &Gates,
@@ -166,7 +166,7 @@ pub(crate) fn check_deploy_args(
         if arguments.contains_key(key) && !gates.allow_verb_admin {
             return Err(McpError::invalid_params(
                 format!(
-                    "deploy_verb argument '{key}' is disabled: VERBSMITH_ALLOW_VERB_ADMIN is not set"
+                    "deploy_verb argument '{key}' is disabled: RESTACT_MCP_ALLOW_VERB_ADMIN is not set"
                 ),
                 None,
             ));
@@ -188,7 +188,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: its descriptor (GET <object>:<verb>/meta; it carries `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session, passed through verbatim) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta; it carries `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session, passed through verbatim) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to RESTACT_MCP_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -415,10 +415,10 @@ pub(crate) fn tools_for(
         if gates.allow_data_writes {
             out.push(write_tool(
                 PUT_BLOB,
-                "Uploads a file under VERBSMITH_FILE_ROOT as an object's binary value (PUT /v1/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over VERBSMITH_MAX_BLOB_BYTES are refused before anything is sent.",
+                "Uploads a file under RESTACT_MCP_FILE_ROOT as an object's binary value (PUT /v1/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over RESTACT_MCP_MAX_BLOB_BYTES are refused before anything is sent.",
                 props(&[
                     ("path", string("The object's path.")),
-                    ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                    ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
                     ("content_type", string("The media type to store, like image/png. A JSON type (application/json, text/json, +json) is refused: the host would merge it into the properties; use put_object.")),
                 ]),
                 &["path", "file", "content_type"],
@@ -428,10 +428,10 @@ pub(crate) fn tools_for(
         }
         out.push(write_tool(
             GET_BLOB,
-            "Downloads an object's binary value to a file under VERBSMITH_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
+            "Downloads an object's binary value to a file under RESTACT_MCP_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
             props(&[
                 ("path", string("The object's path.")),
-                ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                ("file", string("A file path under RESTACT_MCP_FILE_ROOT.")),
                 ("overwrite", boolean("Replace an existing file.")),
                 (
                     "inline",

@@ -1,4 +1,4 @@
-//! `VerbsmithServer` — the `rmcp::ServerHandler` implementation that is the whole
+//! `BridgeServer` — the `rmcp::ServerHandler` implementation that is the whole
 //! bridge. Implemented manually (no `#[tool]`/`tool_router` macros): the tool catalog
 //! is built dynamically from host discovery, which those macros have no way to
 //! express, since they expect a fixed set of Rust-defined tool functions.
@@ -22,7 +22,7 @@ use crate::openapi::LoadedDoc;
 use crate::resources;
 use crate::tools::{self, Catalog, CatalogEntry, Gates, HostDiscovery};
 
-/// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
+/// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
 /// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
 /// host — env-configured, discovery-advertised, or conventionally probed (see
 /// `bridge.rs`'s `docs` field and `openapi.rs`'s module doc) — served back to an agent
@@ -31,11 +31,11 @@ use crate::tools::{self, Catalog, CatalogEntry, Gates, HostDiscovery};
 /// (the gap the second clean-room field run's retrospective surfaced — see
 /// SPEC-GAPS.md (c)'s M5-R2 interim, now resolved upstream). Pinned literal — the
 /// black-box suites grep for it verbatim (see the M5-R2 brief's surface contract):
-/// `verbsmith:spec/openapi` alone in single-host mode, `verbsmith:spec/openapi/<name>`
+/// `restact-mcp:spec/openapi` alone in single-host mode, `restact-mcp:spec/openapi/<name>`
 /// per host in multi-host mode. `pub(crate)`: `tools.rs`'s M7 data-plane built-ins name
 /// this same resource in their own tool descriptions (spec-first framing), so both
 /// modules share the one literal rather than each hand-copying the URI string.
-pub(crate) const SPEC_URI_BASE: &str = "verbsmith:spec/openapi";
+pub(crate) const SPEC_URI_BASE: &str = "restact-mcp:spec/openapi";
 
 /// The spec resource URI for `host_name` under the given `multi_host` mode — see
 /// `SPEC_URI_BASE`'s doc comment for the two shapes.
@@ -53,7 +53,7 @@ fn spec_uri(multi_host: bool, host_name: &str) -> String {
 /// never a fixed choice — see `openapi::DocFormat::mime_type`. The description is
 /// deliberately source-agnostic (M3: this doc may be env-configured, discovery-
 /// advertised, or conventionally probed — `openapi::resolve`'s chain) rather than
-/// naming `VERBSMITH_OPENAPI` specifically, since M5-R2 first wrote this text before
+/// naming `RESTACT_MCP_OPENAPI` specifically, since M5-R2 first wrote this text before
 /// any source but an operator-supplied env var existed.
 fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::model::Resource {
     let uri = spec_uri(multi_host, host_name);
@@ -89,28 +89,28 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
 const CACHE_TTL_MS: u64 = 0;
 const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 
-pub struct VerbsmithServer {
+pub struct BridgeServer {
     hosts: Vec<HostClient>,
     // Parallel to `hosts` (same index) — every configured host's name, in
-    // `VERBSMITH_HOSTS` declaration order (or `["default"]` outside multi-host mode).
+    // `RESTACT_MCP_HOSTS` declaration order (or `["default"]` outside multi-host mode).
     // Kept alongside `hosts` rather than folded into `HostClient` itself: naming is a
     // bridge/catalog concern (`tools::build_catalog`, the built-ins' `host` argument),
     // not something `HostClient`'s own HTTP plumbing needs to know about.
     host_names: Vec<String>,
     // Whether multi-host naming/argument behavior is active (see config.rs's
-    // `Config::multi_host` doc comment: even a single named `VERBSMITH_HOSTS` entry
+    // `Config::multi_host` doc comment: even a single named `RESTACT_MCP_HOSTS` entry
     // counts) — an explicit flag rather than `hosts.len() > 1`, since that boolean
     // can't tell "one named host" from "the single default host" apart.
     multi_host: bool,
     catalog: tokio::sync::RwLock<Option<Catalog>>,
     allow_deploy: bool,
-    // `VERBSMITH_ALLOW_DATA_WRITES` (M7): gates `put_object`/`delete_object` out of the
+    // `RESTACT_MCP_ALLOW_DATA_WRITES` (M7): gates `put_object`/`delete_object` out of the
     // catalog (layer one — `tools::build_catalog`) and, independently, out of
     // `call_tool` itself (layer two — `call_builtin_data_tool_impl`), mirroring
     // `allow_deploy`'s own two-layer gate exactly. `list_objects`/`get_object` are never
     // gated by this flag (they're reads).
     allow_data_writes: bool,
-    // `resources/list`'s `pageSize` knob (see config.rs's `VERBSMITH_PAGE_SIZE` WHY
+    // `resources/list`'s `pageSize` knob (see config.rs's `RESTACT_MCP_PAGE_SIZE` WHY
     // comment) — forwarded to `HostClient::list_objects` on every `list_resources`
     // call; `None` means "let the host use its own default". Single-host mode only
     // (see `list_resources_impl`'s multi-host branch).
@@ -120,15 +120,15 @@ pub struct VerbsmithServer {
     // found nothing for at startup — see that function's doc comment for the
     // env/discovery-advertised/probe chain). Consulted by `refresh_catalog` (via
     // `.schemas`) for `tools/list` enrichment, and by `spec_resources`/`read_spec_impl`
-    // (M5-R2, via `.raw`/`.format`) for the `verbsmith:spec/openapi[/name]` resource.
+    // (M5-R2, via `.raw`/`.format`) for the `restact-mcp:spec/openapi[/name]` resource.
     // An `RwLock`, unlike M5-R2's original plain `Vec`: M3's lazy re-resolution
     // (`refresh_catalog`) can turn a `None` entry into `Some` on a later `tools/list`
     // once a host that was down or undocumented at startup comes up — but ONCE an
-    // entry is `Some` it is never re-fetched or replaced for this `VerbsmithServer`'s
+    // entry is `Some` it is never re-fetched or replaced for this `BridgeServer`'s
     // lifetime, the same "resolve once" posture M5-R2 already had for an
     // operator-supplied document.
     docs: tokio::sync::RwLock<Vec<Option<LoadedDoc>>>,
-    // M3: parallel to `hosts`/`docs` — whether each host had `VERBSMITH_OPENAPI[_
+    // M3: parallel to `hosts`/`docs` — whether each host had `RESTACT_MCP_OPENAPI[_
     // <NAME>]` configured at startup. Gates lazy re-resolution in `refresh_catalog`: a
     // host WITH an env override never gets a discovery-advertised/probe retry (env
     // semantics are an explicit, one-time operator choice — see `openapi::resolve`'s
@@ -140,18 +140,18 @@ pub struct VerbsmithServer {
     // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
     allow_verb_admin: bool,
     allow_registrations: bool,
-    // `VERBSMITH_FILE_ROOT` is set (the gate), and the directory itself (what `blobs.rs`
+    // `RESTACT_MCP_FILE_ROOT` is set (the gate), and the directory itself (what `blobs.rs`
     // confines every read and write to). `file_root` without a path cannot happen from
     // `main`; a test that opens only the gate gets a call-time refusal from `blobs::call`.
     file_root: bool,
     file_root_path: Option<std::path::PathBuf>,
-    // `VERBSMITH_MAX_BLOB_BYTES` (D26): the largest file `put_blob` sends or `get_blob` saves.
+    // `RESTACT_MCP_MAX_BLOB_BYTES` (D26): the largest file `put_blob` sends or `get_blob` saves.
     max_blob_bytes: usize,
-    // `VERBSMITH_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
+    // `RESTACT_MCP_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
 }
 
-impl VerbsmithServer {
+impl BridgeServer {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hosts: Vec<HostClient>,
@@ -162,8 +162,8 @@ impl VerbsmithServer {
         page_size: Option<u32>,
         docs: Vec<Option<LoadedDoc>>,
         openapi_env_configured: Vec<bool>,
-    ) -> VerbsmithServer {
-        VerbsmithServer {
+    ) -> BridgeServer {
+        BridgeServer {
             hosts,
             host_names,
             multi_host,
@@ -182,8 +182,8 @@ impl VerbsmithServer {
         }
     }
 
-    /// Set `VERBSMITH_MAX_SOURCE_BYTES` (the default is 256 KiB).
-    pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> VerbsmithServer {
+    /// Set `RESTACT_MCP_MAX_SOURCE_BYTES` (the default is 256 KiB).
+    pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> BridgeServer {
         self.max_source_bytes = max_source_bytes;
         self
     }
@@ -192,30 +192,30 @@ impl VerbsmithServer {
         self.max_source_bytes
     }
 
-    /// Open the M9 opt-in gates (`VERBSMITH_ALLOW_VERB_ADMIN`,
-    /// `VERBSMITH_ALLOW_REGISTRATIONS`, `VERBSMITH_FILE_ROOT`). A builder rather than three
+    /// Open the M9 opt-in gates (`RESTACT_MCP_ALLOW_VERB_ADMIN`,
+    /// `RESTACT_MCP_ALLOW_REGISTRATIONS`, `RESTACT_MCP_FILE_ROOT`). A builder rather than three
     /// more positional booleans on `new`, so every existing caller keeps every gate closed.
     pub fn with_opt_in(
         mut self,
         allow_verb_admin: bool,
         allow_registrations: bool,
         file_root: bool,
-    ) -> VerbsmithServer {
+    ) -> BridgeServer {
         self.allow_verb_admin = allow_verb_admin;
         self.allow_registrations = allow_registrations;
         self.file_root = file_root;
         self
     }
 
-    /// Confine `put_blob`/`get_blob` to `root` (`VERBSMITH_FILE_ROOT`) and open their gate.
-    pub fn with_file_root(mut self, root: std::path::PathBuf) -> VerbsmithServer {
+    /// Confine `put_blob`/`get_blob` to `root` (`RESTACT_MCP_FILE_ROOT`) and open their gate.
+    pub fn with_file_root(mut self, root: std::path::PathBuf) -> BridgeServer {
         self.file_root = true;
         self.file_root_path = Some(root);
         self
     }
 
-    /// Set `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB).
-    pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> VerbsmithServer {
+    /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
+    pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> BridgeServer {
         self.max_blob_bytes = max_blob_bytes;
         self
     }
@@ -318,7 +318,7 @@ impl VerbsmithServer {
             .map(|message| tools::option_refusal(&message)))
     }
 
-    /// Every `verbsmith:spec/openapi[/name]` resource this server currently has a doc
+    /// Every `restact-mcp:spec/openapi[/name]` resource this server currently has a doc
     /// for (M5-R2, now possibly lazily resolved by M3 — see the `docs` field) — one per
     /// configured host WITH a document, empty for a bridge with none resolved anywhere
     /// yet. Shared by `list_resources_impl` (which prepends the result, same gating as
@@ -335,8 +335,8 @@ impl VerbsmithServer {
             .collect()
     }
 
-    /// Resolve a `verbsmith:spec/openapi[/name]` read, or `None` if `uri` isn't that
-    /// shape at all (the caller falls through to the generic "unknown verbsmith
+    /// Resolve a `restact-mcp:spec/openapi[/name]` read, or `None` if `uri` isn't that
+    /// shape at all (the caller falls through to the generic "unknown restact-mcp
     /// resource" error in that case). The bare `SPEC_URI_BASE` is only ever valid in
     /// single-host mode (mirroring `spec_uri`'s own two shapes); a `/<name>` suffix is
     /// only ever valid in multi-host mode naming one of `host_names` — either form used
@@ -471,7 +471,7 @@ impl VerbsmithServer {
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
     /// `delete_verb` only — see `tools::insert_host_property`) to a host index.
-    /// Unset/absent => the first configured host (`VERBSMITH_HOSTS` declaration
+    /// Unset/absent => the first configured host (`RESTACT_MCP_HOSTS` declaration
     /// order); an unknown name is a clean `invalid_params` naming every valid host,
     /// never a panic or a silent fallback. Single-host mode ignores `requested`
     /// entirely — there both is only ever one host AND the schema never offers a
@@ -513,14 +513,14 @@ impl VerbsmithServer {
     /// `object-listing` contributes nothing beyond the guide (same "degrade, don't
     /// fail" gate as single-host) rather than erroring the whole call.
     ///
-    /// M5: the `verbsmith:guide/authoring` resource (`guide::resource`) is prepended —
+    /// M5: the `restact-mcp:guide/authoring` resource (`guide::resource`) is prepended —
     /// on the first page (`cursor: None`) in single-host mode, always in multi-host
     /// (multi-host never paginates at all — see above). It's included even when the
     /// host doesn't advertise `object-listing`: a guide-only result is strictly more
     /// helpful to a cold-start agent than a fully empty one, so that early return
     /// below now carries the guide instead of `ListResourcesResult::default()`.
     ///
-    /// M5-R2: one `verbsmith:spec/openapi[/name]` resource per host with a configured
+    /// M5-R2: one `restact-mcp:spec/openapi[/name]` resource per host with a configured
     /// OpenAPI doc (`spec_resources`) is prepended right after the guide, on the SAME
     /// gating condition — a bridge with no doc configured anywhere contributes none.
     async fn list_resources_impl(
@@ -646,7 +646,7 @@ impl VerbsmithServer {
                 Ok(doc) => doc,
                 Err(err) => {
                     eprintln!(
-                        "verbsmith: resource-template discovery failed for host '{}': {err} \
+                        "restact-mcp: resource-template discovery failed for host '{}': {err} \
                          — omitting its template",
                         self.host_names[idx]
                     );
@@ -671,7 +671,7 @@ impl VerbsmithServer {
         templates
     }
 
-    /// Render the `verbsmith:guide/authoring` resource contents (M5) — see
+    /// Render the `restact-mcp:guide/authoring` resource contents (M5) — see
     /// `guide::render`'s doc comment for the JS-section gating rules. Discovery is
     /// fetched per host purely to learn `acceptedSourceLanguages`; a host whose
     /// discovery fails contributes `None` (unknown) rather than failing this read —
@@ -705,21 +705,21 @@ impl VerbsmithServer {
     /// see `resources::parse_uri`), so no multi-host branching is needed here beyond
     /// threading `bearer` through.
     ///
-    /// M5: the `verbsmith:` scheme is dispatched BEFORE `resources::parse_uri` gets a
-    /// look-in — none of verbsmith's own resources are real REST:ACT object URLs, so
+    /// M5: the `restact-mcp:` scheme is dispatched BEFORE `resources::parse_uri` gets a
+    /// look-in — none of restact-mcp's own resources are real REST:ACT object URLs, so
     /// trying to parse one as such would just fail `parse_uri`'s host-prefix match
     /// anyway; checking first is clearer than relying on that fallthrough.
     ///
-    /// M5-R2: `verbsmith:spec/openapi[/name]` is tried next, via `read_spec_impl`
+    /// M5-R2: `restact-mcp:spec/openapi[/name]` is tried next, via `read_spec_impl`
     /// (which itself returns `None` for anything that isn't that resource's shape) —
-    /// only a `verbsmith:` URI matching neither the guide nor a spec resource falls
-    /// through to the generic "unknown verbsmith resource" `invalid_params`.
+    /// only a `restact-mcp:` URI matching neither the guide nor a spec resource falls
+    /// through to the generic "unknown restact-mcp resource" `invalid_params`.
     async fn read_resource_impl(
         &self,
         uri: &str,
         bearer: Option<&str>,
     ) -> Result<ReadResourceResult, McpError> {
-        if uri.starts_with("verbsmith:") {
+        if uri.starts_with("restact-mcp:") {
             if uri == guide::GUIDE_URI {
                 return Ok(self.read_guide_impl(bearer).await);
             }
@@ -727,7 +727,7 @@ impl VerbsmithServer {
                 return result;
             }
             return Err(McpError::invalid_params(
-                format!("unknown verbsmith resource: {uri}"),
+                format!("unknown restact-mcp resource: {uri}"),
                 None,
             ));
         }
@@ -784,7 +784,7 @@ impl VerbsmithServer {
     /// see `tools::RESERVED_NAMES`'s doc comment for why no discovered verb can ever
     /// collide with these names). Gating layer two (layer one is `build_catalog`
     /// leaving them out of `tools/list` entirely): even a client that cached an older
-    /// tool list from before `VERBSMITH_ALLOW_DEPLOY` was turned off gets refused here.
+    /// tool list from before `RESTACT_MCP_ALLOW_DEPLOY` was turned off gets refused here.
     ///
     /// Returns the `CallToolResult` plus whether the host call actually changed the
     /// route set, so the `call_tool` trait method (which alone holds the
@@ -803,7 +803,7 @@ impl VerbsmithServer {
     ) -> Result<(CallToolResult, bool), McpError> {
         if !self.allow_deploy {
             return Err(McpError::invalid_params(
-                format!("'{name}' is disabled: VERBSMITH_ALLOW_DEPLOY=false"),
+                format!("'{name}' is disabled: RESTACT_MCP_ALLOW_DEPLOY=false"),
                 None,
             ));
         }
@@ -848,7 +848,7 @@ impl VerbsmithServer {
     /// (`call_tool`) can just return this result directly.
     ///
     /// Gating layer two (layer one is `tools::build_catalog` leaving `put_object`/
-    /// `delete_object` out of `tools/list` when `VERBSMITH_ALLOW_DATA_WRITES=false`):
+    /// `delete_object` out of `tools/list` when `RESTACT_MCP_ALLOW_DATA_WRITES=false`):
     /// even a client that cached an older tool list still gets refused here.
     /// `list_objects`/`get_object` are never gated. `bearer`/`arguments`' optional `host`
     /// key behave exactly as `call_builtin_tool_impl`'s.
@@ -862,7 +862,7 @@ impl VerbsmithServer {
             name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
         if is_write && !self.allow_data_writes {
             return Err(McpError::invalid_params(
-                format!("'{name}' is disabled: VERBSMITH_ALLOW_DATA_WRITES=false"),
+                format!("'{name}' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false"),
                 None,
             ));
         }
@@ -1133,7 +1133,7 @@ impl VerbsmithServer {
     }
 }
 
-impl ServerHandler for VerbsmithServer {
+impl ServerHandler for BridgeServer {
     /// M5 (D7)/M5-R2, rewritten M7 into a spec-first recipe (demo feedback: agents were
     /// still curling the data plane by hand and never reading the OpenAPI spec resource,
     /// because nothing told them to read it FIRST, before anything else). Static
@@ -1153,13 +1153,13 @@ impl ServerHandler for VerbsmithServer {
         let data_tools = if self.allow_data_writes {
             "list_objects/get_object/put_object/delete_object"
         } else {
-            "list_objects/get_object (read-only here: VERBSMITH_ALLOW_DATA_WRITES=false)"
+            "list_objects/get_object (read-only here: RESTACT_MCP_ALLOW_DATA_WRITES=false)"
         };
         let mut instructions = format!(
             "This server bridges a REST:ACT host (see \
              https://github.com/stackumi/restactd): each MCP tool is a REST:ACT \
              verb discovered from the host's /.well-known/restact manifest, invoked \
-             with the caller's own authority (verbsmith holds no credentials of its \
+             with the caller's own authority (restact-mcp holds no credentials of its \
              own — it forwards the bearer token it was given, end to end). Workflow: \
              1) read {SPEC_URI_BASE} FIRST, when present — it documents this service \
              and, when the operator has supplied a base document, every data \
@@ -1198,7 +1198,7 @@ impl ServerHandler for VerbsmithServer {
                 .enable_resources()
                 .build(),
         )
-        .with_server_info(Implementation::new("verbsmith", env!("CARGO_PKG_VERSION")))
+        .with_server_info(Implementation::new("restact-mcp", env!("CARGO_PKG_VERSION")))
         .with_instructions(instructions)
     }
 
@@ -1264,11 +1264,11 @@ impl ServerHandler for VerbsmithServer {
                 // without undoing anything on the host. Log to stderr and still return
                 // the success result.
                 if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("verbsmith: catalog refresh after '{name}' failed: {err}");
+                    eprintln!("restact-mcp: catalog refresh after '{name}' failed: {err}");
                 }
                 if let Err(err) = context.peer.notify_tool_list_changed().await {
                     eprintln!(
-                        "verbsmith: tools/list_changed notification after '{name}' failed: {err}"
+                        "restact-mcp: tools/list_changed notification after '{name}' failed: {err}"
                     );
                 }
             }
@@ -1411,7 +1411,7 @@ mod tests {
     const DISCOVERY_DATA_PLANE: &[u8] =
         br#"{"service": {"features": ["data-plane"]}, "verbs": []}"#;
 
-    /// A single-host, non-multi-host `VerbsmithServer` named "default" — the shape
+    /// A single-host, non-multi-host `BridgeServer` named "default" — the shape
     /// most tests in this module want (`allow_deploy`/`page_size` are the two knobs
     /// individual tests vary; everything else matches `Config::from_vars`'s own
     /// single-host default). `openapi_env_configured: true` even though there's no doc
@@ -1424,12 +1424,12 @@ mod tests {
         host: HostClient,
         allow_deploy: bool,
         page_size: Option<u32>,
-    ) -> VerbsmithServer {
+    ) -> BridgeServer {
         single_host_server_full(host, allow_deploy, true, page_size)
     }
 
     /// Like `single_host_server`, but also varying `allow_data_writes` (M7) — used only
-    /// by the tests that specifically exercise `VERBSMITH_ALLOW_DATA_WRITES`; every other
+    /// by the tests that specifically exercise `RESTACT_MCP_ALLOW_DATA_WRITES`; every other
     /// test goes through `single_host_server`, which hardcodes `allow_data_writes: true`
     /// (M0–M6-compat: none of those tests are about this M7 knob).
     fn single_host_server_full(
@@ -1437,8 +1437,8 @@ mod tests {
         allow_deploy: bool,
         allow_data_writes: bool,
         page_size: Option<u32>,
-    ) -> VerbsmithServer {
-        VerbsmithServer::new(
+    ) -> BridgeServer {
+        BridgeServer::new(
             vec![host],
             vec!["default".to_string()],
             false,
@@ -1450,12 +1450,12 @@ mod tests {
         )
     }
 
-    /// A two-host, multi-host-mode `VerbsmithServer` named "alpha"/"beta" — the shape
+    /// A two-host, multi-host-mode `BridgeServer` named "alpha"/"beta" — the shape
     /// every M4 multi-host test below wants (`allow_deploy: true`, `page_size: None`;
     /// none of them varies those two knobs). See `single_host_server` for why
     /// `openapi_env_configured` is `true` on both hosts.
-    fn multi_host_server(host_a: HostClient, host_b: HostClient) -> VerbsmithServer {
-        VerbsmithServer::new(
+    fn multi_host_server(host_a: HostClient, host_b: HostClient) -> BridgeServer {
+        BridgeServer::new(
             vec![host_a, host_b],
             vec!["alpha".to_string(), "beta".to_string()],
             true,
@@ -1478,10 +1478,10 @@ mod tests {
         }
     }
 
-    /// Single-host `VerbsmithServer` with a configured OpenAPI doc — otherwise
+    /// Single-host `BridgeServer` with a configured OpenAPI doc — otherwise
     /// identical to `single_host_server` (`allow_deploy: true`, no `page_size`).
-    fn single_host_server_with_doc(host: HostClient, doc: LoadedDoc) -> VerbsmithServer {
-        VerbsmithServer::new(
+    fn single_host_server_with_doc(host: HostClient, doc: LoadedDoc) -> BridgeServer {
+        BridgeServer::new(
             vec![host],
             vec!["default".to_string()],
             false,
@@ -1493,15 +1493,15 @@ mod tests {
         )
     }
 
-    /// Two-host, multi-host-mode `VerbsmithServer` ("alpha"/"beta") with the given
+    /// Two-host, multi-host-mode `BridgeServer` ("alpha"/"beta") with the given
     /// per-host docs (parallel to `hosts`) — otherwise identical to
     /// `multi_host_server`.
     fn multi_host_server_with_docs(
         host_a: HostClient,
         host_b: HostClient,
         docs: Vec<Option<LoadedDoc>>,
-    ) -> VerbsmithServer {
-        VerbsmithServer::new(
+    ) -> BridgeServer {
+        BridgeServer::new(
             vec![host_a, host_b],
             vec!["alpha".to_string(), "beta".to_string()],
             true,
@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     /// `object-listing` not advertised => `list_resources` degrades to a GUIDE-ONLY
-    /// list (M5: `list_resources_impl` prepends `verbsmith:guide/authoring` on the
+    /// list (M5: `list_resources_impl` prepends `restact-mcp:guide/authoring` on the
     /// first page even when host object listing degrades to nothing — see its doc
     /// comment) — not a fully empty one, though still no host objects. Since
     /// `mock_once` only ever answers one connection, this also proves no `GET /v1`
@@ -1737,7 +1737,7 @@ mod tests {
         );
     }
 
-    // --- Forge dispatch: gating layer two + wiring through VerbsmithServer ----------
+    // --- Forge dispatch: gating layer two + wiring through BridgeServer ----------
 
     /// Gating layer two (layer one is `tools::build_catalog` leaving the built-ins out
     /// of `tools/list`): even with a well-formed call, `allow_deploy: false` rejects it
@@ -1753,7 +1753,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
             "message was: {}",
             err.message
         );
@@ -1769,7 +1769,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
             "message was: {}",
             err.message
         );
@@ -1777,7 +1777,7 @@ mod tests {
 
     // --- M7: data-plane built-in tool dispatch + gating -------------------------------
 
-    /// `VERBSMITH_ALLOW_DATA_WRITES=false` (layer two — see
+    /// `RESTACT_MCP_ALLOW_DATA_WRITES=false` (layer two — see
     /// `call_builtin_data_tool_impl`'s doc comment): even a well-formed `put_object` call
     /// is refused, naming the env var, exactly like `allow_deploy`'s own call-time gate.
     #[tokio::test]
@@ -1795,7 +1795,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
             "message was: {}",
             err.message
         );
@@ -1816,7 +1816,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
             "message was: {}",
             err.message
         );
@@ -1838,7 +1838,7 @@ mod tests {
         assert_ne!(result.is_error, Some(true));
     }
 
-    /// End-to-end through `VerbsmithServer::call_builtin_data_tool_impl` (not just
+    /// End-to-end through `BridgeServer::call_builtin_data_tool_impl` (not just
     /// `tools::put_object_impl` directly): arguments arrive as MCP's `JsonObject` and get
     /// routed to the one configured host — the wiring, not re-covering `tools.rs`'s own
     /// cases.
@@ -1914,7 +1914,7 @@ mod tests {
     // so it's covered black-box instead (`mcp/scripts/m7-data-tools.sh`); the dispatch
     // tests above already prove `call_builtin_data_tool_impl` itself end-to-end.
 
-    /// End-to-end through `VerbsmithServer::call_builtin_tool_impl` (not just
+    /// End-to-end through `BridgeServer::call_builtin_tool_impl` (not just
     /// `forge::deploy_impl` directly): `deploy_verb`'s arguments arrive as MCP's
     /// `JsonObject`, get routed to the one configured host, and the PUT-vs-POST
     /// decision plus success shaping happen exactly as `forge`'s own unit tests cover —
@@ -2165,10 +2165,10 @@ mod tests {
         assert!(instructions.contains(tools::GET_OBJECT_TOOL_NAME));
         assert!(!instructions.contains(tools::PUT_OBJECT_TOOL_NAME));
         assert!(!instructions.contains(tools::DELETE_OBJECT_TOOL_NAME));
-        assert!(instructions.contains("VERBSMITH_ALLOW_DATA_WRITES"));
+        assert!(instructions.contains("RESTACT_MCP_ALLOW_DATA_WRITES"));
     }
 
-    // --- M5: verbsmith:guide/authoring resource (list + read) -------------------------
+    // --- M5: restact-mcp:guide/authoring resource (list + read) -------------------------
 
     #[tokio::test]
     async fn list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape() {
@@ -2252,18 +2252,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_resource_unknown_verbsmith_scheme_uri_is_invalid_params() {
+    async fn read_resource_unknown_restact_mcp_scheme_uri_is_invalid_params() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
 
         let err = server
-            .read_resource_impl("verbsmith:no/such/resource", None)
+            .read_resource_impl("restact-mcp:no/such/resource", None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
-    // --- M5-R2: verbsmith:spec/openapi[/name] resource (list + read) -------------------
+    // --- M5-R2: restact-mcp:spec/openapi[/name] resource (list + read) -------------------
 
     /// A bridge with NO configured doc lists no spec resource at all — the guide alone
     /// (unchanged M5 behavior; this is the "ONLY for hosts with a configured doc" half
@@ -2290,7 +2290,7 @@ mod tests {
         assert!(result
             .resources
             .iter()
-            .all(|r| r.uri != SPEC_URI_BASE && !r.uri.starts_with("verbsmith:spec/")));
+            .all(|r| r.uri != SPEC_URI_BASE && !r.uri.starts_with("restact-mcp:spec/")));
 
         handle.await.unwrap();
     }
@@ -2323,7 +2323,7 @@ mod tests {
             .iter()
             .find(|r| r.uri == SPEC_URI_BASE)
             .expect("spec resource must be present when a doc is configured");
-        assert_eq!(spec.uri, "verbsmith:spec/openapi");
+        assert_eq!(spec.uri, "restact-mcp:spec/openapi");
         assert_eq!(spec.name, "service-openapi");
         assert_eq!(spec.mime_type.as_deref(), Some("application/yaml"));
 
@@ -2378,7 +2378,7 @@ mod tests {
         }
     }
 
-    /// Reading the bare `verbsmith:spec/openapi` form on a bridge with NO doc
+    /// Reading the bare `restact-mcp:spec/openapi` form on a bridge with NO doc
     /// configured is a clean `invalid_params`, not a panic.
     #[tokio::test]
     async fn read_resource_single_host_spec_without_a_doc_is_invalid_params() {
@@ -2417,14 +2417,14 @@ mod tests {
         let spec_uris: Vec<&str> = result
             .resources
             .iter()
-            .filter(|r| r.uri.starts_with("verbsmith:spec/"))
+            .filter(|r| r.uri.starts_with("restact-mcp:spec/"))
             .map(|r| r.uri.as_str())
             .collect();
-        assert_eq!(spec_uris, vec!["verbsmith:spec/openapi/beta"]);
+        assert_eq!(spec_uris, vec!["restact-mcp:spec/openapi/beta"]);
         let beta_spec = result
             .resources
             .iter()
-            .find(|r| r.uri == "verbsmith:spec/openapi/beta")
+            .find(|r| r.uri == "restact-mcp:spec/openapi/beta")
             .unwrap();
         assert_eq!(beta_spec.name, "service-openapi (beta)");
 
@@ -2432,7 +2432,7 @@ mod tests {
         handle_b.await.unwrap();
     }
 
-    /// Multi-host `resources/read` of `verbsmith:spec/openapi/<name>` resolves the
+    /// Multi-host `resources/read` of `restact-mcp:spec/openapi/<name>` resolves the
     /// right host's doc by name.
     #[tokio::test]
     async fn multi_host_read_resource_spec_resolves_by_host_name() {
@@ -2442,7 +2442,7 @@ mod tests {
         let server = multi_host_server_with_docs(host_a, host_b, vec![None, Some(doc_b)]);
 
         let result = server
-            .read_resource_impl("verbsmith:spec/openapi/beta", None)
+            .read_resource_impl("restact-mcp:spec/openapi/beta", None)
             .await
             .unwrap();
         match &result.contents[0] {
@@ -2453,7 +2453,7 @@ mod tests {
         }
     }
 
-    /// Unknown-suffix rejection: a `verbsmith:spec/openapi/<name>` naming a host that
+    /// Unknown-suffix rejection: a `restact-mcp:spec/openapi/<name>` naming a host that
     /// doesn't exist is a clean `invalid_params` naming the valid hosts, never a panic.
     #[tokio::test]
     async fn multi_host_read_resource_spec_unknown_host_name_is_invalid_params() {
@@ -2462,7 +2462,7 @@ mod tests {
         let server = multi_host_server_with_docs(host_a, host_b, vec![None, None]);
 
         let err = server
-            .read_resource_impl("verbsmith:spec/openapi/nope", None)
+            .read_resource_impl("restact-mcp:spec/openapi/nope", None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -2499,7 +2499,7 @@ mod tests {
         let server = single_host_server_with_doc(host, doc);
 
         let err = server
-            .read_resource_impl("verbsmith:spec/openapi/default", None)
+            .read_resource_impl("restact-mcp:spec/openapi/default", None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -2589,7 +2589,7 @@ mod tests {
     }
 
     /// Omitting `host` in multi-host mode routes to the FIRST configured host
-    /// (`VERBSMITH_HOSTS` declaration order) — the second host's mock never sees a
+    /// (`RESTACT_MCP_HOSTS` declaration order) — the second host's mock never sees a
     /// connection at all.
     #[tokio::test]
     async fn multi_host_deploy_verb_defaults_to_the_first_configured_host() {
@@ -3526,7 +3526,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
             "{}",
             err.message
         );
@@ -3537,7 +3537,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_FILE_ROOT"),
+            err.message.contains("RESTACT_MCP_FILE_ROOT"),
             "{}",
             err.message
         );
@@ -3661,7 +3661,7 @@ mod tests {
     }
 
     /// Every admin-only argument, even a benign value (`invoker:false`, `exec:"public"`), is
-    /// refused at CALL time when VERBSMITH_ALLOW_VERB_ADMIN is unset, naming the flag, and
+    /// refused at CALL time when RESTACT_MCP_ALLOW_VERB_ADMIN is unset, naming the flag, and
     /// NOTHING reaches the host (not even discovery): a client that never saw the schema
     /// (a cached list, a guess) gets no way around the gate.
     #[tokio::test]
@@ -3688,7 +3688,7 @@ mod tests {
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{key}={value}");
             assert!(err.message.contains(key), "{key}: {}", err.message);
             assert!(
-                err.message.contains("VERBSMITH_ALLOW_VERB_ADMIN"),
+                err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"),
                 "{key}: {}",
                 err.message
             );
@@ -4032,9 +4032,9 @@ mod m9_verb_admin_tests {
         .await
     }
 
-    fn server(url: &str, allow_deploy: bool, verb_admin: bool) -> VerbsmithServer {
+    fn server(url: &str, allow_deploy: bool, verb_admin: bool) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        VerbsmithServer::new(
+        BridgeServer::new(
             vec![host],
             vec!["default".to_string()],
             false,
@@ -4335,7 +4335,7 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_eq!(result.is_error, Some(true), "over the bound is an error");
         assert!(
-            text(&result).contains("VERBSMITH_MAX_SOURCE_BYTES"),
+            text(&result).contains("RESTACT_MCP_MAX_SOURCE_BYTES"),
             "name the knob so the operator can raise it: {}",
             text(&result)
         );
@@ -4914,7 +4914,7 @@ mod m9_verb_admin_tests {
     }
 
     async fn run_object_verb_tool(
-        srv: &VerbsmithServer,
+        srv: &BridgeServer,
         tool: &str,
         arguments: Value,
     ) -> Result<CallToolResult, McpError> {
@@ -5073,9 +5073,9 @@ mod m9_verb_admin_tests {
     #[tokio::test]
     async fn gated_verb_tools_are_refused_at_call_time_with_valid_arguments_and_nothing_is_sent() {
         for (tool, flag) in [
-            (admin_tools::ROLLBACK_VERB, "VERBSMITH_ALLOW_DEPLOY"),
-            (admin_tools::SET_VERB_POLICY, "VERBSMITH_ALLOW_VERB_ADMIN"),
-            (admin_tools::SET_VERB_PROPS, "VERBSMITH_ALLOW_VERB_ADMIN"),
+            (admin_tools::ROLLBACK_VERB, "RESTACT_MCP_ALLOW_DEPLOY"),
+            (admin_tools::SET_VERB_POLICY, "RESTACT_MCP_ALLOW_VERB_ADMIN"),
+            (admin_tools::SET_VERB_PROPS, "RESTACT_MCP_ALLOW_VERB_ADMIN"),
         ] {
             let (host, world) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, false, false);
@@ -5108,7 +5108,7 @@ mod m9_verb_admin_tests {
                 .await
                 .unwrap_err();
             assert!(
-                err.message.contains("VERBSMITH_ALLOW_VERB_ADMIN"),
+                err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"),
                 "{tool}: {}",
                 err.message
             );
@@ -5130,7 +5130,7 @@ mod m9_verb_admin_tests {
         .await
         .unwrap_err();
         assert!(
-            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
             "{}",
             err.message
         );
@@ -5871,7 +5871,7 @@ mod m9_blob_tests {
     impl Scratch {
         fn new() -> Scratch {
             let base = std::env::temp_dir().join(format!(
-                "verbsmith-blobtool-{}-{}",
+                "restact-mcp-blobtool-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::SeqCst)
             ));
@@ -5962,9 +5962,9 @@ mod m9_blob_tests {
 
     const BLOB_FEATURES: &[&str] = &["data-plane", "binary-values"];
 
-    fn server(host: &MockHost, root: &Path) -> VerbsmithServer {
+    fn server(host: &MockHost, root: &Path) -> BridgeServer {
         let client = HostClient::new(&host.url, None).unwrap();
-        VerbsmithServer::new(
+        BridgeServer::new(
             vec![client],
             vec!["default".to_string()],
             false,
@@ -5978,7 +5978,7 @@ mod m9_blob_tests {
     }
 
     async fn call(
-        srv: &VerbsmithServer,
+        srv: &BridgeServer,
         name: &str,
         args: Value,
     ) -> Result<CallToolResult, McpError> {
@@ -6040,7 +6040,7 @@ mod m9_blob_tests {
             Err(e) => e.message.to_string(),
         };
         assert!(
-            msg.contains("VERBSMITH_MAX_BLOB_BYTES"),
+            msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"),
             "names the knob: {msg}"
         );
         assert_eq!(
@@ -6601,9 +6601,9 @@ mod m9_registration_tests {
         .await
     }
 
-    fn server(host: &MockHost, allow_registrations: bool) -> VerbsmithServer {
+    fn server(host: &MockHost, allow_registrations: bool) -> BridgeServer {
         let client = HostClient::new(&host.url, None).unwrap();
-        VerbsmithServer::new(
+        BridgeServer::new(
             vec![client],
             vec!["default".to_string()],
             false,
@@ -6617,7 +6617,7 @@ mod m9_registration_tests {
     }
 
     async fn call(
-        srv: &VerbsmithServer,
+        srv: &BridgeServer,
         name: &str,
         args: Value,
     ) -> Result<CallToolResult, McpError> {
@@ -7093,7 +7093,7 @@ mod m9_registration_tests {
             }
             let msg = r.unwrap_err().message.to_string();
             assert!(
-                msg.contains("VERBSMITH_ALLOW_REGISTRATIONS"),
+                msg.contains("RESTACT_MCP_ALLOW_REGISTRATIONS"),
                 "{name}: {msg}"
             );
         }
@@ -7230,9 +7230,9 @@ mod verb_conditional_tests {
         path.contains("verb=demo%3Ashout") || path.contains("verb=demo:shout")
     }
 
-    fn server(url: &str) -> VerbsmithServer {
+    fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        VerbsmithServer::new(
+        BridgeServer::new(
             vec![host],
             vec!["default".to_string()],
             false,
@@ -7291,7 +7291,7 @@ mod verb_conditional_tests {
         ]
     }
 
-    async fn call(srv: &VerbsmithServer, name: &str, a: Value) -> CallToolResult {
+    async fn call(srv: &BridgeServer, name: &str, a: Value) -> CallToolResult {
         if name == tools::DELETE_VERB_TOOL_NAME {
             bounded(srv.call_builtin_tool_impl(name, args(a), None))
                 .await
@@ -7624,9 +7624,9 @@ mod m10_provenance_tests {
     const BOUND_WORDING: &str =
         "the permission this session acts under does not allow this; ask the user";
 
-    fn server(url: &str) -> VerbsmithServer {
+    fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        VerbsmithServer::new(
+        BridgeServer::new(
             vec![host],
             vec!["default".to_string()],
             false,

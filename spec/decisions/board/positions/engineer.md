@@ -308,7 +308,7 @@ unspecified.**
 - **Precedent.** There is no existing `RESTACT_AUDIT_*` knob or CLI subcommand to copy (the host
   has no argv parsing).
 
-**F13 — Verbsmith needs no change.** `mcp/src/problem.rs` passes `restact_code` through and
+**F13 — restact-mcp needs no change.** `mcp/src/problem.rs` passes `restact_code` through and
 special-cases only `delegation-bound` (`:17-18,111-121`). An `ancestor-claim` hint is optional
 polish, not a requirement.
 

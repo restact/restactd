@@ -53,7 +53,7 @@ Yes. The host is a library as well as a binary. You can add your own trusted nat
 
 ## How do AI agents use it?
 
-Through the same HTTP API, through a built-in MCP endpoint at `/mcp` that the operator can turn on, or through the `verbsmith` bridge, which turns a host's discovery document into MCP tools. An agent can deploy a verb, call it, and read its descriptor. See [Use restactd from AI agents](../guides/ai-agents.md).
+Through the same HTTP API, through a built-in MCP endpoint at `/mcp` that the operator can turn on, or through the `restact-mcp` bridge, which turns a host's discovery document into MCP tools. An agent can deploy a verb, call it, and read its descriptor. See [Use restactd from AI agents](../guides/ai-agents.md).
 
 ## How do I know a server behaves correctly?
 

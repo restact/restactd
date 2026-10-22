@@ -51,8 +51,8 @@ t "false true true true" examples/js-runner/src/lib.rs
 # plugins-e2e and mcp.
 t "false false true false" plugins/restact-client/skills/x/SKILL.md
 t "false false true false" .claude-plugin/marketplace.json
-t "false false true false" verbsmith-pins.env scripts/plugins-e2e.sh
-t "false false true false" plugins/restact-client/mcp/verbsmith-bootstrap.sh
+t "false false true false" restact-mcp-pins.env scripts/plugins-e2e.sh
+t "false false true false" plugins/restact-client/mcp/restact-mcp-bootstrap.sh
 t "false false true true"  mcp/src/x.rs
 t "false false true true"  mcp/scripts/m1.sh
 # Added triggers (review I2).

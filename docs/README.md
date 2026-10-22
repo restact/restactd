@@ -2,7 +2,8 @@
 
 These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
 [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the normative wire format is in the
-[Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md).
+[protocol draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md),
+which is written as an Internet-Draft and not yet submitted to the IETF.
 
 ## Get started
 

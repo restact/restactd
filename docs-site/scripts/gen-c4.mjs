@@ -308,7 +308,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push(`${pad(1)}model {`);
   L.push(`${pad(2)}client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"`);
   L.push(`${pad(2)}author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"`);
-  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the verbsmith MCP bridge." "Person"`);
+  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"`);
   for (const [id, , name, desc] of ext.filter((e) => e[0] !== 'conformance')) {
     L.push(`${pad(2)}${id} = softwareSystem ${q(name)} ${q(desc)} "External"`);
   }
@@ -342,7 +342,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
     const mods = modulesOf(mcpSrc, overrides.mcp);
     bridgeEdges = importEdges(wiring, 'mcp/src/', new Set(mods.map((m) => m.name)), minCalls);
     L.push('');
-    L.push(`${pad(2)}verbsmith = softwareSystem "verbsmith" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
+    L.push(`${pad(2)}mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
     L.push(`${pad(3)}bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {`);
     for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
     L.push(`${pad(3)}}`);
@@ -360,13 +360,13 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   rel.push(`restactd.host -> restactd.store "Reads and writes"`);
   if (conf) rel.push(`conformance -> restactd.host "Checks" "HTTP"`);
   if (hasMcp) {
-    rel.push(`agent -> verbsmith.bridge "Calls tools" "MCP"`);
-    rel.push(`verbsmith.bridge -> restactd.host "Calls verbs" "HTTP"`);
+    rel.push(`agent -> mcp.bridge "Calls tools" "MCP"`);
+    rel.push(`mcp.bridge -> restactd.host "Calls verbs" "HTTP"`);
   }
   for (const r of rel) L.push(`${pad(2)}${r}`);
   L.push('');
   for (const e of hostEdges) L.push(`${pad(2)}${e.id} = restactd.host.${e.a} -> restactd.host.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
-  for (const e of bridgeEdges) L.push(`${pad(2)}verbsmith.bridge.${e.a} -> verbsmith.bridge.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
+  for (const e of bridgeEdges) L.push(`${pad(2)}mcp.bridge.${e.a} -> mcp.bridge.${e.b} ${q(e.label)}${e.minor ? ' "" "Minor"' : ''}`);
 
   // Deployment
   const nodes = [];
@@ -422,7 +422,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
       L.push(`${pad(3)}autoLayout ${dirOf(g.key)}`, `${pad(2)}}`);
     }
   }
-  if (hasMcp) L.push(`${pad(2)}component verbsmith.bridge "VerbsmithComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('VerbsmithComponents')}`, `${pad(2)}}`);
+  if (hasMcp) L.push(`${pad(2)}component mcp.bridge "BridgeComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('BridgeComponents')}`, `${pad(2)}}`);
   if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('DockerDeployment')}`, `${pad(2)}}`);
 
   L.push('');

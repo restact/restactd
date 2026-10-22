@@ -184,7 +184,7 @@ de-facto owner of resources it creates" (draft:1240-1244).
   (0118:141-144).
 
 **Cost.** One clause each in the draft's scope sentence and REQUIRED sentence (C5, ra-r1-6(j)),
-and one term in discovery's predicate. Nothing changes for stackumi or verbsmith, which run with
+and one term in discovery's predicate. Nothing changes for stackumi or restact-mcp, which run with
 authentication. **I hold B6-B.**
 
 ### B9(a). Flow 6: I concede to Variant B

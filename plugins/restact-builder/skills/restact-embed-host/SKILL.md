@@ -39,8 +39,8 @@ restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
 anyhow = "1"
 ```
 
-Your binary is a thin entry, exactly like the stock one. The stock binary is literally
-`fn main() -> anyhow::Result<()> { restactd::run_default() }`.
+Your binary is a thin entry, like the stock one. The stock binary calls `restactd::cli::main()`,
+which handles `--help` and `--version` and then calls `restactd::run_default()`.
 
 See `references/embedding-example.rs` for a minimal `main.rs` (one native verb + one custom
 route) and `references/hostbuilder.md` for the full distilled API.

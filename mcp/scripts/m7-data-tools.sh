@@ -23,7 +23,7 @@ run_data_tools_round() {
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- (a) the four tools appear in tools/list with their annotations ---------------------------
 
@@ -71,9 +71,9 @@ run_data_tools_round() {
   # Descriptions name the spec resource (verbatim literal the bridge registers).
   if printf '%s' "$BODY" | jq -e '
       ([.result.tools[] | select(.name=="list_objects" or .name=="get_object" or .name=="put_object" or .name=="delete_object")
-        | select(.description | contains("verbsmith:spec/openapi") | not)] | length) == 0
+        | select(.description | contains("restact-mcp:spec/openapi") | not)] | length) == 0
     ' >/dev/null 2>&1; then
-    ok "all four data-plane tool descriptions name the verbsmith:spec/openapi resource"
+    ok "all four data-plane tool descriptions name the restact-mcp:spec/openapi resource"
   else
     bad "a data-plane tool description doesn't name the spec resource: $BODY"
   fi
@@ -184,13 +184,13 @@ run_data_tools_round() {
 }
 
 run_write_gate_round() {
-  say "M7 — VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
+  say "M7 — RESTACT_MCP_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DATA_WRITES=0
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DATA_WRITES=0
 
-  # -- (e) with VERBSMITH_ALLOW_DATA_WRITES=0 the write tools are ABSENT and reads still work ------
+  # -- (e) with RESTACT_MCP_ALLOW_DATA_WRITES=0 the write tools are ABSENT and reads still work ------
 
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
@@ -199,7 +199,7 @@ run_write_gate_round() {
       and ([.result.tools[].name] | index("put_object")) == null
       and ([.result.tools[].name] | index("delete_object")) == null
     ' >/dev/null 2>&1; then
-    ok "VERBSMITH_ALLOW_DATA_WRITES=0: put_object/delete_object absent, list_objects/get_object still present"
+    ok "RESTACT_MCP_ALLOW_DATA_WRITES=0: put_object/delete_object absent, list_objects/get_object still present"
   else
     bad "tools/list should hide only put_object/delete_object ($BODY)"
   fi
@@ -216,7 +216,7 @@ run_write_gate_round() {
   # Reads still work: list_objects (against whatever's already stored, e.g. nothing) succeeds.
   mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
-    ok "list_objects still works with VERBSMITH_ALLOW_DATA_WRITES=0"
+    ok "list_objects still works with RESTACT_MCP_ALLOW_DATA_WRITES=0"
   else
     bad "list_objects should still work when only writes are disallowed ($BODY)"
   fi
@@ -230,13 +230,13 @@ run_instructions_round() {
 
   start_host || exit 1
 
-  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   # -- (f) the initialize instructions mention the spec resource and list_objects -----------------
 
   if printf '%s' "$BODY" | jq -e '
       (.result.instructions // "") as $i
-      | ($i | contains("verbsmith:spec/openapi")) and ($i | contains("list_objects"))
+      | ($i | contains("restact-mcp:spec/openapi")) and ($i | contains("list_objects"))
     ' >/dev/null 2>&1; then
     ok "initialize instructions name the spec resource and list_objects"
   else
@@ -244,7 +244,7 @@ run_instructions_round() {
   fi
 
   # Spec-first: the spec resource is mentioned before list_objects (numbered recipe order).
-  spec_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "verbsmith:spec/openapi" | head -1 | cut -d: -f1)
+  spec_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "restact-mcp:spec/openapi" | head -1 | cut -d: -f1)
   list_objects_pos=$(printf '%s' "$BODY" | jq -r '.result.instructions // ""' | grep -bo "list_objects" | head -1 | cut -d: -f1)
   if [ -n "$spec_pos" ] && [ -n "$list_objects_pos" ] && [ "$spec_pos" -lt "$list_objects_pos" ]; then
     ok "initialize instructions read the spec resource before list_objects is mentioned"

@@ -163,7 +163,7 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   call-time check decides against the same stored state, so the second `set` is refused at the
   call (restact#448); only `final` also sees the invocation's own earlier writes.
 - A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
-- The change is host-side and channel-neutral. The HTTP API, the verbsmith bridge and the plugins
+- The change is host-side and channel-neutral. The HTTP API, the restact-mcp bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
 
 **Alternatives considered.**

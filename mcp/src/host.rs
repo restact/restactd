@@ -1,4 +1,4 @@
-//! `HostClient` — all HTTP traffic to one REST:ACT host lives here. verbsmith is a pure
+//! `HostClient` — all HTTP traffic to one REST:ACT host lives here. restact-mcp is a pure
 //! HTTP client (see CLAUDE.md): this is the only module that opens a socket to the
 //! host, and every call forwards the caller's bearer token verbatim (runs-as-caller
 //! end to end — the bridge itself holds no authority of its own).
@@ -44,7 +44,7 @@ pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
 }
 
 /// `http_client` with an operator-chosen whole-request deadline
-/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`, M9/D22). Only the host client uses this; the
+/// (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`, M9/D22). Only the host client uses this; the
 /// OpenAPI fetch keeps the fixed default, since its body cap and tarpit bound are a
 /// separate concern from how long an operator lets a verb run.
 pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
@@ -67,7 +67,7 @@ impl std::fmt::Display for RequestTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the host request timed out after {}s (VERBSMITH_REQUEST_TIMEOUT_SECS); the \
+            "the host request timed out after {}s (RESTACT_MCP_REQUEST_TIMEOUT_SECS); the \
              host may still be working on it",
             self.after.as_secs()
         )
@@ -164,7 +164,7 @@ impl HostClient {
         Self::with_timeout(url, bearer, REQUEST_TIMEOUT)
     }
 
-    /// `new` with an explicit whole-request deadline (`VERBSMITH_REQUEST_TIMEOUT_SECS`).
+    /// `new` with an explicit whole-request deadline (`RESTACT_MCP_REQUEST_TIMEOUT_SECS`).
     pub fn with_timeout(
         url: &str,
         bearer: Option<String>,
@@ -1780,7 +1780,7 @@ mod tests {
     // what actually lands in each one's `Authorization` header.
     //
     // This test closes that gap: it runs the real `config::from_vars` parsing path
-    // (not hand-built `HostConfig` literals) over a `VERBSMITH_HOSTS` env with a
+    // (not hand-built `HostConfig` literals) over a `RESTACT_MCP_HOSTS` env with a
     // per-host override for one host and a global fallback for the other, builds a
     // `HostClient` per entry exactly as `main.rs`'s loop does
     // (`HostClient::new(&host_config.url, host_config.bearer.clone())`), fires one
@@ -1790,9 +1790,9 @@ mod tests {
     async fn main_wiring_gives_each_host_client_its_own_resolved_bearer_on_the_wire() {
         let get = |key: &str| -> Option<String> {
             match key {
-                "VERBSMITH_HOSTS" => Some("alpha=http://a:8080,beta=http://b:8080".to_string()),
-                "VERBSMITH_BEARER_ALPHA" => Some("alpha-token".to_string()),
-                "VERBSMITH_BEARER" => Some("global-token".to_string()),
+                "RESTACT_MCP_HOSTS" => Some("alpha=http://a:8080,beta=http://b:8080".to_string()),
+                "RESTACT_MCP_BEARER_ALPHA" => Some("alpha-token".to_string()),
+                "RESTACT_MCP_BEARER" => Some("global-token".to_string()),
                 _ => None,
             }
         };
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(
             alpha_captured.header("authorization"),
             Some("Bearer alpha-token"),
-            "alpha's per-host VERBSMITH_BEARER_ALPHA override must win over the global bearer"
+            "alpha's per-host RESTACT_MCP_BEARER_ALPHA override must win over the global bearer"
         );
         assert_eq!(
             beta_captured.header("authorization"),
@@ -1850,7 +1850,7 @@ mod tests {
         );
     }
 
-    /// Companion to the above at the anonymous level: no `VERBSMITH_BEARER` anywhere
+    /// Companion to the above at the anonymous level: no `RESTACT_MCP_BEARER` anywhere
     /// (global or per-host) means the wire request carries no `Authorization` header
     /// at all — same `config::from_vars` → per-host-`HostClient` construction path,
     /// just with nothing configured. Composes trivially off the same real parsing

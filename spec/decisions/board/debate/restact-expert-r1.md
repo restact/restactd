@@ -350,7 +350,7 @@ Not changed:
   - **The stackumi issue:** file one listing the above before the phase-1 PR merges, and link it
     from the ADR.
   - **Independent implementations:** they now need an ordered descendant probe on the object store.
-  - **Verbsmith:** an optional hint only.
+  - **restact-mcp:** an optional hint only.
 - **A-restact-expert-r1-4** (D5 and plan step 1; replaces A-2, refines A-engineer-11).
   - After A-engineer-14's step-0 measurement, set `RESTACT_POLICY_INHERITANCE=1` on the
     process-isolation leg of `scripts/conformance-test.sh`, and add `ancestor-creation-guard` to

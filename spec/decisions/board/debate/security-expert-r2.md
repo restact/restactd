@@ -417,6 +417,6 @@ residual, and my M7 vote becomes object (see below). Both outcomes strengthen my
   Take (j) per B6-B, and sec-r1-4's restriction text.
 - **C6:** Resolve toward the registry. An unconditional `object-binding` promises a coupled mode the
   host may not be enforcing.
-- **C7:** Name the signal freely, but keep it out of verbsmith's forwarded header set
+- **C7:** Name the signal freely, but keep it out of restact-mcp's forwarded header set
   (`mcp/src/host.rs:555-568`), so a bridged agent holding an operator bearer cannot send it.
 - **C8:** Confirm REOWN `sub:`-only.

@@ -1,10 +1,10 @@
-# Release the `verbsmith` MCP bridge (mcp/, vendored by a sibling milestone) as
+# Release the `restact-mcp` MCP bridge (mcp/, vendored by a sibling milestone) as
 # prebuilt binaries attached to a GitHub Release, for every `v*` tag.
 #
 # The restact-client plugin's MCP bootstrap (plugins/restact-client/mcp/
-# verbsmith-bootstrap.sh) downloads one of these tarballs by target triple,
+# restact-mcp-bootstrap.sh) downloads one of these tarballs by target triple,
 # verifies it against the sha256 pinned in
-# plugins/restact-client/mcp/verbsmith-pins.env, and falls back to
+# plugins/restact-client/mcp/restact-mcp-pins.env, and falls back to
 # `cargo install --git` (HEAD, or the pinned tag if one exists) if the pin is
 # empty (pre-first-release) or the download/verify fails. This
 # workflow only produces the release side; the pins file is refreshed
@@ -13,7 +13,7 @@
 # automated here, so a human reviews the sha diff before it's trusted.
 #
 #   build   — matrix: native build (no cross toolchain) for three targets, each
-#             packaged as verbsmith-<tag>-<target>.tar.gz.
+#             packaged as restact-mcp-<tag>-<target>.tar.gz.
 #   release — aggregates the three tarballs, generates ONE checksums.txt
 #             (`sha256sum` format), and attaches everything to the GitHub
 #             Release for the tag.
@@ -60,18 +60,18 @@ jobs:
         with:
           save-if: false
 
-      - name: Build verbsmith (release)
-        run: cargo build --release --target ${{ matrix.target }} -p verbsmith
+      - name: Build restact-mcp (release)
+        run: cargo build --release --target ${{ matrix.target }} -p restact-mcp
 
       - name: Package tarball
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME//\//-}"
           target="${{ matrix.target }}"
-          stage="dist/verbsmith-${tag}-${target}"
+          stage="dist/restact-mcp-${tag}-${target}"
           mkdir -p "$stage"
-          cp "target/${target}/release/verbsmith" "$stage/"
-          # mcp/README.md ships with the vendored verbsmith crate (a sibling
+          cp "target/${target}/release/restact-mcp" "$stage/"
+          # mcp/README.md ships with the vendored restact-mcp crate (a sibling
           # milestone); it should always be present by release time.
           if [ -f mcp/README.md ]; then
             cp mcp/README.md "$stage/"
@@ -85,12 +85,12 @@ jobs:
               break
             fi
           done
-          tar -czf "verbsmith-${tag}-${target}.tar.gz" -C dist "verbsmith-${tag}-${target}"
+          tar -czf "restact-mcp-${tag}-${target}.tar.gz" -C dist "restact-mcp-${tag}-${target}"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: verbsmith-${{ matrix.target }}
-          path: verbsmith-*-${{ matrix.target }}.tar.gz
+          name: restact-mcp-${{ matrix.target }}
+          path: restact-mcp-*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   release:
@@ -103,7 +103,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: verbsmith-*
+          pattern: restact-mcp-*
           path: dist
           merge-multiple: true
 

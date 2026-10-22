@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# Shared black-box helpers for verbsmith milestone suites — adapted from
+# Shared black-box helpers for restact-mcp milestone suites — adapted from
 # the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
-# MCP-over-stdio layer, since verbsmith's black box is a JSON-RPC bridge, not an HTTP host: a
+# MCP-over-stdio layer, since restact-mcp's black box is a JSON-RPC bridge, not an HTTP host: a
 # milestone script starts the reference host, seeds it via curl, then drives the bridge as an
 # MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
 set -u
 
-# verbsmith lives at mcp/ in the restact workspace (vendored, not a sibling checkout — see
+# restact-mcp lives at mcp/ in the restact workspace (vendored, not a sibling checkout — see
 # mcp/CLAUDE.md); resolve the repo root from THIS file's own location (`${BASH_SOURCE[0]}`,
 # not `$0`, since every suite `cd`s into mcp/ before sourcing this file) so HOST_BIN/
 # JS_RUNNER_WASM default correctly regardless of the caller's cwd.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restactd}"
-# verbsmith is now a workspace member, so `cargo build -p verbsmith` lands its binary in the
-# shared WORKSPACE target/ (repo root), not mcp/target/ — unlike the old standalone repo, where
-# the crate root and the build output shared one directory.
-VBIN="${VBIN:-$REPO_ROOT/target/debug/verbsmith}"
+# restact-mcp is a workspace member, so `cargo build -p restact-mcp` lands its binary in the
+# shared WORKSPACE target/ (repo root), not mcp/target/.
+VBIN="${VBIN:-$REPO_ROOT/target/debug/restact-mcp}"
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (shared with scripts/).
 . "$REPO_ROOT/scripts/lib/test-host.sh"
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
@@ -184,7 +183,7 @@ mcp_start() {
   NOTIFS=()
   coproc MCP { env "$@" "$VBIN" 2>>"$MCP_STDERR_LOG"; }
   printf '%s\n' \
-    '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"verbsmith-blackbox","version":"0.0.0"}}}' \
+    '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}' \
     >&"${MCP[1]}"
   local line
   if ! read -r -t 10 -u "${MCP[0]}" line; then

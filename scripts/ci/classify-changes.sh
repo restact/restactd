@@ -27,11 +27,13 @@
 #                       path and `docs-sitex/` stay heavy.
 #   top-level *.md, LICENSE, LICENSE.*, LICENSE-*   skippable. No include_str!, read_to_string, cat or
 #                       fixture path names a root-level markdown file.
+#   docs/*.md          skippable. Every suite host seeds scripts/fixtures/docs (scripts/lib/test-host.sh
+#                       exports RESTACT_DOCS_DIR; the few suites that do not source it set it themselves)
+#                       and the site disclosure test serves a fixture tree, so no heavy job reads live
+#                       prose (restact#372). Only .md files: any other top-level docs/ file stays heavy.
+#   spec/decisions/README.md   skippable, same reason.
 # Deliberately HEAVY, because a heavy job reads them:
-#   docs/*.md           bootstrap.rs (boot-time seed of every top-level docs/*.md into each suite
-#                       host), scripts/spike-smoke.sh (renders docs/architecture.md under the 2 s
-#                       deadline) and http_tests.rs (docs/README.md)
-#   spec/decisions/README.md   http_tests.rs adr0106 site-disclosure test
+#   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   mcp/**/*.md         mcp/src/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
 set -eu
@@ -41,7 +43,8 @@ skippable() {
     \"*) return 1 ;;                                       # a git-quoted path: unusual, so heavy
     spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
     spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
-    docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/..., never top-level docs/*.md
+    docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/...
+    docs/*.md|spec/decisions/README.md) return 0 ;;
     */*) return 1 ;;                                       # any other nested path is heavy
     *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;          # top-level files only (no '/')
   esac

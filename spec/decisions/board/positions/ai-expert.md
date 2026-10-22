@@ -16,7 +16,7 @@ vigilance nor class-owner action, should be tracked rather than left as "later".
 ## Proponent case
 
 - **It is a boundary, not a prompt.** Agents create objects freely, at paths derived from
-  convention, and verbsmith exposes `put_object` and `deploy_verb` by default (ADR-0093 line 136;
+  convention, and restact-mcp exposes `put_object` and `deploy_verb` by default (ADR-0093 line 136;
   `mcp/CLAUDE.md` configuration surface). Before this ADR, an agent steered by injected content and
   holding alice's ordinary write bearer can `PUT ws` above bob's `ws/2`, deploy `ws:get`
   `exec=public`, and from then on bob's reads of his own object return attacker text. The strict
@@ -47,7 +47,7 @@ vigilance nor class-owner action, should be tracked rather than left as "later".
 ## Adversarial case
 
 - **The exemption is defined by request shape, not by who is acting.** "Direct request" cannot tell
-  a human operator from a model the operator configured. verbsmith forwards whatever bearer it has
+  a human operator from a model the operator configured. restact-mcp forwards whatever bearer it has
   ("its whole authority is the bearer token it forwards", `mcp/CLAUDE.md`). On dev and self-hosted
   hosts, the auth skill teaches minting any subject or role from the shared secret
   (`plugins/restact-client/skills/restact-auth-tokens/SKILL.md`, "Minting an HS256 token"). The
@@ -64,7 +64,7 @@ vigilance nor class-owner action, should be tracked rather than left as "later".
   a `409` are "new key" (retry) or "create the object first" (what the agent just did). The ADR
   makes the bridge hint conditional ("if the bridge maps codes to hints"). It does, for
   `delegation-bound` and `invalid-source` (`problem.rs:110-126`, `forge.rs:374-381`).
-- **The shadow problem (H5) is worst for agents, and the stated mitigation is wrong.** verbsmith
+- **The shadow problem (H5) is worst for agents, and the stated mitigation is wrong.** restact-mcp
   builds one tool per discovered pattern, carrying that pattern's description (`tools.rs:27-38`,
   `:177`), and forwards the concrete `__path` for the host to resolve (`tools.rs:313-358`). An agent
   that picks `ws_{id}__pageView` on the class's description, with `__path: ws/1`, runs alice's
@@ -85,7 +85,7 @@ vigilance nor class-owner action, should be tracked rather than left as "later".
 
 **F1 — The guard closes the injected-agent cross-tenant pivot structurally (supports M1, M2).**
 Evidence: the #292 repro; the strict gate admits on ancestor ownership alone (`management.rs:368`);
-verbsmith's write and deploy tools are default-open (ADR-0093 line 136, `mcp/CLAUDE.md`). Under D1
+restact-mcp's write and deploy tools are default-open (ADR-0093 line 136, `mcp/CLAUDE.md`). Under D1
 the pivot becomes a `409` that model behaviour cannot route around. The alternative evasion routes
 are already closed: a leading wildcard is refused `409`, and root scope is operator-only
 (`management.rs:214-245`).
@@ -110,7 +110,7 @@ by reading and have not reproduced it. If D1 reuses `is_operator` as cited, the 
 operator's agent. The board input's test plan has a "delegated operators are refused" cell, but D1's
 text implies the existing function already does this.
 
-**F4 — An agent with the operator's ordinary credential is the operator for D1 (M6, H6).** verbsmith
+**F4 — An agent with the operator's ordinary credential is the operator for D1 (M6, H6).** restact-mcp
 holds no authority of its own and forwards the configured bearer (`mcp/CLAUDE.md`). The bridge's
 header set is closed: `Authorization`, `Content-Type`, `If-Match`, `If-None-Match` and
 `Idempotency-Key` (`mcp/src/host.rs:560-568`). H6 calls operator acts "trusted, audited", but an
@@ -143,7 +143,7 @@ evidence is the bridge mechanics in the Adversarial case. The remote facet's tem
 client's obligation"). S5 (ADR lines 264-266) is the one H5 mitigation that needs neither the
 model's vigilance nor a class owner's seal. The bridge knows which pattern each dynamic tool came
 from, so it can pin every call automatically, and a `412` would turn a hidden substitution into an
-explicit choice of tool. The ADR leaves it as "a good fit for verbsmith later" with no issue.
+explicit choice of tool. The ADR leaves it as "a good fit for restact-mcp later" with no issue.
 
 **F9 — D5's client fallback is an unsupported claim about agent behaviour (M5).** See the Adversarial
 case. The bridge's instructions are static and not derived from the host (`bridge.rs:1129-1131`), but
@@ -214,7 +214,7 @@ pinned per site.
 - **A-ai-expert-3 (M6, recommended, not a condition).** The reference host applies the exemption only
   to a direct request that carries an explicit override signal (a header, name provisional), and the
   draft's MAY clause gains "that explicitly request the exemption". The bridge's closed header set
-  (`host.rs:560-568`) means an agent cannot exercise the exemption through verbsmith even with an
+  (`host.rs:560-568`) means an agent cannot exercise the exemption through restact-mcp even with an
   operator bearer. An operator who forgets the signal gets the `409` as a warning. This is honest
   about its limits: it is not a boundary against an agent that has a shell and the operator bearer.
 - **A-ai-expert-4 (M4, D4).** The refusal detail becomes non-identifying and actionable: "objects
@@ -238,7 +238,7 @@ pinned per site.
   state nor spend; a path-scoped sub-token ({{path-scoped-tokens}}) reads stored representations
   without running any accessor."
 - **A-ai-expert-7 (M9, H5).** File S5 (the client definition pin) as a tracked follow-up issue that
-  names the verbsmith dynamic tools and the facet's `invoke_verb` as its first consumers, and cite it
+  names the restact-mcp dynamic tools and the facet's `invoke_verb` as its first consumers, and cite it
   in H5. Note in the issue that the draft's defining-object header on `:verb/code` (draft line 491)
   is the read-side precedent.
 - **A-ai-expert-8 (Context, H5).** Add a Context row: "Typed connectors (`llm`, ADR-0095): an

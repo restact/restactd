@@ -1,6 +1,6 @@
 # Spec gaps — what the MCP bridge wants from REST:ACT
 
-Gaps in the REST:ACT standard surfaced while building verbsmith: things the bridge needs that
+Gaps in the REST:ACT standard surfaced while building restact-mcp: things the bridge needs that
 the draft doesn't specify, ambiguities, or places where MCP semantics and REST:ACT semantics
 don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
 needed, the recommended spec/host change and why, and the interim workaround the bridge uses;
@@ -16,7 +16,7 @@ Entry template:
 **Recommended:** the spec/host change and why (prefer optional, discovery-advertised features
 over additions to the mandatory core — see the [spec README](https://github.com/stackumi/restact-specs/blob/main/README.md)).
 
-**Interim:** how verbsmith works around it today, and where in the code.
+**Interim:** how restact-mcp works around it today, and where in the code.
 ```
 
 ## (a) Verb input schemas for tool descriptors — OPEN
@@ -31,7 +31,7 @@ case) field on the verb descriptor, carried in `:meta` and discovery, registered
 the [registries](https://github.com/stackumi/restact-specs/tree/main/registries/) (verb property or descriptor field) — optional and
 discovery-advertised, per the small-core model ([spec README](https://github.com/stackumi/restact-specs/blob/main/README.md)).
 
-**Interim:** verbsmith advertises `{"type":"object","additionalProperties":true}` and packs the
+**Interim:** restact-mcp advertises `{"type":"object","additionalProperties":true}` and packs the
 verb description/kind/route/produces into the tool description (`src/tools.rs`). M5 extends the
 workaround (see (c) below) with an operator-supplied OpenAPI document, which is enrichment, not a
 fix — it's still per-deployment operator config, not something the host or discovery document
@@ -39,7 +39,7 @@ itself knows. **M5 extension:** the *deploy* side of this gap is just as real as
 side — `POST /v1/modules`'s `UploadParams` (`host/src/management.rs`) has no
 `description`/`inputSchema` fields at all, so even an agent that authors a verb with perfect
 knowledge of its own input shape has no channel to hand that shape to the host at deploy time for
-a later `tools/list` to pick up. verbsmith's `deploy_verb` can't paper over this itself: the bridge
+a later `tools/list` to pick up. restact-mcp's `deploy_verb` can't paper over this itself: the bridge
 is stateless (no per-verb storage of its own, CLAUDE.md's "pure HTTP client" posture), so it has
 nowhere to remember an author-supplied schema between one agent's `deploy_verb` call and a later
 `tools/list` — recorded here, not worked around, because there is no interim short of the host
@@ -92,11 +92,11 @@ advertised and optional, per the small-core model. The reference host additional
 generated, registry-derived document at `GET /openapi.json` (`host/src/openapi_doc.rs`) so a host
 with no hand-written doc still has SOMETHING to advertise.
 
-**Resolved (verbsmith M3):** the bridge no longer needs `VERBSMITH_OPENAPI` at all to get
+**Resolved (restact-mcp M3):** the bridge no longer needs `RESTACT_MCP_OPENAPI` at all to get
 enrichment — `openapi::resolve` (`src/openapi.rs`) runs a per-host resolution chain on top of
 M5's original operator-config workaround, each step falling through to the next:
 
-1. `VERBSMITH_OPENAPI[_<NAME>]` env override, if configured — unchanged M5 semantics (a bad file
+1. `RESTACT_MCP_OPENAPI[_<NAME>]` env override, if configured — unchanged M5 semantics (a bad file
    is a startup error, a bad URL warns and degrades to no document), and EITHER way this is the
    whole chain: no fallthrough to steps 2-3 when an operator has made an explicit choice.
 2. discovery-advertised `service.openapi` — resolved against the discovery URL (so a relative
@@ -109,7 +109,7 @@ M5's original operator-config workaround, each step falling through to the next:
 Steps 2-3 are retried lazily (`bridge.rs`'s `refresh_catalog`, on every `tools/list`) for as long
 as a host has no env override and its document hasn't resolved yet — so a bridge started before
 its configured host comes up, or pointed at a host that publishes its document later, becomes
-enriched the moment a client calls `tools/list` again, with no bridge restart. `VERBSMITH_OPENAPI`
+enriched the moment a client calls `tools/list` again, with no bridge restart. `RESTACT_MCP_OPENAPI`
 remains supported as the explicit override (still useful to point at a document a host doesn't
 serve itself, or to pin a specific version); it is no longer the ONLY way to get enrichment.
 
@@ -127,7 +127,7 @@ document) in the `spec/` tree itself, covering the entry-point contract and verb
 grammar formally rather than only being derivable from `draft-byrd-restact-protocol-00.md`'s
 addressing rules plus trial and error against a live host.
 
-**Interim:** an embedded static markdown resource, `verbsmith:guide/authoring`
+**Interim:** an embedded static markdown resource, `restact-mcp:guide/authoring`
 (`src/guide.rs`/`src/guide/*.md`), covering the JS reference tier specifically. This is
 necessarily bridge-authored and JS-tier-specific rather than a REST:ACT-standard, host-agnostic
 reference — a Python-tier host, or a future third source language, would need its own section
@@ -150,7 +150,7 @@ already catches syntactically invalid source at deploy time) to also confirm the
 point is exported, for the source languages where that's statically checkable — closing the gap
 between "deploy succeeded" and "this verb is actually callable."
 
-**Interim:** none possible bridge-side — verbsmith deliberately does not pre-validate verb source
+**Interim:** none possible bridge-side — restact-mcp deliberately does not pre-validate verb source
 (an explicit non-goal recorded in the M5 plan: the host is authoritative on what it accepts, and a
 bridge-side shadow-check of entry points risks drifting from the host's own rules). The M5 guide
 resource's what-fails-when table (DESIGN.md D6) at least tells an agent to expect this specific
@@ -167,7 +167,7 @@ verb body before committing to a real route.
 kind + input, running once under the same capability/metering envelope a deployed verb would get,
 with no route ever created) — a host-side feature request, since only the host can run code at all.
 
-**Interim:** none — verbsmith deliberately ships no deploy+call+delete composite tool standing in
+**Interim:** none — restact-mcp deliberately ships no deploy+call+delete composite tool standing in
 for this. A bridge-side composite would still pay the full deploy/delete cost against the host
 (creating and then removing a real route) while *pretending* to be ephemeral, which is worse than
 just being honest that the round trip is real; and folding three host calls into one MCP tool
@@ -194,7 +194,7 @@ unnecessary.
 (etc.) uniformly without a user ever having to author them — optional-but-uniform, the same
 posture the draft already gives the reservation itself.
 
-**Interim:** verbsmith does nothing here itself (a pure HTTP client has no way to conjure a verb
+**Interim:** restact-mcp does nothing here itself (a pure HTTP client has no way to conjure a verb
 the host doesn't serve) — an agent using the bridge today forges a one-off introspection verb per
 object shape it needs, or falls back to the data plane (`resources/list`/`resources/read`,
 `obj.shapeAt`). Evidence: the second clean-room field run (2026-07-05/06) hit this directly —
@@ -212,7 +212,7 @@ verb, but the reference host ships none.
 them) covering the common fold-over-children shapes, so an agent's very first aggregate need
 ("what's the total `pages` across `library/book`") doesn't require a forge round-trip at all.
 
-**Interim:** verbsmith has no bridge-side way to fabricate this either (same "pure HTTP client, no
+**Interim:** restact-mcp has no bridge-side way to fabricate this either (same "pure HTTP client, no
 authority beyond the caller's own" posture as (g)) — an agent forges a custom verb per aggregation
 today, exactly the `library:totalPages` shape `scripts/m3-demo.sh`'s forge-loop demo and the
 authoring guide's own worked example (`src/guide/authoring-js.md`) both use. Evidence: the same
@@ -223,7 +223,7 @@ object paths? — OPEN
 
 **Wanted:** the draft doesn't say, in so many words, whether an entry in `shape`/`shape-at`'s
 `children` array is a bare final path segment (`"1"`, relative to the queried object) or the full
-object path (`"library/book/1"`). This is exactly the reading verbsmith's OWN authoring guide got
+object path (`"library/book/1"`). This is exactly the reading restact-mcp's OWN authoring guide got
 wrong (M5-R2 field-run problem 1): `src/guide/authoring-js.md`'s aggregate example concatenated
 the parent path onto each child (``${parent}/${child}``) as though children were bare segments,
 when the host actually returns full paths — confirmed by reading `host/src/
@@ -242,9 +242,9 @@ property could advertise "this is numeric" rather than every value being an opaq
 remove the string-coercion trap `src/guide/authoring-core.md`'s "Finding your data" section now has
 to spell out by hand.
 
-**Interim:** verbsmith's guide (`src/guide/authoring-js.md`) now states the full-path reading
+**Interim:** restact-mcp's guide (`src/guide/authoring-js.md`) now states the full-path reading
 explicitly and cites the host source read that confirms it; `src/guide/authoring-core.md` states
-the string-coercion trap explicitly too. Both are documentation fixes on verbsmith's own side of
+the string-coercion trap explicitly too. Both are documentation fixes on restact-mcp's own side of
 the fence — nothing here changes the bridge's code, since the bridge itself never reads
 shape/shapeAt results (only forged verb source, running host-side, ever does).
 

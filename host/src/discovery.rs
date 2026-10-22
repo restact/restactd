@@ -820,8 +820,8 @@ mod tests {
         }
     }
 
-    /// ADR-0095 D8 (T24b.74b — the gap T24b.70–.74 left, found live by the
-    /// downstream tabularasa bump T24b.75): the `llm-connector` discovery
+    /// ADR-0095 D8 (T24b.74b — the gap T24b.70–.74 left, found live by a
+    /// downstream embedder's version bump, T24b.75): the `llm-connector` discovery
     /// token is advertised on its OWN condition. Reads `state.egress`
     /// through the SAME shared predicate (`egress::llm_connector_available`)
     /// the upload-time `disallowed-import` gate (`wasm_exec::deploy`, tested

@@ -1,7 +1,7 @@
 # Provisional license — conventional Rust dual-license, matching restact.
 # Confirm before any public release.
 [package]
-name = "verbsmith"
+name = "restact-mcp"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"  # = the workspace pin; see mise.toml
@@ -10,7 +10,7 @@ publish = false
 description = "MCP bridge for REST:ACT hosts: verbs as tools, objects as resources, and a self-extending-toolset demo"
 
 [[bin]]
-name = "verbsmith"
+name = "restact-mcp"
 path = "src/main.rs"
 
 [dependencies]
@@ -32,14 +32,14 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # we hand-roll `ServerHandler` (no `#[tool]`/tool_router macros — the tool catalog is
 # built dynamically from host discovery, which the macros can't express); `server` for
 # the server-side types, `transport-io` for the stdio transport the bridge runs on,
-# `transport-streamable-http-server` (M4) for the `VERBSMITH_LISTEN` HTTP transport —
+# `transport-streamable-http-server` (M4) for the `RESTACT_MCP_LISTEN` HTTP transport —
 # settled via the M4 spike (`.superpowers/sdd/m4-spike-report.md`, gitignored): its
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP
 # request's extensions, which is how `host::bearer_override` sees the caller's own
 # `Authorization` header per-request with no extra middleware.
 rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 # M4: hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when
-# `VERBSMITH_LISTEN` is set (see transport.rs). `default-features = false` — just
+# `RESTACT_MCP_LISTEN` is set (see transport.rs). `default-features = false` — just
 # enough (`http1`, `tokio`) to nest a tower service behind a TCP listener; no need for
 # axum's extractors/multipart/etc, since all request handling stays inside rmcp.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -51,7 +51,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# M5: parses operator-supplied OpenAPI documents (`VERBSMITH_OPENAPI[_<NAME>]`) for
+# M5: parses operator-supplied OpenAPI documents (`RESTACT_MCP_OPENAPI[_<NAME>]`) for
 # derived tool schemas (openapi.rs) — canonical REST:ACT OpenAPI artifacts are YAML
 # (see `openapi/examples/*.yaml`). NOT `serde_yaml` (the obvious/original
 # crate): it's archived and carries RUSTSEC-2024-0320 (unmaintained advisory);

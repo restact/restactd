@@ -8,7 +8,7 @@
     {
       "name": "restact-client",
       "source": "./plugins/restact-client",
-      "description": "Interact with any live REST:ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events. Bundles a live MCP bridge (verbsmith).",
+      "description": "Interact with any live REST:ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events. Bundles a live MCP bridge (restact-mcp).",
       "version": "0.2.0",
       "author": {
         "name": "Nathan Byrd"

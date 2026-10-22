@@ -4,7 +4,7 @@
 //! Every path here is built from a fixed prefix plus validated pieces (a route checked by
 //! `route::invoke_route`, a topic checked by `route::data_path`, an id that is one safe
 //! segment), and a refusal sends nothing but, at most, the discovery fetch. The write gate
-//! (`VERBSMITH_ALLOW_REGISTRATIONS`) is decided by the caller; the host FEATURE gate is
+//! (`RESTACT_MCP_ALLOW_REGISTRATIONS`) is decided by the caller; the host FEATURE gate is
 //! decided here at call time, because `tools/list` may be stale.
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
@@ -12,7 +12,7 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::bridge::VerbsmithServer;
+use crate::bridge::BridgeServer;
 use crate::discovery::DiscoveryDoc;
 use crate::forge::deserialize_args;
 use crate::host::{HostClient, Invocation};
@@ -106,7 +106,7 @@ async fn discover(
     host: &HostClient,
     bearer: Option<&str>,
 ) -> Result<Result<DiscoveryDoc, CallToolResult>, McpError> {
-    VerbsmithServer::discover_for_tool(host, bearer).await
+    BridgeServer::discover_for_tool(host, bearer).await
 }
 
 /// A host reply as the tool result: `ok` builds the success from the body.

@@ -181,7 +181,7 @@ async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResu
 
 /// `{"type":"object","properties":{...},"required":[...],"additionalProperties":false}` —
 /// a REAL (not permissive) input schema per tool, matching the house pattern
-/// `mcp/src/tools.rs`'s `exact_schema` already establishes for the verbsmith
+/// `mcp/src/tools.rs`'s `exact_schema` already establishes for the restact-mcp
 /// bridge's own built-in tools (this facet does not depend on that crate — a
 /// separate binary target on a different `rmcp` major version — so the helper
 /// is duplicated here at this one small scale rather than shared).
@@ -405,7 +405,7 @@ impl RestactMcpServer {
 
         // ADR-0109 D7: the remote MCP facet is refused under delegation, for
         // every tool, whatever the grant (the consumer's agents use the
-        // verbsmith bridge over HTTP instead).
+        // restact-mcp bridge over HTTP instead).
         if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
             return Ok(response_to_tool_result(resp).await);
         }

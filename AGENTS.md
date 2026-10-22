@@ -4,7 +4,7 @@
 the frozen-contract and discovery-gating rules, the port and process cautions, and the
 orchestration model. Read it first, follow it over anything below, and do not treat this file as a
 summary of it — nothing in CLAUDE.md is restated here, deliberately. (`mcp/CLAUDE.md` adds the
-verbsmith bridge's own rules.)
+restact-mcp bridge's own rules.)
 
 This file exists only so non-Claude agents pick up the Graft section below.
 
@@ -17,9 +17,9 @@ workflows are **not parsed** — a "no hits" result over that material means *un
 
 **Read `graft/INDEX.md`'s `## Concepts` block first for anything architectural.** Six
 hand-authored concept nodes — `restact-execution-engine`, `capability-confinement`,
-`executor-backends`, `discovery-gated-features`, `http-surface`, `verbsmith-bridge` — carry the
+`executor-backends`, `discovery-gated-features`, `http-surface`, `mcp-bridge` — carry the
 seams the wiring graph cannot see (the WIT import boundary into guest code, the worker-subprocess
-wire, verbsmith's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
+wire, restact-mcp's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
 `graft ask` ranks them (tagged `[concept]`); `graft grep` does not search them. Use
 `callers`/`grep`/`skeleton` for symbols and call edges, the concept nodes for architecture, and
 CLAUDE.md and `spec/decisions/` as the authority.
