@@ -9,13 +9,12 @@
 //! INFO — `tests/debug_log_leak.rs` guards both.
 
 mod admin_tools;
+mod bearer;
 mod blobs;
 mod bridge;
 mod config;
-mod discovery;
 mod forge;
 mod guide;
-mod host;
 mod openapi;
 mod problem;
 mod registrations;
@@ -40,12 +39,12 @@ async fn main() -> anyhow::Result<()> {
         // global `config.bearer` uniformly: that would ignore per-host overrides in
         // multi-host mode.
         let client = match config.request_timeout_secs {
-            Some(secs) => host::HostClient::with_timeout(
+            Some(secs) => restact::host::HostClient::with_timeout(
                 &host_config.url,
                 host_config.bearer.clone(),
                 std::time::Duration::from_secs(secs),
             ),
-            None => host::HostClient::new(&host_config.url, host_config.bearer.clone()),
+            None => restact::host::HostClient::new(&host_config.url, host_config.bearer.clone()),
         }
         .with_context(|| format!("building HTTP client for host '{}'", host_config.name))?;
         hosts.push(client);
