@@ -289,6 +289,10 @@ struct Backends {
 fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
+        if let Err(e) = pg::resync_interval() {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
         match pg::connect(url) {
             Ok(b) => {
                 println!("store: postgresql (durable, active-active capable; ADR-0050)");

@@ -477,9 +477,13 @@ async fn connect_pool_with_retry(
 /// node per minute, which bounds how long a node can serve a stale verb or policy.
 const DEFAULT_RESYNC_INTERVAL_SECS: u64 = 60;
 
-/// Parse `RESTACT_PG_RESYNC_INTERVAL_SECS`: whole seconds, at least 1. There is no "off":
-/// the periodic reconcile is what bounds convergence, so `0` and non-numbers are refused.
-pub(crate) fn resync_interval() -> io::Result<Duration> {
+/// Largest accepted `RESTACT_PG_RESYNC_INTERVAL_SECS` (one day): a longer interval is no bound.
+const MAX_RESYNC_INTERVAL_SECS: u64 = 86_400;
+
+/// Parse `RESTACT_PG_RESYNC_INTERVAL_SECS`: whole seconds, 1 to 86400. There is no "off":
+/// the periodic reconcile is what bounds convergence, so `0`, non-numbers and anything above
+/// a day are refused.
+pub fn resync_interval() -> io::Result<Duration> {
     match std::env::var("RESTACT_PG_RESYNC_INTERVAL_SECS") {
         Err(std::env::VarError::NotPresent) => parse_resync_interval(None),
         Err(e) => Err(io::Error::other(format!("RESTACT_PG_RESYNC_INTERVAL_SECS: {e}"))),
@@ -491,9 +495,9 @@ fn parse_resync_interval(raw: Option<&str>) -> io::Result<Duration> {
     match raw {
         None => Ok(Duration::from_secs(DEFAULT_RESYNC_INTERVAL_SECS)),
         Some(v) => match v.trim().parse::<u64>() {
-            Ok(n) if n >= 1 => Ok(Duration::from_secs(n)),
+            Ok(n) if (1..=MAX_RESYNC_INTERVAL_SECS).contains(&n) => Ok(Duration::from_secs(n)),
             _ => Err(io::Error::other(format!(
-                "RESTACT_PG_RESYNC_INTERVAL_SECS must be a whole number of seconds, at least 1 (got '{v}')"
+                "RESTACT_PG_RESYNC_INTERVAL_SECS must be a whole number of seconds from 1 to 86400 (got '{v}')"
             ))),
         },
     }
@@ -559,7 +563,8 @@ pub(crate) mod tests {
     fn resync_interval_defaults_and_refuses_zero_and_junk() {
         assert_eq!(parse_resync_interval(None).unwrap(), Duration::from_secs(60));
         assert_eq!(parse_resync_interval(Some(" 5 ")).unwrap(), Duration::from_secs(5));
-        for bad in ["0", "", "abc", "-1", "1.5"] {
+        assert_eq!(parse_resync_interval(Some("86400")).unwrap(), Duration::from_secs(86_400));
+        for bad in ["0", "", "abc", "-1", "1.5", "86401", "18446744073709551615"] {
             let e = parse_resync_interval(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("RESTACT_PG_RESYNC_INTERVAL_SECS"), "{bad}: {e}");
         }

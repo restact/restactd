@@ -28,11 +28,12 @@ pub(crate) struct FaultStore {
     blob_reads: AtomicUsize,
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     snapshots_hooked: AtomicUsize,
+    after_blob: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0) })
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -62,6 +63,7 @@ impl FaultStore {
     pub(crate) fn snapshot_hooks_run(&self) -> usize {
         self.snapshots_hooked.load(Ordering::SeqCst)
     }
+    pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) { *self.after_blob.lock().unwrap() = Some(f); }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
@@ -79,7 +81,10 @@ impl Store for FaultStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
         self.blob_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get_blob(a)
+        let r = self.inner.get_blob(a);
+        let hook = self.after_blob.lock().unwrap().take();
+        if let Some(f) = hook { f(); }
+        r
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {

@@ -159,6 +159,22 @@ struct Entry {
     stamp: u64,
 }
 
+/// A local removal of an uploaded `(path, verb)`, stamped from the same sequence as entries.
+struct Tombstone {
+    path: Vec<Seg>,
+    verb: String,
+    stamp: u64,
+}
+
+/// Clears the thread's reconcile floor when dropped (also on unwind).
+struct FloorGuard(Option<u64>);
+
+impl Drop for FloorGuard {
+    fn drop(&mut self) {
+        RECONCILE_FLOOR.with(|c| c.set(self.0));
+    }
+}
+
 thread_local! {
     /// While set, an `insert` on this thread leaves an entry that was written locally after the
     /// floor alone (see [`Registry::with_floor`]).
@@ -171,6 +187,16 @@ pub struct Registry {
     inner: RwLock<Vec<Entry>>,
     /// Monotonic write sequence: every insert takes the next value as its entry's stamp.
     seq: std::sync::atomic::AtomicU64,
+    /// Local removals newer than the oldest running reconcile's floor. An `insert` under a
+    /// floor skips a key removed after it, so a read older than the removal cannot re-add the
+    /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
+    tombs: std::sync::Mutex<Vec<Tombstone>>,
+    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
+    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    reconcile: std::sync::Mutex<()>,
+    /// Records that failed to index and were already logged (`route|sha`), so a record that stays
+    /// unindexable is reported once, not at every reconcile.
+    warned: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Registry {
@@ -188,16 +214,52 @@ impl Registry {
     /// Run `f` with the reconcile floor `floor` (from [`mark`](Self::mark)) set on this thread:
     /// every `insert` inside `f` skips a same-key entry written after `floor`.
     pub fn with_floor<R>(&self, floor: u64, f: impl FnOnce() -> R) -> R {
-        let prev = RECONCILE_FLOOR.with(|c| c.replace(Some(floor)));
-        let r = f();
-        RECONCILE_FLOOR.with(|c| c.set(prev));
-        r
+        let _restore = FloorGuard(RECONCILE_FLOOR.with(|c| c.replace(Some(floor))));
+        f()
+    }
+
+    /// Enter a reconcile: hold the returned guard for its whole duration. Returns the floor
+    /// (taken after the lock, so before the store read) and drops tombstones at or below it,
+    /// which no reconcile from here on can need.
+    pub fn begin_reconcile(&self) -> (std::sync::MutexGuard<'_, ()>, u64) {
+        let guard = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
+        let floor = self.mark();
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.stamp > floor);
+        (guard, floor)
+    }
+
+    /// True the first time `key` is reported (the caller logs); false until [`warned_clear`].
+    pub fn warn_first(&self, key: String) -> bool {
+        self.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+    }
+
+    /// Forget a reported record once it indexes, so a later failure is reported again.
+    pub fn warned_clear(&self, key: &str) {
+        self.warned.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    /// The sha256 of the UPLOADED entry at exactly `(object_path, verb)`, if any.
+    pub fn uploaded_sha(&self, object_path: &str, verb: &str) -> Option<String> {
+        let path = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native).map(|e| e.dv.sha256.clone())
+    }
+
+    fn tombstone(&self, path: Vec<Seg>, verb: String) {
+        let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).push(Tombstone { path, verb, stamp });
     }
 
     /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
     /// resolves 404 until bootstrap / new deploys repopulate the index.
     pub fn clear(&self) {
-        self.inner.write_safe().clear();
+        let mut w = self.inner.write_safe();
+        let gone: Vec<(Vec<Seg>, String)> =
+            w.iter().filter(|e| !e.is_native).map(|e| (e.path.clone(), e.verb.clone())).collect();
+        w.clear();
+        for (path, verb) in gone {
+            self.tombstone(path, verb);
+        }
     }
 
     /// Find a data-property `name` in `names` that is already declared by a
@@ -240,6 +302,13 @@ impl Registry {
             if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
                 return;
             }
+            if !is_native
+                && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
+            {
+                return;
+            }
+        } else if !is_native {
+            self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
         }
         w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -480,7 +549,9 @@ impl Registry {
         let mut w = self.inner.write_safe();
         let before = w.len();
         w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
-        w.len() != before
+        let removed = w.len() != before;
+        self.tombstone(path, verb.to_string());
+        removed
     }
 
     /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.

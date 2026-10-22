@@ -147,9 +147,9 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   PG_CONTAINER="restact-pg-test-$$"
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p 5433:5432 postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
+    -p "${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
   for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
-  export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:5433/restact"
+  export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
@@ -1039,7 +1039,7 @@ else
   # own LISTEN connection was re-established can heal it.
   for sub in reconnect periodic; do
     truncate_all
-    if [ "$sub" = reconnect ]; then iv=3600; else iv=2; fi
+    if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi
     start_two RESTACT_PG_RESYNC_INTERVAL_SECS=$iv || exit 2
     hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
       --data-binary 'function invoke(i){return "rs:"+i;}' \
@@ -1049,7 +1049,7 @@ else
     ok "P/$sub: execute=public verb is invokable by bob on B"
     # B's listener is up and its start-up reconcile has run: a slow boot must not let that first
     # reconcile read the revoked row and heal the case for the wrong reason.
-    listening() { pg_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%'"; }
+    listening() { pg_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_deployments%'"; }
     poll_ge 1 listening || { bad "P/$sub: node B never showed a LISTEN backend (got '$POLL_GOT')"; continue; }
     sleep 3
     # The revoke: reaches the store, sends no notification.
@@ -1062,8 +1062,8 @@ else
     [ "$c" = 200 ] && ok "P/$sub: B has not applied the unnotified revoke yet (HTTP $c)" \
       || { [ "$sub" = reconnect ] && bad "P/$sub: B applied the revoke with no notification and no reconnect (HTTP $c); the case proves nothing"; }
     if [ "$sub" = reconnect ]; then
-      killed=$(pg_sql "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%') t")
-      [ "${killed:-0}" -ge 1 ] 2>/dev/null && ok "P/reconnect: terminated B's LISTEN backend ($killed)" \
+      killed=$(pg_sql "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_deployments%') t")
+      [ "${killed:-0}" -ge 1 ] 2>/dev/null && ok "P/reconnect: terminated B's deployment LISTEN backend ($killed)" \
         || { bad "P/reconnect: found no LISTEN backend for node B to terminate (got '$killed')"; continue; }
     fi
     if poll_eq ok not_200 "$B"; then

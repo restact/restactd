@@ -4007,6 +4007,109 @@ mod tests {
         assert!(node.resolve_kind("gone:run").is_none(), "an older snapshot must not resurrect a removed verb");
     }
 
+    /// A local removal is not undone by a reload that read the store before the removal
+    /// (the single-route reload path).
+    #[test]
+    fn reload_route_does_not_undo_a_local_removal() {
+        let demo = demo_component().expect("demo.wasm");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let racer = node.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_route("gone:run");
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(node.resolve_kind("gone:run").is_none(), "a reload re-added a verb this node removed after its read");
+    }
+
+    /// A removal that lands between a reconcile's snapshot and its insert (during the code
+    /// blob read of a changed record) is not undone.
+    #[test]
+    fn reload_all_does_not_undo_a_removal_during_its_blob_read() {
+        let demo = demo_component().expect("demo.wasm");
+        let other = word_count_component().expect("word_count.wasm");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_route("gone:run");
+        assert!(node_b.resolve_kind("gone:run").is_some());
+        // The peer ships new code, so B's reconcile must read the new blob.
+        node_a.deploy("gone:run", &other, deploy_opts()).expect("redeploy");
+        let racer = node_b.clone();
+        store.after_next_get_blob(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("gone:run").is_none(), "reload_all re-added a verb removed during the reconcile");
+    }
+
+    /// A reconcile of a record whose code the node already runs reads no blob, and still
+    /// applies the record's changed policy.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_code() {
+        let demo = demo_component().expect("demo.wasm");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("same:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("same:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged record must not re-read its code");
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("same:run", &demo, o).expect("policy change");
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert!(node_b.verb_policy("same:run").unwrap().execute.is_empty(), "the policy change is applied");
+        assert_eq!(store.blob_reads(), reads, "a policy-only change must not re-read its code");
+    }
+
+    /// Reconciles are serialized: a periodic reconcile that began with an older snapshot cannot
+    /// outrank, or be outranked by, a peer-notification reload of a newer record.
+    #[test]
+    fn a_concurrent_reconcile_does_not_suppress_a_peer_policy_change() {
+        use std::sync::mpsc::channel;
+        let demo = demo_component().expect("demo.wasm");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("pol:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        assert!(!node_b.verb_policy("pol:run").unwrap().execute.is_empty());
+        let (snap_tx, snap_rx) = channel::<()>();
+        let (go_tx, go_rx) = channel::<()>();
+        // B's periodic reconcile: pause after its snapshot, until the route reload has read the
+        // newer record (or, if reconciles are serialized, a short wait elapses).
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let _ = snap_tx.send(());
+            let _ = go_rx.recv_timeout(std::time::Duration::from_millis(600));
+        }));
+        let periodic = node_b.clone();
+        let t = std::thread::spawn(move || periodic.reload_all());
+        snap_rx.recv().expect("snapshot taken");
+        // The peer revokes execute after the periodic snapshot.
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("pol:run", &demo, o).expect("peer revoke");
+        // B's NOTIFY-driven reload reads the new record; when it reads the code blob the periodic
+        // reconcile is released to apply its older snapshot.
+        store.after_next_get_blob(Box::new(move || {
+            let _ = go_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }));
+        node_b.reload_route("pol:run");
+        t.join().expect("periodic");
+        assert!(store.deployment("pol:run").unwrap().unwrap().execute.is_empty());
+        assert!(
+            node_b.verb_policy("pol:run").unwrap().execute.is_empty(),
+            "the peer's revoke was suppressed by a concurrent reconcile's older snapshot"
+        );
+    }
+
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
     /// `registry.insert` + `notify_registry_change` path an ordinary redeploy
     /// takes (D4's own text: "a direct write would leave PG peer nodes serving

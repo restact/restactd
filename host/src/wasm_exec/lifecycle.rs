@@ -379,8 +379,9 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
-        // Taken before the store read: an entry this node writes after it is newer than the read.
-        let floor = self.ctx.registry.mark();
+        // Reconciles run one at a time; the floor is taken before the store read, so anything
+        // this node writes or removes after it is newer than the read.
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
         // scan `deployments` once per node per deploy.
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
@@ -416,14 +417,17 @@ impl WasmtimeExecutor {
     /// during a disconnect can't leave a route permanently stale (the control-plane
     /// analogue of the event catch-up drain).
     ///
-    /// Read-your-writes: the snapshot is older than anything this node writes while the
-    /// reconcile runs. Entries written after the snapshot began (see `Registry::mark`) are
-    /// neither replaced nor dropped, a drop candidate is re-checked against the store, and a
-    /// route absent from the registry is re-read before it is re-added (a local removal since
-    /// the snapshot must not be undone). A verb that is in the store is never dropped.
+    /// Reconciles are serialized, so a snapshot is never older than an earlier reconcile's
+    /// result. Read-your-writes: the snapshot is older than anything this node writes or removes
+    /// while the reconcile runs. An entry written after the snapshot began (see
+    /// `Registry::mark`) is neither replaced nor dropped, a removal made after it is not undone
+    /// (the registry keeps a tombstone until the next reconcile), and a drop candidate is
+    /// re-checked against the store. A verb that is in the store is never dropped.
+    /// Per tick this reads the deployments table once, plus one indexed single-row read per
+    /// registry entry the snapshot lacks, plus the code blob of a record whose code changed.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_all(&self) {
-        let floor = self.ctx.registry.mark();
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
@@ -442,12 +446,12 @@ impl WasmtimeExecutor {
         // Drop entries the store no longer carries (a peer removed them during a gap), each
         // re-checked against the store with an indexed single-row read first.
         for d in self.ctx.registry.descriptors() {
-            if want.contains(&d.route) {
-                continue;
+            let (object_path, verb) = split_route(&d.route);
+            if want.contains(&d.route) || !self.ctx.registry.exists_exact_uploaded(object_path, verb) {
+                continue; // in the store, or a native default (never stored)
             }
             match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
                 Ok(None) => {
-                    let (object_path, verb) = split_route(&d.route);
                     self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
                 }
                 Ok(Some(_)) => {}
@@ -461,21 +465,7 @@ impl WasmtimeExecutor {
             }
         }
         for rec in &recs {
-            let (object_path, verb) = split_route(&rec.route);
-            if self.ctx.registry.exists_exact_uploaded(object_path, verb) {
-                self.ctx.registry.with_floor(floor, || self.index_one(rec));
-                continue;
-            }
-            // Not in the registry: new from a peer, or removed here since the snapshot.
-            match self.store.deployment(&crate::registry::canonical_route(&rec.route)) {
-                Ok(Some(fresh)) => {
-                    self.ctx.registry.with_floor(floor, || self.index_one(&fresh));
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.ctx.registry.with_floor(floor, || self.index_one(rec));
-                }
-            }
+            self.ctx.registry.with_floor(floor, || self.index_one(rec));
         }
     }
 
@@ -489,32 +479,52 @@ impl WasmtimeExecutor {
         // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
         // 201) -- escaped once for all three rehydration warnings below.
         let route_esc = crate::egress::escape_field(&rec.route);
-        let indexed = match self.store.get_blob(&rec.sha256) {
-            Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: skip '{}': {e:?}", route_esc
-                    );
+        let warn_key = format!("{}|{}", rec.route, rec.sha256);
+        // A record whose registered entry already runs this code needs no blob read: the code
+        // was read and checked when that entry was indexed, and only the record's other fields
+        // (policy, limits, properties) can differ.
+        let (object_path, verb) = split_route(&rec.route);
+        let same_code = !rec.imports.is_empty()
+            && self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
+        let indexed = if same_code {
+            self.index_record_with(rec, None).is_ok()
+        } else {
+            match self.store.get_blob(&rec.sha256) {
+                Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if self.ctx.registry.warn_first(warn_key.clone()) {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                "warning: skip '{}': {e:?}", route_esc
+                            );
+                        }
+                        false
+                    }
+                },
+                Ok(None) => {
+                    if self.ctx.registry.warn_first(warn_key.clone()) {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: blob {} missing for '{}'", rec.sha256, route_esc
+                        );
+                    }
                     false
                 }
-            },
-            Ok(None) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: blob {} missing for '{}'", rec.sha256, route_esc
-                );
-                false
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: blob read failed for '{}': {e}", route_esc
-                );
-                false
+                Err(e) => {
+                    if self.ctx.registry.warn_first(warn_key.clone()) {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: blob read failed for '{}': {e}", route_esc
+                        );
+                    }
+                    false
+                }
             }
         };
+        if indexed {
+            self.ctx.registry.warned_clear(&warn_key);
+        }
         // A source verb's runtime is registered by every node at startup, but re-affirm it
         // from the record (idempotent) so a reload is self-contained (a process-isolation
         // worker never runs bootstrap; a restart whose runner file is gone still has the
@@ -541,19 +551,32 @@ impl WasmtimeExecutor {
         rec: &DeploymentRecord,
         bytes: &[u8],
     ) -> std::result::Result<(), DeployError> {
+        self.index_record_with(rec, Some(bytes))
+    }
+
+    /// [`index_record`](Self::index_record) with the code bytes optional: `None` is for a
+    /// record whose code is already registered and whose imports are persisted.
+    fn index_record_with(
+        &self,
+        rec: &DeploymentRecord,
+        bytes: Option<&[u8]>,
+    ) -> std::result::Result<(), DeployError> {
         // A record from before ADR-0024 retired the core-module path points at
         // core-module bytes (no source binding, not a component) — it would
         // 500-trap at invoke. Skip it at load with a clear message rather than
         // indexing a landmine that masquerades as healthy in discovery.
-        if rec.source_sha256.is_none() && !looks_like_component(bytes) {
-            return Err(DeployError::InvalidComponent(
-                "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
-            ));
+        if let Some(bytes) = bytes {
+            if rec.source_sha256.is_none() && !looks_like_component(bytes) {
+                return Err(DeployError::InvalidComponent(
+                    "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
+                ));
+            }
         }
         let imports = if !rec.imports.is_empty() {
             rec.imports.clone()
         } else {
             // Backward compatibility: older manifests didn't persist imports.
+            let bytes = bytes.ok_or_else(|| DeployError::Io("code bytes missing".into()))?;
             let (_code, imports) = self.compile_code(bytes)?;
             imports
         };
