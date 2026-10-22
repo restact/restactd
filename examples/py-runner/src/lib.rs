@@ -675,15 +675,16 @@ mod tests {
             extra.is_empty() && missing.is_empty(),
             "verb-visible names drifted. unexpected: {extra:?}; missing: {missing:?}"
         );
-        // The runner's own names are a subset of the pin, and `llm` is not among them.
-        for n in EXTERNALS.iter().chain(["obj", "caller"].iter()) {
+        // The runner's own names are a subset of the pin; `llm` (ADR-0095 D3, restact#558) is the
+        // third host dataclass beside `obj` and `caller`.
+        for n in EXTERNALS.iter().chain(["obj", "caller", "llm"].iter()) {
             assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
         }
-        assert!(!PINNED_NAMES.contains(&"llm"), "the py-runner binds no llm global");
+        assert!(PINNED_NAMES.contains(&"llm"), "the py-runner binds the llm global");
     }
 
     /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`compose`/`publish` and the `obj`/`caller` host dataclasses.
+    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
     const PINNED_NAMES: &[&str] = &[
         "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "Ellipsis", "Exception",
         "False", "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError",
@@ -697,7 +698,7 @@ mod tests {
         "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
         "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
         "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-        "obj", "caller", "log", "compose", "publish",
+        "obj", "caller", "llm", "log", "compose", "publish",
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
@@ -725,7 +726,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["claim", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["claim", "complete", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -860,6 +861,70 @@ mod tests {
         }
         let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
         assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+    }
+
+    /// restact#558: `llm` resolves as a global, like `obj` and `caller`.
+    #[test]
+    fn llm_global_resolves() {
+        assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
+    }
+
+    /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
+    /// `invalid-input` code and names the field, before any host call (the imports are
+    /// wasm-only, so a native run can only reach the reader's refusals). Same rules as the
+    /// JavaScript binding's `read_completion_request`.
+    #[test]
+    fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
+        let good = r#"[{"role": "user", "content": "hi"}]"#;
+        let c = r#""connector": "ws/1/connectors/c""#;
+        for (req, field) in [
+            (format!(r#"{{"messages": {good}}}"#), "connector"),
+            (format!(r#"{{"connector": None, "messages": {good}}}"#), "connector"),
+            (format!(r#"{{"connector": 5, "messages": {good}}}"#), "connector"),
+            (format!(r#"{{{c}}}"#), "messages"),
+            (format!(r#"{{{c}, "messages": None}}"#), "messages"),
+            (format!(r#"{{{c}, "messages": []}}"#), "messages"),
+            (format!(r#"{{{c}, "messages": "hi"}}"#), "messages"),
+            (format!(r#"{{{c}, "messages": ["hi"]}}"#), "messages"),
+            (format!(r#"{{{c}, "messages": [{{"content": "hi"}}]}}"#), "role"),
+            (format!(r#"{{{c}, "messages": [{{"role": 1, "content": "hi"}}]}}"#), "role"),
+            (format!(r#"{{{c}, "messages": [{{"role": "user"}}]}}"#), "content"),
+            (format!(r#"{{{c}, "messages": [{{"role": "user", "content": 7}}]}}"#), "content"),
+            (format!(r#"{{{c}, "messages": {good}, "system": 5}}"#), "system"),
+            (format!(r#"{{{c}, "messages": {good}, "model": 5}}"#), "model"),
+            (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": "x"}}"#), "max_output_tokens"),
+            (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": -1}}"#), "max_output_tokens"),
+            (format!(r#"{{{c}, "messages": {good}, "temperature": "hot"}}"#), "temperature"),
+        ] {
+            let script = format!("def invoke(i):\n    return llm.complete({req})\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {req}"));
+            assert_eq!(e.code, "invalid-input", "{req}: {e:?}");
+            assert!(e.message.contains(field), "{req}: the detail must name `{field}`: {e:?}");
+        }
+    }
+
+    /// restact#558: `None` counts as left out, so a request whose optional members are all
+    /// `None` fails on the first genuinely missing member, not on a type complaint about a
+    /// `None` (the reader checks `connector`, then the optionals, then `messages`).
+    #[test]
+    fn llm_complete_treats_none_as_left_out() {
+        let script = "def invoke(i):\n    return llm.complete({\"connector\": \"ws/1/connectors/c\", \"system\": None, \"model\": None, \"max_output_tokens\": None, \"temperature\": None})\n";
+        let e = run(script.as_bytes(), b"").expect_err("messages is still required");
+        assert_eq!(e.code, "invalid-input", "{e:?}");
+        assert!(e.message.contains("messages"), "{e:?}");
+    }
+
+    /// restact#558: a call that is not one dict argument never reaches the host either.
+    #[test]
+    fn llm_complete_refuses_a_non_dict_argument() {
+        for call in ["llm.complete()", "llm.complete('hi')", "llm.complete(['hi'])", "llm.complete(1, 2)"] {
+            let script = format!("def invoke(i):\n    return {call}\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {call}"));
+            assert!(
+                !e.message.contains("NameError") && !e.message.contains("is not defined"),
+                "{call}: refused as an undefined name, not as a bad argument: {e:?}"
+            );
+        }
     }
 
     /// Generators and `match` are still refused at upload; classes now compile.
