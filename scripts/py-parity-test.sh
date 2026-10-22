@@ -25,7 +25,8 @@
 #       that loses nothing under concurrency, at most one winner of two racing swaps;
 #   (4) identity: `caller.invoker()` is `None` unless deployed `?invoker=1`, then names the real
 #       caller under `runs_as=owner`; `caller.actor()` is `None` without delegation;
-#   (5) every cell on both executor backends (in-process and `RESTACT_ISOLATION=process`).
+#   (5) the path, query, set_at_if and identity cells on both executor backends (in-process and
+#       `RESTACT_ISOLATION=process`); the cap leg and the HS256 leg run in-process only.
 # Needs the Python runner (scripts/build-py-runner.sh); RESTACT_PY_RUNNER_WASM overrides its path.
 set -u
 

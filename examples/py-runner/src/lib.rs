@@ -499,7 +499,8 @@ fn str_member(o: ObjectRef<'_>, name: &str, what: &str) -> Result<String, String
 
 /// The `obj.query(...)` arguments, read into the WIT tuple. Every one is optional and
 /// defaults to the WIT default (whole store, path order, ascending, no predicate, the
-/// host cap, first page). A malformed one is `invalid-input`, as the JS runner raises.
+/// host cap, first page). A malformed one is `invalid-input` here; the JS runner raises an untagged conversion
+/// error (`script-error`). Both reach the caller as 422.
 type QueryArgs = (String, Option<String>, bool, Option<(String, String)>, u32, Option<object::QueryCursor>);
 
 fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {

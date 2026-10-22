@@ -145,8 +145,11 @@ if TYPE_CHECKING:
     from restact import obj, caller, log, compose
 ```
 
-The Python runner provides no `obj.path`, `obj.set_at_if`, `obj.query`, `caller.invoker`,
-`caller.actor` or `llm`, and neither file declares them. Python arguments are positional only.
+The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
+`obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
+`caller.actor()` and `caller.invoker()`, and the stubs declare them. `query` and `set_at_if` take their
+arguments by keyword as well as by position; every other call is positional only. The runner
+provides no `llm`, and neither file declares it.
 
 ## Status
 

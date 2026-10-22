@@ -231,9 +231,9 @@ pub(crate) fn complete(
         }
     };
     let requested_model = req.model.clone();
-    let mut plane: Option<BudgetPlane> = None;
-    let mut provider: Option<&'static str> = None;
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut plane, &mut provider);
+    let mut out = DispatchOut::default();
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut out);
+    let DispatchOut { plane, provider } = out;
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
     // refusal before any `Prepared` exists).
@@ -427,7 +427,14 @@ struct LlmConnectorRecord {
     pricing: Option<Pricing>,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What `dispatch` reports back besides its result: the budget plane it opened (see the module
+/// doc) and the registered provider the connector record named, once it resolved.
+#[derive(Default)]
+struct DispatchOut {
+    plane: Option<BudgetPlane>,
+    provider: Option<&'static str>,
+}
+
 fn dispatch(
     ctx: &ExecCtx,
     cfg: &EgressConfig,
@@ -435,8 +442,7 @@ fn dispatch(
     billed_principal: &Principal,
     verb: &str,
     req: &CompletionRequest,
-    plane_out: &mut Option<BudgetPlane>,
-    provider_out: &mut Option<&'static str>,
+    out: &mut DispatchOut,
 ) -> Result<MediatedResponse, LlmError> {
     // D2.1 (ADR-0094, reused): a credentialed call on behalf of nobody is
     // unattributable.
@@ -492,7 +498,7 @@ fn dispatch(
     }
     let parsed = validate_llm_record(&req.connector, &record)?;
     // The metering label: set only once the record names a registered provider.
-    *provider_out = Some(parsed.provider);
+    out.provider = Some(parsed.provider);
     // D3 caps, each refused BEFORE the send.
     if req.messages.len() > MAX_MESSAGES {
         return Err(EgressError::new(
@@ -712,7 +718,7 @@ fn dispatch(
         // everything from here on (the send itself, and any post-send
         // failure — timeout, upstream error, scrub failure) reconciles at
         // the estimate, conservative, never zero.
-        *plane_out = Some(BudgetPlane {
+        out.plane = Some(BudgetPlane {
             budget: budget_ref,
             reservation,
             wall_budget,
@@ -884,7 +890,7 @@ fn validate_llm_record(
     // has exactly one row, so every non-`anthropic-messages/v1` value is
     // UNREGISTERED, not merely unimplemented, and the wrong code was being
     // returned for it.
-    if !REGISTERED_PROVIDERS.contains(&provider.as_str()) {
+    let Some(registered) = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider.as_str()) else {
         return Err(EgressError::new(
             egress::EGRESS_CONNECTOR_INVALID,
             format!(
@@ -892,7 +898,7 @@ fn validate_llm_record(
                  registered row in the REST:ACT LLM Providers registry; rule egress-connector-invalid"
             ),
         ));
-    }
+    };
     if provider != ANTHROPIC_MESSAGES_V1 {
         // Reachable once a second row registers and this host has not yet
         // shipped its adapter — a host MAY retire/not-yet-implement an
@@ -1073,9 +1079,8 @@ fn validate_llm_record(
         }
     };
 
-    let provider = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider.as_str()).unwrap_or(ANTHROPIC_MESSAGES_V1);
     Ok(LlmConnectorRecord {
-        provider,
+        provider: registered,
         destination,
         secret_ref,
         models_default,
@@ -2736,8 +2741,8 @@ mod tests {
             ],
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
-        let mut plane: Option<BudgetPlane> = None;
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane, &mut None)
+        let mut out = DispatchOut::default();
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut out)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8 (T24b.72 fix round 3): assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,
@@ -2745,7 +2750,7 @@ mod tests {
         // is self-detecting rather than silently passing this test.
         assert_eq!(err.code, egress::SECRET_DENIED);
         assert!(
-            plane.is_none(),
+            out.plane.is_none(),
             "m-1: plane_out must stay None on a pre-send failure — otherwise complete's post-parse \
              reconcile ALSO runs for a reservation `dispatch` already released"
         );
