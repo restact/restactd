@@ -22123,7 +22123,7 @@ async fn create_only_put_does_not_bypass_write_authority() {
     assert_eq!(
         s,
         StatusCode::FORBIDDEN,
-        "a non-owner's create-only PUT on an existing object is 403, never 412 (RFC 9110 13.2.2: authority first)"
+        "a non-owner's create-only PUT on an existing object is 403, never 412 (RFC 9110 13.2.1: authority first)"
     );
     let (s, body) = get_as(&st, "/v1/co182/owned", &alice).await;
     assert_eq!(s, StatusCode::OK);
@@ -22163,7 +22163,7 @@ async fn etag182(st: &Arc<AppState>, uri: &str, token: Option<&str>) -> String {
 
 /// I4: a caller who may not write is refused 403 for `If-None-Match: *` on an
 /// ABSENT and on an EXISTING object under a governed tree (ADR-0062 creation gate),
-/// and for a matching and a non-matching `If-Match`, never 412 (RFC 9110 13.2.2).
+/// and for a matching and a non-matching `If-Match`, never 412 (RFC 9110 13.2.1).
 #[tokio::test]
 async fn non_writer_gets_403_not_412_for_either_precondition_header() {
     let st = auth_state_governed();

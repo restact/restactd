@@ -180,7 +180,7 @@ impl WasmtimeExecutor {
     /// `pre` carries the data-plane `If-Match` / `If-None-Match` preconditions
     /// (`None` = unconditional). They are evaluated against the object's
     /// caller-readable representation INSIDE the write lock, after the write
-    /// authorization gates (RFC 9110 13.2.2: a caller who may not write gets `403`,
+    /// authorization gates (RFC 9110 13.2.1: a caller who may not write gets `403`,
     /// never a `412` that would reveal whether the object exists), so the check and
     /// the write it guards are one atomic compare-and-swap (ADR-0061): two racing
     /// conditional PUTs resolve to one `NO_CONTENT` and one `PreconditionFailed`
@@ -375,7 +375,7 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
         // Reserved internal keys are not client-addressable objects (a
         // `DELETE /v1/@shared/<def>` would forge component-private state, review C1).
@@ -402,20 +402,6 @@ impl WasmtimeExecutor {
             let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
                 InvokeError::Unavailable("the object store could not be read".to_string())
             })?;
-            // Atomic conditional DELETE (ADR-0061): the `If-Match` is now checked
-            // INSIDE the lock against the same reloaded state the delete gate reads,
-            // so a conditional delete and a racing conditional write can't both win.
-            // Evaluated before the existence/policy gate — an `If-Match` on an absent
-            // object is a 412 (it satisfies no validator), matching the prior
-            // handler-level ordering (412 takes precedence over 404).
-            if let Some(want) = if_match {
-                self.ctx.check_precondition(
-                    object_path,
-                    principal,
-                    &attrs,
-                    &WritePrecondition::IfMatch(want.to_string()),
-                )?;
-            }
             if attrs.is_empty() {
                 return Err(InvokeError::NotFound);
             }
@@ -444,6 +430,13 @@ impl WasmtimeExecutor {
                     "'{}' may not delete object '{object_path}'",
                     principal.label()
                 )));
+            }
+            // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
+            // `If-Match` / `If-None-Match` run here, inside the lock, after the
+            // existence and delete-authority gates, so a caller who may not
+            // delete gets `403` and an absent object `404`, never `412`.
+            if let Some(pre) = pre {
+                self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
             }
             // Snapshot NOW: the delete gate above just confirmed this delete
             // proceeds, and `attrs` is exactly the object's state the instant before
@@ -675,7 +668,7 @@ filled: delete and recreate the slot as the anchor owner"
             }
 
             // `If-None-Match: *` (restact#182): create-only. After every
-            // authorization gate above (RFC 9110 13.2.2) and before any backend
+            // authorization gate above (RFC 9110 13.2.1) and before any backend
             // I/O, so a refused write never rotates the backend. The mount's
             // values are never readable, so there is no ETag to compare.
             if create_only && !was_created {
@@ -1475,7 +1468,7 @@ impl ExecCtx {
             drop(effective);
             // Data-plane `If-Match` / `If-None-Match` (ADR-0061, restact#182): after
             // the authorization gates, so an unauthorized caller never learns
-            // whether the object exists (RFC 9110 13.2.2).
+            // whether the object exists (RFC 9110 13.2.1).
             if let Some(WritePrecondition::Http(pre)) = &precondition {
                 self.check_http_preconditions(object_path, principal, &fresh, pre)?;
             }
@@ -1635,7 +1628,7 @@ impl ExecCtx {
                 )));
             }
             // `If-Match` / `If-None-Match` against the blob ETag, after the two
-            // authorization gates above (RFC 9110 13.2.2).
+            // authorization gates above (RFC 9110 13.2.1).
             if let Some(pre) = &pre {
                 self.check_http_preconditions(path, principal, &attrs, pre)?;
             }
@@ -2464,9 +2457,22 @@ impl ExecCtx {
         current: &BTreeMap<String, String>,
         pre: &crate::Preconditions,
     ) -> std::result::Result<(), InvokeError> {
+        // A malformed header is refused here, after the caller's authority was
+        // established by the gates that precede this call.
+        if let Some(m) = &pre.invalid {
+            return Err(InvokeError::Refused { code: MALFORMED_PRECONDITION.into(), detail: m.clone() });
+        }
         let etag = self.current_etag(object_path, principal, current);
         if let Some(want) = &pre.if_match {
-            if !etag.as_deref().is_some_and(|t| want.admits_strong(t)) {
+            // `*` asks only whether a current representation exists, the same
+            // test `If-None-Match: *` uses, so a caller who may write an object
+            // but not read it can pass it and learns nothing new. A tag list
+            // needs a representation the caller can compare.
+            let satisfied = match want {
+                crate::EntityTags::Star => !current.is_empty(),
+                tags => etag.as_deref().is_some_and(|t| tags.admits_strong(t)),
+            };
+            if !satisfied {
                 return Err(InvokeError::PreconditionFailed(format!(
                     "If-Match did not match the current state of /v1/{object_path}"
                 )));
@@ -2891,16 +2897,23 @@ impl ExecCtx {
     }
 }
 
+/// The host-internal `Refused` code for a malformed `If-Match` / `If-None-Match`;
+/// the data plane answers it `400 invalid-input` (it is not a reserved code).
+pub(crate) const MALFORMED_PRECONDITION: &str = "malformed-precondition";
+
 /// An atomic write precondition (ADR-0061 CAS), evaluated inside the object's write
 /// lock so the check and the write it guards are one compare-and-swap.
 pub(crate) enum WritePrecondition {
-    /// Data-plane `If-Match`: the object's caller-readable-representation ETag must
-    /// satisfy `want` (a `*`, or a comma-list of validators — RFC 9110 §13.1.1).
-    /// An absent (or read-denied) object satisfies no validator → `PreconditionFailed`.
+    /// An `If-Match` given as a raw header string, used by the budget ledger's
+    /// own conditional writes: the object's caller-readable-representation ETag
+    /// must satisfy `want` (a `*`, or a comma-list of validators, RFC 9110
+    /// 13.1.1). An absent (or read-denied) object satisfies no validator and
+    /// gives `PreconditionFailed`. No HTTP request reaches this variant; the
+    /// data plane uses `Http`.
     IfMatch(String),
     /// The data-plane `If-Match` / `If-None-Match` pair on a write (RFC 9110
-    /// 13.1.1, 13.1.2). Unlike the host-internal `IfMatch` above it is evaluated
-    /// AFTER the write authorization gates (RFC 9110 13.2.2), so a caller who may
+    /// 13.1.1, 13.1.2). Unlike `IfMatch` above it is evaluated
+    /// AFTER the write authorization gates (RFC 9110 13.2.1), so a caller who may
     /// not write the object gets `403`, never a `412` that would reveal whether it
     /// exists. `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),

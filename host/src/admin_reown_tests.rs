@@ -1433,8 +1433,8 @@ impl Executor for ConflictExec {
         self.inner.object_policy(p, who, raw)
     }
     fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
-    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, if_match: Option<&str>) -> Result<(), InvokeError> {
-        self.inner.object_delete(p, who, cascade, if_match)
+    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
+        self.inner.object_delete(p, who, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
     fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }

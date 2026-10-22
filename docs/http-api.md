@@ -506,13 +506,15 @@ entity-tags, and a value that is not a quoted entity-tag or contains bytes outsi
 `400 invalid-input`. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
 compares weakly.
 
-On a `GET`, a well-formed `If-Match` that does not match the current `ETag` (or any `If-Match` on an
-object that is absent or not readable by the caller) is `412`, and a matching `If-None-Match` (including
-`*` on an existing object) is `304`. `If-Match` is evaluated first.
+Preconditions apply only where the response without them would be a success or a `412` (RFC 9110 section
+13.2.1). On a `GET`, a well-formed `If-Match` that does not match the current `ETag` of a readable object
+is `412`, and a matching `If-None-Match` (including `*` on an existing object) is `304`. An object that is
+absent or not readable by the caller is the plain `404` whatever the headers say, and a malformed header
+is `400` only for a caller who may read the object. `If-Match` is evaluated first.
 
 On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
-write lock after the write-authority check (RFC 9110 section 13.2.2): a caller who may not write the object
-gets `403`, never a `412` that shows it exists. `If-None-Match: *` makes the write create-only: it creates
+write lock after the write-authority check (RFC 9110 section 13.2.1): a caller who may not write the object
+gets `403`, never a `412` that shows it exists, and never a `400` for a malformed header. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
@@ -520,6 +522,16 @@ matches. For a binary value the `ETag` is the content hash that `GET` serves. Wi
 is evaluated first. A secrets-mount value is never readable and has no `ETag`, so there only
 `If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); `If-Match` or any
 other `If-None-Match` is `400 invalid-input`.
+
+`If-Match: *` asks whether a current representation exists, the same test `If-None-Match: *` uses, so a
+caller who may write an object but not read it can pass it. A list of validators needs a representation
+the caller can read.
+
+`DELETE /v1/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
+and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary
+value compares against the content hash `GET` serves, repeated `If-Match` lines combine, and
+`If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
+delete gets `403` whatever the headers say.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb

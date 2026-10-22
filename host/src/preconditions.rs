@@ -137,6 +137,11 @@ impl EntityTags {
 pub struct Preconditions {
     pub if_match: Option<EntityTags>,
     pub if_none_match: Option<EntityTags>,
+    /// Set when a header failed to parse. The refusal (`400`) is deferred to
+    /// the point where the caller's authority has been checked, so a caller
+    /// without authority gets `403` and never learns the header was bad
+    /// (RFC 9110 13.2.1).
+    pub invalid: Option<String>,
 }
 
 impl Preconditions {
@@ -145,12 +150,23 @@ impl Preconditions {
         Ok(Preconditions {
             if_match: EntityTags::from_headers(headers, &axum::http::header::IF_MATCH)?,
             if_none_match: EntityTags::from_headers(headers, &axum::http::header::IF_NONE_MATCH)?,
+            invalid: None,
         })
+    }
+
+    /// Parse both headers; a malformed value is carried in `invalid` instead
+    /// of failing, for the caller to refuse once authority is established.
+    pub fn from_headers_deferred(headers: &HeaderMap) -> Preconditions {
+        match Preconditions::from_headers(headers) {
+            Ok(p) => p,
+            Err(InvalidPrecondition(m)) => Preconditions { invalid: Some(m), ..Preconditions::default() },
+        }
     }
 
     /// An `If-Match` from an already-known ETag string (`"sha"`) or `*`; used by
     /// host-internal writers that read the ETag back from the store.
-    pub fn if_match_value(etag: &str) -> Preconditions {
+    #[cfg(test)]
+    pub(crate) fn if_match_value(etag: &str) -> Preconditions {
         let t = etag.trim();
         let tags = if t == "*" {
             EntityTags::Star
@@ -160,17 +176,18 @@ impl Preconditions {
                 opaque: opaque_of(t).to_string(),
             }])
         };
-        Preconditions { if_match: Some(tags), if_none_match: None }
+        Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
     }
 
     /// `If-None-Match: *` alone.
-    pub fn create_only() -> Preconditions {
-        Preconditions { if_match: None, if_none_match: Some(EntityTags::Star) }
+    #[cfg(test)]
+    pub(crate) fn create_only() -> Preconditions {
+        Preconditions { if_match: None, if_none_match: Some(EntityTags::Star), invalid: None }
     }
 
     /// True when `If-None-Match: *` is the only condition.
     pub fn is_create_only(&self) -> bool {
-        self.if_match.is_none() && self.if_none_match == Some(EntityTags::Star)
+        self.invalid.is_none() && self.if_match.is_none() && self.if_none_match == Some(EntityTags::Star)
     }
 }
 

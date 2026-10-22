@@ -4053,26 +4053,20 @@ async fn handle_v1_inner(
             let delegated = deleg.is_some();
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
-            // One parser for the data plane's `If-Match` / `If-None-Match`: a
-            // malformed value is a 400, never silently ignored.
+            // One parser for the data plane's `If-Match` / `If-None-Match`. A
+            // malformed value is carried down and refused with a 400 only after
+            // the caller's authority is established (RFC 9110 13.2.1), so a
+            // caller without authority gets the 403/404 it would get anyway.
             let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
-                match Preconditions::from_headers(&headers) {
-                    Ok(p) => p,
-                    Err(InvalidPrecondition(m)) => {
-                        let resp = problem(StatusCode::BAD_REQUEST, "invalid-input", m, &path);
-                        access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
-                        return resp;
-                    }
-                }
+                Preconditions::from_headers_deferred(&headers)
             } else {
                 Preconditions::default()
             };
-            let delete_if_match = header_str(&headers, IF_MATCH).map(String::from);
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, pre, delete_if_match, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated)
                 })
             })
             .await

@@ -274,7 +274,7 @@ pub trait Executor: Send + Sync {
     /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
     /// feature `atomic-conditional`; restact#182), evaluated against the object's
     /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
-    /// gate (RFC 9110 13.2.2: a caller who may not write gets `403`, never `412`), so
+    /// gate (RFC 9110 13.2.1: a caller who may not write gets `403`, never `412`), so
     /// two racing conditional writers resolve to exactly one success + one
     /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
     /// `None` = unconditional.
@@ -444,15 +444,16 @@ pub trait Executor: Send + Sync {
     /// exactly to this object and their shared state — but ONLY if `principal` may
     /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
     /// an authority escalation past the per-verb `:code` DELETE.
-    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
-    /// against the object's caller-readable ETag INSIDE the delete lock (ADR-0061)
-    /// so a conditional delete and a racing conditional write can't both win.
+    /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair, evaluated
+    /// INSIDE the delete lock (ADR-0061), after the existence and delete-authority
+    /// gates, so a conditional delete and a racing conditional write can't both win
+    /// and a caller who may not delete gets `403`, never `412`.
     fn object_delete(
         &self,
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError>;
 
     /// `Some(hit)` when `tenant` is over its per-tenant quota (for metering

@@ -76,6 +76,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 pub(crate) use data::WritePrecondition;
+pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked

@@ -89,6 +89,24 @@ fn eval_get_preconditions(pre: &Preconditions, etag: &str) -> GetCondition {
     GetCondition::Proceed
 }
 
+/// The `400` for a malformed `If-Match` / `If-None-Match`, given only to a caller
+/// whose authority for the request has already been established.
+fn invalid_precondition(pre: &Preconditions, object_path: &str) -> Option<Response> {
+    pre.invalid.as_ref().map(|m| {
+        problem(StatusCode::BAD_REQUEST, "invalid-input", m.clone(), object_path)
+    })
+}
+
+/// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
+fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
+    match e {
+        InvokeError::Refused { code, detail } if code == crate::wasm_exec::MALFORMED_PRECONDITION => {
+            problem(StatusCode::BAD_REQUEST, "invalid-input", detail, object_path)
+        }
+        e => invoke_error_to_problem(object_path, e),
+    }
+}
+
 fn get_precondition_failed(object_path: &str) -> Response {
     invoke_error_to_problem(
         object_path,
@@ -106,7 +124,6 @@ pub(crate) fn data_plane_op(
     principal: &Principal,
     body: Bytes,
     pre: Preconditions,
-    delete_if_match: Option<String>,
     content_type: Option<String>,
     delegated: bool,
 ) -> Response {
@@ -164,6 +181,9 @@ pub(crate) fn data_plane_op(
                     // to the next login within max-age.
                     let cache = HeaderValue::from_static("private, max-age=3600");
                     let vary = HeaderValue::from_static("authorization");
+                    if let Some(bad) = invalid_precondition(&pre, object_path) {
+                        return bad;
+                    }
                     match eval_get_preconditions(&pre, &etag) {
                         GetCondition::Failed => return get_precondition_failed(object_path),
                         GetCondition::NotModified => {
@@ -213,6 +233,9 @@ pub(crate) fn data_plane_op(
                     // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
                     // representation; an `If-None-Match` hit is a 304 (cache revalidation).
                     let etag = object_etag(&attrs);
+                    if let Some(bad) = invalid_precondition(&pre, object_path) {
+                        return bad;
+                    }
                     match eval_get_preconditions(&pre, &etag) {
                         GetCondition::Failed => return get_precondition_failed(object_path),
                         GetCondition::NotModified => {
@@ -234,10 +257,9 @@ pub(crate) fn data_plane_op(
                     }
                     resp
                 }
-                // An `If-Match` is false when there is no current representation
-                // (RFC 9110 13.1.1); an unreadable object reads as absent, so this
-                // answers the same for both.
-                ObjectRepr::Absent if pre.if_match.is_some() => get_precondition_failed(object_path),
+                // RFC 9110 13.2.1: preconditions apply only where the response
+                // without them would be 2xx or 412, so an absent or unreadable
+                // object is the plain 404 whatever the headers say.
                 ObjectRepr::Absent => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
@@ -302,7 +324,7 @@ pub(crate) fn data_plane_op(
                         state.exec.quota_debit_storage(tenant, n); // the stored bytes
                         empty_response(StatusCode::NO_CONTENT)
                     }
-                    Err(e) => invoke_error_to_problem(object_path, e),
+                    Err(e) => write_error_to_problem(object_path, e),
                 };
             }
             let parsed: serde_json::Value = match serde_json::from_slice(&body) {
@@ -404,7 +426,7 @@ pub(crate) fn data_plane_op(
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            "a secrets mount value has no ETag: only 'If-None-Match: *' is supported (ADR-0087)".into(),
+                            "a secrets mount value has no ETag: only 'If-None-Match: *' is supported".into(),
                             object_path,
                         );
                     }
@@ -543,7 +565,7 @@ pub(crate) fn data_plane_op(
                     state.exec.quota_debit(tenant, 0);
                     empty_response(StatusCode::NO_CONTENT)
                 }
-                Err(e) => invoke_error_to_problem(object_path, e),
+                Err(e) => write_error_to_problem(object_path, e),
             }
         }
         Method::DELETE => {
@@ -574,14 +596,19 @@ pub(crate) fn data_plane_op(
                 };
             }
             let cascade = state.object_binding.is_coupled();
-            match state.exec.object_delete(object_path, principal, cascade, delete_if_match.as_deref()) {
+            match state.exec.object_delete(
+                object_path,
+                principal,
+                cascade,
+                (pre != Preconditions::default()).then_some(&pre),
+            ) {
                 // The `onDelete` hook (registrant authority + event auto-publish,
                 // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
                 // coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
-                Err(e) => invoke_error_to_problem(object_path, e),
+                Err(e) => write_error_to_problem(object_path, e),
             }
         }
         _ => {

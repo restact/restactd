@@ -261,9 +261,9 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, if_match)
+        WasmtimeExecutor::object_delete(self, object_path, principal, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         WasmtimeExecutor::quota_exceeded(self, tenant)

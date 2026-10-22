@@ -579,7 +579,6 @@ impl RestactMcpServer {
             Bytes::new(),
             crate::Preconditions::default(),
             None,
-            None,
             false,
         );
         response_to_tool_result(resp).await
