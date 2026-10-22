@@ -1570,6 +1570,14 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
+        // ADR-0126 D3: the runners read a content type that starts with the host-error tag
+        // as a refusal, so stored data must never be able to carry a control character.
+        if content_type.chars().any(char::is_control) {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "content type contains a control character".into(),
+            });
+        }
         let cap = max_blob_bytes();
         if bytes.len() > cap {
             return Err(InvokeError::TooLarge(format!(
@@ -1678,30 +1686,52 @@ impl ExecCtx {
         path: &str,
         principal: &Principal,
     ) -> Option<(String, Vec<u8>)> {
+        self.object_get_blob_capped(path, principal, usize::MAX).ok().flatten()
+    }
+
+    /// `object_get_blob` with a size cap (ADR-0126 D2). The order is the uncapped read's:
+    /// addressable path, record the read, attrs, absent, read gate, `$blob`; only then the
+    /// size, so a refusal is no existence or size oracle. `Err(())` means the value is over
+    /// `cap`: `$blob-size` is checked before the blob is read, the real length after (a
+    /// missing or understated `$blob-size`), and the bytes are dropped.
+    pub(crate) fn object_get_blob_capped(
+        &self,
+        path: &str,
+        principal: &Principal,
+        cap: usize,
+    ) -> std::result::Result<Option<(String, Vec<u8>)>, ()> {
         if !is_addressable_object_path(path) {
-            return None;
+            return Ok(None);
         }
         // ADR-0083 half 1: `get-bytes`/`get-bytes-at` are `object`-capability reads of
         // `path` — recorded regardless of outcome below (absent, non-binary, or
         // read-denied), mirroring `object_get_at_in`: a view that reads "is there a
         // blob here?" depends on `path` even when today's answer is no.
         observe_read(path);
-        let attrs = self.store.get_attrs(path).ok()?;
+        let Ok(attrs) = self.store.get_attrs(path) else { return Ok(None) };
         if attrs.is_empty() {
-            return None;
+            return Ok(None);
         }
         // Object-level read gate: own `$policy.read`, else a governing anchor's,
         // else default (ADR-0062). Backs the binary GET + native `get_bytes`.
         if !self.object_read_allowed(path, &attrs, principal) {
-            return None;
+            return Ok(None);
         }
-        let sha = attrs.get("$blob")?;
+        let Some(sha) = attrs.get("$blob") else { return Ok(None) };
         let ct = attrs
             .get("$blob-type")
             .cloned()
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let bytes = self.store.get_blob(sha).ok()??;
-        Some((ct, bytes))
+        if let Some(size) = attrs.get("$blob-size").and_then(|s| s.parse::<usize>().ok()) {
+            if size > cap {
+                return Err(());
+            }
+        }
+        let Some(bytes) = self.store.get_blob(sha).ok().flatten() else { return Ok(None) };
+        if bytes.len() > cap {
+            return Err(());
+        }
+        Ok(Some((ct, bytes)))
     }
 
     /// ADR-0109 D10: the provenance record of an object, or `None` when it is absent or

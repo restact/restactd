@@ -164,8 +164,9 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
-  (wasm/native) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) and
-  binary in the JS/Python tiers are not available.
+  (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
+  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
+  not available.
 
 ### Object collection (`GET /v1`) and queries
 

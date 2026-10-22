@@ -24,7 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bridge::BridgeServer;
-use crate::host::{BlobFetch, BlobTooLarge, HostClient, Invocation};
+use crate::problem::ProblemExt;
+
+use restact::host::{BlobFetch, BlobTooLarge, HostClient, Invocation};
 
 /// `RESTACT_MCP_MAX_BLOB_BYTES`'s default: the largest file `put_blob` sends (25 MiB).
 pub(crate) const DEFAULT_MAX_BLOB_BYTES: usize = 25 * 1024 * 1024;

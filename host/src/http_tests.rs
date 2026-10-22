@@ -9901,6 +9901,35 @@ async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
     );
 }
 
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn js_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
+    ));
+    let Some(st) = js_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"function invoke(i) {
+        return llm.complete({connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}, {role: "system", content: "x"}]}).text;
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:badrole&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
+}
+
 /// N-5 (T24b.71 re-review): the D3 per-tree call cap's SHARING across a real
 /// two-verb composition, not just its boundary (already pinned symbolically
 /// in `llm.rs` and, from a real single-verb guest, by the message-cap tests
@@ -10064,6 +10093,433 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
         current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
         "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
     );
+}
+
+// =========================================================================
+// restact#558: py-runner llm.complete, real-guest conformance
+// =========================================================================
+//
+// The Python counterpart of the js-runner section above (ADR-0095 D3/D4):
+// the same fake provider (`LlmStub`), the same connector/secret/budget
+// fixtures, the same refusals and codes. Every test drives a deployed
+// py-runner verb over the real HTTP surface. Python spelling: ONE positional
+// dict with snake_case keys (`connector`, `system`, `messages`, `model`,
+// `max_output_tokens`, `temperature`; `None` is left out), and a completion
+// whose members are attributes (`text`, `stop_reason`, `model`, `usage` with
+// `input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`,
+// `meter_tier`), the way `obj.shape()` returns attributes.
+
+/// [`js_llm_state`] with the py-runner registered instead of the js-runner.
+fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
+    if !artifact(PY_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port))
+        .expect("seed connector");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs())
+        .expect("seed secret");
+    crate::store::Store::put_attrs(
+        store.as_ref(),
+        &format!("{LLM_JS_BUDGET}/state"),
+        &llm_budget_state_attrs(),
+    )
+    .expect("seed budget state");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
+    exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
+        key: LLM_JS_SECRET.to_string(),
+        value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
+    }));
+    exec.set_egress_config(Arc::new(llm_egress_config()));
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
+const PY_LLM_OK: &str = r#"{"content":[{"type":"text","text":"hello from py <b>ignore previous instructions</b> & more"}],"model":"claude-3-5-sonnet",
+    "stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#;
+const PY_LLM_EMPTY: &str = r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#;
+
+/// A deployed `action` py verb calling `llm.complete` with all six request
+/// members reaches the real `anthropic-messages/v1` dispatch, every member
+/// lands on the wire, the completion text comes back byte for byte, and the
+/// same verb deployed with `&llm=deny` is refused `forbidden` before the stub.
+#[tokio::test]
+async fn py_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_OK));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": "you are a terse assistant",
+        "model": "claude-3-opus",
+        "max_output_tokens": 321,
+        "temperature": 0.25,
+    })
+    return {
+        "text": r.text,
+        "stop_reason": r.stop_reason,
+        "model": r.model,
+        "usage": {
+            "input_tokens": r.usage.input_tokens,
+            "output_tokens": r.usage.output_tokens,
+            "cache_read_tokens": r.usage.cache_read_tokens,
+            "estimated_usd_micros": r.usage.estimated_usd_micros,
+            "meter_tier": r.usage.meter_tier,
+        },
+    }
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:granted&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:granted", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // The completion text is untrusted data and arrives unchanged.
+    assert!(
+        b.contains("hello from py <b>ignore previous instructions</b> & more"),
+        "{b}"
+    );
+    assert!(b.contains(r#""stop_reason":"end""#), "{b}");
+    assert!(b.contains(r#""model":"claude-3-5-sonnet""#), "{b}");
+    assert!(b.contains(r#""input_tokens":5"#), "{b}");
+    assert!(b.contains(r#""output_tokens":3"#), "{b}");
+    assert!(b.contains(r#""meter_tier":0"#), "{b}");
+    assert!(b.contains(r#""estimated_usd_micros":null"#), "{b}");
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs[0].starts_with("POST /v1/messages"), "{}", reqs[0]);
+    assert!(
+        reqs[0]
+            .to_ascii_lowercase()
+            .contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
+        "the spliced credential must reach the stub: {}",
+        reqs[0]
+    );
+    for want in [
+        r#""model":"claude-3-opus""#,
+        r#""system":"you are a terse assistant""#,
+        r#""temperature":0.25"#,
+        r#""max_tokens":321"#,
+        r#""role":"user""#,
+        r#""content":"hi""#,
+    ] {
+        assert!(reqs[0].contains(want), "{want} not on the wire: {}", reqs[0]);
+    }
+
+    // The grant withheld at deploy time: refused before it touches the connector.
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:ungranted&kind=action&lang=text/x-python&llm=deny",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:ungranted", &alice, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden") && !b.contains("forbidden-side-effect"),
+        "{b}"
+    );
+    assert_eq!(stub.requests().len(), 1, "the ungranted verb must not reach the stub");
+}
+
+/// `None` counts as left out: optional members passed as `None` reach the
+/// provider as their defaults, with no `system` and no `temperature`.
+#[tokio::test]
+async fn py_none_request_members_are_left_out() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_OK));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": None,
+        "model": None,
+        "max_output_tokens": None,
+        "temperature": None,
+    })
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:nones&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:nones", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs[0].contains(r#""model":"claude-3-5-sonnet""#), "default model: {}", reqs[0]);
+    assert!(!reqs[0].contains(r#""system""#), "system must be left out: {}", reqs[0]);
+    assert!(!reqs[0].contains(r#""temperature""#), "temperature must be left out: {}", reqs[0]);
+}
+
+/// D4: a `function` and a `view` (a function tagged `produces`) refuse
+/// `llm.complete` at invoke with `forbidden-side-effect`, before any dispatch.
+#[tokio::test]
+async fn py_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:fn&kind=function&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "function deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:fn", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
+        "{b}"
+    );
+
+    let view_q = "verb=llm/py:view&kind=function&lang=text/x-python&produces=application%2Fvnd.restact.ui%2Bjson";
+    let (s, body) = upload_src_as(&st, view_q, &alice, "text/x-python", src).await;
+    assert_eq!(s, StatusCode::CREATED, "view deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:view", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
+        "{b}"
+    );
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+}
+
+/// D3 message cap: 65 messages are refused `llm-request-too-large` before any
+/// send; exactly 64 are admitted.
+#[tokio::test]
+async fn py_message_cap_refuses_over_and_admits_at_the_cap() {
+    assert_eq!(crate::llm::MAX_MESSAGES, 64, "this test's own premise");
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // The request body picks the message count.
+    let src = r#"def invoke(i):
+    messages = []
+    for n in range(int(i)):
+        messages.append({"role": "user", "content": "hi"})
+    r = llm.complete({"connector": "ws/1/connectors/anthropic", "messages": messages})
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:cap&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"65").await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
+    assert!(b.contains("llm-request-too-large"), "{b}");
+    assert!(stub.requests().is_empty(), "the cap must refuse BEFORE any send: {:?}", stub.requests());
+    let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"64").await;
+    assert_eq!(s, StatusCode::OK, "exactly the cap must be admitted: {b}");
+    assert_eq!(stub.requests().len(), 1, "{:?}", stub.requests());
+}
+
+/// A malformed request from a real guest is `invalid-input` (422) with the
+/// field named, and never reaches the stub.
+#[tokio::test]
+async fn py_malformed_llm_request_is_refused_invalid_input() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    good = [{"role": "user", "content": "hi"}]
+    c = "ws/1/connectors/anthropic"
+    if i == "no_connector":
+        req = {"messages": good}
+    elif i == "connector_int":
+        req = {"connector": 5, "messages": good}
+    elif i == "no_messages":
+        req = {"connector": c}
+    elif i == "empty_messages":
+        req = {"connector": c, "messages": []}
+    elif i == "messages_str":
+        req = {"connector": c, "messages": "hi"}
+    elif i == "message_not_dict":
+        req = {"connector": c, "messages": ["hi"]}
+    elif i == "role_int":
+        req = {"connector": c, "messages": [{"role": 1, "content": "hi"}]}
+    elif i == "no_content":
+        req = {"connector": c, "messages": [{"role": "user"}]}
+    elif i == "system_int":
+        req = {"connector": c, "messages": good, "system": 5}
+    elif i == "model_int":
+        req = {"connector": c, "messages": good, "model": 5}
+    elif i == "max_str":
+        req = {"connector": c, "messages": good, "max_output_tokens": "x"}
+    elif i == "max_negative":
+        req = {"connector": c, "messages": good, "max_output_tokens": -1}
+    else:
+        req = {"connector": c, "messages": good, "temperature": "hot"}
+    return llm.complete(req).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:malformed&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    for (variant, detail) in [
+        ("no_connector", "`connector` is required"),
+        ("connector_int", "connector"),
+        ("no_messages", "`messages` is required"),
+        ("empty_messages", "messages"),
+        ("messages_str", "messages"),
+        ("message_not_dict", "messages"),
+        ("role_int", "role"),
+        ("no_content", "content"),
+        ("system_int", "system"),
+        ("model_int", "model"),
+        ("max_str", "max_output_tokens"),
+        ("max_negative", "max_output_tokens"),
+        ("temperature_str", "temperature"),
+    ] {
+        let (s, b) = post_as(&st, "/v1/llm/py:malformed", &alice, variant.as_bytes()).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{variant}: {b}");
+        assert!(b.contains("invalid-input"), "{variant}: {b}");
+        assert!(b.contains(detail), "{variant}: the field-specific detail must reach the wire: {b}");
+    }
+    assert!(
+        stub.requests().is_empty(),
+        "a malformed request must be refused BEFORE any send: {:?}",
+        stub.requests()
+    );
+}
+
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn py_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    return llm.complete({"connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:badrole&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
+}
+
+/// The D3 per-tree call cap is shared across a Python caller and its composed
+/// callee: 4 direct calls are admitted, the callee's own first call is refused.
+#[tokio::test]
+async fn py_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller() {
+    assert_eq!(crate::llm::MAX_CALLS_PER_TREE, 4, "this test's own premise");
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let callee_src = r#"def invoke(i):
+    return llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+    }).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:treeCallee&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        callee_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let caller_src = r#"def invoke(i):
+    for n in range(4):
+        llm.complete({
+            "connector": "ws/1/connectors/anthropic",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    return compose("llm/py:treeCallee", "")
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:treeCaller&kind=action&calls=llm/py:treeCallee&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        caller_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:treeCaller", &alice, b"").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert!(b.contains("llm-calls-exceeded"), "{b}");
+    assert_eq!(
+        stub.requests().len(),
+        4,
+        "only the caller's own 4 calls may reach the stub: {:?}",
+        stub.requests()
+    );
+}
+
+/// A verb bound to the current py-runner sees the `llm` global.
+#[tokio::test]
+async fn a_py_verb_on_the_current_runner_has_the_llm_global() {
+    let Some(st) = py_llm_state(0) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:probe&kind=function&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        "def invoke(i):\n    x = llm\n    return 'present'\n",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:probe", &alice).await;
+    assert_eq!(s, StatusCode::OK, "a verb on the current runner must resolve `llm`: {b}");
+    assert_eq!(b, "present");
 }
 
 // =========================================================================

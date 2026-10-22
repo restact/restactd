@@ -319,6 +319,37 @@ test('restact-mcp components come from mcp/src', () => {
   assert.match(dsl, /mcp\.bridge\.tools -> mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
 });
 
+test('client core: with cli/, the bridge builds on the core and still calls the host itself', () => {
+  const d = variant((r) => {
+    fs.mkdirSync(path.join(r, 'cli/src'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'cli/Cargo.toml'), '[package]\nname = "fixture-restact"\nversion = "0.1.0"\n\n[workspace]\n');
+    for (const f of ['lib', 'testing', 'route', 'host']) fs.writeFileSync(path.join(r, `cli/src/${f}.rs`), `//! The ${f} module.\n`);
+  });
+  const dsl = gen(d);
+  const m = /^\s*core = container/m.exec(dsl);
+  assert.deepEqual(comps(block(dsl, m.index)).map((c) => c.name).sort(), ['host', 'route']);
+  assert.match(dsl, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" "HTTP"$/m);
+  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
+  assert.match(dsl, /^\s*mcp\.bridge -> cli\.core\.host "Makes its HTTP calls through" "Rust crate"$/m);
+  assert.doesNotMatch(dsl, /cli\.core(\.\w+)? -> restactd\.host/);
+  assert.ok(viewKeys(dsl).includes('ClientCoreComponents'));
+  assert.doesNotMatch(viewBody(dsl, 'ClientCoreComponents'), /exclude/, 'core edges are never hidden as Minor');
+  assert.match(viewBody(dsl, 'SystemContext'), /^\s*include agent$/m, 'the agent is shown beside the bridge');
+  assert.match(viewBody(gen(FULL), 'SystemContext'), /^\s*include agent$/m);
+  const noHost = variant((r) => {
+    fs.mkdirSync(path.join(r, 'cli/src'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'cli/Cargo.toml'), '[package]\nname = "fixture-restact"\nversion = "0.1.0"\n\n[workspace]\n');
+    fs.writeFileSync(path.join(r, 'cli/src/route.rs'), '//! The route module.\n');
+  });
+  const nh = gen(noHost);
+  assert.match(nh, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
+  assert.doesNotMatch(nh, /cli\.core\.host/, 'no edge to a host module the core does not have');
+  const plain = gen(FULL);
+  assert.match(plain, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" "HTTP"$/m);
+  assert.doesNotMatch(plain, /cli\.core/);
+  assert.ok(!viewKeys(plain).includes('ClientCoreComponents'));
+});
+
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
   const dsl = gen(FULL);
   for (const n of ['postgres', 'node-a', 'openbao']) assert.match(dsl, new RegExp(`deploymentNode "${n}"`), n);

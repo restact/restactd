@@ -14,9 +14,11 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::discovery::VerbKind;
-use crate::host::{HostCall, Invocation};
+use crate::problem::ProblemExt;
 use crate::tools;
+
+use restact::discovery::VerbKind;
+use restact::host::{HostCall, Invocation};
 
 fn default_language() -> String {
     "text/javascript".to_string()
@@ -200,12 +202,12 @@ pub async fn deploy_impl(
 
     let doc = match host.discover().await {
         Ok(doc) => doc,
-        Err(err) if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() => {
+        Err(err) if err.downcast_ref::<restact::host::RequestTimedOut>().is_some() => {
             return tools::host_failure(err).map(|result| (result, false));
         }
         Err(err) => {
             return Err(McpError::internal_error(
-                format!("discovery failed before deploy: {err}"),
+                format!("discovery failed before deploy: {}", tools::host_err_text(&err)),
                 None,
             ));
         }
@@ -221,13 +223,13 @@ pub async fn deploy_impl(
     let route = existing.map_or(route, |entry| entry.route.clone());
     let route_exists = existing.is_some();
     let create_only = host.if_none_match_set();
-    let born_private = doc.service.has_feature(crate::host::VERB_PRIVATE_DEFAULT);
+    let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
     let verb_conditional = doc
         .service
-        .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS);
+        .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
     let advertised_reference = doc
         .service
-        .has_feature(crate::host::VERB_REFERENCE_DEPLOYMENT);
+        .has_feature(restact::host::VERB_REFERENCE_DEPLOYMENT);
     let options_redeploy = route_exists && !create_only && has_option_arguments(&args);
     // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement, which
     // `POST /v1/modules` refuses (ADR-0108 D10): they contradict each other, so naming both
@@ -591,7 +593,7 @@ async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, Call
     let why = match host.verb_get(route, "meta").await {
         Ok(Invocation::Ok { body, .. }) => return Ok(body.get("verb").cloned().unwrap_or(body)),
         Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
-        Err(err) => err.to_string(),
+        Err(err) => tools::host_err_text(&err),
     };
     Err(refusal(format!(
         "an options redeploy needs read on the verb: GET {route}/meta failed ({why}). \
@@ -604,7 +606,7 @@ async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, Call
 /// transient failure, because retrying cannot help.
 fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
     let status = status.map_or_else(|| "an error".to_string(), |s| format!("HTTP {s}"));
-    let token = crate::host::VERB_REFERENCE_DEPLOYMENT;
+    let token = restact::host::VERB_REFERENCE_DEPLOYMENT;
     let said = if advertised {
         format!("although it advertises `{token}`")
     } else {
@@ -767,9 +769,10 @@ fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::mock::mock_sequence;
-    use crate::host::HostClient;
     use rmcp::model::ErrorCode;
+
+    use restact::testing::mock_sequence;
+    use restact::host::HostClient;
 
     fn args_map(json: Value) -> Option<JsonObject> {
         match json {
@@ -1323,10 +1326,11 @@ mod tests {
 #[cfg(test)]
 mod m9_deploy_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
-    use crate::host::HostClient;
     use rmcp::model::ErrorCode;
     use std::collections::BTreeMap;
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use restact::host::HostClient;
 
     const ROUTE: &str = "demo:shout";
 
@@ -1527,7 +1531,7 @@ mod m9_deploy_tests {
         .expect("deploy_impl returns a result, not a protocol error")
     }
 
-    fn query(req: &crate::host::mock::CapturedRequest) -> BTreeMap<String, String> {
+    fn query(req: &restact::testing::CapturedRequest) -> BTreeMap<String, String> {
         reqwest::Url::parse(&format!("http://h{}", req.path))
             .unwrap()
             .query_pairs()
@@ -1535,14 +1539,14 @@ mod m9_deploy_tests {
             .collect()
     }
 
-    fn module_posts(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+    fn module_posts(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
             .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
             .collect()
     }
 
-    fn one_post(host: &MockHost) -> crate::host::mock::CapturedRequest {
+    fn one_post(host: &MockHost) -> restact::testing::CapturedRequest {
         let mut posts = module_posts(host);
         assert_eq!(
             posts.len(),
@@ -1948,7 +1952,7 @@ mod m9_deploy_tests {
     async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
         let host = host_for(World::with(full_descriptor())).await;
         let client = HostClient::new(&host.url, None).unwrap();
-        let options = crate::host::RequestOptions {
+        let options = restact::host::RequestOptions {
             if_match: Some("\"e1\"".to_string()),
             ..Default::default()
         };
@@ -2364,8 +2368,8 @@ mod m9_deploy_tests {
 
     // --- create-only (If-None-Match: *) ---------------------------------------------------
 
-    fn create_only() -> crate::host::RequestOptions {
-        crate::host::RequestOptions {
+    fn create_only() -> restact::host::RequestOptions {
+        restact::host::RequestOptions {
             if_none_match: Some("*".to_string()),
             ..Default::default()
         }
@@ -2373,7 +2377,7 @@ mod m9_deploy_tests {
 
     async fn deploy_with(
         host: &MockHost,
-        options: crate::host::RequestOptions,
+        options: restact::host::RequestOptions,
         extra: Value,
     ) -> (CallToolResult, bool) {
         let client = HostClient::new(&host.url, None).unwrap();
@@ -2426,7 +2430,7 @@ mod m9_deploy_tests {
     #[tokio::test]
     async fn create_only_with_if_match_is_refused_and_nothing_is_sent() {
         let host = host_for(World::absent().born_private()).await;
-        let options = crate::host::RequestOptions {
+        let options = restact::host::RequestOptions {
             if_match: Some("\"e1\"".to_string()),
             if_none_match: Some("*".to_string()),
             ..Default::default()

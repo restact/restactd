@@ -1,6 +1,6 @@
 [package]
 name = "restact-conformance"
-version = "0.0.0"
+version.workspace = true
 description = "Black-box conformance suite for any REST:ACT server"
 edition.workspace = true
 license.workspace = true

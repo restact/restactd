@@ -70,11 +70,11 @@ narrative section) — whichever the REST:ACT maintainers consider the "real" na
 recorded via an ADR the way other naming decisions are (`spec/decisions/`).
 
 **Interim:** `openapi/x-restact-extension.schema.json` (`$defs.serviceConfig`) is
-authoritative for the wire shape, so `discovery.rs`'s `ServiceInfo` models the field as
+authoritative for the wire shape, so `cli/src/discovery.rs`'s `ServiceInfo` models the field as
 `default_capabilities` (camelCase `defaultCapabilities` on the wire); the draft's prose calls the
 equivalent concept `limits`. The bridge only ever summarizes this value in a tool description,
 never interprets it, so it stays opaque `serde_json::Value` rather than a typed struct — see
-`src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
+`cli/src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
 
 ## (c) Discovery should advertise the service's own OpenAPI document location — SHIPPED (restact ADR-0054)
 

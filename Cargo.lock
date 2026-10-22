@@ -2728,6 +2728,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "restact"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest 0.12.28",
+ "restact",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "restact-conformance"
 version = "0.0.0"
 dependencies = [
@@ -2749,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "restact-mcp"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2757,6 +2769,7 @@ dependencies = [
  "http",
  "libc",
  "reqwest 0.12.28",
+ "restact",
  "rmcp",
  "serde",
  "serde-saphyr",

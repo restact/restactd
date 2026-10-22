@@ -1,6 +1,6 @@
 [package]
 name = "restactd"
-version = "0.0.0"
+version.workspace = true
 description = "REST:ACT reference host (restactd): management + invocation planes over a pluggable executor"
 edition.workspace = true
 license.workspace = true
@@ -178,7 +178,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 wasmtime = { version = "49.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # ADR-0119 D7: sealed compile-cache entries; holds the one reviewed `unsafe` call so this
 # crate keeps `unsafe_code = "forbid"`.
-restact-cwasm = { path = "cwasm" }
+restact-cwasm.workspace = true
 wasmtime-wasi = "49.0.4"
 anyhow = "1"
 

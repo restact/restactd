@@ -2,7 +2,7 @@
 # Confirm before any public release.
 [package]
 name = "restact-mcp"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.99"  # = the workspace pin; see mise.toml
 license = "Apache-2.0 OR MIT"
@@ -14,6 +14,9 @@ name = "restact-mcp"
 path = "src/main.rs"
 
 [dependencies]
+# The client core (#486): HostClient, discovery, problems, the safe route builder. Everything
+# MCP-specific stays in this crate.
+restact = { path = "../cli" }
 # main/setup boundary only — no thiserror, no custom error enums (sibling convention).
 # `Problem` (problem.rs) is a data struct, not an error type; anyhow is for "can't start"
 # / "transport broke" failures the bridge just logs and exits or maps to an MCP error.
@@ -74,6 +77,10 @@ futures-util = "0.3"
 # `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
 # Already in the workspace lock (tokio/mio/socket2), so no new crate.
 libc = "0.2"
+
+[dev-dependencies]
+# The request-capturing mock host the bridge's unit tests drive.
+restact = { path = "../cli", features = ["testing"] }
 
 # Mirror the REST:ACT family's security-critical lint posture (the bridge carries the
 # caller's bearer token — trusted code); inherited from the workspace root (unsafe
