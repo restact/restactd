@@ -82,22 +82,30 @@ workspace "restactd" "Architecture of the restactd reference server." {
             store = container "Object store" "Objects and content-addressed blobs, in memory or on disk." "Mem and Fs backends"
         }
 
+        cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
+            core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
+                discovery = component "discovery" "The model of the discovery document at GET /.well-known/restact." "Rust module" "Component"
+                host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
+                problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
+                route = component "route" "The one safe route and URL builder." "Rust module" "Component"
+            }
+        }
+
         mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
+                bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"
                 blobs = component "blobs" "Blob tools: file-root confinement for the bytes a blob tool reads or writes." "Rust module" "Component"
                 bridge = component "bridge" "The MCP server handler that is the whole bridge." "Rust module" "Component"
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
-                discovery = component "discovery" "Serde model of GET /.well-known/restact, the REST:ACT discovery document." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
-                host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
                 main = component "main" "Entry point: reads the configuration, builds the host clients and the bridge, then serves stdio or Streamable HTTP." "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
-                problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
+                problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
-                route = component "route" "The safe route and URL builder." "Rust module" "Component"
+                route = component "route" "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
@@ -118,6 +126,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance -> restactd.host "Checks" "HTTP"
         agent -> mcp.bridge "Calls tools" "MCP"
         mcp.bridge -> restactd.host "Calls verbs" "HTTP"
+        mcp.bridge -> cli.core "Builds on" "Rust crate"
+        mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"
@@ -242,45 +252,34 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
-        mcp.bridge.admin_tools -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.admin_tools -> mcp.bridge.host "uses" "" "Minor"
+        cli.core.host -> cli.core.discovery "uses"
+        cli.core.host -> cli.core.problem "uses"
+        cli.core.route -> cli.core.discovery "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.blobs -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.blobs -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.admin_tools "uses"
-        mcp.bridge.bridge -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.forge "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.guide "uses" "" "Minor"
-        mcp.bridge.bridge -> mcp.bridge.host "uses"
         mcp.bridge.bridge -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.resources "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.tools "uses"
-        mcp.bridge.forge -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.forge -> mcp.bridge.host "uses"
+        mcp.bridge.forge -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.forge -> mcp.bridge.tools "uses" "" "Minor"
-        mcp.bridge.host -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.host -> mcp.bridge.problem "uses" "" "Minor"
-        mcp.bridge.openapi -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.openapi -> mcp.bridge.host "uses"
         mcp.bridge.registrations -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.registrations -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.registrations -> mcp.bridge.forge "uses" "" "Minor"
-        mcp.bridge.registrations -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.registrations -> mcp.bridge.tools "uses" "" "Minor"
-        mcp.bridge.resources -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.tools -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.forge "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.guide "uses" "" "Minor"
-        mcp.bridge.tools -> mcp.bridge.host "uses"
         mcp.bridge.tools -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.transport -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.transport -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.transport -> mcp.bridge.openapi "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.verb_admin -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.forge "uses" "" "Minor"
-        mcp.bridge.verb_admin -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.tools "uses" "" "Minor"
 
@@ -316,6 +315,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     views {
         systemContext restactd "SystemContext" {
             include *
+            include agent
             autoLayout tb
         }
         container restactd "Containers" {
@@ -470,6 +470,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component mcp.bridge "BridgeComponents" {
             include *
             exclude "relationship.tag==Minor"
+            autoLayout tb
+        }
+        component cli.core "ClientCoreComponents" {
+            include *
             autoLayout tb
         }
         deployment restactd "Docker" "DockerDeployment" {

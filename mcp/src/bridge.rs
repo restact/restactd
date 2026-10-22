@@ -14,13 +14,16 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
 use crate::admin_tools;
-use crate::discovery::VerbKind;
 use crate::forge;
 use crate::guide;
-use crate::host::{self, HostClient, Invocation, RequestOptions};
+use crate::problem::ProblemExt;
 use crate::openapi::LoadedDoc;
 use crate::resources;
-use crate::tools::{self, Catalog, CatalogEntry, Gates, HostDiscovery};
+use crate::tools::{self, Catalog, Gates, HostDiscovery};
+
+use restact::discovery::VerbKind;
+use restact::host::{self, HostClient, Invocation, RequestOptions};
+use restact::route::CatalogEntry;
 
 /// The `restact-mcp:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
 /// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
@@ -277,7 +280,7 @@ impl BridgeServer {
     pub(crate) async fn discover_for_tool(
         host: &HostClient,
         bearer: Option<&str>,
-    ) -> Result<Result<crate::discovery::DiscoveryDoc, CallToolResult>, McpError> {
+    ) -> Result<Result<restact::discovery::DiscoveryDoc, CallToolResult>, McpError> {
         match host.with_bearer(bearer).discover().await {
             Ok(doc) => Ok(Ok(doc)),
             Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
@@ -287,7 +290,7 @@ impl BridgeServer {
                 }
             }
             Err(err) => Err(McpError::internal_error(
-                format!("discovery failed: {err}"),
+                format!("discovery failed: {}", tools::host_err_text(&err)),
                 None,
             )),
         }
@@ -311,7 +314,7 @@ impl BridgeServer {
             Err(timed_out) => return Ok(Some(timed_out)),
         };
         let tokens =
-            admin_tools::if_match_tokens(tool).unwrap_or(&[crate::host::CONDITIONAL_REQUESTS]);
+            admin_tools::if_match_tokens(tool).unwrap_or(&[restact::host::CONDITIONAL_REQUESTS]);
         Ok(options
             .check_advertised(&doc.service.features, tokens)
             .err()
@@ -400,7 +403,7 @@ impl BridgeServer {
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
-    /// the per-request HTTP override, if any (see `host::bearer_override`) — the same
+    /// the per-request HTTP override, if any (see `crate::bearer::bearer_override`) — the same
     /// value every host call in the SAME MCP request should use.
     ///
     /// M3: also where OpenAPI lazy re-resolution happens (see the `docs` field's doc
@@ -414,7 +417,7 @@ impl BridgeServer {
         let mut fetched = Vec::with_capacity(self.hosts.len());
         for (idx, host) in self.hosts.iter().enumerate() {
             let doc = host.with_bearer(bearer).discover().await.map_err(|err| {
-                McpError::internal_error(format!("discovery failed for host {idx}: {err}"), None)
+                McpError::internal_error(format!("discovery failed for host {idx}: {}", tools::host_err_text(&err)), None)
             })?;
             fetched.push((idx, doc));
         }
@@ -462,11 +465,11 @@ impl BridgeServer {
     async fn discover_or_error(
         host: &HostClient,
         bearer: Option<&str>,
-    ) -> Result<crate::discovery::DiscoveryDoc, McpError> {
+    ) -> Result<restact::discovery::DiscoveryDoc, McpError> {
         host.with_bearer(bearer)
             .discover()
             .await
-            .map_err(|err| McpError::internal_error(format!("discovery failed: {err}"), None))
+            .map_err(|err| McpError::internal_error(format!("discovery failed: {}", tools::host_err_text(&err)), None))
     }
 
     /// Resolve an optional `host` built-in-tool argument (multi-host `deploy_verb`/
@@ -498,7 +501,7 @@ impl BridgeServer {
     /// The logic behind `list_resources`, split out from the trait method itself so it
     /// can be unit-tested directly against a mock host without having to fabricate a
     /// full `RequestContext`/`Peer`. `bearer` is the per-request HTTP override (see
-    /// `host::bearer_override`), threaded to every host call this makes.
+    /// `crate::bearer::bearer_override`), threaded to every host call this makes.
     ///
     /// Single-host: lists the one configured host's objects, `pageSize`/cursor
     /// forwarded exactly as M1 always has. Multi-host: fans out to EVERY host
@@ -584,7 +587,7 @@ impl BridgeServer {
                     None,
                 )),
                 Err(err) => Err(McpError::internal_error(
-                    format!("host call failed: {err}"),
+                    format!("host call failed: {}", tools::host_err_text(&err)),
                     None,
                 )),
             };
@@ -625,7 +628,7 @@ impl BridgeServer {
                 }
                 Err(err) => {
                     return Err(McpError::internal_error(
-                        format!("host '{host_name}' call failed: {err}"),
+                        format!("host '{host_name}' call failed: {}", tools::host_err_text(&err)),
                         None,
                     ));
                 }
@@ -646,9 +649,10 @@ impl BridgeServer {
                 Ok(doc) => doc,
                 Err(err) => {
                     eprintln!(
-                        "restact-mcp: resource-template discovery failed for host '{}': {err} \
+                        "restact-mcp: resource-template discovery failed for host '{}': {} \
                          — omitting its template",
-                        self.host_names[idx]
+                        self.host_names[idx],
+                        tools::host_err_text(&err)
                     );
                     continue;
                 }
@@ -772,7 +776,7 @@ impl BridgeServer {
                 None,
             )),
             Err(err) => Err(McpError::internal_error(
-                format!("host call failed reading {uri}: {err}"),
+                format!("host call failed reading {uri}: {}", tools::host_err_text(&err)),
                 None,
             )),
         }
@@ -792,7 +796,7 @@ impl BridgeServer {
     /// and emit `tools/list_changed` — kept separate so this whole dispatch, including
     /// the PUT-vs-POST decision inside `forge::deploy_impl`, is unit-testable against a
     /// mock host without fabricating a `Peer`. `bearer` is the per-request HTTP
-    /// override (see `host::bearer_override`); `arguments`' optional `host` key (multi-
+    /// override (see `crate::bearer::bearer_override`); `arguments`' optional `host` key (multi-
     /// host only — see `resolve_host`) picks which configured host actually gets the
     /// PUT/POST/DELETE.
     async fn call_builtin_tool_impl(
@@ -1218,7 +1222,7 @@ impl ServerHandler for BridgeServer {
         // If ANY configured host's discovery fails, the whole call errors (unchanged
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
-        let bearer = host::bearer_override(&context.extensions);
+        let bearer = crate::bearer::bearer_override(&context.extensions);
         self.refresh_catalog(bearer.as_deref()).await?;
         let guard = self.catalog.read().await;
         let tools = guard
@@ -1244,10 +1248,10 @@ impl ServerHandler for BridgeServer {
     ) -> Result<CallToolResponse, McpError> {
         let name = params.name.as_ref();
         // The caller's own `Authorization: Bearer ...`, if this request arrived over
-        // Streamable HTTP (see `host::bearer_override`) — every host call this method
+        // Streamable HTTP (see `crate::bearer::bearer_override`) — every host call this method
         // makes uses the SAME resolved value, matching one MCP request to one runs-as-
         // caller identity end to end.
-        let bearer = host::bearer_override(&context.extensions);
+        let bearer = crate::bearer::bearer_override(&context.extensions);
         let bearer = bearer.as_deref();
 
         // Reserved names, checked before the discovered-verb catalog lookup below (see
@@ -1347,7 +1351,7 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
-        let bearer = host::bearer_override(&context.extensions);
+        let bearer = crate::bearer::bearer_override(&context.extensions);
         self.list_resources_impl(cursor, bearer.as_deref())
             .await
             .map(|result| {
@@ -1368,7 +1372,7 @@ impl ServerHandler for BridgeServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let bearer = host::bearer_override(&context.extensions);
+        let bearer = crate::bearer::bearer_override(&context.extensions);
         let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
@@ -1386,7 +1390,7 @@ impl ServerHandler for BridgeServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let bearer = host::bearer_override(&context.extensions);
+        let bearer = crate::bearer::bearer_override(&context.extensions);
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
             .map(|result| {
@@ -1401,9 +1405,10 @@ impl ServerHandler for BridgeServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::mock::{mock_once, mock_sequence};
     use crate::openapi::{DocFormat, SchemaIndex};
     use rmcp::model::{ContentBlock, ErrorCode};
+
+    use restact::testing::{mock_once, mock_sequence};
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
@@ -3334,7 +3339,7 @@ mod tests {
     /// without needing `list_tools`'s full `RequestContext`/`Peer`.
     #[tokio::test]
     async fn templated_route_tool_schema_and_dispatch_agree_end_to_end() {
-        let doc: crate::discovery::DiscoveryDoc =
+        let doc: restact::discovery::DiscoveryDoc =
             serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
         let docs = vec![tools::HostDiscovery {
             host: 0,
@@ -3462,7 +3467,7 @@ mod tests {
             "{}",
             error_text(&result)
         );
-        let captured = crate::host::mock::bounded(handle).await.unwrap();
+        let captured = restact::testing::bounded(handle).await.unwrap();
         assert!(
             captured.iter().all(|r| r.method == "GET"),
             "only discovery may be sent"
@@ -3487,7 +3492,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
-        let captured = crate::host::mock::bounded(handle).await.unwrap();
+        let captured = restact::testing::bounded(handle).await.unwrap();
         let put = captured.iter().find(|r| r.method == "PUT").unwrap();
         assert_eq!(put.header("if-match"), Some("\"e1\""));
     }
@@ -3625,27 +3630,78 @@ mod tests {
         hold.abort();
     }
 
+    /// A protocol-level discovery failure caused by the request deadline still names the
+    /// variable that sets it.
+    #[tokio::test]
+    async fn refresh_catalog_timeout_names_the_timeout_variable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let err = server.refresh_catalog(None).await.unwrap_err();
+        assert!(
+            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
+            "{}",
+            err.message
+        );
+        hold.abort();
+    }
+
+    /// A resource read whose host never answers fails with a message that names the
+    /// variable setting the deadline, same as the tool paths.
+    #[tokio::test]
+    async fn read_resource_timeout_names_the_timeout_variable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let err = server
+            .read_resource_impl(&format!("{url}/v1/docs/a"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
+            "{}",
+            err.message
+        );
+        hold.abort();
+    }
+
     // --- M9 task 2: deploy_verb options through the bridge (DESIGN.md D23) --------------
 
     /// A host that serves an empty discovery and accepts any module POST.
-    async fn deploy_host() -> crate::host::mock::MockHost {
-        crate::host::mock::mock_router(|req| {
+    async fn deploy_host() -> restact::testing::MockHost {
+        restact::testing::mock_router(|req| {
             if req.method == "GET" && req.path.starts_with("/.well-known") {
-                crate::host::mock::json_reply(
+                restact::testing::json_reply(
                     200,
                     &serde_json::json!({"service": {"features": []}, "verbs": []}),
                 )
             } else if req.method == "POST" && req.path.starts_with("/v1/modules") {
-                crate::host::mock::json_reply(201, &serde_json::json!({}))
+                restact::testing::json_reply(201, &serde_json::json!({}))
             } else {
-                crate::host::mock::problem_reply(404, "unexpected")
+                restact::testing::problem_reply(404, "unexpected")
             }
         })
         .await
     }
 
     fn deploy_query(
-        host: &crate::host::mock::MockHost,
+        host: &restact::testing::MockHost,
     ) -> std::collections::BTreeMap<String, String> {
         let posts: Vec<_> = host
             .requests()
@@ -3678,7 +3734,7 @@ mod tests {
             let server = single_host_server(host, true, None);
             let mut args = deploy_args_json(None).unwrap();
             args.insert(key.to_string(), value.clone());
-            let err = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            let err = restact::testing::bounded(server.call_builtin_tool_impl(
                 tools::DEPLOY_VERB_TOOL_NAME,
                 Some(args),
                 None,
@@ -3714,7 +3770,7 @@ mod tests {
         args.insert("runs_as".into(), serde_json::json!("owner"));
         args.insert("invoker".into(), serde_json::json!(true));
         args.insert("exec".into(), serde_json::json!("owner"));
-        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+        let (result, changed) = restact::testing::bounded(server.call_builtin_tool_impl(
             tools::DEPLOY_VERB_TOOL_NAME,
             Some(args),
             None,
@@ -3756,7 +3812,7 @@ mod tests {
         ] {
             args.insert(k.to_string(), v);
         }
-        let (result, _) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+        let (result, _) = restact::testing::bounded(server.call_builtin_tool_impl(
             tools::DEPLOY_VERB_TOOL_NAME,
             Some(args),
             None,
@@ -3794,7 +3850,7 @@ mod tests {
             "source".into(),
             serde_json::json!("function invoke(i){ return llm.complete({}); }"),
         );
-        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+        let (result, changed) = restact::testing::bounded(server.call_builtin_tool_impl(
             tools::DEPLOY_VERB_TOOL_NAME,
             Some(args),
             None,
@@ -3832,11 +3888,12 @@ mod tests {
 #[cfg(test)]
 mod m9_verb_admin_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use rmcp::model::ErrorCode;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const ROUTE: &str = "demo:shout";
     const DISCOVERY: &str = "/.well-known/restact";
@@ -4075,7 +4132,7 @@ mod m9_verb_admin_tests {
     }
 
     /// Every request except the discovery fetch.
-    fn non_discovery(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+    fn non_discovery(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
             .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
@@ -4086,7 +4143,7 @@ mod m9_verb_admin_tests {
         host: &MockHost,
         method: &str,
         path: &str,
-    ) -> Option<crate::host::mock::CapturedRequest> {
+    ) -> Option<restact::testing::CapturedRequest> {
         host.requests().into_iter().find(|r| {
             r.method == method
                 && unescape_route_chars(r.path.split('?').next().unwrap_or("")) == path
@@ -4122,7 +4179,7 @@ mod m9_verb_admin_tests {
     /// percent-decoded ONCE, is the literal route. A raw interpolation of a route holding
     /// `%2F`, `\`, `?`, `#` or dot segments fails this (the URL layer turns them into a
     /// different path); a correct encoding or a refusal passes.
-    fn addresses_literally(req: &crate::host::mock::CapturedRequest, route: &str) -> bool {
+    fn addresses_literally(req: &restact::testing::CapturedRequest, route: &str) -> bool {
         let path = pct_decode(req.path.split('?').next().unwrap_or(""));
         let base = format!("/v1/{route}");
         path == base
@@ -5523,7 +5580,7 @@ mod m9_verb_admin_tests {
             .collect()
     }
 
-    fn list_request(host: &MockHost) -> crate::host::mock::CapturedRequest {
+    fn list_request(host: &MockHost) -> restact::testing::CapturedRequest {
         let reqs: Vec<_> = host
             .requests()
             .into_iter()
@@ -5849,11 +5906,12 @@ mod m9_verb_admin_tests {
 #[cfg(test)]
 mod m9_blob_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use serde_json::{json, Value};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     const PNGISH: [u8; 12] = [
@@ -5925,7 +5983,7 @@ mod m9_blob_tests {
     }
 
     /// Requests other than the discovery fetch.
-    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+    fn data_requests(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
             .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
@@ -6511,8 +6569,9 @@ mod m9_blob_tests {
 #[cfg(test)]
 mod m9_registration_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     const ALL: &[&str] = &[
@@ -6555,7 +6614,7 @@ mod m9_registration_tests {
         matches!(result, Ok(r) if r.is_error != Some(true))
     }
 
-    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+    fn data_requests(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
             .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
@@ -6624,7 +6683,7 @@ mod m9_registration_tests {
         bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
     }
 
-    fn body_of(req: &crate::host::mock::CapturedRequest) -> Value {
+    fn body_of(req: &restact::testing::CapturedRequest) -> Value {
         serde_json::from_slice(&req.body).unwrap_or(Value::Null)
     }
 
@@ -7192,9 +7251,10 @@ mod m9_registration_tests {
 #[cfg(test)]
 mod verb_conditional_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
     use rmcp::model::ErrorCode;
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const ROUTE: &str = "demo:shout";
     const TOKEN: &str = "verb-conditional-requests";
@@ -7308,7 +7368,7 @@ mod verb_conditional_tests {
         path.replace("%3A", ":").replace("%3a", ":")
     }
 
-    fn writes(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+    fn writes(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         host.requests()
             .into_iter()
             .filter(|r| r.method != "GET")
@@ -7616,8 +7676,9 @@ mod verb_conditional_tests {
 #[cfg(test)]
 mod m10_provenance_tests {
     use super::*;
-    use crate::host::mock::{bounded, json_reply, mock_router, MockHost};
     use serde_json::{json, Value};
+
+    use restact::testing::{bounded, json_reply, mock_router, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
     /// What the bridge must say for a bound-delegation refusal, never "you may not".
@@ -7655,7 +7716,7 @@ mod m10_provenance_tests {
             .join(" ")
     }
 
-    fn problem(status: u16, code: Option<&str>, detail: &str) -> crate::host::mock::Reply {
+    fn problem(status: u16, code: Option<&str>, detail: &str) -> restact::testing::Reply {
         let mut body = json!({"status": status, "detail": detail});
         if let Some(c) = code {
             body["restact_code"] = json!(c);
