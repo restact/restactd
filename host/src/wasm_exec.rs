@@ -811,10 +811,15 @@ struct ObjData {
     /// def-path the buffered enforcement core compares against to tell THIS verb's
     /// own `shared` state apart from another verb's (C1).
     def_path: String,
-    /// `instance`-scoped snapshot, overlaid with this invocation's writes. Carries
-    /// the object's reserved `$owner`/`$policy` keys too, so the buffered read/write
-    /// decision applies the SAME whole-object `$policy` gate as the data plane.
+    /// `instance`-scoped snapshot, overlaid with this invocation's writes (what
+    /// `get` reads, and what `final` is checked against). Carries the object's
+    /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
+    /// the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: BTreeMap<String, String>,
+    /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
+    /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
+    /// against this, as the commit and the data plane decide against stored state.
+    stored_instance: BTreeMap<String, String>,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
     shared_attrs: BTreeMap<String, String>,
     /// Names written this invocation (per scope), merged back on success.
@@ -834,14 +839,19 @@ struct ObjData {
     pending_create: bool,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
-    /// size, never `final`-present: only `get` reads it.
-    inherited: BTreeMap<String, String>,
+    /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
+    inherited: BTreeMap<String, (String, String)>,
+    /// Inherited members already resolved lazily this invocation (a miss included).
+    inherit_checked: HashSet<String>,
 }
 
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
     attrs: BTreeMap<String, String>,
+    /// The snapshot as loaded, never overlaid: the write decision's view (see
+    /// `ObjData::stored_instance`).
+    stored: BTreeMap<String, String>,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
     /// The foreign object did not exist at snapshot time: the writer is its pending
@@ -1721,8 +1731,9 @@ impl HostState {
     /// Buffer a FOREIGN `set-at` under atomic-invocation (ADR-0046): load the
     /// target's snapshot on first touch (brief lock, like the bound snapshot),
     /// run the SAME write-authorization core the synchronous path applies
-    /// (`check_object_write`, against the buffered view so this invocation's own
-    /// prior writes are visible to the decision), enforce the size caps, and
+    /// (`check_object_write`, against the STORED snapshot, as the commit and the
+    /// data plane decide; only `final` also sees this invocation's own prior
+    /// writes), enforce the size caps, and
     /// record the write. Commit-time re-validation under the real locks happens
     /// in `persist_object_data`.
     fn buffer_foreign_set(
@@ -1782,6 +1793,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
+                    stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
                 },
@@ -1795,7 +1807,7 @@ impl HostState {
         // secrets-mount object; refused here, at the call (the commit-time recheck
         // is the race backstop), so the guest sees the error rather than silently
         // losing the invocation's write set.
-        if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+        if ctx.is_secret_mount_path(&path) && !buf.stored.contains_key("$owner") {
             return Err(ie(
                 "forbidden",
                 format!("'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"),
@@ -1811,16 +1823,16 @@ impl HostState {
         // refuses. Re-checked authoritatively under the object lock at commit;
         // this is the early buffer-time rejection.
         {
-            let effective = ctx.effective_object_policy(&path, &buf.attrs);
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
             let checked = ctx
-                .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
+                .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
                         &path,
                         &self.principal,
-                        &buf.attrs,
+                        &buf.stored,
                         &incoming,
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
@@ -1831,8 +1843,12 @@ impl HostState {
                 // so the guest sees `connector-birth-ungoverned` instead of losing
                 // the write silently; the commit-time recheck is the race backstop.
                 .and_then(|()| {
-                    ctx.connector_birth_check(&path, !buf.attrs.contains_key("$owner"))
+                    ctx.connector_birth_check(&path, buf.stored.is_empty())
                 });
+            let checked = checked.and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+                Some(m) => Err(InvokeError::PropertyFinal(m)),
+                None => Ok(()),
+            });
             if let Err(e) = checked {
                 return Err(invoke_error_to_ie(e));
             }
@@ -1899,6 +1915,21 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return None;
         }
+        // restact#451: resolve (and remember, a miss included) an inherited member the
+        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        {
+            let d = self.data.as_mut()?;
+            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+                if let Some(found) =
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                {
+                    d.inherit_checked.insert(name.clone());
+                    if let Some(hv) = found {
+                        d.inherited.insert(name.clone(), hv);
+                    }
+                }
+            }
+        }
         let d = self.data.as_ref()?;
         self.ctx.buffered_prop_read(
             &d.object_path,
@@ -1939,7 +1970,7 @@ impl rest_act::plugin::object::Host for HostState {
             };
             self.ctx.buffered_prop_write_check(
                 &d.object_path,
-                &d.instance_attrs,
+                &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
                 &self.principal,
@@ -1962,6 +1993,9 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Ok(false) => {
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
                 // restact#262: the per-object size caps apply to a bound `set` at
                 // EVERY consistency level, at the call (same refusal as a foreign
                 // `set-at` and the data-plane PUT), so the guest sees the error.
@@ -3055,14 +3089,16 @@ fn load_object_snapshot(
     // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
+    let mut inherit_checked = HashSet::new();
     for p in &dv.data_properties {
         if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
-                if let Some(v) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), v);
+                inherit_checked.insert(p.name.clone());
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                    inherited.insert(p.name.clone(), hv);
                 }
             }
         }
@@ -3071,6 +3107,7 @@ fn load_object_snapshot(
     ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
+        stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
         wrote_instance: HashSet::new(),
@@ -3078,6 +3115,7 @@ fn load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         inherited,
+        inherit_checked,
     }
 }
 

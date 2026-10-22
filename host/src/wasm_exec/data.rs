@@ -1041,7 +1041,8 @@ impl ExecCtx {
                 if !is_addressable_object_path(&row.path) {
                     continue;
                 }
-                let Some(readable) = self.read_object_from_attrs(&row.path, &row.attrs, principal)
+                let Some((readable, holders)) =
+                    self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
                 else {
                     continue;
                 };
@@ -1064,6 +1065,8 @@ impl ExecCtx {
                 // fast path, ADR-0071; a no-op for the shared `GET /v1` listing use,
                 // which never runs inside a request context — see `observe_read`).
                 observe_read(&row.path);
+                // restact#449: an inherited value in the row depends on its holder.
+                holders.iter().for_each(|h| observe_read(h));
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -1176,7 +1179,7 @@ impl ExecCtx {
         object_path: &str,
         decl: &PropertyDef,
         principal: &Principal,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
@@ -1205,7 +1208,7 @@ impl ExecCtx {
                     if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
-                    return Some(v.clone());
+                    return Some((ancestor, v.clone()));
                 }
                 // restact#205: an unreadable ancestor contributes no value (it never
                 // discloses one); logged content-free.
@@ -1230,6 +1233,18 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         principal: &Principal,
     ) -> Option<BTreeMap<String, String>> {
+        self.read_object_from_attrs_held(object_path, attrs, principal).map(|(readable, _)| readable)
+    }
+
+    /// [`read_object_from_attrs`](Self::read_object_from_attrs) that also returns the
+    /// path of each holder that supplied an inherited value, so a capability read
+    /// surface can record exactly those in the read set (restact#449).
+    pub(crate) fn read_object_from_attrs_held(
+        &self,
+        object_path: &str,
+        attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> Option<(BTreeMap<String, String>, Vec<String>)> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /v1` listing (`list_objects`, which only enumerates objects
@@ -1256,6 +1271,7 @@ impl ExecCtx {
         // because a concrete object's stored keys may be declared by DIFFERENT
         // verbs, each with its own owner for the `owner` matcher.
         let mut readable: BTreeMap<String, String> = BTreeMap::new();
+        let mut holders: Vec<String> = Vec::new();
         // F1 (ruling 130): the `owner` matcher in a property ACL is the OBJECT's
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
@@ -1291,7 +1307,10 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if let Some(v) = self.inherited_holder_value(object_path, &p, principal) {
+            if let Some((holder, v)) = self.inherited_holder_value(object_path, &p, principal) {
+                if !holders.contains(&holder) {
+                    holders.push(holder);
+                }
                 readable.insert(p.name.clone(), v);
             } else if let Some(d) = &p.default {
                 if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
@@ -1305,7 +1324,7 @@ impl ExecCtx {
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /v1`
         // (which requires a non-empty readable map).
-        Some(readable)
+        Some((readable, holders))
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -1799,10 +1818,18 @@ impl ExecCtx {
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
-        let properties = self
-            .read_object(object_path, principal)
-            .map(|m| m.into_keys().collect())
-            .unwrap_or_default();
+        let properties = if is_addressable_object_path(object_path) {
+            let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+            self.read_object_from_attrs_held(object_path, &attrs, principal)
+                .map(|(m, holders)| {
+                    // restact#449: the listed names include inherited members.
+                    holders.iter().for_each(|h| observe_read(h));
+                    m.into_keys().collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Direct children: an addressable object path exactly one segment deeper,
         // included on the SAME rule as `GET /v1` (ADR-0028, so shape's children ⊆
         // what the collection listing would show — no extra existence oracle): a
@@ -1932,6 +1959,11 @@ impl ExecCtx {
                     // here. The inherited branch is NOT gated by the child's ACL alone.
                     None if p.inherit && !attrs.is_empty() => self
                         .inherited_holder_value(path, &p, principal)
+                        .map(|(holder, v)| {
+                            // restact#449: the read depends on the holder.
+                            observe_read(&holder);
+                            v
+                        })
                         .or_else(|| {
                             p.default
                                 .clone()
@@ -1953,6 +1985,26 @@ impl ExecCtx {
         }
     }
 
+    /// The holder-gated inherited value for a bound `get` of `name` when the
+    /// snapshot did not seed it (a member only ANOTHER verb declares `inherit`,
+    /// restact#451): `None` when the member is not an inheritable, locally absent,
+    /// instance-scoped declaration; `Some(None)` when it is but no holder admits
+    /// it; `Some(Some((holder, value)))` otherwise.
+    pub(crate) fn inherit_candidate(
+        &self,
+        object_path: &str,
+        instance_attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+        name: &str,
+    ) -> Option<Option<(String, String)>> {
+        if is_reserved_property(name) || instance_attrs.contains_key(name) {
+            return None;
+        }
+        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
+        (p.scope != PropScope::Shared && p.inherit)
+            .then(|| self.inherited_holder_value(object_path, &p, principal))
+    }
+
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
@@ -1966,7 +2018,7 @@ impl ExecCtx {
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
         shared_attrs: &BTreeMap<String, String>,
-        inherited: &BTreeMap<String, String>,
+        inherited: &BTreeMap<String, (String, String)>,
         def_path: &str,
         principal: &Principal,
         name: &str,
@@ -2016,9 +2068,14 @@ impl ExecCtx {
                 // instance scope, the declaring owner for `shared`, as resolved above).
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
+                // restact#451: `inherited` also carries members only ANOTHER verb
+                // declares (resolved on first `get`, see `inherit_candidate`).
+                // restact#449: record the holder that supplied the value.
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
-                    if let Some(v) = inherited.get(name) {
-                        return Some(v.clone());
+                    let held = inherited.get(name).cloned();
+                    if let Some((holder, v)) = held {
+                        observe_read(&holder);
+                        return Some(v);
                     }
                 }
                 let single = std::iter::once((name.to_string(), p)).collect();
@@ -2037,8 +2094,25 @@ impl ExecCtx {
         }
     }
 
+    /// `final` (write-once) for an instance-scoped member is decided against the
+    /// invocation's OVERLAID view (the stored value plus this invocation's own
+    /// writes), so a second `set` of a final member in one invocation is refused
+    /// at the call, like shared-scope `final`. The ACL, `prop:` and policy
+    /// context stay on the stored view (restact#448).
+    pub(crate) fn overlay_final_violation(
+        &self,
+        object_path: &str,
+        name: &str,
+        overlay: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
+        (p.scope != PropScope::Shared && p.final_ && overlay.contains_key(name))
+            .then(|| format!("property '{name}' is final (write-once) and already set"))
+    }
+
     /// Write decision for the `object` capability's bound `set` on `this`, evaluated
-    /// against the in-invocation buffer. Mirrors the data plane's `write_object_props`
+    /// against the STORED snapshot (`instance_attrs` is the stored view here, not the
+    /// overlaid buffer; `final` is checked separately against the overlay). Mirrors the data plane's `write_object_props`
     /// authorization (C1): a DECLARED property follows its own write ACL resolved
     /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, with
     /// `shared` state keeping the declaring owner) plus `final`/scope; an UNDECLARED
@@ -2070,7 +2144,8 @@ impl ExecCtx {
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
-            let creating = !instance_attrs.contains_key("$owner");
+            // A birth is an absent object, as on the data plane (restact#418).
+            let creating = pending_create || instance_attrs.is_empty();
             // Creation admission first (governed-tree anchor / governed-creation gate),
             // so a creator the anchor denies gets that refusal and never learns the
             // connector prefix from the birth refusal (mirrors the atomic `set-at` order).
@@ -7017,6 +7092,7 @@ mod tests {
             )
         };
         let foreign = |attrs: &[(&str, &str)]| super::ForeignBuf {
+            stored: BTreeMap::new(),
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
             pending_create: true,
