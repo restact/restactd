@@ -185,6 +185,9 @@ fi
 # --- mcp/restact-mcp-pins.env updater fixture test (M4) -------------------------
 "$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
 
+# --- sources.lock merge behaviour (restact#590) --------------------------------
+"$REPO_ROOT/plugins/tools/test-lock-merge.sh" || FAILURES=$((FAILURES + 1))
+
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
 "$REPO_ROOT/plugins/tools/test-restact-mcp-bootstrap.sh" || FAILURES=$((FAILURES + 1))
 
