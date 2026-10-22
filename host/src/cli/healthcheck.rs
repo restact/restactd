@@ -1,4 +1,5 @@
-//! `restactd healthcheck` (restact#505): one GET against the loopback address in `RESTACT_BIND`.
+//! `restactd healthcheck` (restact#505): one GET against the address in `RESTACT_BIND`, with an
+//! unspecified address mapped to loopback.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -55,16 +56,17 @@ enum Probe {
 /// One GET; healthy only on a 200.
 fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     let url = format!("http://{addr}{path}");
-    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
+    // `timeout` does not cover the connect (ureq's `timeout_connect` defaults to 30 s), so set both.
+    let agent = ureq::AgentBuilder::new().timeout(timeout).timeout_connect(timeout).redirects(0).build();
     let unhealthy = |msg: String| Probe::Decided(Err(Failure { code: 1, msg }));
     match agent.get(&url).call() {
         Ok(resp) if resp.status() == 200 => Probe::Decided(Ok(())),
         Ok(resp) => unhealthy(format!("GET {path} answered {}", resp.status())),
         Err(ureq::Error::Status(code, _)) => unhealthy(format!("GET {path} answered {code}")),
         Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
-            Probe::NoConnection(Failure { code: 1, msg: format!("GET {url} failed: {t}") })
+            Probe::NoConnection(Failure { code: 1, msg: format!("GET failed: {t}") })
         }
-        Err(e) => unhealthy(format!("GET {url} failed: {e}")),
+        Err(e) => unhealthy(format!("GET failed: {e}")),
     }
 }
 
@@ -74,12 +76,26 @@ fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
 /// in the server's place. No credential is sent, so that is acceptable. The deadline covers the
 /// whole probe: each attempt gets what is left, and when none is left the last failure is
 /// reported.
+#[cfg(test)]
 fn first_connection(
     addrs: Vec<SocketAddr>,
     timeout: Duration,
+    try_addr: impl FnMut(SocketAddr, Duration) -> Probe,
+) -> Result<(), Failure> {
+    let deadline = deadline_after(timeout)?;
+    first_connection_by(deadline, addrs, try_addr)
+}
+
+/// The instant `timeout` from now; a timeout too large for `Instant` is a usage error.
+fn deadline_after(timeout: Duration) -> Result<Instant, Failure> {
+    Instant::now().checked_add(timeout).ok_or_else(|| usage("--timeout is too large".into()))
+}
+
+fn first_connection_by(
+    deadline: Instant,
+    addrs: Vec<SocketAddr>,
     mut try_addr: impl FnMut(SocketAddr, Duration) -> Probe,
 ) -> Result<(), Failure> {
-    let deadline = Instant::now() + timeout;
     let mut last = None;
     for addr in addrs {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -96,13 +112,37 @@ fn first_connection(
 
 /// Probe `/healthz`, or `/readyz` when `ready`, at the addresses `bind` names.
 pub(super) fn run(bind: &str, ready: bool, timeout: Duration) -> Result<(), Failure> {
-    let path = if ready { "/readyz" } else { "/healthz" };
-    first_connection(targets(bind)?, timeout, |addr, left| probe(addr, path, left))
+    run_with(bind, ready, timeout, targets, |addr, left| probe(addr, if ready { "/readyz" } else { "/healthz" }, left))
+}
+
+/// `run` with the resolver and the probe injected. The deadline starts before resolution, and the
+/// resolution runs on a helper thread so a slow resolver cannot outlast it: one that does not
+/// finish in time is exit 1 (the host cannot be told apart from a dead one), a resolver error
+/// stays exit 2.
+fn run_with(
+    bind: &str,
+    _ready: bool,
+    timeout: Duration,
+    resolve: impl FnOnce(&str) -> Result<Vec<SocketAddr>, Failure> + Send + 'static,
+    try_addr: impl FnMut(SocketAddr, Duration) -> Probe,
+) -> Result<(), Failure> {
+    let deadline = deadline_after(timeout)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = bind.to_string();
+    std::thread::spawn(move || {
+        // A send error means the receiver gave up; nothing to do.
+        let _ = tx.send(resolve(&owned));
+    });
+    let addrs = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(r) => r?,
+        Err(_) => return Err(Failure { code: 1, msg: format!("timed out resolving RESTACT_BIND {bind:?}") }),
+    };
+    first_connection_by(deadline, addrs, try_addr)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{first_connection, targets, Failure, Probe};
+    use super::{first_connection, run_with, targets, Failure, Probe};
     use std::net::SocketAddr;
 
     fn strs(bind: &str) -> Vec<String> {
@@ -181,5 +221,35 @@ mod tests {
         assert!(lefts.windows(2).all(|w| w[1] < w[0]), "each attempt gets what is left: {lefts:?}");
         assert!(lefts[0] <= Duration::from_millis(150));
         assert!(t0.elapsed() < Duration::from_millis(400), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_slow_resolver_is_cut_at_the_timeout_with_exit_1() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let r = run_with(
+            "slow:1",
+            false,
+            Duration::from_millis(200),
+            |_| {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(vec![])
+            },
+            |_, _| Probe::Decided(Ok(())),
+        );
+        assert_eq!(r.err().unwrap().code, 1);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_resolver_error_is_exit_2() {
+        let r = run_with(
+            "bad",
+            false,
+            T,
+            |_| Err(Failure { code: 2, msg: "no".into() }),
+            |_, _| Probe::Decided(Ok(())),
+        );
+        assert_eq!(r.err().unwrap().code, 2);
     }
 }

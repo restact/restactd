@@ -3,22 +3,29 @@
 
 use std::time::Duration;
 
-/// Parse `<n><unit>`. Zero and overflow are errors; the caller applies its own upper bound.
+/// Parse `<n><unit>`. Zero, overflow and more than u32::MAX seconds are errors; the caller applies its own upper bound.
 pub(super) fn parse(flag: &str, raw: &str) -> Result<Duration, String> {
     let bad = || format!("{flag} must be a whole number and a unit, one of s, m, h, d (for example 90s or 12h), got {raw:?}");
-    let (digits, unit) = raw.split_at(raw.len().saturating_sub(1));
-    let mult: u64 = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        _ => return Err(bad()),
+    let (digits, mult): (&str, u64) = if let Some(d) = raw.strip_suffix('s') {
+        (d, 1)
+    } else if let Some(d) = raw.strip_suffix('m') {
+        (d, 60)
+    } else if let Some(d) = raw.strip_suffix('h') {
+        (d, 3600)
+    } else if let Some(d) = raw.strip_suffix('d') {
+        (d, 86_400)
+    } else {
+        return Err(bad());
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad());
     }
     let n: u64 = digits.parse().map_err(|_| bad())?;
     let secs = n.checked_mul(mult).ok_or_else(bad)?;
+    // Far past any real use, and short of what `Instant` arithmetic can overflow on.
+    if secs > u64::from(u32::MAX) {
+        return Err(bad());
+    }
     if secs == 0 {
         return Err(format!("{flag} must be greater than zero"));
     }

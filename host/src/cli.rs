@@ -38,7 +38,8 @@ enum Cmd {
     /// Probe the running host's /healthz (or /readyz) on the RESTACT_BIND address
     ///
     /// Silent and exit 0 on a 200; exit 1 with one line on stderr otherwise; exit 2 when
-    /// RESTACT_BIND or an option is unusable. Loopback only.
+    /// RESTACT_BIND or an option is unusable. An unspecified bind address is probed on loopback; any
+    /// other address is probed as given.
     Healthcheck {
         /// Probe /readyz instead of /healthz
         #[arg(long)]
@@ -62,19 +63,19 @@ enum TokenCmd {
     /// alone on stdout.
     Mint {
         /// The token's subject
-        #[arg(long, value_name = "S", allow_hyphen_values = true)]
+        #[arg(long, value_name = "S")]
         sub: Option<String>,
         /// A role to grant; repeatable
-        #[arg(long = "role", value_name = "R", allow_hyphen_values = true)]
+        #[arg(long = "role", value_name = "R")]
         roles: Vec<String>,
         /// A group to put the subject in; repeatable
-        #[arg(long = "group", value_name = "G", allow_hyphen_values = true)]
+        #[arg(long = "group", value_name = "G")]
         groups: Vec<String>,
         /// A scope to grant; repeatable
-        #[arg(long = "scope", value_name = "S", allow_hyphen_values = true)]
+        #[arg(long = "scope", value_name = "S")]
         scopes: Vec<String>,
         /// An extra claim, K=V, readable as claim:K=V in a policy; repeatable
-        #[arg(long = "claim", value_name = "K=V", allow_hyphen_values = true)]
+        #[arg(long = "claim", value_name = "K=V")]
         claims: Vec<String>,
         /// Token lifetime: a whole number and s, m, h or d; default 1h, longest 30d
         #[arg(long, value_name = "D", allow_hyphen_values = true)]

@@ -34,8 +34,8 @@ fn is_format_char(c: char) -> bool {
 }
 
 fn check_subject(sub: &str) -> Result<(), String> {
-    if sub.is_empty() {
-        return Err("--sub must not be empty".into());
+    if sub.trim() != sub || sub.is_empty() {
+        return Err("--sub must not be blank or start or end with whitespace".into());
     }
     if crate::subject_is_reserved(sub, true) {
         return Err(format!("--sub {sub:?} is reserved: the host refuses a credential naming it"));

@@ -10,8 +10,7 @@ summary: >-
 # ADR-0124 — The restactd command line (restact#478, restact#505)
 
 Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. D1 to D3 describe
-the binary as built for restact#478, except the parts they mark as not built yet; D4 is not
-implemented. Driven by restact#478, restact#505 and restact#392.
+the binary as built for restact#478, except the parts they mark as not built yet. Driven by restact#478, restact#505 and restact#392.
 [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) holds the `checkpoint` and `restore`
 commands and the data-directory lock they rely on. Amends ADR-0118 D11 (the ancestry audit is a
 command, not an env mode; D1). No feature token, no discovery change, and nothing here is reachable
@@ -254,8 +253,8 @@ so the two backends cannot differ here.
 - HTTP API: unchanged. `healthcheck` uses `/healthz` and `/readyz` as they are, and no build
   information is added.
 - restact-mcp bridge: unaffected, and it gains no tool.
-- `plugins/` skills: `restact-host-config-deploy` mentions `restactd --version`, `healthcheck` and
-  `token mint`. The `mint-hs256-token.sh` helper gives way to `restactd token mint` when the
+- `plugins/` skills: `restact-host-config-deploy` mentions `restactd --version` and, in the Docker
+  reference, the image's `restactd healthcheck`. The `mint-hs256-token.sh` helper gives way to `restactd token mint` when the
   `restact` client ships.
 - Embedders, stackumi among them: one more stdout line before the banner. Their own binaries carry
   none of the commands (D1).
