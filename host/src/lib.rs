@@ -333,7 +333,10 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
     // processes, so there would be nothing for a file lock to protect.
     let mut fs_dir: Option<&str> = None;
-    let data_dir_lock = data_dir.and_then(lock_data_dir);
+    // Decided once, from the parsed environment, and handed to the data-directory lock and the
+    // coordinator alike, so the two cannot disagree about process isolation.
+    let cross_process = env_wants_cross_process_locks(data_dir);
+    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
@@ -350,7 +353,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
             Arc::new(MemStore::new())
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -390,9 +393,11 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
 /// A lock file that cannot be opened is the same fatal as an unopenable data directory, and a
 /// directory another process holds is fatal. The lock comes before the restore-marker check, so a
 /// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
-/// filesystem that cannot lock warns. Parent-only: a worker never calls this and inherits the
-/// descriptor instead.
-fn lock_data_dir(dir: &str) -> Option<Arc<datadir_lock::DataDirLock>> {
+/// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
+/// coordinator's probe then refuses the same filesystem. A `locks` directory that cannot be created
+/// under process isolation exits through the coordinator's own fatal pair. Parent-only: a worker
+/// never calls this and inherits the descriptor instead.
+fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
     let path = std::path::Path::new(dir);
     let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
         Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
@@ -400,16 +405,15 @@ fn lock_data_dir(dir: &str) -> Option<Arc<datadir_lock::DataDirLock>> {
             tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
             None
         }
-        // Under process isolation the cross-process coordinator creates the same `locks`
-        // directory next and refuses a non-directory there with its own, byte-pinned fatal pair
-        // (`select_fs_coordinator`); leave that case to it.
-        Err(datadir_lock::ServerRefusal::Open(e))
-            if e.kind() == std::io::ErrorKind::AlreadyExists
-                && std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") =>
-        {
-            return None;
+        // Under process isolation a `locks` directory that cannot be created is the
+        // coordinator's own fatal, in its own words (ADR-0072).
+        Err(datadir_lock::ServerRefusal::LocksDir(e)) if cross_process => {
+            let locks = path.join(coordinator::LOCK_SUBDIR);
+            fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
         }
-        Err(datadir_lock::ServerRefusal::Open(e)) => fatal_cannot_open_data_dir(dir, &e),
+        Err(
+            datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
+        ) => fatal_cannot_open_data_dir(dir, &e),
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
@@ -425,10 +429,31 @@ fn lock_data_dir(dir: &str) -> Option<Arc<datadir_lock::DataDirLock>> {
         std::process::exit(1);
     }
     let lock = held?;
-    if std::env::var("RESTACT_ISOLATION").as_deref() == Ok("process") {
+    if cross_process {
         lock.inherit_across_exec();
     }
     Some(Arc::new(lock))
+}
+
+/// Whether this process coordinates object writes with other processes over `data_dir`, read
+/// from `RESTACT_ISOLATION` and `RESTACT_WORKER` (see [`wants_cross_process_locks`]).
+fn env_wants_cross_process_locks(data_dir: Option<&str>) -> bool {
+    let isolation = std::env::var("RESTACT_ISOLATION").ok();
+    let worker = std::env::var("RESTACT_WORKER").ok();
+    wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), data_dir)
+}
+
+/// The fatal pair for cross-process object-write locks that cannot be established (ADR-0072).
+fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot establish cross-process object-write locks: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
+    );
+    std::process::exit(1);
 }
 
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
@@ -453,10 +478,11 @@ fn lock_data_dir(dir: &str) -> Option<Arc<datadir_lock::DataDirLock>> {
 /// The PostgreSQL backend never reaches here (`open_backends` returns on that branch, and
 /// `pg_advisory_lock` already spans processes and nodes). Diagnostics go to **stderr**:
 /// this runs on the `RESTACT_WORKER` path too, where stdout carries only the response.
-fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn Coordinator> {
-    let isolation = std::env::var("RESTACT_ISOLATION").ok();
-    let worker = std::env::var("RESTACT_WORKER").ok();
-    let wanted = wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), fs_dir);
+fn select_fs_coordinator(
+    fs_dir: Option<&str>,
+    wanted: bool,
+    store: Arc<dyn Store>,
+) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
             match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
@@ -467,17 +493,7 @@ fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn
                     );
                     Arc::new(c)
                 }
-                Err(e) => {
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "fatal: cannot establish cross-process object-write locks: {e}"
-                    );
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
-                    );
-                    std::process::exit(1);
-                }
+                Err(e) => fatal_cross_process_locks(&e),
             }
         }
         _ => Arc::new(InProcessCoordinator::new(store)),
@@ -1119,11 +1135,13 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     println!("{}", crate::cli::VERSION_LINE);
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
-    let rt = tokio::runtime::Runtime::new()?;
-    // `serve` leaves the data-directory lock here instead of dropping it: a verb that outlived
-    // its request keeps writing on a blocking thread until the runtime is dropped, and the
-    // directory must stay locked until then (ADR-0125 D1).
+    //
+    // `serve` leaves the data-directory lock in this slot instead of dropping it: a verb that
+    // outlived its request keeps writing on a blocking thread until the runtime is dropped, and
+    // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
+    // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
     let mut data_dir_lock = None;
+    let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(serve(builder, &mut data_dir_lock));
     drop(rt);
     drop(data_dir_lock);
@@ -2870,7 +2888,11 @@ fn build_worker_executor(
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
+    let coordinator = select_fs_coordinator(
+        Some(dir.as_str()),
+        env_wants_cross_process_locks(Some(dir.as_str())),
+        store.clone(),
+    );
     let quotas = Arc::new(Quotas::from_env());
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)

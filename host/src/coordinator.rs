@@ -197,7 +197,7 @@ impl Coordinator for InProcessCoordinator {
 /// artifacts, and `wipe_all` (ADR-0047's admin reset) clears only `blobs/`, `state/`, and
 /// the three JSON files — so lock files are neither snapshotted as tenant state nor
 /// removed by a reset, which is right for both.
-const LOCK_SUBDIR: &str = "locks";
+pub(crate) const LOCK_SUBDIR: &str = "locks";
 
 /// Acquire an exclusive advisory lock on `f`, blocking until it is available.
 ///
@@ -316,6 +316,15 @@ pub struct FileLockCoordinator {
     inner: InProcessCoordinator,
 }
 
+/// The error for a `locks` directory that cannot be created. The data-directory lock reports it
+/// in the same words when it is the one that hits the failure first.
+pub(crate) fn locks_dir_error(dir: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("cannot create the cross-process lock directory {}: {e}", dir.display()),
+    )
+}
+
 impl FileLockCoordinator {
     /// Establish cross-process locks under `data_dir`, or fail.
     ///
@@ -328,12 +337,7 @@ impl FileLockCoordinator {
     /// the posture `open_backends` already takes for a bad `RESTACT_DATABASE_URL`.
     pub fn open(data_dir: &Path, store: Arc<dyn Store>) -> io::Result<Self> {
         let dir = data_dir.join(LOCK_SUBDIR);
-        fs::create_dir_all(&dir).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("cannot create the cross-process lock directory {}: {e}", dir.display()),
-            )
-        })?;
+        fs::create_dir_all(&dir).map_err(|e| locks_dir_error(&dir, &e))?;
         let me = Self { dir, inner: InProcessCoordinator::new(store) };
         // PROVE that locking works here, at boot, instead of discovering it on the
         // first object write (when the only honest response left is a 500).

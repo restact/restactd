@@ -56,6 +56,10 @@ stripe files.
   on its offline path, `restore`, and later an offline `reown`) holds it while it works.
 - The process-isolation worker, an in-memory host, a PostgreSQL host (ADR-0050's advisory locks
   cover its nodes) and `restactd audit ancestry` (ADR-0124 D1) take no lock.
+- Under `RESTACT_ISOLATION=process`, a `locks` path that is not a directory exits through the
+  coordinator's own fatal pair (ADR-0072), in its words, not as a failure to open the data
+  directory. A filesystem whose `flock` fails warns only without process isolation; with it, the
+  coordinator's probe refuses to start.
 - Workers keep the lock held. The parent clears close-on-exec on the lock's descriptor (a safe
   `rustix` call), so every worker inherits it. A `flock` belongs to the open file description, so
   it is released only when the parent and every worker have exited. The worker never touches the

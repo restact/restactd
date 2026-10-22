@@ -18,6 +18,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::coordinator::LOCK_SUBDIR;
+
 /// The marker an interrupted `restactd restore` leaves in the data directory (ADR-0125 D3).
 pub(crate) const RESTORE_MARKER: &str = "RESTORE-IN-PROGRESS.json";
 
@@ -108,6 +110,9 @@ pub(crate) enum ServerLock {
 pub(crate) enum ServerRefusal {
     /// Another process holds the lock.
     InUse(DirInUse),
+    /// The `locks` directory could not be created (a file stands in its place, or the data
+    /// directory is unwritable).
+    LocksDir(io::Error),
     /// The lock file could not be opened (a permissions problem, a directory or a symlink in its
     /// place). The caller reports it as a failure to open the data directory.
     Open(io::Error),
@@ -117,7 +122,7 @@ impl std::fmt::Display for ServerRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ServerRefusal::InUse(e) => e.fmt(f),
-            ServerRefusal::Open(e) => e.fmt(f),
+            ServerRefusal::LocksDir(e) | ServerRefusal::Open(e) => e.fmt(f),
         }
     }
 }
@@ -189,13 +194,16 @@ impl std::fmt::Display for OfflineRefusal {
 }
 
 fn lock_path(dir: &Path) -> PathBuf {
-    dir.join("locks").join("data-dir.lock")
+    locks_dir(dir).join("data-dir.lock")
+}
+
+fn locks_dir(dir: &Path) -> PathBuf {
+    dir.join(LOCK_SUBDIR)
 }
 
 /// Open (creating, never truncating) the lock file. It is never followed through a symlink and
 /// must be a regular file; anything else is an error here, before the lock is tried.
 fn open_lock_file(dir: &Path) -> io::Result<File> {
-    std::fs::create_dir_all(dir.join("locks"))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -209,8 +217,37 @@ fn open_lock_file(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn in_use(dir: &Path) -> DirInUse {
-    let holder = std::fs::read_to_string(lock_path(dir)).ok().and_then(|t| {
+/// The most holder text a refusal will read. A real holder line is a few hundred bytes.
+const HOLDER_TEXT_CAP: u64 = 4096;
+
+/// The holder text, read through the descriptor the lock was tried on (so a path swapped after
+/// the open is never followed) and capped, so a hostile file cannot hang or flood boot. A
+/// descriptor that is not a regular file reads as no holder.
+fn read_holder_text(file: &File) -> Option<String> {
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    // Positioned reads leave the descriptor's offset alone.
+    let mut off = 0u64;
+    let mut chunk = [0u8; 1024];
+    while off < HOLDER_TEXT_CAP {
+        let want = chunk.len().min((HOLDER_TEXT_CAP - off) as usize);
+        match file.read_at(&mut chunk[..want], off) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                off += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn in_use(dir: &Path, file: &File) -> DirInUse {
+    let holder = read_holder_text(file).and_then(|t| {
         let v: serde_json::Value = serde_json::from_str(t.trim()).ok()?;
         Some((
             v.get("holder")?.as_str()?.to_string(),
@@ -227,6 +264,7 @@ fn in_use(dir: &Path) -> DirInUse {
 /// A server's attempt at `<dir>/locks/data-dir.lock`. A busy directory or an unopenable lock file
 /// is an error; only a filesystem that cannot lock is a warning, and the server serves unlocked.
 pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<ServerLock, ServerRefusal> {
+    std::fs::create_dir_all(locks_dir(dir)).map_err(ServerRefusal::LocksDir)?;
     let file = open_lock_file(dir).map_err(ServerRefusal::Open)?;
     match probe.try_lock_exclusive(&file) {
         Ok(true) => {
@@ -237,11 +275,11 @@ pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<Server
             lock.write_holder("starting");
             Ok(ServerLock::Held(lock))
         }
-        Ok(false) => Err(ServerRefusal::InUse(in_use(dir))),
+        Ok(false) => Err(ServerRefusal::InUse(in_use(dir, &file))),
         Err(e) => Ok(ServerLock::Unlocked {
             warning: format!(
-                "cannot lock data directory {} ({e}); serving without the one-server-per-directory lock",
-                dir.display()
+                "cannot lock data directory {} ({e}); the one-server-per-directory lock is not held",
+                one_line(&dir.display().to_string())
             ),
         }),
     }
@@ -261,6 +299,7 @@ pub(crate) fn acquire_offline(
             one_line(&dir.display().to_string())
         ))
     };
+    std::fs::create_dir_all(locks_dir(dir)).map_err(cannot)?;
     let file = open_lock_file(dir).map_err(cannot)?;
     match probe.try_lock_exclusive(&file) {
         Ok(true) => {
@@ -271,7 +310,7 @@ pub(crate) fn acquire_offline(
             lock.write_holder(command);
             Ok(lock)
         }
-        Ok(false) => Err(OfflineRefusal::Busy(in_use(dir).to_string())),
+        Ok(false) => Err(OfflineRefusal::Busy(in_use(dir, &file).to_string())),
         Err(e) => Err(cannot(e)),
     }
 }

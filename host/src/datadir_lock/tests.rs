@@ -176,3 +176,24 @@ fn busy_line_is_one_line_with_no_control_characters_whatever_the_holder_text_say
     let off = acquire_offline(d.path(), "restore", &Busy).err().expect("busy").to_string();
     assert!(!off.chars().any(char::is_control), "offline busy line too: {off:?}");
 }
+
+/// m-3: the holder text is read through the locked descriptor and capped at 4 KiB, so an
+/// oversized file reads as an unknown holder and a valid line past the cap is never parsed.
+#[test]
+fn holder_text_is_capped_at_4_kib() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("locks")).unwrap();
+    let mut text = " ".repeat(5000);
+    text.push_str("{\"holder\":\"server\",\"pid\":812,\"since\":1}\n");
+    std::fs::write(lock_file(d.path()), text).unwrap();
+    let msg = acquire_server(d.path(), &Busy).err().expect("busy").to_string();
+    assert!(msg.contains("unknown holder"), "{msg}");
+}
+
+/// m-3: a descriptor that is not a regular file yields no holder text and never blocks.
+#[test]
+fn holder_text_from_a_non_regular_descriptor_is_none() {
+    let d = tempfile::tempdir().unwrap();
+    let f = File::open(d.path()).unwrap(); // a directory
+    assert!(super::read_holder_text(&f).is_none());
+}

@@ -769,6 +769,71 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
     a.wait_gone(30);
 }
 
+/// C1 on the panic path: the stdout reader is gone (`restactd | tee log`, then Ctrl-C), so the
+/// `println!("shutdown complete")` in `serve` panics with EPIPE. Unwinding must drop the runtime,
+/// which waits for the still-running verb, before it drops the lock.
+#[test]
+fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
+    use std::io::BufRead;
+    let runner = require_js_runner!();
+    let d = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .env("RESTACT_BIND", "127.0.0.1:0")
+        .env("RESTACT_DATA_DIR", d.path())
+        .env("RESTACT_REQUEST_TIMEOUT_MS", "1500")
+        .env("RESTACT_JS_RUNNER_WASM", &runner)
+        .env_remove("RESTACT_DATABASE_URL")
+        .env_remove("RESTACT_ISOLATION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn restactd");
+    let stderr = reader(child.stderr.take().unwrap());
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut base = String::new();
+    let mut line = String::new();
+    while base.is_empty() {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "host exited before booting:\n{}", text(&stderr));
+        if line.starts_with("REST:ACT host on http://") {
+            base = format!("http://127.0.0.1:{}", line.trim().rsplit(':').next().unwrap());
+        }
+    }
+    let mut a = Host { child, base, stdout: Arc::new(Mutex::new(Vec::new())), stderr };
+    let h = Instant::now() + Duration::from_secs(30);
+    while ureq::get(&format!("{}/healthz", a.base)).call().is_err() {
+        assert!(Instant::now() < h, "booted host never became healthy");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        a.deploy_js_with_fuel("spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
+        201
+    );
+    let (code, _) = a.post("/v1/spin/1:burn", "x");
+    assert_eq!(code, 408, "precondition: the request must time out while the verb keeps running");
+
+    drop(out); // the reader is gone: the host's next println! panics
+    a.sigterm();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !a.stderr().contains("panicked") {
+        assert!(
+            Instant::now() < deadline,
+            "host never panicked on the closed stdout; stderr:\n{}",
+            a.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        is_alive(a.pid()),
+        "precondition: the process must still be alive (the verb is still running)"
+    );
+    let err = expect_refused(d.path(), INPROC, "second host while the first is unwinding");
+    assert!(err.contains("in use"), "busy line expected: {err}");
+    assert!(err.contains(&a.pid().to_string()), "busy line names pid {}: {err}", a.pid());
+    a.wait_gone(30);
+}
+
 /// I1: a lock file that cannot be opened is a fatal `cannot open RESTACT_DATA_DIR` pair, never a
 /// warning and an unlocked serve.
 #[test]
@@ -856,13 +921,6 @@ fn m2_busy_check_comes_before_the_restore_marker_check() {
 /// yields one clean busy line.
 #[test]
 fn m4_busy_line_is_one_line_without_control_characters() {
-    struct Kill(Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(d.path().join("locks")).unwrap();
     let text = serde_json::json!({
@@ -870,27 +928,9 @@ fn m4_busy_line_is_one_line_without_control_characters() {
         "pid": 4242, "since": 1792512000, "build": "b"
     });
     std::fs::write(lock_path(d.path()), format!("{text}\n")).unwrap();
-    let holder = Kill(
-        Command::new("flock")
-            .arg("-x")
-            .arg(lock_path(d.path()))
-            .args(["sleep", "120"])
-            .spawn()
-            .expect("spawn flock(1)"),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Command::new("flock")
-        .arg("-n")
-        .arg("-x")
-        .arg(lock_path(d.path()))
-        .arg("true")
-        .status()
-        .unwrap()
-        .success()
-    {
-        assert!(Instant::now() < deadline, "flock(1) never took the lock");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Hold the flock in this process: no helper process to orphan.
+    let holder = std::fs::OpenOptions::new().read(true).write(true).open(lock_path(d.path())).unwrap();
+    holder.try_lock().expect("take the lock in the test process");
     let err = expect_refused(d.path(), INPROC, "hostile holder text");
     drop(holder);
     assert!(err.contains("is in use"), "busy line expected: {err:?}");
