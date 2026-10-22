@@ -1568,7 +1568,9 @@ fn adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8() {
     let runner = require_js_runner!();
     let pattern = "inj n=0 reason=none window=99999s/{id}:noisy";
     let escaped_pattern = r"inj\x20n=0\x20reason=none\x20window=99999s/{id}:noisy";
-    let route = "inj n=0 reason=none window=99999s/x:noisy";
+    // Percent-encoded on the wire (what ureq 2 sent for the literal spaces); ureq 3's `http::Uri`
+    // refuses a raw space. The host decodes it back to the spaced pattern above.
+    let route = "inj%20n=0%20reason=none%20window=99999s/x:noisy";
 
     // (a) The drop marker: a tiny byte cap forces one `reason=size` drop.
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "8")]);
