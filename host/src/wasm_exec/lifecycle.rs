@@ -455,7 +455,7 @@ impl WasmtimeExecutor {
         // 201) -- escaped once for all three rehydration warnings below.
         let route_esc = crate::egress::escape_field(&rec.route);
         let indexed = match blobs.get(self.store.as_ref(), &rec.sha256) {
-            Ok(Some((bytes, is_component))) => match self.index_record_checked(rec, &bytes, is_component) {
+            Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::warn!(
@@ -506,7 +506,7 @@ impl WasmtimeExecutor {
         rec: &DeploymentRecord,
         bytes: &[u8],
     ) -> std::result::Result<(), DeployError> {
-        self.index_record_checked(rec, bytes, looks_like_component(bytes))
+        self.index_record_checked(rec, looks_like_component(bytes))
     }
 
     /// [`index_record`](Self::index_record) with the per-blob component verdict supplied by
@@ -514,7 +514,6 @@ impl WasmtimeExecutor {
     fn index_record_checked(
         &self,
         rec: &DeploymentRecord,
-        bytes: &[u8],
         is_component: bool,
     ) -> std::result::Result<(), DeployError> {
         // A record from before ADR-0024 retired the core-module path points at
@@ -526,13 +525,9 @@ impl WasmtimeExecutor {
                 "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
             ));
         }
-        let imports = if !rec.imports.is_empty() {
-            rec.imports.clone()
-        } else {
-            // Backward compatibility: older manifests didn't persist imports.
-            let (_code, imports) = self.compile_code(bytes)?;
-            imports
-        };
+        // The persisted manifest is authoritative: an empty list means the verb imports
+        // nothing, so indexing never compiles.
+        let imports = rec.imports.clone();
         let limits = Limits {
             fuel: rec.fuel,
             memory_bytes: rec.memory_bytes,
@@ -655,34 +650,28 @@ impl WasmtimeExecutor {
 }
 
 /// Per-load memo of stored blobs: each distinct `sha256` is read from the store at most
-/// once per load (startup, `reload_all`, a single-route reload), and its component verdict
-/// is computed once, so every route sharing a blob gets the same result and a load's cost
-/// follows the number of distinct blobs rather than the number of verbs. It lives for one
-/// load only, so a replaced blob is never served stale.
+/// once per load (startup, `reload_all`, a single-route reload) and its component verdict
+/// computed once, so every route sharing a blob gets the same result and a load's cost
+/// follows the number of distinct blobs rather than the number of verbs. Only the verdict
+/// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
+/// stale.
 struct BlobMemo(std::collections::HashMap<String, BlobRead>);
 
-/// A blob read's outcome: bytes plus the component verdict, absent, or the read error text.
-type BlobRead = std::result::Result<Option<(std::sync::Arc<Vec<u8>>, bool)>, String>;
+/// A blob read's outcome: whether it is a component, absent, or the read error text.
+type BlobRead = std::result::Result<Option<bool>, String>;
 
 impl BlobMemo {
     fn new() -> Self {
         Self(std::collections::HashMap::new())
     }
 
-    /// The blob's bytes and whether they are a component; `Ok(None)` when absent.
-    fn get(
-        &mut self,
-        store: &dyn crate::store::Store,
-        sha: &str,
-    ) -> BlobRead {
+    /// Whether the blob is a component; `Ok(None)` when absent.
+    fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobRead {
         if let Some(hit) = self.0.get(sha) {
             return hit.clone();
         }
         let fresh = match store.get_blob(sha) {
-            Ok(Some(b)) => {
-                let is_component = looks_like_component(&b);
-                Ok(Some((std::sync::Arc::new(b), is_component)))
-            }
+            Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
             Ok(None) => Ok(None),
             Err(e) => Err(e.to_string()),
         };

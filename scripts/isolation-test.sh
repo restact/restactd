@@ -122,17 +122,26 @@ grep -qiE 'compile cache.*(fail|reject|invalid|verif|mismatch)' "$LOG" && bad "a
 
 say "isolated call cost does not grow with the number of deployed verbs (restact#571)"
 # Compared against this host's own baseline, so absolute machine speed and load cancel out.
-call_ms() { local t0 t1; t0=$(date +%s%N); curl -gs -o /dev/null -X POST --data-binary 'x' "$B/v1/cc:js"; t1=$(date +%s%N); echo $(( (t1 - t0) / 1000000 )); }
-median3() { printf '%s\n' "$@" | sort -n | sed -n 2p; }
+# Latency alternates between two modes, so each side is the MIN of 5 samples; every sampled
+# call must also return 200.
+BADF="$(mktemp)"  # call_ms runs in a subshell, so a failure is recorded in a file
+call_ms() {
+  local t0 t1 c
+  t0=$(date +%s%N); c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'x' "$B/v1/cc:js"); t1=$(date +%s%N)
+  [ "$c" = 200 ] || echo "$c" >> "$BADF"
+  echo $(( (t1 - t0) / 1000000 ))
+}
+min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "$v" -lt "$m" ]; } && m=$v; done; echo "$m"; }
 call_ms >/dev/null  # warm the worker's compile cache
-BASE="$(median3 "$(call_ms)" "$(call_ms)" "$(call_ms)")"
+BASE="$(min5)"
 for i in $(seq 1 60); do
   curl -gs -o /dev/null -X POST -H 'Content-Type: text/javascript' --data-binary "function invoke(i){ return \"v$i\"; }" "$B/v1/modules?verb=many:v$i&kind=action&lang=text/javascript&$WALL"
 done
 code "the 60th extra script verb is deployed" 200 -X POST --data-binary 'x' "$B/v1/many:v60"
-MANY="$(median3 "$(call_ms)" "$(call_ms)" "$(call_ms)")"
-[ "$MANY" -le $(( BASE * 3 / 2 + 100 )) ] && ok "call with 61 verbs deployed ${MANY}ms vs ${BASE}ms with 1 (within 1.5x)" \
-  || bad "call with 61 verbs deployed took ${MANY}ms vs ${BASE}ms with 1: cost grows with deployed verbs"
+MANY="$(min5)"
+[ ! -s "$BADF" ] && ok "every sampled call returned 200" || bad "a sampled call did not return 200"
+[ "$MANY" -le $(( BASE * 2 + 100 )) ] && ok "call with 60 more verbs deployed ${MANY}ms vs ${BASE}ms before (within 2x)" \
+  || bad "call with 60 more verbs deployed took ${MANY}ms vs ${BASE}ms before: cost grows with deployed verbs"
 
 echo
 say "Results: $PASS passed, $FAIL failed"

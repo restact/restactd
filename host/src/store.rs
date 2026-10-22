@@ -48,7 +48,7 @@ pub struct DeploymentRecord {
     pub allowed_calls: Vec<String>,
     /// Interface ids the verb imports (its capability manifest), captured at
     /// deploy time so the verb can be indexed WITHOUT recompiling on load
-    /// (PERF-C2). Absent in pre-existing manifests → recovered by compiling once.
+    /// (PERF-C2). Authoritative: an empty list means the verb imports nothing.
     #[serde(default)]
     pub imports: Vec<String>,
     #[serde(default = "default_media_type")]

@@ -231,3 +231,36 @@ fn blob_read_core_module_blob_is_refused_for_every_route_sharing_it() {
     }
     assert!(counting.reads_of(&core_sha) <= 1, "the shared core-module blob is read at most once");
 }
+
+/// Persisted imports are authoritative: loading N routes that share one component with no
+/// imports must not compile it per route. Counted at the compile cache (every compile of a
+/// component goes through it), so the count must not grow with N.
+#[test]
+fn blob_read_no_import_component_is_not_recompiled_per_route() {
+    use crate::compile_cache::CompileCacheConfig;
+    let lookups = |dir: String| move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| dir.clone());
+    let mut counts = Vec::new();
+    for n in [1usize, 40] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc");
+        let cfg = CompileCacheConfig::resolve(lookups(cc.to_str().unwrap().to_string())).unwrap().unwrap();
+        let store = Arc::new(MemStore::new());
+        {
+            let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.deploy("blob:seed", &component(0), opts("application/wasm")).unwrap();
+        }
+        let seed = store.deployments().unwrap().into_iter().find(|r| r.route == "blob:seed").unwrap();
+        assert!(seed.imports.is_empty(), "the fixture component imports nothing");
+        for i in 0..n {
+            let mut rec = seed.clone();
+            rec.route = format!("blob:noimp{i}");
+            store.put_deployment(&rec).unwrap();
+        }
+        let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
+        assert!(exec.verb_info(&format!("blob:noimp{}", n - 1)).is_some());
+        let s = exec.compile_cache_stats();
+        counts.push(s.hits + s.misses + s.rejected);
+    }
+    assert_eq!(counts[0], counts[1], "compile work must not grow with the number of routes: {counts:?}");
+    assert_eq!(counts[1], 0, "loading an index compiles nothing: {counts:?}");
+}
