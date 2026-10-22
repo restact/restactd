@@ -41,7 +41,7 @@ A source that does not parse is rejected at upload with `422`. See [Write verbs 
 
 ## Shared properties of the script tiers
 
-- Input arrives as text. Output is coerced to text: a string passes through, and an object or list is serialised as JSON. For binary payloads, use a component.
+- Input arrives as text. A string output passes through, an object or list is serialised as JSON, and a JavaScript `Uint8Array` or `ArrayBuffer` or a Python `bytes` is sent as raw bytes. A script can read a stored binary value up to 6 MiB with `obj.getBytes()` (JavaScript) or `obj.get_bytes()` (Python). For anything larger, or for heavy transforms of the bytes, use a compiled verb.
 - An uncaught error becomes a `script-error` whose message is returned to the caller. Do not put secrets in error messages.
 - The script is parsed on each invocation. Keep scripts small.
 - Both runners are part of the trusted computing base. Every script verb shares one runner, so capability checks happen in the host at run time, not through a per-verb import list. See the [Security model](../architecture/security-model.md).

@@ -951,5 +951,43 @@ curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rd
 c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: object deleted on A fails closed on B ($c)" || bad "readers: deleted object, B got $c (want 403)"
 
 # ============================================================================
+# Phase N: ADR-0126 (restact#559) — a script verb's binary read cap holds on PostgreSQL, where
+# the blob and its `$blob-size` live in the shared store. One JavaScript verb reads a value of
+# exactly 6,291,456 bytes (written through node A, read by a verb on node B) and is refused, with
+# 507 memory-limit, one byte over. Needs the JS runner (skips when it is not built;
+# RESTACT_REQUIRE_JS=1 makes that a failure) and RESTACT_DATABASE_URL like every phase here.
+say "Phase N: script-verb binary read cap on PostgreSQL (ADR-0126)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
+else
+  truncate_all
+  start_two || exit 2
+  CAP=6291456
+  ncap="${TMPDIR:-/tmp}/restact-pg-cap.$$"; nover="${TMPDIR:-/tmp}/restact-pg-over.$$"
+  head -c "$CAP" /dev/zero | tr '\0' '\253' > "$ncap"
+  head -c $((CAP + 1)) /dev/zero | tr '\0' '\253' > "$nover"
+  c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$ncap" "$A/v1/media/atcap")
+  [ "$c" = 204 ] && ok "PUT the at-cap blob on A ($c)" || bad "PUT at-cap blob: HTTP $c (want 204)"
+  c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: image/png' --data-binary @"$nover" "$A/v1/media/over")
+  [ "$c" = 204 ] && ok "PUT the one-over blob on A ($c)" || bad "PUT one-over blob: HTTP $c (want 204)"
+  rm -f "$ncap" "$nover"
+  RDAT='function invoke(i){ var r = obj.getBytesAt(i); if (r === undefined) return "undefined"; return r.contentType + ":" + r.data.length; }'
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$RDAT" \
+    "$A/v1/modules?verb=tools:rdat&kind=action&lang=text/javascript&exec=public&$WALL")
+  [ "$c" = 201 ] && ok "deploy tools:rdat on A ($c)" || bad "deploy tools:rdat: HTTP $c (want 201)"
+  # The deploy reaches B through the control plane (eventually consistent): wait for it.
+  rdat_b() { curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/atcap' "$B/v1/tools:rdat"; }
+  poll_eq "image/png:$CAP" rdat_b && ok "node B: a script verb reads the at-cap value whole" \
+    || bad "node B at-cap read: got '${POLL_GOT:0:200}' (want image/png:$CAP)"
+  c=$(code_of -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/over' "$B/v1/tools:rdat")
+  [ "$c" = 507 ] && ok "node B: one byte over is refused 507 ($c)" || bad "node B one-over read: HTTP $c (want 507)"
+  out=$(curl -s -m 20 -X POST -H "Authorization: Bearer $ALICE" --data-binary 'media/over' "$A/v1/tools:rdat")
+  case "$out" in *memory-limit*) ok "node A: the 507 names memory-limit" ;; *) bad "node A one-over body: ${out:0:300}" ;; esac
+  case "$out" in *6291456*) ok "node A: the 507 names the limit" ;; *) bad "node A one-over body lacks the limit: ${out:0:300}" ;; esac
+  case "$out" in *"compiled verb"*) ok "node A: the 507 points at compiled verbs" ;; *) bad "node A one-over body lacks the pointer: ${out:0:300}" ;; esac
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

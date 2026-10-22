@@ -107,7 +107,7 @@ Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (functi
 
 ## Editor types for JavaScript and Python verbs
 
-The script tiers have no import line, so an editor reports `obj`, `caller`, `log` and `compose` as
+The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
 undefined. Two type files declare them. They list exactly what the two runners install, and
 `make check-verb-types` fails when a runner, the WIT or a type file drifts from
 [`bindings.json`](bindings.json).
@@ -142,11 +142,11 @@ import the names under a guard, because the runner has no module called `restact
 ```python
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from restact import obj, caller, log, compose
+    from restact import obj, caller, log, compose, publish, llm
 ```
 
-The Python runner provides no `obj.path`, `obj.set_at_if`, `obj.query`, `caller.invoker`,
-`caller.actor` or `llm`, and neither file declares them. Python arguments are positional only.
+The Python runner provides no `obj.path`, `obj.set_at_if`, `obj.query`, `caller.invoker` or
+`caller.actor`, and neither file declares them. Python arguments are positional only.
 
 ## Status
 
