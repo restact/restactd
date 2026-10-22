@@ -141,6 +141,7 @@ case "$OUT" in *commit=unknown*) bad "a checkout build reports its commit, got: 
 cli --help
 rc_is "restact --help" 0
 for w in context discover; do out_has "--help lists '$w'" "$w"; done
+out_has "--help shows the --json value as optional" '--json[=<BOOL>]'
 cli
 [ "$RC" != 0 ] && ok "no subcommand is not a success (exit $RC)" || bad "no subcommand exited 0"
 cli bogus-command;          rc_is "unknown subcommand" 2
@@ -564,6 +565,12 @@ for spelling in "http:/127.0.0.1:$DEAD" "http:127.0.0.1:$DEAD" 'http:\\127.0.0.1
   file_hasnt "[$spelling] no bearer reached the proxy" "$FLOG" "proxy-token-LEAK"
   rc_is "[$spelling] the direct connection to the dead port fails as transport" 5
 done
+# A leading C0 control character is stripped by the URL parser too (guard: passes today).
+: > "$FLOG"
+cli RESTACT_TOKEN=proxy-token-LEAK "HTTP_PROXY=http://127.0.0.1:$P1" --url $'\x01'"http://127.0.0.1:$DEAD" --timeout 5 discover
+eq "[leading C0] the proxy received nothing" 0 "$(hits $P1)"
+file_hasnt "[leading C0] no bearer reached the proxy" "$FLOG" "proxy-token-LEAK"
+rc_is "[leading C0] the direct connection to the dead port fails as transport" 5
 # Guard: an https:// target keeps the ambient proxy (CONNECT leaves TLS end to end), and the CONNECT
 # carries no Authorization.
 : > "$FLOG"
@@ -596,6 +603,34 @@ err_has "the refusal names the fix" chmod
 eq "the fixture received nothing" 0 "$(hits $P1)"
 cli --url "http://127.0.0.1:$P1" discover
 rc_is "a group-writable config.toml is fine when no stored token is used" 0
+chmod 600 "$CFG"
+
+say "any token sent to a config-supplied URL needs a trusted config (restact#588)"
+# The config names the target, so whoever can edit it can redirect ANY token, not only a stored one.
+cli context add plain --url "http://127.0.0.1:$P1"; rc_is "m1: a tokenless context is added" 0
+: > "$FLOG"; chmod 664 "$CFG"
+cli RESTACT_TOKEN=env-token-M1M1M1M1 discover
+rc_is "a group-writable config.toml with RESTACT_TOKEN and a context URL is refused" 2
+err_has "the refusal names the fix" chmod
+eq "m1: the fixture received nothing" 0 "$(hits $P1)"
+file_hasnt "m1: the env token never reached the fixture" "$FLOG" "env-token-M1M1M1M1"
+chmod 662 "$CFG"; : > "$FLOG"
+cli RESTACT_TOKEN=env-token-M1M1M1M1 discover
+rc_is "a world-writable config.toml with RESTACT_TOKEN and a context URL is refused" 2
+eq "m1: the fixture received nothing (world-writable)" 0 "$(hits $P1)"
+# Guard: the target is not from the config, so the config's mode does not matter.
+chmod 664 "$CFG"; : > "$FLOG"
+cli RESTACT_TOKEN=env-token-M1M1M1M1 --url "http://127.0.0.1:$P1" discover
+rc_is "--url with RESTACT_TOKEN ignores the config's mode" 0
+eq "m1: --url: the env token is sent" "Bearer env-token-M1M1M1M1" "$(last_auth $P1)"
+: > "$FLOG"
+cli RESTACT_TOKEN=env-token-M1M1M1M1 RESTACT_URL="http://127.0.0.1:$P1" discover
+rc_is "RESTACT_URL with RESTACT_TOKEN ignores the config's mode" 0
+eq "m1: RESTACT_URL: the env token is sent" "Bearer env-token-M1M1M1M1" "$(last_auth $P1)"
+# Guard: no token at all needs no check.
+: > "$FLOG"
+cli -RESTACT_TOKEN --context plain discover; rc_is "m1: a context URL with no token is fine on a group-writable config" 0
+eq "m1: the tokenless request reached the fixture" 1 "$(hits $P1)"
 chmod 600 "$CFG"
 
 say "a context's token is bound to its origin"
