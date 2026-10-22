@@ -1182,6 +1182,9 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
     let Ok(wasm) = std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
     ) else {
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but js-runner.wasm unavailable");
+        }
         eprintln!("SKIP: js_runner.wasm not built");
         return;
     };
@@ -1210,4 +1213,17 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
         (before.hits, before.misses, before.rejected),
         "pre_cache already holds the runner (content-addressed, survives reset): no second load"
     );
+    // Stale-runner pin: a byte-distinct runner (valid trailing custom section "x") is a NEW
+    // runner, not the warm one: it compiles (one more miss), gets its own hash, and becomes
+    // the registered runtime.
+    let mut distinct = wasm.clone();
+    distinct.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
+    let other = exec
+        .register_script_runtime("text/javascript", &distinct)
+        .expect("a byte-distinct runner registers");
+    assert_ne!(other, sha, "different bytes, different hash");
+    assert_eq!(other, sha_hex(&distinct));
+    let last = stats(&exec);
+    assert_eq!(last.misses, after.misses + 1, "the distinct runner is compiled, not served warm: {last:?}");
+    assert_eq!(exec.script_runner_sha("text/javascript").as_deref(), Some(other.as_str()));
 }

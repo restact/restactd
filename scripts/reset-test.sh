@@ -89,6 +89,10 @@ wipe_matrix() {
   # Post-bootstrap baseline restored: the bootstrapped demo verb answers again.
   body "[$label] bootstrapped demo:run survives (reseeded)" '4' \
     -X POST --data-binary 'count w x y z' "$B/v1/demo:run"
+  # The JS tier is re-registered by the reset's bootstrap: deploy and invoke a JS verb again.
+  code "[$label] a JS verb deploys after the reset" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
+    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
+  body "[$label] the post-reset JS verb runs" '1' -X POST "$B/v1/ctr/1:bump"
   body "[$label] a second reset is idempotent" '"reset":true' -X POST "$B/admin/reset"
 }
 
