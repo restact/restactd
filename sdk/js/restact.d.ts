@@ -2,15 +2,20 @@
 //
 // This file is a script, not a module (it has no import or export), so the declarations below are
 // global. The runner is QuickJS: there is no DOM and no Node, so build the project with
-// "lib": ["ES2020"] and "types": [] to avoid clashes with the console and fetch types of other
-// environments.
+// "lib": ["ES2023"] and "types": [] to keep browser and Node-only names out of reach.
+//
+// The engine also provides atob, btoa, performance and queueMicrotask. They are not declared here;
+// take their types from a lib that has them if you use them.
 //
 // Property values and verb input are strings. Pass numbers and objects through String() or
 // JSON.stringify() and read them back with Number() or JSON.parse().
 //
 // A call the host refuses throws an Error. The refusal's code (for example "forbidden" or
-// "precondition-failed") is in the message between two \u0001 characters; see
-// docs/authoring-verbs.md for a helper that extracts it.
+// "precondition-failed") is in the error message: split the message on "\u0001" and the code is
+// the element at index 2. docs/authoring-verbs.md has a helper that does this.
+//
+// A function argument given as undefined is not the same as one left out: where a parameter is
+// optional, leave it out.
 //
 // The script defines the entry point itself: function invoke(input: string): string | object | null.
 // It is not declared here, so your own definition does not collide with it.
@@ -19,35 +24,37 @@
 declare function log(message: string): void;
 
 /** Call another verb by path and name, such as "docs/a:summarize", and return its output text. */
-declare function compose(verb: string, input?: string): string;
+declare function compose(verb: string): string;
+declare function compose(verb: string, input: string): string;
 
 /** Publish an event on a topic. The verb needs the event grant. `data` is sent as text. */
-declare function publish(topic: string, name: string, data?: string): void;
+declare function publish(topic: string, name: string): void;
+declare function publish(topic: string, name: string, data: string): void;
 
 /** The names of the properties, children and verbs of one object. */
 interface RestactShape {
   /** Names of the object's stored properties that the caller can read. */
   properties: string[];
-  /** Names of the object's child objects. */
+  /** Full paths of the object's direct children that the caller can read. */
   children: string[];
   /** Names of the verbs bound to the object. */
   verbs: string[];
 }
 
-/** Options for obj.query. Every field is optional. */
+/** Options for obj.query. Every field is optional, and null counts as left out. */
 interface RestactQueryOptions {
   /** Path prefix to search under. The default is the whole store. */
-  prefix?: string;
+  prefix?: string | null;
   /** Property to sort by. The default is path order. */
-  orderBy?: string;
+  orderBy?: string | null;
   /** Sort from high to low. The default is false. */
-  descending?: boolean;
+  descending?: boolean | null;
   /** Keep only objects whose property `key` equals `value`. */
-  predicate?: { key: string; value: string };
+  predicate?: { key: string; value: string } | null;
   /** Page size. The host caps it, and 0 or omitted means that cap. */
-  limit?: number;
+  limit?: number | null;
   /** The cursor from the previous page. Pass back exactly what you were given. */
-  cursor?: RestactQueryCursor;
+  cursor?: RestactQueryCursor | null;
 }
 
 /** An opaque position in a query. Pass it back unchanged to get the next page. */
@@ -88,7 +95,8 @@ interface RestactObj {
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
   setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
   /** Read one page of objects under a path prefix, with the properties the caller can read. */
-  query(options?: RestactQueryOptions): RestactQueryPage;
+  query(): RestactQueryPage;
+  query(options: RestactQueryOptions): RestactQueryPage;
   /** List the property, child and verb names of the bound object. */
   shape(): RestactShape;
   /** List the property, child and verb names of another object. */
@@ -110,15 +118,15 @@ interface RestactLlmRequest {
   /** Path of the connector object that names the model provider. */
   connector: string;
   /** A system prompt. */
-  system?: string;
+  system?: string | null;
   /** The conversation so far. It needs at least one message. */
   messages: RestactLlmMessage[];
   /** A model name. It must be one the connector allows. */
-  model?: string;
+  model?: string | null;
   /** The most tokens to generate. The host lowers it to its own ceiling. */
-  maxOutputTokens?: number;
+  maxOutputTokens?: number | null;
   /** Sampling temperature. */
-  temperature?: number;
+  temperature?: number | null;
 }
 
 /** A model's answer, with the tokens it cost. */
@@ -170,4 +178,8 @@ interface RestactCaller {
 declare const caller: RestactCaller;
 
 /** The same line writer as log, under the usual name. */
-declare const console: { log(message: string): void };
+interface Console {
+  /** Write one line to the host log at info level. */
+  log(message: string): void;
+}
+declare var console: Console;

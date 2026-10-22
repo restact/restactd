@@ -19,7 +19,7 @@
       "py": null,
       "exempt": {
         "py": {
-          "by_design": "the py-runner binds no llm global (pinned by the runner's own test)"
+          "by_design": "ADR-0095 D3 defines llm.complete as a JavaScript-only binding; the py-runner binds no llm global (pinned by the runner's own test)"
         }
       }
     },
