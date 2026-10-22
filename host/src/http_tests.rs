@@ -9899,6 +9899,35 @@ async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
     );
 }
 
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn js_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
+    ));
+    let Some(st) = js_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"function invoke(i) {
+        return llm.complete({connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}, {role: "system", content: "x"}]}).text;
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:badrole&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
+}
+
 /// N-5 (T24b.71 re-review): the D3 per-tree call cap's SHARING across a real
 /// two-verb composition, not just its boundary (already pinned symbolically
 /// in `llm.rs` and, from a real single-verb guest, by the message-cap tests
@@ -10392,6 +10421,33 @@ async fn py_malformed_llm_request_is_refused_invalid_input() {
         "a malformed request must be refused BEFORE any send: {:?}",
         stub.requests()
     );
+}
+
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn py_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    return llm.complete({"connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:badrole&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
 }
 
 /// The D3 per-tree call cap is shared across a Python caller and its composed

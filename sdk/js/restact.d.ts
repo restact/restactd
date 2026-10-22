@@ -18,7 +18,7 @@
 // A function argument given as undefined is not the same as one left out: where a parameter is
 // optional, leave it out.
 //
-// The script defines the entry point itself: function invoke(input: string): string | object | null.
+// The script defines the entry point itself: function invoke(input: string): string | object | Uint8Array | ArrayBuffer | null.
 // It is not declared here, so your own definition does not collide with it.
 
 /** Write one line to the host log at info level. */

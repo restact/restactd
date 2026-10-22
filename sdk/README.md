@@ -146,7 +146,7 @@ if TYPE_CHECKING:
 ```
 
 The Python runner provides no `obj.path`, `obj.set_at_if`, `obj.query`, `caller.invoker`,
-`caller.actor` or `llm`, and neither file declares them. Python arguments are positional only.
+`caller.actor`, and neither file declares them. Python arguments are positional only.
 
 ## Status
 

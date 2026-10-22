@@ -82,14 +82,14 @@ fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
 /// its code or detail (review H1).
 const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
-/// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
-/// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
-/// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
-/// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
 /// The script heap. The host decides it (`SCRIPT_HEAP_BYTES` in `host/src/wasm_exec/frame.rs`) and
 /// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 
+/// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
+/// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
+/// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
+/// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
 fn new_runtime() -> Result<Runtime, InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
     rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
@@ -588,12 +588,17 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, Invocat
     }
     if let Some(obj) = v.as_object() {
         if let Some(ta) = obj.as_typed_array::<u8>() {
-            // SAFETY: the slice is copied before any JS can run.
+            // SAFETY: `as_bytes` borrows the backing store, which is only invalidated by running
+            // JS (a detach, a resize) or by dropping the buffer. Neither can happen between taking
+            // the slice and `to_vec()` on the next line: no script runs and `ta` is held. rquickjs
+            // 0.14 returns `None` for a detached buffer or an out-of-bounds view, so a stale length
+            // is never read.
             if let Some(b) = unsafe { ta.as_bytes() } {
                 return Ok(b.to_vec());
             }
         } else if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
-            // SAFETY: as above.
+            // SAFETY: as above. The slice is copied immediately, with no JS running and `ab` held;
+            // a detached buffer yields `None`.
             if let Some(b) = unsafe { ab.as_bytes() } {
                 return Ok(b.to_vec());
             }
@@ -818,6 +823,27 @@ mod tests {
     fn a_returned_subarray_is_only_the_view() {
         let out = run(b"function invoke(){ return new Uint8Array([1,2,3,4,5]).subarray(1,4); }", b"").expect("runs");
         assert_eq!(out, [2, 3, 4]);
+    }
+
+    /// A detached buffer has no bytes to read, so the raw-bytes path declines it and the value takes
+    /// the JSON path, which renders `{}`. It must not crash.
+    #[test]
+    fn a_returned_detached_buffer_does_not_crash() {
+        let out = run(b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }", b"");
+        assert_eq!(out.expect("runs"), b"{}");
+        let out = run(b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }", b"");
+        assert_eq!(out.expect("runs"), b"{}");
+    }
+
+    /// A length-tracking view over a resizable buffer shrunk below the view's offset is out of
+    /// bounds: the same `{}`, and no crash.
+    #[test]
+    fn a_returned_out_of_bounds_view_does_not_crash() {
+        let out = run(
+            b"function invoke(){ var b = new ArrayBuffer(8, {maxByteLength: 16}); var v = new Uint8Array(b, 6); b.resize(2); return v; }",
+            b"",
+        );
+        assert_eq!(out.expect("runs"), b"{}");
     }
 
     /// Everything else is unchanged: a string passes through, a plain array and an object are JSON.

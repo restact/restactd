@@ -138,10 +138,21 @@ mod tests {
         assert_eq!(heap_of(JS, "the js-runner"), SCRIPT_HEAP_BYTES, "js-runner heap drifted from the host");
         assert_eq!(heap_of(PY, "the py-runner"), SCRIPT_HEAP_BYTES, "py-runner heap drifted from the host");
 
+        // The production declarations and call sites, matched whole so a runner's own test
+        // module cannot satisfy the pin.
         assert_eq!(HOST_ERROR_TAG, "\u{1}restact-host-error\u{1}");
-        let spelled = format!("\"{}\"", HOST_ERROR_TAG.replace('\u{1}', "\\u{1}"));
-        assert!(JS.contains(&spelled), "js-runner must spell the host-error tag as the host does");
-        assert!(PY.contains(&spelled), "py-runner must spell the host-error tag as the host does");
+        let decl = format!("const HOST_ERR_TAG: &str = \"{}\";", HOST_ERROR_TAG.replace('\u{1}', "\\u{1}"));
+        let has_line = |src: &str, want: &str| src.lines().any(|l| l.trim() == want);
+        assert!(has_line(JS, &decl), "js-runner must declare the host-error tag as the host spells it");
+        assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
+        assert!(
+            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
+            "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
+        );
+        assert!(
+            PY.contains("ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES)"),
+            "py-runner must size the monty heap with SCRIPT_HEAP_BYTES"
+        );
     }
 
     /// ADR-0126 D2: only a source-language verb (one with a `source_sha256`) runs in a runner, so

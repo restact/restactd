@@ -27,8 +27,9 @@ def invoke(input):
 - `input` is a **string** (the raw request body / `?input=`, UTF-8 decoded).
   If the caller sent JSON, **you must parse it** (`JSON.parse(input)` /
   a manual parse in Python).
-- The return value is coerced to a **text body**: a string passes through;
-  object/array/dict/number are JSON-serialized; `null`/`None` → empty body.
+- The return value becomes the body: a string passes through;
+  object/array/dict/number are JSON-serialized; `null`/`None` → empty body;
+  a JS `Uint8Array`/`ArrayBuffer` or Python `bytes` is sent as raw bytes.
 - **Object property values are strings.** `obj.get("count")` returns `"3"`,
   not `3`; a boolean you stored is the string `"true"` — compare with
   `=== "true"`, never truthiness. Convert explicitly on every read/write.

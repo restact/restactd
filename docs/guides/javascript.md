@@ -69,7 +69,7 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text, and the output is always text: for binary payloads, use a [Rust verb](rust.md).
+A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
 
 Replace the source with `PUT …/code`. The route stays and the code changes:
 

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [24, 25, 53]
 summary: >-
   The JavaScript and Python runners bind get-bytes and get-bytes-at. In a script frame the host
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0126 — Script verbs read binary values, capped at a quarter of the script heap (restact#559)
 
-Proposed 2026-10-21. Driven by restact#559 and Chris's rulings of the same day: bind `get-bytes`
+Accepted 2026-10-21 (Chris approved D3, D7 and the content-type refusal). Driven by restact#559 and Chris's rulings of the same day: bind `get-bytes`
 and `get-bytes-at` in both runners, in the #558 branch; cap a read at a quarter of the script heap,
 checked before the copy, with an error that names the limit and points at compiled verbs; tie the
 cap to the heap, not to a new setting. Amends ADR-0053 (a script frame's `get-bytes` is capped) and
@@ -85,9 +85,11 @@ uncaught, it answers `507 memory-limit`, and a composing parent gets that `invoc
 - Only a script frame can receive the form, so every compiled component sees `get-bytes` exactly as
   the WIT documents it. The runners are host TCB (ADR-0024) and already share a private wire
   contract with the host, the `RA` input frame (`host/src/wasm_exec/frame.rs:35`).
-- Stored data cannot carry the tag. It starts with U+0001; HTTP field values cannot hold control
-  characters, and `ExecCtx::object_put_blob`, the one funnel for blob writes (data plane, embedding
-  API, #227's future `set-bytes`), refuses a content type with a control character (`invalid-input`).
+- Stored data cannot carry the tag. It starts with U+0001. A header value cannot hold most control
+  characters, but HTAB is legal, so a `Content-Type` is not guaranteed clean on its own;
+  `ExecCtx::object_put_blob`, the one funnel for blob writes (data plane, embedding
+  API, #227's future `set-bytes`), refuses a content type with a control character (`invalid-input`). A data-plane `PUT` whose
+  `Content-Type` holds a tab therefore gets 422.
 
 ### D4 — Code and wording
 
@@ -121,7 +123,10 @@ host's script tiers; advertising it would need an x-restact schema member, a sta
 `value_to_bytes` (js-runner `lib.rs:548`) JSON-encodes every non-string, so `return b.data` gives
 `{"0":137,...}`. A returned `Uint8Array` or `ArrayBuffer` passes through as raw bytes, as Python's
 `bytes` already does (py-runner `lib.rs:497`), completing ADR-0053's read-time transform.
-Separable; it can ship under its own issue.
+Separable; it can ship under its own issue. The runner reads the bytes with `unsafe`
+(`as_bytes`), which is sound here: no JS runs between taking the slice and copying it, and
+rquickjs 0.14 returns `None` for a detached buffer or an out-of-bounds view, which then falls
+through to the JSON path and renders `{}`; runner unit tests pin both cases.
 
 ## Alternatives considered
 
@@ -143,7 +148,9 @@ Separable; it can ship under its own issue.
 - Script verbs read values up to 6 MiB; larger ones need a compiled verb, which keeps the full
   `RESTACT_MAX_BLOB_BYTES`. A script catches the refusal like any host error:
   `e.message.includes("memory-limit")` in JS, `"memory-limit" in str(e)` in Python.
-- `object_put_blob` refuses a control character in a content type. Only an embedder can reach that.
+- `object_put_blob` refuses a control character in a content type. A data-plane `PUT` can reach it
+  with a tab in the `Content-Type` (422 `invalid-input`); `scripts/binary-test.sh` covers it. A tab in
+  a content type is never meaningful, so the refusal stays.
 - #483's `sdk/bindings.json` (branch `feat/483-verb-types`) drops the `by_design` exemptions on both
   `get-bytes` rows and its `.d.ts`/`.pyi` gain the four signatures, in whichever branch lands second.
   `docs/guides/object-data.md:97` and `docs/concepts/language-tiers.md:44` change.
