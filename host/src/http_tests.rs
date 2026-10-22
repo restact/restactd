@@ -22645,3 +22645,129 @@ async fn method_mismatch_405_on_an_object_path_carries_allow() {
     // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
     assert_405_allow_matches_options(&st, "POST", "/v1/al245/obj").await;
 }
+
+// ---- #182 / #245 round-3 review: the secrets mount and the cascade honour authority first ----
+
+/// Create the mount value as alice and return the state, backend and both tokens.
+async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, String) {
+    let (st, backend) = secrets_state();
+    let (alice, bob) = alice_bob();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = serde_json::json!({ "value": "sk_live_r3" }).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
+    // Bob may read the reference but neither write nor delete it, so a refusal is an
+    // honest 403 rather than the absent-looking 404 a stranger gets.
+    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "setup: bob reads the reference");
+    (st, backend, alice, bob, uri)
+}
+
+/// A mount DELETE by its owner refuses a malformed, stale or `If-None-Match: *`
+/// precondition and the secret survives each refusal.
+#[tokio::test]
+async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() {
+    let (st, backend, alice, _bob, uri) = mount_with_value().await;
+    let cases: [(&str, &[u8], StatusCode); 3] = [
+        ("if-match", b"abc", StatusCode::BAD_REQUEST),
+        ("if-match", b"\"stale\"", StatusCode::BAD_REQUEST),
+        ("if-none-match", b"*", StatusCode::PRECONDITION_FAILED),
+    ];
+    for (name, val, want) in cases {
+        let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), want, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+        assert!(
+            backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
+            "{name}: {}: a refused DELETE must not purge the secret",
+            String::from_utf8_lossy(val)
+        );
+    }
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
+}
+
+/// Guard: an unconditional mount DELETE by the owner still purges.
+#[tokio::test]
+async fn secrets_mount_delete_without_a_header_still_204s() {
+    let (st, backend, alice, _bob, uri) = mount_with_value().await;
+    let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+}
+
+/// Negative: a caller with no delete authority gets 403 for a malformed header, and
+/// the secret survives.
+#[tokio::test]
+async fn secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header() {
+    let (st, backend, _alice, bob, uri) = mount_with_value().await;
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"stale\""), ("if-none-match", b"*")] {
+        let r = send(&st, raw_req("DELETE", &uri, Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+    }
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the secret survives");
+}
+
+/// Negative: a mount PUT by a caller with no write authority is 403 whatever the
+/// precondition header, never the 400 that would tell them about the header rule.
+#[tokio::test]
+async fn secrets_mount_put_by_a_non_writer_is_403_whatever_the_header() {
+    let (st, backend, _alice, bob, uri) = mount_with_value().await;
+    let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"x\""), ("if-none-match", b"abc")] {
+        let r = send(
+            &st,
+            raw_req("PUT", &uri, Some(&bob), "application/json", br#"{"value":"sk_bob"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+    }
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), before, "nothing written");
+}
+
+/// The owner sending a malformed `If-None-Match` is told it is malformed, not that
+/// the value "has no ETag".
+#[tokio::test]
+async fn secrets_mount_put_malformed_header_message_says_malformed() {
+    let (st, _backend, alice, _bob, uri) = mount_with_value().await;
+    let r = send(
+        &st,
+        raw_req("PUT", &uri, Some(&alice), "application/json", br#"{"value":"sk_new"}"#, &[("if-none-match", b"abc")]),
+    )
+    .await;
+    assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(!b.contains("no ETag"), "a malformed header is not an ETag complaint: {b}");
+}
+
+/// Negative: in coupled mode a caller who may delete the object but not its bound
+/// verb gets 403 for a malformed or stale precondition, never 400 or 412, and
+/// nothing is removed.
+#[tokio::test]
+async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("exec"));
+    let st = mk_state_bound(
+        exec.clone(),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let (alice, _) = alice_bob();
+    assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    // The verb on alice's object is bob's, so alice may delete the object, not the verb.
+    let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
+    rec.owner = "bob".to_string();
+    store.put_deployment(&rec).unwrap();
+    exec.reload_route("r3proj:v");
+    let etag = etag182(&st, "/v1/r3proj", Some(&alice)).await;
+    let stale = [("if-match", &b"\"stale\""[..])];
+    let malformed = [("if-match", &b"abc"[..])];
+    let current = [("if-match", etag.as_bytes())];
+    let star = [("if-none-match", &b"*"[..])];
+    for (label, hdrs) in [("stale", &stale[..]), ("malformed", &malformed[..]), ("current", &current[..]), ("none-match star", &star[..])] {
+        let r = send(&st, raw_req("DELETE", "/v1/r3proj", Some(&alice), "", b"", hdrs)).await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
+    }
+    assert_eq!(get_as(&st, "/v1/r3proj:v/code", &alice).await.0, StatusCode::OK, "the verb survived");
+}

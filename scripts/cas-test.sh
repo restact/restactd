@@ -145,6 +145,17 @@ matrix() {
     && ok "[$p] $cn racing create-only PUTs: one 204, $((cn-1)) × 412" \
     || bad "[$p] racing create-only PUTs not 1×204 + $((cn-1))×412 — got $cwin×204, $cref×412"
 
+  say "[$p] DELETE and GET join the one precondition rule (restact#182)"
+  code "[$p] seed dl/1"                                   204 -X PUT -H 'Content-Type: application/json' --data '{"v":"keep"}' "$B/v1/dl/1"
+  code "[$p] DELETE If-None-Match:* on existing → 412"    412 -X DELETE -H 'If-None-Match: *' "$B/v1/dl/1"
+  body "[$p] the refused DELETE left the object"          '"v":"keep"' "$B/v1/dl/1"
+  code "[$p] seed dl/blob"                                204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'bytes' "$B/v1/dl/blob"
+  local bet; bet="$(etag_of dl/blob)"
+  [ -n "$bet" ] && ok "[$p] binary value carries an ETag ($bet)" || bad "[$p] no ETag on binary value"
+  code "[$p] DELETE with the binary GET ETag → 204"       204 -X DELETE -H "If-Match: $bet" "$B/v1/dl/blob"
+  code "[$p] GET If-Match on an absent object → 404"      404 -H 'If-Match: "x"' "$B/v1/dl/absent"
+  code "[$p] GET If-None-Match:* on existing → 304"       304 -H 'If-None-Match: *' "$B/v1/dl/1"
+
   say "[$p] verb-tier CAS via obj.setAtIf"
   code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
   code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
