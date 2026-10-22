@@ -184,6 +184,16 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming, if_match)
     }
+    fn object_put_cond(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_put_cond(self, object_path, principal, incoming, if_match, if_none_match)
+    }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
         &self,
@@ -207,6 +217,16 @@ impl Executor for WasmtimeExecutor {
         bytes: Vec<u8>,
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes)
+    }
+    fn object_put_blob_cond(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        create_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_put_blob_cond(self, object_path, principal, content_type, bytes, create_only)
     }
     fn object_get_blob(
         &self,

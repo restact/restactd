@@ -1415,6 +1415,10 @@ impl Executor for ConflictExec {
     fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, if_match: Option<&str>) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, if_match)
     }
+    fn object_put_cond(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, if_match: Option<&str>, if_none_match: Option<&str>) -> Result<bool, InvokeError> {
+        self.inner.object_put_cond(p, who, incoming, if_match, if_none_match)
+    }
+    fn object_put_blob_cond(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, create_only: bool) -> Result<bool, InvokeError> { self.inner.object_put_blob_cond(p, who, ct, bytes, create_only) }
     fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)

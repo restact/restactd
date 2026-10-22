@@ -283,6 +283,20 @@ pub trait Executor: Send + Sync {
         if_match: Option<&str>,
     ) -> Result<bool, InvokeError>;
 
+    /// [`object_put`](Self::object_put) with the data-plane `If-None-Match`
+    /// precondition too (restact#182): `*` makes the write create-only, a validator
+    /// list refuses when a member matches the current ETag. Evaluated under the same
+    /// write lock as `if_match` (`If-Match` first, RFC 9110 §13.2.2) and after the
+    /// write authorization gate, so a caller who may not write gets `403`, not `412`.
+    fn object_put_cond(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: std::collections::BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<bool, InvokeError>;
+
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
     /// readable object's FULL readable map (callers project `read_mask`) in order, plus
@@ -311,6 +325,17 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+    ) -> Result<bool, InvokeError>;
+
+    /// [`object_put_blob`](Self::object_put_blob) with `create_only` (`If-None-Match: *`,
+    /// restact#182): an existing object is refused `PreconditionFailed`.
+    fn object_put_blob_cond(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        create_only: bool,
     ) -> Result<bool, InvokeError>;
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated

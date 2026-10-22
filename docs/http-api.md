@@ -500,7 +500,16 @@ authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients 
 curl -i -X GET -H 'If-None-Match: *' localhost:8080/v1/docs:summarize/code   # -> 304
 ```
 
-A failed `If-Match` precondition returns `412`. On the verb plane, `If-Match` beyond `PUT …/code`
+A failed `If-Match` precondition returns `412`. On a PUT to an object, `If-None-Match: *` makes the write
+create-only: it creates the object when none exists and returns `412` when one does, and the check and the
+write are one atomic step, so of several concurrent first-creates exactly one wins. This applies to JSON and
+binary values alike. An `If-None-Match` list of validators on a PUT returns `412` when one matches the
+object's current `ETag` and proceeds otherwise. With both headers, `If-Match` is evaluated first, then
+`If-None-Match` (RFC 9110 section 13.2.2). The write-authority check comes before either `If-None-Match`
+test, so a caller who may not write the object gets `403`, never a `412` that shows it exists.
+
+Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
+the mismatch is a wrong method on a verb, on a verb property, or on a plain object. On the verb plane, `If-Match` beyond `PUT …/code`
 and create-only `If-None-Match: *` on `POST /v1/modules` need the `verb-conditional-requests`
 feature (see [Verb properties](#verb-properties) and [Deploy a verb](#deploy-a-verb)).
 

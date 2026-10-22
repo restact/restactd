@@ -118,6 +118,20 @@ impl WasmtimeExecutor {
         self.ctx.object_put_blob(path, principal, content_type, bytes)
     }
 
+    /// [`object_put_blob`](Self::object_put_blob) with `create_only` (`If-None-Match: *`,
+    /// restact#182): refused `PreconditionFailed` when the object exists, decided
+    /// under the object's write lock after the write authorization gate.
+    pub fn object_put_blob_cond(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        create_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_put_blob_cond(path, principal, content_type, bytes, create_only)
+    }
+
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
     pub fn object_get_blob(
         &self,
@@ -203,7 +217,35 @@ impl WasmtimeExecutor {
         // `write_object_props_pre` (below), not here — that core also backs the
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
-        let pre = if_match.map(|w| WritePrecondition::IfMatch(w.to_string()));
+        self.object_put_cond(object_path, principal, incoming, if_match, None)
+    }
+
+    /// [`object_put`](Self::object_put) with the data-plane `If-None-Match`
+    /// precondition as well (restact#182): `*` is a create-only write, a validator
+    /// list refuses on a match. Both are evaluated under the same write lock as
+    /// `if_match`, `If-Match` first (RFC 9110 §13.2.2).
+    pub fn object_put_cond(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let pre = match (if_match, if_none_match) {
+            (None, None) => None,
+            (Some(m), None) => Some(WritePrecondition::IfMatch(m.to_string())),
+            (None, Some(n)) => Some(WritePrecondition::IfNoneMatch(n.to_string())),
+            (Some(m), Some(n)) => Some(WritePrecondition::IfMatchAndNoneMatch {
+                if_match: m.to_string(),
+                if_none_match: n.to_string(),
+            }),
+        };
         self.ctx
             .write_object_props_pre(object_path, principal, incoming, pre)
     }
@@ -1458,6 +1500,11 @@ impl ExecCtx {
                 WriteFlags { policy_write_authorized, pending_create: false },
             )?;
             drop(effective);
+            // `If-None-Match` (restact#182): after the authorization gates, so an
+            // unauthorized caller never learns whether the object exists.
+            if let Some(pre) = &precondition {
+                self.check_if_none_match(object_path, principal, &fresh, pre)?;
+            }
             // ADR-0094 amendment item 6: an object CREATED under the declared
             // connector prefix must be born governed — its creating write
             // carries its own `$policy` whose `write`/`delete` are each exactly
@@ -1546,6 +1593,20 @@ impl ExecCtx {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_put_blob_cond(path, principal, content_type, bytes, false)
+    }
+
+    /// [`object_put_blob`](Self::object_put_blob) with `create_only`: when set, an
+    /// existing object (any stored data) is refused `PreconditionFailed`, checked
+    /// under the write lock after the object-level write gate (restact#182).
+    pub(crate) fn object_put_blob_cond(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        create_only: bool,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -1610,6 +1671,11 @@ impl ExecCtx {
             if !blob_write_allowed {
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
+                )));
+            }
+            if create_only && !created {
+                return Err(InvokeError::PreconditionFailed(format!(
+                    "If-None-Match: * refused, /v1/{path} already exists"
                 )));
             }
             // ADR-0094 amendment item 6, the binary half: a blob PUT carries no
@@ -2372,7 +2438,9 @@ impl ExecCtx {
         pre: &WritePrecondition,
     ) -> std::result::Result<(), InvokeError> {
         match pre {
-            WritePrecondition::IfMatch(want) => {
+            WritePrecondition::IfNoneMatch(_) => Ok(()),
+            WritePrecondition::IfMatch(want)
+            | WritePrecondition::IfMatchAndNoneMatch { if_match: want, .. } => {
                 // The ETag is over the CALLER-READABLE representation (the same view
                 // `GET`/`object_get` serves), so `If-Match` here means exactly what it
                 // meant in the old handler-level check — just now under the lock.
@@ -2398,6 +2466,46 @@ impl ExecCtx {
                 Ok(())
             }
         }
+    }
+
+    /// The `If-None-Match` half of a write precondition (restact#182), evaluated
+    /// under the object's write lock AFTER the write authorization gate (see
+    /// [`WritePrecondition::IfNoneMatch`]). `*` refuses when the object exists (any
+    /// stored data, the same test as `was_created`); a validator list refuses when a
+    /// member matches the current caller-readable ETag. Absent object: always passes.
+    pub(crate) fn check_if_none_match(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        pre: &WritePrecondition,
+    ) -> std::result::Result<(), InvokeError> {
+        let want = match pre {
+            WritePrecondition::IfNoneMatch(w)
+            | WritePrecondition::IfMatchAndNoneMatch { if_none_match: w, .. } => w,
+            _ => return Ok(()),
+        };
+        if current.is_empty() {
+            return Ok(());
+        }
+        let refused = if want.trim() == "*" {
+            true
+        } else {
+            match self.read_object_from_attrs(object_path, current, principal) {
+                Some(attrs) => {
+                    let tag = crate::data_plane::object_etag(&attrs);
+                    want.split(',')
+                        .any(|t| t.trim().trim_start_matches("W/") == tag)
+                }
+                None => false,
+            }
+        };
+        if refused {
+            return Err(InvokeError::PreconditionFailed(format!(
+                "If-None-Match matched the current state of /v1/{object_path}"
+            )));
+        }
+        Ok(())
     }
 
     // ---- Prefix-inherited object policy (ADR-0062) -------------------------
@@ -2812,6 +2920,16 @@ pub(crate) enum WritePrecondition {
     /// satisfy `want` (a `*`, or a comma-list of validators — RFC 9110 §13.1.1).
     /// An absent (or read-denied) object satisfies no validator → `PreconditionFailed`.
     IfMatch(String),
+    /// Data-plane `If-None-Match` on a write (RFC 9110 §13.1.2): `*` makes the write
+    /// create-only (refused `PreconditionFailed` when the object exists); a validator
+    /// list is refused when any member matches the object's current caller-readable
+    /// ETag (weak comparison). Unlike the others it is evaluated AFTER the write
+    /// authorization gate, so a caller who may not write the object gets `403`, never
+    /// a `412` that would reveal whether it exists.
+    IfNoneMatch(String),
+    /// Both headers on one write: `If-Match` is evaluated first (RFC 9110 §13.2.2),
+    /// then, if it passes, `If-None-Match`.
+    IfMatchAndNoneMatch { if_match: String, if_none_match: String },
     /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
     /// value (as `get-at` returns) must equal `expected` (`None` = the property is
     /// currently absent).

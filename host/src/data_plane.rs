@@ -247,7 +247,13 @@ pub(crate) fn data_plane_op(
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 let ct = content_type.clone().unwrap_or_default();
-                return match state.exec.object_put_blob(object_path, principal, &ct, body.to_vec()) {
+                return match state.exec.object_put_blob_cond(
+                    object_path,
+                    principal,
+                    &ct,
+                    body.to_vec(),
+                    if_none_match.as_deref().is_some_and(|v| v.trim() == "*"),
+                ) {
                     Ok(_created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
                         state.exec.quota_debit_storage(tenant, n); // the stored bytes
@@ -461,7 +467,13 @@ pub(crate) fn data_plane_op(
             if let Some(hit) = state.exec.quota_exceeded(tenant) {
                 return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
             }
-            match state.exec.object_put(object_path, principal, incoming, if_match.as_deref()) {
+            match state.exec.object_put_cond(
+                object_path,
+                principal,
+                incoming,
+                if_match.as_deref(),
+                if_none_match.as_deref(),
+            ) {
                 // The create-vs-change classification and the `on{Create,Change}`
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
@@ -513,12 +525,18 @@ pub(crate) fn data_plane_op(
                 Err(e) => invoke_error_to_problem(object_path, e),
             }
         }
-        _ => problem(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed",
-            "the object data plane supports GET (read), PUT (write), and DELETE".into(),
-            object_path,
-        ),
+        _ => {
+            let mut resp = problem(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method-not-allowed",
+                "the object data plane supports GET (read), PUT (write), and DELETE".into(),
+                object_path,
+            );
+            if let Ok(hv) = HeaderValue::from_str(&data_plane_methods(state, object_path).join(", ")) {
+                resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+            }
+            resp
+        }
     }
 }
 
@@ -629,11 +647,22 @@ pub(crate) fn store_fault_problem(object_path: &str) -> Response {
 /// `POST` is advertised only when a `create` accessor resolves, and `PATCH` only
 /// when a `set` or `update` accessor resolves, since without one they `405`.
 pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
+    let methods = data_plane_methods(state, object_path);
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
+        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+    }
+    resp
+}
+
+/// The methods a bare object path supports: what `OPTIONS` reports and what the
+/// data plane's `405` carries as `Allow` (RFC 9110 15.5.6).
+pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Vec<&'static str> {
     let resolves = |verb: &str| {
         state.accessor_dispatch
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
-    let mut methods: Vec<&str> = vec!["GET"];
+    let mut methods: Vec<&'static str> = vec!["GET"];
     if resolves("create") {
         methods.push("POST");
     }
@@ -645,9 +674,5 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
     }
     methods.push("DELETE");
     methods.push("OPTIONS");
-    let mut resp = empty_response(StatusCode::NO_CONTENT);
-    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
-        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
-    }
-    resp
+    methods
 }

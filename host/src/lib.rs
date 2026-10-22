@@ -227,7 +227,7 @@ use discovery::discovery;
 use invoke::{
     cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
 };
-use management::{options_for, property_op, upload_module};
+use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
@@ -4121,7 +4121,10 @@ async fn handle_v1_inner(
         return resp;
     }
 
-    match property {
+    // The 405 sites below (a wrong-method invocation, a method the property does
+    // not support) all get the OPTIONS method set as `Allow`.
+    let allow_prop = property.clone();
+    let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
             // owner-gated, so an anonymous caller may not perform it when auth is
@@ -4223,7 +4226,8 @@ async fn handle_v1_inner(
                 &route,
             ),
         },
-    }
+    };
+    with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {

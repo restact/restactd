@@ -22028,6 +22028,27 @@ async fn put_if_none_match_other_etag_proceeds() {
     assert!(String::from_utf8_lossy(&b).contains('2'));
 }
 
+/// `If-None-Match: <etag>` on a PUT whose validator MATCHES the object's current
+/// representation is refused `412` and changes nothing (RFC 9110 13.1.2).
+#[tokio::test]
+async fn put_if_none_match_current_etag_is_refused() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/e", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, etag, _) = body_of(&st, "/v1/co182/e").await;
+    let etag = etag.expect("object ETag");
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/e", br#"{"v":"2"}"#, &[("if-none-match", etag.as_str())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/e").await;
+    assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
+}
+
 /// The binary (blob) PUT is the same noun and the same lost-update hole: a
 /// create-only blob PUT creates once, then is `412` and leaves the bytes alone.
 /// (Blob PUT takes no `If-Match` today; the draft's `binary-values` token says

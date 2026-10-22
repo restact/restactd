@@ -48,6 +48,8 @@ verb's `object.set`.
 
 `GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
+`PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
+does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
 
 ## Binary values (features `binary-values` / `object-binary`)
 
