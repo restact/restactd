@@ -67,6 +67,55 @@ pub(crate) fn if_match_satisfied(
     }
 }
 
+/// The outcome of a `GET`'s `If-Match` / `If-None-Match` against the current ETag
+/// (RFC 9110 13.2.2: `If-Match` first, then `If-None-Match`).
+enum GetCondition {
+    Proceed,
+    NotModified,
+    Failed,
+}
+
+fn eval_get_preconditions(pre: &Preconditions, etag: &str) -> GetCondition {
+    if let Some(m) = &pre.if_match {
+        if !m.admits_strong(etag) {
+            return GetCondition::Failed;
+        }
+    }
+    if let Some(n) = &pre.if_none_match {
+        if n.matches_weak(etag) {
+            return GetCondition::NotModified;
+        }
+    }
+    GetCondition::Proceed
+}
+
+/// The `400` for a malformed `If-Match` / `If-None-Match`, given only to a caller
+/// whose authority for the request has already been established.
+fn invalid_precondition(pre: &Preconditions, object_path: &str) -> Option<Response> {
+    pre.invalid.as_ref().map(|m| {
+        problem(StatusCode::BAD_REQUEST, "invalid-input", m.clone(), object_path)
+    })
+}
+
+/// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
+fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
+    match e {
+        InvokeError::Refused { code, detail } if code == crate::wasm_exec::MALFORMED_PRECONDITION => {
+            problem(StatusCode::BAD_REQUEST, "invalid-input", detail, object_path)
+        }
+        e => invoke_error_to_problem(object_path, e),
+    }
+}
+
+fn get_precondition_failed(object_path: &str) -> Response {
+    invoke_error_to_problem(
+        object_path,
+        InvokeError::PreconditionFailed(format!(
+            "If-Match did not match the current state of /v1/{object_path}"
+        )),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn data_plane_op(
     state: &Arc<AppState>,
@@ -74,8 +123,7 @@ pub(crate) fn data_plane_op(
     method: &Method,
     principal: &Principal,
     body: Bytes,
-    if_match: Option<String>,
-    if_none_match: Option<String>,
+    pre: Preconditions,
     content_type: Option<String>,
     delegated: bool,
 ) -> Response {
@@ -133,7 +181,12 @@ pub(crate) fn data_plane_op(
                     // to the next login within max-age.
                     let cache = HeaderValue::from_static("private, max-age=3600");
                     let vary = HeaderValue::from_static("authorization");
-                    if if_none_match.as_deref() == Some(etag.as_str()) {
+                    if let Some(bad) = invalid_precondition(&pre, object_path) {
+                        return bad;
+                    }
+                    match eval_get_preconditions(&pre, &etag) {
+                        GetCondition::Failed => return get_precondition_failed(object_path),
+                        GetCondition::NotModified => {
                         let mut r = empty_response(StatusCode::NOT_MODIFIED);
                         r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
                         r.headers_mut().insert(axum::http::header::VARY, vary);
@@ -141,6 +194,8 @@ pub(crate) fn data_plane_op(
                             r.headers_mut().insert(axum::http::header::ETAG, hv);
                         }
                         return r;
+                        }
+                        GetCondition::Proceed => {}
                     }
                     let mut resp = octet_response(StatusCode::OK, bytes);
                     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
@@ -178,12 +233,19 @@ pub(crate) fn data_plane_op(
                     // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
                     // representation; an `If-None-Match` hit is a 304 (cache revalidation).
                     let etag = object_etag(&attrs);
-                    if if_none_match.as_deref() == Some(etag.as_str()) {
-                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
-                        if let Ok(hv) = HeaderValue::from_str(&etag) {
-                            r.headers_mut().insert(axum::http::header::ETAG, hv);
+                    if let Some(bad) = invalid_precondition(&pre, object_path) {
+                        return bad;
+                    }
+                    match eval_get_preconditions(&pre, &etag) {
+                        GetCondition::Failed => return get_precondition_failed(object_path),
+                        GetCondition::NotModified => {
+                            let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                                r.headers_mut().insert(axum::http::header::ETAG, hv);
+                            }
+                            return r;
                         }
-                        return r;
+                        GetCondition::Proceed => {}
                     }
                     let map: serde_json::Map<String, serde_json::Value> = attrs
                         .into_iter()
@@ -195,6 +257,9 @@ pub(crate) fn data_plane_op(
                     }
                     resp
                 }
+                // RFC 9110 13.2.1: preconditions apply only where the response
+                // without them would be 2xx or 412, so an absent or unreadable
+                // object is the plain 404 whatever the headers say.
                 ObjectRepr::Absent => problem(
                     StatusCode::NOT_FOUND,
                     "not-found",
@@ -247,13 +312,19 @@ pub(crate) fn data_plane_op(
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 let ct = content_type.clone().unwrap_or_default();
-                return match state.exec.object_put_blob(object_path, principal, &ct, body.to_vec()) {
+                return match state.exec.object_put_blob(
+                    object_path,
+                    principal,
+                    &ct,
+                    body.to_vec(),
+                    (pre != Preconditions::default()).then_some(pre),
+                ) {
                     Ok(_created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
                         state.exec.quota_debit_storage(tenant, n); // the stored bytes
                         empty_response(StatusCode::NO_CONTENT)
                     }
-                    Err(e) => invoke_error_to_problem(object_path, e),
+                    Err(e) => write_error_to_problem(object_path, e),
                 };
             }
             let parsed: serde_json::Value = match serde_json::from_slice(&body) {
@@ -353,13 +424,18 @@ pub(crate) fn data_plane_op(
                         return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                     }
                     let value_bytes = zeroize::Zeroizing::new(value_str.as_bytes().to_vec());
-                    return match state.exec.secret_mount_put(object_path, principal, value_bytes, other)
-                    {
+                    return match state.exec.secret_mount_put(
+                        object_path,
+                        principal,
+                        value_bytes,
+                        other,
+                        &pre,
+                    ) {
                         Ok(_was_created) => {
                             state.exec.quota_debit(tenant, 0);
                             empty_response(StatusCode::NO_CONTENT)
                         }
-                        Err(e) => invoke_error_to_problem(object_path, e),
+                        Err(e) => write_error_to_problem(object_path, e),
                     };
                 }
             }
@@ -461,7 +537,12 @@ pub(crate) fn data_plane_op(
             if let Some(hit) = state.exec.quota_exceeded(tenant) {
                 return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
             }
-            match state.exec.object_put(object_path, principal, incoming, if_match.as_deref()) {
+            match state.exec.object_put(
+                object_path,
+                principal,
+                incoming,
+                (pre != Preconditions::default()).then_some(pre),
+            ) {
                 // The create-vs-change classification and the `on{Create,Change}`
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)
                 // both happen INSIDE the executor's write path, under the object
@@ -472,15 +553,15 @@ pub(crate) fn data_plane_op(
                     state.exec.quota_debit(tenant, 0);
                     empty_response(StatusCode::NO_CONTENT)
                 }
-                Err(e) => invoke_error_to_problem(object_path, e),
+                Err(e) => write_error_to_problem(object_path, e),
             }
         }
         Method::DELETE => {
-            // MOD-C3: honor a conditional DELETE (`If-Match`) — refuse to delete an
-            // object that changed since the client last read it, `412` on mismatch.
-            // ADR-0061 (feature `atomic-conditional`): the ETag check is now threaded
-            // into `object_delete` (as `if_match`) and evaluated INSIDE the same lock
-            // as the existence/policy gate, so a conditional delete and a racing
+            // A conditional DELETE (`If-Match` / `If-None-Match`) refuses to delete an
+            // object whose state does not satisfy the precondition, `412` on a
+            // mismatch. ADR-0061 (feature `atomic-conditional`): `object_delete`
+            // evaluates the precondition INSIDE the same lock as the existence,
+            // policy and bound-verb gates, so a conditional delete and a racing
             // conditional write can't both win.
             // Existence (404) and the object-level delete gate (403, default
             // owner-only via `$policy.delete`; ADR-0031) are enforced inside
@@ -497,28 +578,39 @@ pub(crate) fn data_plane_op(
             // not just `object_delete` with an extra step, so it is dispatched
             // here instead of falling through.
             if mount_match {
-                return match state.exec.secret_mount_delete(object_path, principal) {
+                return match state.exec.secret_mount_delete(object_path, principal, &pre) {
                     Ok(()) => empty_response(StatusCode::NO_CONTENT),
-                    Err(e) => invoke_error_to_problem(object_path, e),
+                    Err(e) => write_error_to_problem(object_path, e),
                 };
             }
             let cascade = state.object_binding.is_coupled();
-            match state.exec.object_delete(object_path, principal, cascade, if_match.as_deref()) {
+            match state.exec.object_delete(
+                object_path,
+                principal,
+                cascade,
+                (pre != Preconditions::default()).then_some(&pre),
+            ) {
                 // The `onDelete` hook (registrant authority + event auto-publish,
                 // ADR-0035/0039) fires INSIDE the executor, after the delete (and any
                 // coupled-mode cascade) commits — so a hook bound EXACTLY to a
                 // cascaded object won't resolve (it was removed) while a `{id}`/
                 // ancestor hook survives and fires.
                 Ok(()) => empty_response(StatusCode::NO_CONTENT),
-                Err(e) => invoke_error_to_problem(object_path, e),
+                Err(e) => write_error_to_problem(object_path, e),
             }
         }
-        _ => problem(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed",
-            "the object data plane supports GET (read), PUT (write), and DELETE".into(),
-            object_path,
-        ),
+        _ => {
+            let mut resp = problem(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method-not-allowed",
+                "the object data plane supports GET (read), PUT (write), and DELETE".into(),
+                object_path,
+            );
+            if let Ok(hv) = HeaderValue::from_str(&data_plane_methods(state, object_path).join(", ")) {
+                resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+            }
+            resp
+        }
     }
 }
 
@@ -629,11 +721,22 @@ pub(crate) fn store_fault_problem(object_path: &str) -> Response {
 /// `POST` is advertised only when a `create` accessor resolves, and `PATCH` only
 /// when a `set` or `update` accessor resolves, since without one they `405`.
 pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Response {
+    let methods = data_plane_methods(state, object_path);
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
+        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+    }
+    resp
+}
+
+/// The methods a bare object path supports: what `OPTIONS` reports and what the
+/// data plane's `405` carries as `Allow` (RFC 9110 15.5.6).
+pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Vec<&'static str> {
     let resolves = |verb: &str| {
         state.accessor_dispatch
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
-    let mut methods: Vec<&str> = vec!["GET"];
+    let mut methods: Vec<&'static str> = vec!["GET"];
     if resolves("create") {
         methods.push("POST");
     }
@@ -645,9 +748,5 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
     }
     methods.push("DELETE");
     methods.push("OPTIONS");
-    let mut resp = empty_response(StatusCode::NO_CONTENT);
-    if let Ok(hv) = HeaderValue::from_str(&methods.join(", ")) {
-        resp.headers_mut().insert(axum::http::header::ALLOW, hv);
-    }
-    resp
+    methods
 }

@@ -65,6 +65,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     oidc = component "oidc" "Generic OIDC / JWKS bearer-JWT verification." "Rust module" "Component"
                     origin_guard = component "origin_guard" "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence)." "Rust module" "Component"
                     page_token = component "page_token" "Sealed continuation tokens." "Rust module" "Component"
+                    preconditions = component "preconditions" "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE." "Rust module" "Component"
                     provenance = component "provenance" "The provenance record of an object (?meta=provenance, object-provenance)." "Rust module" "Component"
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
@@ -446,7 +447,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
-            include restactd.host.provenance
+            include restactd.host.preconditions
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -455,6 +456,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostSupport3" {
             include restactd.host.management
             include restactd.host.process_exec
+            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets

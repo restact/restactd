@@ -35,6 +35,7 @@ pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse}
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
+pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
@@ -80,6 +81,7 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
 mod oidc;
@@ -228,7 +230,7 @@ use discovery::discovery;
 use invoke::{
     cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
 };
-use management::{options_for, property_op, upload_module};
+use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
@@ -554,7 +556,7 @@ impl RouteExecutor {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes)
+        self.inner.object_put_blob(path, principal, content_type, bytes, None)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -4177,13 +4179,20 @@ async fn handle_v1_inner(
             let delegated = deleg.is_some();
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
-            let if_match = header_str(&headers, IF_MATCH).map(String::from);
-            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
+            // One parser for the data plane's `If-Match` / `If-None-Match`. A
+            // malformed value is carried down and refused with a 400 only after
+            // the caller's authority is established (RFC 9110 13.2.1), so a
+            // caller without authority gets the 403/404 it would get anyway.
+            let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
+                Preconditions::from_headers_deferred(&headers)
+            } else {
+                Preconditions::default()
+            };
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated)
                 })
             })
             .await
@@ -4247,7 +4256,10 @@ async fn handle_v1_inner(
         return resp;
     }
 
-    match property {
+    // The 405 sites below (a wrong-method invocation, a method the property does
+    // not support) all get the OPTIONS method set as `Allow`.
+    let allow_prop = property.clone();
+    let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
             // owner-gated, so an anonymous caller may not perform it when auth is
@@ -4349,7 +4361,8 @@ async fn handle_v1_inner(
                 &route,
             ),
         },
-    }
+    };
+    with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
