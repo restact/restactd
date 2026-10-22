@@ -3033,4 +3033,45 @@ mod tests {
             );
         }
     }
+    /// The parent decodes a NON-EMPTY `hook_usage` from the worker's reply and debits each entry
+    /// to its registrant's ledger; an entry naming anyone who is not a deployed hook's registrant
+    /// debits nothing. A stub worker (a shell script that ignores stdin and prints a canned reply)
+    /// stands in for the real worker, so this is the decode-and-charge round trip alone.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_charges_a_nonempty_hook_usage_to_the_registrant_and_ignores_a_stranger() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["bob",1000],["mallory",1000]]}"#;
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+
+        let mut hook_opts = opts();
+        hook_opts.policy = Policy::default_for("bob");
+        pe.deploy("hq/{id}:onChange", &demo, hook_opts).expect("bob deploys a hook");
+        assert!(pe.quota_exceeded("bob").is_none(), "control: bob starts within quota");
+
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+
+        assert!(
+            pe.quota_exceeded("bob").is_some(),
+            "hook compute the worker reported for its registrant must be debited on the parent ledger"
+        );
+        assert!(
+            pe.quota_exceeded("mallory").is_none(),
+            "usage naming a principal who registered no hook must debit nothing"
+        );
+    }
 }

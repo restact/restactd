@@ -152,11 +152,106 @@ hook_quota_matrix() { # hook_quota_matrix <label> [KEY=VAL env...]
   rm -rf "$data"
 }
 
+# --- Metering gaps under process isolation ------------------------------------------
+# Compute is charged to the right ledger whether the run finished, hit its time limit, or lost its
+# code mid-run, and a registrant who crosses the cap mid-invocation gets no further hook compute.
+hq_start() { # hq_start <label> <quota-fuel> [KEY=VAL env...]
+  local p="$1" cap="$2"; shift 2
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HQ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-hook.XXXXXX")"
+  env RESTACT_DATA_DIR="$HQ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" \
+      RESTACT_OBJECT_BINDING=implicit RESTACT_QUOTA_FUEL="$cap" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; rm -rf "$HQ_DATA"; return 1; }
+}
+secs() { # secs <desc> <min-seconds> <curl-args...>: the call took at least that long (the spin really ran)
+  local d="$1" min="$2"; shift 2
+  local t; t="$(curl -gs -o /dev/null -w '%{time_total}' "$@")"
+  awk -v t="$t" -v m="$min" 'BEGIN{exit !(t+0>=m+0)}' && ok "$d (${t}s)" || bad "$d — wanted >= ${min}s, took ${t}s"
+}
+
+timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at its time limit is still charged
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" Ca="Authorization: Bearer $(mint carol)"
+  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=10000 RESTACT_WORKER_TIMEOUT_MS=10000 "$@" || return 1
+  local TW='wall_ms=10000&fuel=100000000000'
+  local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
+  local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
+  code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$TW"
+  code "[$p] carol deploys spin:go (her own verb spins to its time limit)" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=spin:go&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] carol deploys carolping:ping" 201 -X POST -H "$Ca" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=carolping:ping&kind=action&exec=public&lang=text/javascript&$TW"
+  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  code "[$p] control: carol can invoke" 200 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
+
+  secs "[$p] alice's write fires bob's spinning hook (the hook really ran to its limit)" 9 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
+  code "[$p] a hook cut off at its time limit is charged to its registrant: bob's next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  code "[$p] ... and alice, who only wrote, is not charged for it" 200 -X POST -H "$A" --data-binary two "$B/v1/poke:go"
+
+  secs "[$p] carol invokes her own spinning verb (it really ran to its limit)" 9 -X POST -H "$Ca" --data-binary x "$B/v1/spin:go"
+  code "[$p] an invocation cut off at its time limit is charged to its caller: carol's next call is 429" 429 -X POST -H "$Ca" --data-binary x "$B/v1/carolping:ping"
+  rm -rf "$HQ_DATA"
+}
+
+undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that finishes after its code is deleted is still charged
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
+  hq_start "$p" 1000000000 RESTACT_MAX_VERB_WALL_MS=60000 RESTACT_WORKER_TIMEOUT_MS=60000 "$@" || return 1
+  local W='wall_ms=60000&fuel=100000000000'
+  # Finite but long: burns well over the cap and runs for several seconds, then returns normally.
+  local LONG='function invoke(i){ var x=0; for(var k=0;k<8000000;k++){ x=(x+k)%1000003; } obj.setAt("hqlog","n","1"); return String(x); }'
+  local PING='function invoke(i){ return "pong"; }' POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
+  code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
+  code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
+  code "[$p] alice deploys poke:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$W"
+  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
+  code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+
+  local t0 t1; t0=$(date +%s)
+  curl -gs -o /dev/null -X POST -H "$A" --data-binary one "$B/v1/poke:go" &
+  local poke=$!
+  sleep 1.5
+  code "[$p] bob deletes the hook's code while it is running" 204 -X DELETE -H "$Bo" "$B/v1/hq/{id}:onChange/code"
+  wait "$poke"; t1=$(date +%s)
+  [ $((t1 - t0)) -ge 3 ] && ok "[$p] control: the run outlasted the delete ($((t1 - t0))s)" \
+    || bad "[$p] the hook finished in $((t1 - t0))s, before the delete could land mid-run"
+  code "[$p] the run is charged to bob although its code was deleted mid-run: his next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  rm -rf "$HQ_DATA"
+}
+
+cap_in_invocation_matrix() { # cap_in_invocation_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
+  hq_start "$p" "$HQ_CAP" "$@" || return 1
+  local HOOKSRC='function invoke(i){ var x=0; for(var k=0;k<'"${HQ_SPIN:-300000}"';k++){ x=(x+k)%1000003; } var n=parseInt(obj.getAt("hqlog","n")||"0",10)+1; obj.setAt("hqlog","n",String(n)); return String(x); }'
+  local POKE5='function invoke(i){ for (var j=0;j<5;j++){ obj.setAt("hq/w","c",String(j)); } return "ok"; }'
+  code "[$p] bob deploys hq/{id}:onChange" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$HOOKSRC" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$WALL"
+  code "[$p] bob deploys bobping:ping (his deploys leave him just under the cap)" 201 -X POST -H "$Bo" -H "$JSH" --data-binary 'function invoke(i){ return "p"; }' "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] alice deploys poke:go (five writes in one invocation)" 201 -X POST -H "$A" -H "$JSH" --data-binary "$POKE5" "$B/v1/modules?verb=poke:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice creates hq/w" 204 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"x"}' "$B/v1/hq/w"
+  code "[$p] control: bob can invoke before any hook has run" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
+  code "[$p] one invocation writes the hooked object five times -> 200" 200 -X POST -H "$A" --data-binary one "$B/v1/poke:go"
+  body "[$p] control: the first hook run landed (intercept is live)" '"n":' -H "$Bo" "$B/v1/hqlog"
+  body "[$p] once bob is over the cap after the first run, the later runs in the same invocation are refused" '"n":"1"' -H "$Bo" "$B/v1/hqlog"
+  rm -rf "$HQ_DATA"
+}
+
 say "Hook metering parity: in-process backend"
 hook_quota_matrix "hook-inproc"
 say "Hook metering parity: process isolation"
 hook_quota_matrix "hook-iso" RESTACT_ISOLATION=process
 grep -q 'per-request worker process' "$LOG" && ok "[hook-iso] worker isolation enabled" || bad "[hook-iso] isolation not enabled (see $LOG)"
+
+for m in timeout_matrix undeploy_matrix cap_in_invocation_matrix; do
+  say "Metering gaps ($m): in-process backend"
+  "$m" "${m%_matrix}-inproc"
+  say "Metering gaps ($m): process isolation"
+  "$m" "${m%_matrix}-iso" RESTACT_ISOLATION=process
+  grep -q 'per-request worker process' "$LOG" && ok "[${m%_matrix}-iso] worker isolation enabled" || bad "[${m%_matrix}-iso] isolation not enabled (see $LOG)"
+done
 
 echo
 say "Results: $PASS passed, $FAIL failed"
