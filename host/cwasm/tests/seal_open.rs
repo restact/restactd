@@ -7,7 +7,7 @@
 //! `Component::serialize` artifact, so only the seal stands between it and
 //! `Component::deserialize`. The crate does no file I/O; everything is in memory.
 //!
-//! Run with `umask 022 && cargo test -p restact-cwasm --test seal_open`.
+//! Run with `cargo test -p restact-cwasm --test seal_open`.
 //! Dev-dependencies this file needs from the crate manifest: `wasmtime` (same
 //! version/features as the host) and `wat = "1"`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly; the host's D1 pin is for production code

@@ -23,7 +23,7 @@
 //!   compile in `pre_for_sha` both go through `ExecCtx::load_component` (D1).
 //! - The `host` crate depends on `restact-cwasm` (`CacheKey`, `Fingerprint`, `seal`, `open`).
 //!
-//! Run with `umask 022 && CARGO_BUILD_JOBS=3 cargo test -p restactd compile_cache`.
+//! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd compile_cache`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

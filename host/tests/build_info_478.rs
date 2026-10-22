@@ -9,6 +9,9 @@
 //!   pub fn toplevel_matches(toplevel: &std::path::Path, manifest_parent: &std::path::Path) -> bool
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 #[path = "../build/buildinfo.rs"]
 mod buildinfo;
 
@@ -78,7 +81,7 @@ fn features_are_sorted_lowercase_and_exclude_default() {
 
 #[test]
 fn toplevel_guard_requires_the_manifest_parent_to_be_the_toplevel() {
-    let t = tempfile::tempdir().unwrap();
+    let t = private_tempdir::private_tempdir();
     let root = t.path().join("repo");
     let host = root.join("host");
     std::fs::create_dir_all(&host).unwrap();
@@ -161,7 +164,7 @@ fn resolve_git_path_keeps_absolute_and_joins_relative() {
 /// while the branch ref lives in the common dir. Both must resolve to files that exist.
 #[test]
 fn resolve_git_path_finds_head_and_branch_ref_in_a_linked_worktree() {
-    let t = tempfile::tempdir().unwrap();
+    let t = private_tempdir::private_tempdir();
     let main = t.path().join("main");
     std::fs::create_dir(&main).unwrap();
     git(&main, &["init", "-q", "-b", "trunk"]);

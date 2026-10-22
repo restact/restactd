@@ -16,6 +16,8 @@
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_hardening_f_port_bound_addr`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
