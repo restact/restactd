@@ -28,6 +28,9 @@ use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;

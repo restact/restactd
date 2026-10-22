@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
