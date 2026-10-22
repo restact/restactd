@@ -48,8 +48,8 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, and (opt-in) `.with_builtin_site()`. All three are chainable and
-   return `Self`.
+   `.register_route(...)`, `.reserve_subject_prefix(...)`, and (opt-in) `.with_builtin_site()`. All
+   four are chainable and return `Self`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
    Every operational knob stays in the host config; embedding only *adds* verbs, routes, and

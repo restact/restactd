@@ -74,13 +74,14 @@ routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Three chainable methods:
+A builder collected before serving. Four chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/v1 HTTP route
     .with_builtin_site()                          // opt in to the reference host's own site
+    .reserve_subject_prefix("agent:")             // keep a subject namespace for your own HS256 principals
 ```
 
 `with_builtin_site()` mounts

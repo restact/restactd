@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [29, 30, 31, 62, 79, 111, 113]
 summary: >-
   Under a coupled binding mode or policy inheritance, a create above another principal's stored
@@ -9,11 +9,13 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Proposed 2026-10-17; nothing here is implemented. Revised 2026-10-17 to apply the expert board's
-adopted amendments ([board/board-report.md](board/board-report.md), 2026-10-17; the vote record is
-[board/votes.md](board/votes.md)) and Chris's rulings of the same day on the report's "What the
-board could not settle", C1 to C8, and C9 (D1's invariant text, after a single review:
+Proposed 2026-10-17; accepted 2026-10-21 (Chris), restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
+adopted amendments ([board/board-report.md](board/board-report.md); votes in
+[board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
 [board/c9-review.md](board/c9-review.md)).
+
+**Implementation (2026-10-22).** Steps 1a (restact#370) and 1c (restact#373) are implemented; steps 1b
+(restact#292, #371), 1d and restact#213 are not, so the guard and `409 ancestor-claim` are design only.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
 restact#213 (may an entity owner shadow an inherited verb?) and stackumi/stackumi#631 (the same
@@ -355,10 +357,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
   - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /v1/X` also removes every
-    definition anchored at X, under ADR-0030's fail-closed precheck. Today it removes only the
-    verbs bound exactly to X (`registry.rs:826`), so `X/{id}:…` patterns outlive X
-    (restact#373). Step 1c implements the cascade as `Registry::verbs_anchored_at(X)` and closes
-    restact#373; until it ships, the docs state the gap. There are no deployments to keep
+    definition anchored at X, under ADR-0030's fail-closed precheck, as
+    `Registry::verbs_anchored_at(X)` (step 1c, restact#373, implemented). It once removed only the
+    verbs bound exactly to X, so `X/{id}:…` patterns outlived X. There are no deployments to keep
     compatible, so the cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
