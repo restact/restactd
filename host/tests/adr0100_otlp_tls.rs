@@ -28,6 +28,9 @@ mod c7a_host;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::time::Duration;
 
 use c7a_host::{fatal_lines, spawn_expect_exit, HostProc};
@@ -99,7 +102,7 @@ fn https_endpoint_with_an_untrusted_certificate_is_rejected_and_the_host_stays_u
 
 /// An empty PEM file: a trust store with no roots at all.
 fn empty_store() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir::private_tempdir();
     let f = dir.path().join("empty.pem");
     std::fs::write(&f, "").unwrap();
     let p = f.to_str().unwrap().to_string();

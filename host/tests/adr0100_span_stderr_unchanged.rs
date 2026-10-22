@@ -17,12 +17,15 @@
 //! own binary crate) from `adr0100_telemetry_boot.rs`, which documents the
 //! same convention relative to `adr0100_guestlog_accesslog.rs`.
 //!
-//! Run with `cd host && umask 022 && cargo test --test
+//! Run with `cd host && cargo test --test
 //! adr0100_span_stderr_unchanged -- --test-threads=1` (each test spawns its
 //! own host on its own ephemeral port, so parallel threads would also be
 //! safe, but this file pins `--test-threads=1` to match its B.4 sibling).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -105,7 +108,7 @@ struct HostProc {
 
 impl HostProc {
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")

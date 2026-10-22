@@ -4,7 +4,7 @@
 //! from a test, so the contract is pinned on the type: `ZeroizeOnDrop` is only implemented by a
 //! type whose fields all are (derive) or that wipes itself in its own `Drop`.
 //!
-//! Run with `umask 022 && cargo test -p restact-cwasm --test zeroize_key`.
+//! Run with `cargo test -p restact-cwasm --test zeroize_key`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact_cwasm::CacheKey;

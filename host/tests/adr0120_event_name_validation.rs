@@ -14,6 +14,8 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
 

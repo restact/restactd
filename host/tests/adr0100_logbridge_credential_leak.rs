@@ -28,9 +28,12 @@
 //! reaches the real upstream unmodified — proves the fix did not also break
 //! the feature it is protecting.
 //!
-//! Run with `cd host && umask 022 && cargo test --test
+//! Run with `cd host && cargo test --test
 //! adr0100_logbridge_credential_leak`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -137,8 +140,8 @@ impl HostProc {
     /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
     /// mechanism `support/c7a_host.rs::start_in` uses.
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
-        let secrets_dir = tempfile::tempdir().expect("secrets tempdir");
+        let data = private_tempdir::private_tempdir();
+        let secrets_dir = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")

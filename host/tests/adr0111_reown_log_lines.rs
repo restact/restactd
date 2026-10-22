@@ -14,10 +14,13 @@
 //!   data-plane mutation that resolves it logs `not fired: paused by an operator reown` once,
 //!   with the same escaping.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0111_reown_log_lines`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -148,7 +151,7 @@ struct HostProc {
 
 impl HostProc {
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())

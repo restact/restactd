@@ -188,7 +188,7 @@
 //! `:209` proving every JSON line carrying a guest-chosen identifier rides
 //! a `restact.guest.`-prefixed target.
 //!
-//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4` (default features);
 //! the `openbao`-gated tests additionally need `cargo test --features
 //! openbao --test adr0100_b6_c7a_secrets_bootstrap`.
@@ -203,6 +203,9 @@ fn http() -> ureq::Agent {
 
 #[path = "common/site_pin.rs"]
 mod site_pin;
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -293,7 +296,7 @@ impl HostProc {
     /// stays, for the deliberately-closed-port controls elsewhere in this
     /// file (e.g. `:1284`).
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -455,7 +458,7 @@ impl Drop for HostProc {
 /// than sleeping a fixed duration, which can truncate captured stderr under
 /// gate load).
 fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let bin = env!("CARGO_BIN_EXE_restactd");
     let port = free_port();
     let mut cmd = Command::new(bin);
@@ -699,7 +702,7 @@ fn secrets_boot_check_fail_line() -> &'static str {
 
 #[test]
 fn b6c7a_secrets_file_fails_boot_check_fatal_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, b"").expect("seed an empty (but 0600) secrets file");
     #[cfg(unix)]
@@ -724,7 +727,7 @@ fn b6c7a_secrets_file_fails_boot_check_fatal_byte_identical() {
 
 #[test]
 fn b6c7a_json_format_secrets_file_fails_boot_check_is_an_error_event_on_restact_secrets() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, b"").expect("seed an empty (but 0600) secrets file");
     #[cfg(unix)]
@@ -770,7 +773,7 @@ fn secrets_type_error_boot_fail_line() -> &'static str {
 
 #[test]
 fn b6c7a_secrets_file_type_error_does_not_echo_the_stored_value_on_stderr_text() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, format!(r#"{{"k":"{C7A_S1_SENTINEL}"}}"#)).expect("seed a wrong-type record");
     #[cfg(unix)]
@@ -802,7 +805,7 @@ fn b6c7a_secrets_file_type_error_does_not_echo_the_stored_value_on_stderr_text()
 
 #[test]
 fn b6c7a_json_format_secrets_file_type_error_does_not_echo_the_stored_value() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     std::fs::write(&path, format!(r#"{{"k":"{C7A_S1_SENTINEL}"}}"#)).expect("seed a wrong-type record");
     #[cfg(unix)]
@@ -863,7 +866,7 @@ fn write_numeric_sentinel_record(path: &std::path::Path) {
 
 #[test]
 fn b6c7a_secrets_file_numeric_type_error_does_not_echo_the_stored_value_on_stderr_text() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     write_numeric_sentinel_record(&path);
     let (code, stderr) = run_to_exit(
@@ -890,7 +893,7 @@ fn b6c7a_secrets_file_numeric_type_error_does_not_echo_the_stored_value_on_stder
 
 #[test]
 fn b6c7a_json_format_secrets_file_numeric_type_error_does_not_echo_the_stored_value() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("secrets.json");
     write_numeric_sentinel_record(&path);
     let (code, stderr) = run_to_exit(
@@ -917,7 +920,7 @@ fn b6c7a_json_format_secrets_file_numeric_type_error_does_not_echo_the_stored_va
 /// `detail`).
 #[test]
 fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_secret_value() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     std::fs::write(&secrets_path, b"{}").expect("seed a valid empty map");
     #[cfg(unix)]
@@ -1141,7 +1144,7 @@ fn b6c7a_json_format_openbao_token_file_unset_is_an_error_event_on_restact_secre
 /// network I/O or even a token-file read, fully deterministic.
 #[cfg(feature = "openbao")]
 fn make_token_file() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1561,7 +1564,7 @@ fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503
 /// (host text only).
 #[test]
 fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
@@ -1595,7 +1598,7 @@ fn b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_de
 
 #[test]
 fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
@@ -1626,7 +1629,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
 #[test]
 fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path()
 {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
@@ -1679,7 +1682,7 @@ fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or
 /// escaped exactly like the path case above: one record, five raw spaces.
 #[test]
 fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_cannot_be_forged() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
@@ -1750,7 +1753,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// depending on that `pub(crate)` function).
 #[test]
 fn b6c7a_js_runner_sha_mismatch_warning_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("js-runner-fixture.bin");
     let content = b"c7a fixed content for the js sha mismatch pin";
     write_fixed_bytes(&path, content);
@@ -1774,7 +1777,7 @@ fn b6c7a_js_runner_sha_mismatch_warning_byte_identical() {
 
 #[test]
 fn b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("js-runner-fixture.bin");
     let content = b"c7a fixed content for the js sha mismatch json pin";
     write_fixed_bytes(&path, content);
@@ -1797,7 +1800,7 @@ fn b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
 /// Python sibling of the JS SHA-mismatch pin above.
 #[test]
 fn b6c7a_py_runner_sha_mismatch_warning_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("py-runner-fixture.bin");
     let content = b"c7a fixed content for the py sha mismatch pin";
     write_fixed_bytes(&path, content);
@@ -1823,7 +1826,7 @@ fn b6c7a_py_runner_sha_mismatch_warning_byte_identical() {
 /// no JSON twin).
 #[test]
 fn b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("py-runner-fixture.bin");
     let content = b"c7a fixed content for the py sha mismatch json pin";
     write_fixed_bytes(&path, content);
@@ -1854,7 +1857,7 @@ fn registration_failure_line(kind: &str, path: &str) -> String {
 
 #[test]
 fn b6c7a_js_runner_registration_failure_warning_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin");
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
@@ -1868,7 +1871,7 @@ fn b6c7a_js_runner_registration_failure_warning_byte_identical() {
 
 #[test]
 fn b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-json");
     let host = HostProc::start(&[
@@ -1882,7 +1885,7 @@ fn b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_b
 
 #[test]
 fn b6c7a_py_runner_registration_failure_warning_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-py");
     let host = HostProc::start(&[("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
@@ -1898,7 +1901,7 @@ fn b6c7a_py_runner_registration_failure_warning_byte_identical() {
 /// site had no JSON twin either).
 #[test]
 fn b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-py-json");
     let host = HostProc::start(&[
@@ -1945,7 +1948,7 @@ fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text
         eprintln!("SKIP: {msg}");
         return;
     }
-    let site_dir = tempfile::tempdir().expect("tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
     std::fs::write(
         site_dir.path().join("examples/hello.js"),
@@ -1983,7 +1986,7 @@ fn b6c7a_json_format_js_example_bootstrap_failure_is_a_warn_event_on_restact_gue
         eprintln!("SKIP: {msg}");
         return;
     }
-    let site_dir = tempfile::tempdir().expect("tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
     std::fs::write(
         site_dir.path().join("examples/hello.js"),
@@ -2022,7 +2025,7 @@ fn b6c7a_json_format_js_example_bootstrap_failure_sentinel_always_rides_a_guest_
         eprintln!("SKIP: {msg}");
         return;
     }
-    let site_dir = tempfile::tempdir().expect("tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
     std::fs::write(
         site_dir.path().join("examples/hello.js"),
@@ -2085,7 +2088,7 @@ fn b6c7a_python_example_bootstrap_failure_carries_the_js_interpreters_own_error_
         eprintln!("SKIP: {msg}");
         return;
     }
-    let site_dir = tempfile::tempdir().expect("tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
     std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
         .expect("write hello.py fixture");
@@ -2118,7 +2121,7 @@ fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact
         eprintln!("SKIP: {msg}");
         return;
     }
-    let site_dir = tempfile::tempdir().expect("tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
     std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
         .expect("write hello.py fixture");
@@ -2140,7 +2143,7 @@ fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact
 /// table's trace).
 #[test]
 fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin");
     let host = HostProc::start(&[("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path"))]);
@@ -2155,7 +2158,7 @@ fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
 
 #[test]
 fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin-json");
     let host = HostProc::start(&[
@@ -2182,10 +2185,10 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
 #[test]
 fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
     let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
-    let render_dir = tempfile::tempdir().expect("tempdir");
+    let render_dir = private_tempdir::private_tempdir();
     let render_path = render_dir.path().join("render.wasm");
     std::fs::write(&render_path, &component_bytes).expect("write empty component");
-    let docs_dir = tempfile::tempdir().expect("tempdir");
+    let docs_dir = private_tempdir::private_tempdir();
     std::fs::write(docs_dir.path().join("good.md"), "# Good\n\nfine.\n").expect("write good.md");
     std::fs::write(docs_dir.path().join("@evil.md"), "# Evil\n").expect("write @evil.md");
     let host = HostProc::start(&[
@@ -2205,10 +2208,10 @@ fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
 #[test]
 fn b6c7a_json_format_docs_seed_reserved_at_namespace_refusal_is_a_warn_event_on_restact_boot() {
     let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
-    let render_dir = tempfile::tempdir().expect("tempdir");
+    let render_dir = private_tempdir::private_tempdir();
     let render_path = render_dir.path().join("render.wasm");
     std::fs::write(&render_path, &component_bytes).expect("write empty component");
-    let docs_dir = tempfile::tempdir().expect("tempdir");
+    let docs_dir = private_tempdir::private_tempdir();
     std::fs::write(docs_dir.path().join("good.md"), "# Good\n\nfine.\n").expect("write good.md");
     std::fs::write(docs_dir.path().join("@evil.md"), "# Evil\n").expect("write @evil.md");
     let host = HostProc::start(&[
@@ -2276,7 +2279,7 @@ fn b6c7a_json_format_demo_bootstrap_default_missing_wasm_is_a_warn_event_on_rest
 fn b6c7a_demo_bootstrap_disallowed_import_warning_byte_identical() {
     let component_bytes = wat::parse_str(r#"(component (import "c7ar:sentinel/evil@0.1.0" (func)))"#)
         .expect("parse a component with one disallowed import");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     let path = dir.path().join("demo.wasm");
     std::fs::write(&path, &component_bytes).expect("write the demo component");
     let host = HostProc::start(&[("RESTACT_DEMO_WASM", path.to_str().expect("utf8 path"))]);

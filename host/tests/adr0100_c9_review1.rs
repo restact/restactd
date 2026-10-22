@@ -34,6 +34,8 @@
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
 #[path = "support/c9_host.rs"]

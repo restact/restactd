@@ -26,8 +26,11 @@
 //! cases are the positive control (the site answers with its real 200
 //! response).
 //!
-//! Run with `cd host && umask 022 && cargo test --test adr0106_builtin_site_env`.
+//! Run with `cd host && cargo test --test adr0106_builtin_site_env`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -72,7 +75,7 @@ impl HostProc {
     /// `extra_env` sets it (so an ambient shell value never leaks into an
     /// "unset" case).
     fn start(cwd: &std::path::Path, extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("data tempdir");
+        let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.current_dir(cwd)
@@ -139,12 +142,12 @@ impl Drop for HostProc {
 /// `index.html` (the site's own canary). Returns `(cwd, site_dir)` — both
 /// tempdirs must outlive the child.
 fn fixture() -> (tempfile::TempDir, tempfile::TempDir) {
-    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let cwd = private_tempdir::private_tempdir();
     std::fs::create_dir_all(cwd.path().join("docs")).expect("mkdir docs");
     std::fs::write(cwd.path().join("docs/probe.md"), b"ADR-0106-PROBE-DOC-CANARY")
         .expect("write docs/probe.md");
 
-    let site_dir = tempfile::tempdir().expect("site tempdir");
+    let site_dir = private_tempdir::private_tempdir();
     std::fs::write(site_dir.path().join("index.html"), b"ADR-0106-SITE-INDEX-CANARY")
         .expect("write index.html");
 

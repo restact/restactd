@@ -74,9 +74,13 @@ pub fn deploy_js(host: &HostProc, subject: Option<&str>, route: &str, kind: &str
 pub fn stop_and_collect(host: &mut HostProc, stub: &OtlpStub) -> (Vec<Recorded>, Vec<MetricPoint>) {
     host.sigterm();
     assert!(host.wait_exit(Duration::from_secs(15)).is_some(), "host must exit after SIGTERM");
-    // The shutdown flush is synchronous before exit; a short grace covers
-    // the stub's own recording thread.
-    stub.wait_for(Duration::from_secs(2), |r| r.iter().any(|x| x.path == "/v1/metrics"));
+    // The shutdown flush is synchronous before exit; the stub records on its own thread,
+    // which a loaded runner may schedule late. Poll to a generous bound (it returns the
+    // moment the request is recorded) and fail here, not later, if it never lands (restact#438).
+    assert!(
+        stub.wait_for(Duration::from_secs(30), |r| r.iter().any(|x| x.path == "/v1/metrics")),
+        "the shutdown flush must reach the OTLP stub as a /v1/metrics request"
+    );
     let reqs = metrics_requests(&stub.requests());
     let points = latest_metric_points(&reqs);
     (reqs, points)

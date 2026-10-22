@@ -8,8 +8,11 @@
 //!
 //! Spawns the REAL `restactd` binary under both executor backends.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test root_deploy_operator_only_boot`.
+//! Run with `cargo test -p restactd --test root_deploy_operator_only_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -112,7 +115,7 @@ impl Drop for Guard {
 }
 
 fn with_host(auth: bool, binding: Option<&str>, isolation: Option<&str>, f: impl FnOnce(u16)) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), auth, binding, isolation);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
