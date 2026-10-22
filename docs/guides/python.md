@@ -127,8 +127,26 @@ Property values are strings. `obj.get` returns `None` when the property is absen
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
+| `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
+| `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise. |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix. See below. |
 
-The Python tier does not bridge `obj.path()`, `obj.set_at_if()` or `obj.query()`. For those, use [JavaScript](javascript.md) or a [Rust verb](rust.md).
+`obj.query` returns a page with `.objects` and `.cursor`. Each row has `.path`, `.properties` (a dict of the properties the caller may read) and `.order_value`. `predicate` is a dict `{"key": ..., "value": ...}`. `.cursor` is `None` once the result is exhausted; otherwise pass it straight back as `cursor=` to read the next page:
+
+```python
+def invoke(input):
+    paths = []
+    cursor = None
+    while True:
+        page = obj.query(prefix=obj.path() + "/", order_by="title", limit=200, cursor=cursor)
+        for row in page.objects:
+            paths.append(row.path)
+        cursor = page.cursor
+        if cursor is None:
+            return paths
+```
+
+The host clamps `limit` to a per-call maximum. See [Store and query object data](object-data.md) for ordering, predicates and the cursor.
 
 ## Read the caller
 
@@ -141,10 +159,14 @@ def invoke(input):
         "scopes": caller.scopes(),
         "groups": caller.groups(),
         "dept": caller.claim("dept"),
+        "actor": caller.actor(),
+        "invoker": caller.invoker(),
     }
 ```
 
-On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+`caller.actor()` is the delegated client's id when the request runs under a delegated token, else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs; it is `None` unless the verb was deployed with `?invoker=1`.
+
+On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null,"actor":null,"invoker":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
 
 ## Call another verb
 

@@ -232,7 +232,8 @@ pub(crate) fn complete(
     };
     let requested_model = req.model.clone();
     let mut plane: Option<BudgetPlane> = None;
-    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut plane);
+    let mut provider: Option<&'static str> = None;
+    let outcome = dispatch(ctx, &cfg, principal, billed_principal, verb, &req, &mut plane, &mut provider);
     // D9: audit + meter EVERY exit — mirroring `egress::dispatch`'s own I6
     // discipline (every gate audits/meters through the same two calls, even a
     // refusal before any `Prepared` exists).
@@ -243,7 +244,7 @@ pub(crate) fn complete(
         &outcome,
     );
     meter(ctx, principal, &outcome);
-    crate::telemetry::facade::record_llm_call(crate::telemetry::facade::egress_outcome(&outcome));
+    crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
     // ADR-0095 amendment §8 (T24b.72): reconcile the reservation `dispatch`
@@ -276,11 +277,13 @@ pub(crate) fn complete(
     }
     if let Ok(resp) = &result {
         crate::telemetry::facade::record_llm_tokens(
+            provider,
             crate::telemetry::facade::EgressOutcome::Ok,
             "in",
             resp.usage.input_tokens,
         );
         crate::telemetry::facade::record_llm_tokens(
+            provider,
             crate::telemetry::facade::EgressOutcome::Ok,
             "out",
             resp.usage.output_tokens,
@@ -404,6 +407,8 @@ pub(crate) struct Pricing {
 /// budget ROOT — that is entirely `budget::resolve_budget`'s, over the
 /// connector's own `$owner`, which `dispatch` reads separately).
 struct LlmConnectorRecord {
+    /// The registered provider row the record names (a `REGISTERED_PROVIDERS` entry).
+    provider: &'static str,
     destination: egress::Destination,
     secret_ref: String,
     models_default: Option<String>,
@@ -422,6 +427,7 @@ struct LlmConnectorRecord {
     pricing: Option<Pricing>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     ctx: &ExecCtx,
     cfg: &EgressConfig,
@@ -430,6 +436,7 @@ fn dispatch(
     verb: &str,
     req: &CompletionRequest,
     plane_out: &mut Option<BudgetPlane>,
+    provider_out: &mut Option<&'static str>,
 ) -> Result<MediatedResponse, LlmError> {
     // D2.1 (ADR-0094, reused): a credentialed call on behalf of nobody is
     // unattributable.
@@ -484,6 +491,8 @@ fn dispatch(
         ));
     }
     let parsed = validate_llm_record(&req.connector, &record)?;
+    // The metering label: set only once the record names a registered provider.
+    *provider_out = Some(parsed.provider);
     // D3 caps, each refused BEFORE the send.
     if req.messages.len() > MAX_MESSAGES {
         return Err(EgressError::new(
@@ -1064,7 +1073,9 @@ fn validate_llm_record(
         }
     };
 
+    let provider = REGISTERED_PROVIDERS.iter().copied().find(|p| *p == provider.as_str()).unwrap_or(ANTHROPIC_MESSAGES_V1);
     Ok(LlmConnectorRecord {
+        provider,
         destination,
         secret_ref,
         models_default,
@@ -2726,7 +2737,7 @@ mod tests {
         );
         let cfg = exec.ctx().egress_config().expect("egress configured").clone();
         let mut plane: Option<BudgetPlane> = None;
-        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane)
+        let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), TEST_VERB, &req(one_message()), &mut plane, &mut None)
             .expect_err("the secret reference is never seeded, so D4's read gate refuses");
         // n-8 (T24b.72 fix round 3): assert the error CODE, not merely that
         // dispatch failed — the same strengthening `i5_…` already applies,

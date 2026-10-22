@@ -25,11 +25,19 @@
 //!   * `publish(topic, name, data)` → event.publish (ADR-0030; gated by the event grant)
 //!   * `obj` is a host-provided dataclass; `obj.get(k)` / `obj.set(k, v)` /
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
+//!   * `obj.path()` → the concrete path of the bound object (or None);
+//!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
+//!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
+//!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
+//!     back as `cursor=`).
 //!   * `caller` is likewise a host dataclass for the ambient caller identity
 //!     (ADR-0027); `caller.subject()` / `caller.is_anonymous()` / `caller.roles()`
-//!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` → the
-//!     `identity` interface.
-//!     Read-only and ungated (no grant), like `log`.
+//!     / `caller.scopes()` / `caller.groups()` / `caller.claim(name)` /
+//!     `caller.actor()` / `caller.invoker()` → the `identity` interface.
+//!     Read-only and ungated (no grant), like `log`; `invoker()` is None unless the
+//!     verb was deployed with the invoker grant.
+//!
 //! Per-verb authority (grants, ACLs, call graph) is still enforced by the host
 //! exactly as for a hand-written wasm verb.
 #[allow(warnings)]
@@ -374,6 +382,9 @@ fn opt_string_to_obj(v: Option<String>) -> MontyObject {
 const OBJ_CLASS: u128 = 1;
 const CALLER_CLASS: u128 = 2;
 const SHAPE_CLASS: u128 = 3;
+const QUERY_PAGE_CLASS: u128 = 4;
+const QUERY_ROW_CLASS: u128 = 5;
+const QUERY_CURSOR_CLASS: u128 = 6;
 const OBJ_INSTANCE: u128 = 0x11;
 const CALLER_INSTANCE: u128 = 0x12;
 const SHAPE_INSTANCE: u128 = 0x13;
@@ -416,6 +427,160 @@ fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
             (MontyObject::string("verbs"), string_list(s.verbs)),
         ],
     )
+}
+
+/// A `query` page (ADR-0071) as frozen dataclasses: `.objects` is a list of rows with
+/// `.path`, `.properties` (a dict of the caller-readable values) and `.order_value`;
+/// `.cursor` is None once the result set is exhausted, else a value to pass straight
+/// back as `cursor=`. Every instance gets its own id so no two rows alias.
+fn query_page_to_monty(p: object::QueryPage) -> MontyObject {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x100);
+    let id = || MontyUuid::from_u128(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut rows = Vec::with_capacity(p.objects.len());
+    for row in p.objects {
+        let props = MontyObject::dict(
+            row.properties.into_iter().map(|(k, v)| (MontyObject::string(k), MontyObject::string(v))),
+        );
+        rows.push(MontyObject::class_instance(
+            host_class("QueryRow", QUERY_ROW_CLASS),
+            id(),
+            [
+                (MontyObject::string("path"), MontyObject::string(row.path)),
+                (MontyObject::string("properties"), props),
+                (MontyObject::string("order_value"), MontyObject::string(row.order_value)),
+            ],
+        ));
+    }
+    let cursor = match p.cursor {
+        Some(c) => MontyObject::class_instance(
+            host_class("QueryCursor", QUERY_CURSOR_CLASS),
+            id(),
+            [
+                (MontyObject::string("order_value"), MontyObject::string(c.order_value)),
+                (MontyObject::string("path"), MontyObject::string(c.path)),
+            ],
+        ),
+        None => MontyObject::none(),
+    };
+    MontyObject::class_instance(
+        host_class("QueryPage", QUERY_PAGE_CLASS),
+        id(),
+        [(MontyObject::string("objects"), MontyObject::list(rows)), (MontyObject::string("cursor"), cursor)],
+    )
+}
+
+fn invalid_input(detail: impl AsRef<str>) -> ExtFunctionResult {
+    ExtFunctionResult::Error(host_exc("invalid-input", detail.as_ref()))
+}
+
+fn is_none(v: ObjectRef<'_>) -> bool {
+    matches!(unstable::node(v), MontyNode::None)
+}
+
+/// The argument `name`, given positionally at `index` or by keyword. A Python `None`
+/// reads as absent. Both forms at once is an error, as in Python.
+fn arg_or_kw<'a>(args: &'a CallArgs, index: usize, name: &str) -> Result<Option<ObjectRef<'a>>, String> {
+    match (args.arg(index), args.kwarg(name)) {
+        (Some(_), Some(_)) => Err(format!("`{name}` was given twice")),
+        (a, k) => Ok(a.or(k).filter(|v| !is_none(*v))),
+    }
+}
+
+/// The value of the string-keyed attribute or dict entry `name` of a dataclass or dict.
+fn member<'a>(o: ObjectRef<'a>, name: &str) -> Option<ObjectRef<'a>> {
+    o.pairs()?.into_iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v)
+}
+
+fn str_member(o: ObjectRef<'_>, name: &str, what: &str) -> Result<String, String> {
+    member(o, name)
+        .and_then(|v| v.as_str().map(str::to_string))
+        .ok_or_else(|| format!("{what} needs a string `{name}`"))
+}
+
+/// The `obj.query(...)` arguments, read into the WIT tuple. Every one is optional and
+/// defaults to the WIT default (whole store, path order, ascending, no predicate, the
+/// host cap, first page). A malformed one is `invalid-input`, as the JS runner raises.
+type QueryArgs = (String, Option<String>, bool, Option<(String, String)>, u32, Option<object::QueryCursor>);
+
+fn read_query_args(args: &CallArgs) -> Result<QueryArgs, String> {
+    const NAMES: [&str; 6] = ["prefix", "order_by", "descending", "predicate", "limit", "cursor"];
+    if args.args().len() > NAMES.len() {
+        return Err("query takes at most 6 arguments".to_string());
+    }
+    for (k, _) in args.kwargs() {
+        if !k.as_str().is_some_and(|n| NAMES.contains(&n)) {
+            return Err("query got an unexpected keyword argument".to_string());
+        }
+    }
+    let text = |i: usize| -> Result<Option<String>, String> {
+        match arg_or_kw(args, i, NAMES[i])? {
+            None => Ok(None),
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{}` must be a string", NAMES[i])),
+        }
+    };
+    let prefix = text(0)?.unwrap_or_default();
+    let order_by = text(1)?;
+    let descending = match arg_or_kw(args, 2, "descending")? {
+        None => false,
+        Some(v) => v.as_bool().ok_or("`descending` must be a bool")?,
+    };
+    let predicate = match arg_or_kw(args, 3, "predicate")? {
+        None => None,
+        Some(p) => Some((str_member(p, "key", "`predicate`")?, str_member(p, "value", "`predicate`")?)),
+    };
+    let limit = match arg_or_kw(args, 4, "limit")? {
+        None => 0,
+        Some(v) => v
+            .as_int()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("`limit` must be a non-negative integer")?,
+    };
+    // The cursor is OPAQUE by contract: a verb threads back what it was handed. The host seals
+    // it; one it did not issue for this exact query and caller fails with `invalid-input`.
+    let cursor = match arg_or_kw(args, 5, "cursor")? {
+        None => None,
+        Some(c) => Some(object::QueryCursor {
+            order_value: str_member(c, "order_value", "`cursor`")?,
+            path: str_member(c, "path", "`cursor`")?,
+        }),
+    };
+    Ok((prefix, order_by, descending, predicate, limit, cursor))
+}
+
+fn query_call(args: &CallArgs) -> ExtFunctionResult {
+    match read_query_args(args) {
+        Ok((prefix, order_by, descending, predicate, limit, cursor)) => {
+            let predicate = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
+            let page = object::query(&prefix, order_by.as_deref(), descending, predicate, limit, cursor.as_ref());
+            ExtFunctionResult::Return(query_page_to_monty(page))
+        }
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// `obj.set_at_if(path, name, value, expected=None)`: write iff the property currently
+/// reads `expected` (None: iff absent). A stale expectation raises `precondition-failed`.
+fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
+    let text = |i: usize, name: &str| -> Result<Option<String>, String> {
+        match arg_or_kw(args, i, name)? {
+            None => Ok(None),
+            Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("`{name}` must be a string")),
+        }
+    };
+    let read = || -> Result<(String, String, String, Option<String>), String> {
+        if args.args().len() > 4 || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| ["path", "name", "value", "expected"].contains(&n))) {
+            return Err("set_at_if takes path, name, value and expected".to_string());
+        }
+        let need = |i: usize, n: &str| text(i, n)?.ok_or_else(|| format!("`{n}` is required"));
+        Ok((need(0, "path")?, need(1, "name")?, need(2, "value")?, text(3, "expected")?))
+    };
+    match read() {
+        Ok((path, name, value, expected)) => match object::set_at_if(&path, &name, &value, expected.as_deref()) {
+            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        },
+        Err(m) => invalid_input(m),
+    }
 }
 
 /// Top-level external function names the host resolves as callables.
@@ -468,6 +633,10 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
                 Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
             }
         }
+        // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
+        "path" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::path())),
+        "query" if method_call => query_call(args),
+        "set_at_if" if method_call => set_at_if_call(args),
         "shape" if method_call => ExtFunctionResult::Return(shape_to_monty(object::shape())),
         "shape_at" if method_call => {
             ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a(0)))))
@@ -480,6 +649,10 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
         "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
         "groups" if method_call => ExtFunctionResult::Return(string_list(identity::groups())),
         "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a(0))))),
+        // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
+        // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
+        "invoker" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::invoker())),
+        "actor" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::actor())),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
@@ -725,7 +898,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["claim", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "get", "get_at", "groups", "invoker", "is_anonymous", "path", "query", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())

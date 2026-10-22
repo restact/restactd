@@ -15,7 +15,7 @@
 #       is no bound object (unbound, `object=deny`), each with a positive control; a real
 #       address (feeds `get_at`/`query`/`set_at`); per frame under composition; concrete under
 #       accessor dispatch and in a lifecycle hook; unchanged by `runs_as=owner`;
-#   (2) query: the page shape (`objects[].path/properties/orderValue`, `cursor` null when
+#   (2) query: the page shape (`objects[].path/properties/order_value`, `cursor` null when
 #       exhausted), prefix scoping, ordering, predicate, keyset pagination, the sealed cursor
 #       (forgery refused as `invalid-input`, a catchable error across composition), the
 #       host-clamped limit, no `$`-bookkeeping in rows, and ACL parity under HS256 auth
@@ -74,8 +74,8 @@ WHERE='def invoke(i):
 ADDR='def invoke(i):
     me = obj.path()
     kids = []
-    for o in obj.query({"prefix": me + "/", "limit": 50})["objects"]:
-        kids.append(o["path"])
+    for o in obj.query(prefix=me + "/", limit=50).objects:
+        kids.append(o.path)
     return {"me": me, "title": obj.get_at(me, "title"), "kids": kids}'
 STAMP='def invoke(i):
     obj.set_at("witness/" + i, "saw", obj.path())
@@ -88,35 +88,48 @@ HOOK='def invoke(i):
     obj.set_at("hookwitness", "saw", obj.path())
     return "ok"'
 
-Q_ONE='import json
+# A verb passes obj.query the host dataclass cursor it was handed (keyword arguments, snake_case);
+# the HTTP input carries the options as JSON, and a JSON cursor is a plain dict of the same two members.
+QH='import json
+def opts(o, cur):
+    return obj.query(prefix=o.get("prefix"), order_by=o.get("order_by"), descending=o.get("descending", False), predicate=o.get("predicate"), limit=o.get("limit"), cursor=cur)
+def plain(p):
+    rows = []
+    for r in p.objects:
+        rows.append({"path": r.path, "properties": r.properties, "order_value": r.order_value})
+    c = p.cursor
+    return {"objects": rows, "cursor": None if c is None else {"order_value": c.order_value, "path": c.path}}'
+Q_ONE="$QH"'
 def invoke(i):
-    return obj.query(json.loads(i) if i else {})'
-Q_SHAPE='import json
+    o = json.loads(i) if i else {}
+    return plain(opts(o, o.get("cursor")))'
+Q_SHAPE="$QH"'
 def invoke(i):
-    p = obj.query(json.loads(i) if i else {})
-    return {"n": len(p["objects"]), "more": p["cursor"] is not None}'
-Q_WALK='import json
+    o = json.loads(i) if i else {}
+    p = opts(o, o.get("cursor"))
+    return {"n": len(p.objects), "more": p.cursor is not None}'
+Q_WALK="$QH"'
 def invoke(i):
     o = json.loads(i)
     cur = None
     allp = []
     guard = 0
     while True:
-        o["cursor"] = cur
-        p = obj.query(o)
-        for r in p["objects"]:
-            allp.append(r["path"])
-        cur = p["cursor"]
+        p = opts(o, cur)
+        for r in p.objects:
+            allp.append(r.path)
+        cur = p.cursor
         guard += 1
         if cur is None or guard >= 500:
             break
     uniq = len(set(allp))
     return {"n": len(allp), "uniq": uniq, "pages": guard, "first": allp[0], "last": allp[-1]}'
-Q_CUR='import json
+Q_CUR="$QH"'
 def invoke(i):
-    return obj.query(json.loads(i) if i else {})["cursor"]'
+    o = json.loads(i) if i else {}
+    return plain(opts(o, o.get("cursor")))["cursor"]'
 Q_CHILD='def invoke(i):
-    return obj.query({"prefix": "t/rows/", "limit": 5, "cursor": {"orderValue": "0004", "path": "t/rows/0004"}})'
+    return obj.query(prefix="t/rows/", limit=5, cursor={"order_value": "0004", "path": "t/rows/0004"}).objects'
 Q_PARENT='def invoke(i):
     try:
         compose("q:child", i)
@@ -171,7 +184,7 @@ qrefused() {
     *) bad "$d — wanted 422 invalid-input, got HTTP $c: '$out'";;
   esac
 }
-orderval_of() { sed -n 's/.*"orderValue":"\([^"]*\)".*/\1/p'; }
+orderval_of() { sed -n 's/.*"order_value":"\([^"]*\)".*/\1/p'; }
 
 concurrent_posts() {
   local route="$1" n="$2" tag="$3" i pids="" pid out
@@ -239,36 +252,36 @@ query_matrix() {
   done
   qbody  "[$p] rows come back under the prefix"  '"path":"t/rows/0000"' q:one '{"prefix":"t/rows/","limit":50}'
   qbody  "[$p] with their property maps"         '"slot":"A"'           q:one '{"prefix":"t/rows/","limit":50}'
-  qbody  "[$p] and the ordering value"           '"orderValue"'         q:one '{"prefix":"t/rows/","limit":50}'
+  qbody  "[$p] and the ordering value"           '"order_value"'         q:one '{"prefix":"t/rows/","limit":50}'
   qbody  "[$p] exhausted page has cursor null"   '"cursor":null'        q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$owner in a row's properties"  '$owner'              q:one '{"prefix":"t/rows/","limit":50}'
   qnbody "[$p] no \$policy in a row's properties" '$policy'             q:one '{"prefix":"t/rows/","limit":50}'
   code "[$p] seed a sibling tree" 204 -X PUT -H 'Content-Type: application/json' --data '{"ord":"9999"}' "$B/v1/other/1"
   qnbody "[$p] prefix excludes siblings" 'other/1' q:one '{"prefix":"t/rows/","limit":50}'
-  qbody "[$p] ascending starts at 0000"  '{"n":12,"uniq":12,"pages":1,"first":"t/rows/0000","last":"t/rows/0011"}' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":50}'
-  qbody "[$p] descending reverses"       '"first":"t/rows/0011","last":"t/rows/0000"' q:walk '{"prefix":"t/rows/","orderBy":"ord","descending":true,"limit":50}'
-  qbody "[$p] predicate keeps slot=A only" '{"n":4,"uniq":4,"pages":1,"first":"t/rows/0000","last":"t/rows/0009"}' q:walk '{"prefix":"t/rows/","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
+  qbody "[$p] ascending starts at 0000"  '{"n":12,"uniq":12,"pages":1,"first":"t/rows/0000","last":"t/rows/0011"}' q:walk '{"prefix":"t/rows/","order_by":"ord","limit":50}'
+  qbody "[$p] descending reverses"       '"first":"t/rows/0011","last":"t/rows/0000"' q:walk '{"prefix":"t/rows/","order_by":"ord","descending":true,"limit":50}'
+  qbody "[$p] predicate keeps slot=A only" '{"n":4,"uniq":4,"pages":1,"first":"t/rows/0000","last":"t/rows/0009"}' q:walk '{"prefix":"t/rows/","order_by":"ord","predicate":{"key":"slot","value":"A"},"limit":50}'
   qbody "[$p] a predicate matching nothing is empty" '"objects":[]' q:one '{"prefix":"t/rows/","predicate":{"key":"slot","value":"ZZ"},"limit":50}'
   say "[$p] keyset pagination and the sealed cursor"
-  qbody "[$p] pages of 5 cover 12 rows" '{"n":12,"uniq":12,"pages":3,' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":5}'
-  qbody "[$p] pages of 1 cover 12 rows" '{"n":12,"uniq":12,"pages":12,' q:walk '{"prefix":"t/rows/","orderBy":"ord","limit":1}'
+  qbody "[$p] pages of 5 cover 12 rows" '{"n":12,"uniq":12,"pages":3,' q:walk '{"prefix":"t/rows/","order_by":"ord","limit":5}'
+  qbody "[$p] pages of 1 cover 12 rows" '{"n":12,"uniq":12,"pages":12,' q:walk '{"prefix":"t/rows/","order_by":"ord","limit":1}'
   dep "[$p] deploy q:cur"    'q:cur'    function "$Q_CUR"
   dep "[$p] deploy q:child"  'q:child'  function "$Q_CHILD"
   dep "[$p] deploy q:parent" 'q:parent' function "$Q_PARENT" '&calls=q:child'
   dep "[$p] deploy q:nogrant (object=deny)" 'q:nogrant' function "$Q_ONE" '&object=deny'
   cur="$(q q:cur '{"prefix":"t/rows/","limit":5}')"
   case "$cur" in *'"path":""'*) ok "[$p] cursor.path is empty";; *) bad "[$p] cursor.path must be \"\", got '$cur'";; esac
-  case "$cur" in *t/rows/*) bad "[$p] cursor.orderValue leaks a row path: '$cur'";; *) ok "[$p] cursor.orderValue names no row";; esac
-  qrefused "[$p] a forged cursor (the plain shape)" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"0004","path":"t/rows/0004"}}'
+  case "$cur" in *t/rows/*) bad "[$p] cursor.order_value leaks a row path: '$cur'";; *) ok "[$p] cursor.order_value names no row";; esac
+  qrefused "[$p] a forged cursor (the plain shape)" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"order_value":"0004","path":"t/rows/0004"}}'
   ov="$(printf '%s' "$cur" | orderval_of)"
-  qrefused "[$p] a real order value with a path set" q:one "{\"prefix\":\"t/rows/\",\"limit\":5,\"cursor\":{\"orderValue\":\"$ov\",\"path\":\"x\"}}"
-  qrefused "[$p] an empty cursor" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"","path":""}}'
-  cur="$(q q:cur '{"prefix":"t/rows/","orderBy":"ord","limit":5}')"
-  qbody  "[$p] invocation 2 continues at row 5" 't/rows/0005' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
-  qnbody "[$p] without repeating row 4"         't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  qrefused "[$p] a real order value with a path set" q:one "{\"prefix\":\"t/rows/\",\"limit\":5,\"cursor\":{\"order_value\":\"$ov\",\"path\":\"x\"}}"
+  qrefused "[$p] an empty cursor" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"order_value":"","path":""}}'
+  cur="$(q q:cur '{"prefix":"t/rows/","order_by":"ord","limit":5}')"
+  qbody  "[$p] invocation 2 continues at row 5" 't/rows/0005' q:one "{\"prefix\":\"t/rows/\",\"order_by\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  qnbody "[$p] without repeating row 4"         't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"order_by\":\"ord\",\"limit\":5,\"cursor\":$cur}"
   body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:parent"
-  qbody "[$p] no grant: an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
-  qbody "[$p] no grant: and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
+  qbody "[$p] no grant: an empty page" '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"order_value":"garbage","path":"x"}}'
+  qbody "[$p] no grant: and no cursor" '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"order_value":"garbage","path":"x"}}'
 }
 
 cap_leg() {

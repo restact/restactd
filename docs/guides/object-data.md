@@ -143,10 +143,10 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of this object | `obj.set(n, v)` | `obj.set(n, v)` | `set(n, v)` |
 | Read a property of another object | `obj.getAt(p, n)` | `obj.get_at(p, n)` | `get_at(p, n)` |
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
-| Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | not available | `set_at_if(p, n, v, expected)` |
+| Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
-| Page of objects under a prefix | `obj.query(opts)` | not available | `query(…)` |
-| The object's own path | `obj.path()` | not available | `path()` |
+| Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
+| The object's own path | `obj.path()` | `obj.path()` | `path()` |
 
 Reads of an absent or unreadable property return `undefined` (JavaScript), `None` (Python, Rust) and are indistinguishable from each other. A write the caller may not make throws `forbidden`. Only actions may write: a `kind=function` verb that calls a write is refused with `403` and `forbidden-side-effect`.
 
