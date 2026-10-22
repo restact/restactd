@@ -469,7 +469,7 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// rolling a bare client), and `read_capped_body` bounds the body actually buffered in
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = restact::host::http_client()?;
+    let client = restact::host::http_client_for(Some(url), std::time::Duration::from_secs(30))?;
     let response = client.get(url).send().await?;
     let status = response.status();
     if !status.is_success() {

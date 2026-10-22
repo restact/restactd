@@ -139,6 +139,12 @@ pub fn credentials_path(config: &Path) -> PathBuf {
 /// The most a config or credentials file may hold.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Whether a file owned by `file_uid` may be trusted by a process running as `effective_uid`:
+/// the same user, or root, as ssh treats its config.
+pub fn owner_is_trusted(file_uid: u32, effective_uid: u32) -> bool {
+    file_uid == effective_uid || file_uid == 0
+}
+
 /// A file opened and read once, with the permission bits of the handle it was read from.
 struct Opened {
     text: String,
@@ -195,14 +201,22 @@ fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Option<Opened>>
     #[cfg(unix)]
     let (mode, owner_is_self) = {
         use std::os::unix::fs::MetadataExt;
-        let own = meta.uid() == rustix::process::geteuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
+        let own = meta.uid() == euid;
         if strict && !own {
             bail!(
                 "{}: the {what} is owned by another user; `chown` it to you or remove it",
                 path.display()
             );
         }
-        (meta.mode(), own)
+        (
+            meta.mode(),
+            if strict {
+                own
+            } else {
+                owner_is_trusted(meta.uid(), euid)
+            },
+        )
     };
     #[cfg(not(unix))]
     let (mode, owner_is_self) = (0o600, true);
@@ -248,7 +262,7 @@ pub fn load_config(path: &Path) -> Result<ConfigFile> {
     load_config_with_mode(path).map(|(c, _)| c)
 }
 
-/// Refuse a config file that another user owns or other users can write, when a stored token
+/// Refuse a config file that is not owned by you or root, or that other users can write, when a token
 /// would be used: whoever can edit it can point a context at a server of their choosing and
 /// collect the token.
 pub fn check_config_file(path: &Path, meta: FileMeta) -> Result<()> {

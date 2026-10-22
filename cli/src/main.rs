@@ -49,6 +49,7 @@ struct Cli {
     #[arg(
         long,
         global = true,
+        value_name = "BOOL",
         action = clap::ArgAction::Set,
         num_args = 0..=1,
         require_equals = true,
@@ -261,7 +262,8 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
         _ => Credentials::default(),
     };
     let token = resolve_token(&target, env_token, &creds);
-    if let (Some((_, TokenSource::Stored)), Some(p)) = (&token, &cfg_path) {
+    // Any token sent to a URL that came from the config needs a trusted config file.
+    if let (Some(_), Some(_), Some(p)) = (&token, &target.context, &cfg_path) {
         check_config_file(p, cfg_meta)?;
     }
     if let Some((t, _)) = &token {

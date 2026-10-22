@@ -62,6 +62,30 @@ pub fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
     !(from.scheme() == "https" && to.scheme() == "http")
 }
 
+/// What the redirect policy does with one hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectDecision {
+    Follow,
+    Stop,
+    Error(String),
+}
+
+/// The policy for one redirect. `previous` is every URL visited so far, the original first;
+/// `next` is the redirect target. More than [`MAX_REDIRECTS`] hops is an error; a hop from
+/// `https` down to `http` stops; anything else follows.
+pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> RedirectDecision {
+    if previous.len() > MAX_REDIRECTS {
+        RedirectDecision::Error("too many redirects".into())
+    } else if previous
+        .last()
+        .is_some_and(|from| !redirect_allowed(from, next))
+    {
+        RedirectDecision::Stop
+    } else {
+        RedirectDecision::Follow
+    }
+}
+
 /// The client for one target: `http_client_with_timeout`, with ambient proxies off unless the
 /// target is `https://` (see [`bypasses_ambient_proxy`]).
 pub fn http_client_for(
@@ -69,16 +93,10 @@ pub fn http_client_for(
     timeout: Duration,
 ) -> reqwest::Result<reqwest::Client> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if attempt
-            .previous()
-            .last()
-            .is_some_and(|from| !redirect_allowed(from, attempt.url()))
-        {
-            attempt.stop()
-        } else {
-            attempt.follow()
+        match redirect_decision(attempt.previous(), attempt.url()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::Stop => attempt.stop(),
+            RedirectDecision::Error(e) => attempt.error(e),
         }
     });
     let mut b = reqwest::Client::builder()
