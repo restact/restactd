@@ -922,7 +922,7 @@ mod tests {
             ("limit_huge", "obj.query(limit=2**40)"),
             ("limit_str", "obj.query(limit='5')"),
             ("limit_float", "obj.query(limit=5.0)"),
-            ("limit_bool_pos", "obj.query('p', None, False, None, 'x')"),
+            ("limit_str_pos", "obj.query('p', None, False, None, 'x')"),
             ("descending_int", "obj.query(descending=1)"),
             ("descending_str", "obj.query(descending='yes')"),
             ("prefix_int", "obj.query(prefix=5)"),
