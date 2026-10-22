@@ -798,6 +798,9 @@ struct HostState {
     /// method, plus a channel to set the response `Content-Type`. Present only on the
     /// ROOT frame (a composed sub-verb does not negotiate); `None` otherwise.
     request: Option<Arc<crate::request::RequestContext>>,
+    /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
+    /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
+    script_heap: Option<usize>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -1595,6 +1598,28 @@ impl rest_act::plugin::identity::Host for HostState {
 // trampoline can read the calling frame's live store fuel and debit the shared
 // budget at the compose boundary (C3 boundary-debit), then dispatch here.
 impl HostState {
+    /// `get-bytes`/`get-bytes-at` after the grant and path checks. A script frame reads through
+    /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
+    /// (ADR-0126 D2/D3); any other frame reads the whole value.
+    fn read_blob(&self, path: &str) -> Option<(String, Vec<u8>)> {
+        match self.script_heap {
+            Some(heap) => match self.ctx.object_get_blob_capped(path, &self.principal, heap / 4) {
+                Ok(v) => v,
+                Err(()) => Some((
+                    format!(
+                        "{}memory-limit\u{1}binary value is over the {}-byte read limit for script verbs \
+                         (a quarter of the {} MiB script heap); read it from a compiled verb",
+                        frame::HOST_ERROR_TAG,
+                        heap / 4,
+                        heap / (1024 * 1024)
+                    ),
+                    Vec::new(),
+                )),
+            },
+            None => self.ctx.object_get_blob(path, &self.principal),
+        }
+    }
+
     fn compose_invoke_inner(
         &mut self,
         verb: String,
@@ -2145,7 +2170,7 @@ impl rest_act::plugin::object::Host for HostState {
             return None;
         }
         let path = self.data.as_ref()?.object_path.clone();
-        self.ctx.object_get_blob(&path, &self.principal)
+        self.read_blob(&path)
     }
 
     fn get_bytes_at(&mut self, path: String) -> Option<(String, Vec<u8>)> {
@@ -2154,7 +2179,7 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data || !is_addressable_object_path(&path) {
             return None;
         }
-        self.ctx.object_get_blob(&path, &self.principal)
+        self.read_blob(&path)
     }
 
     fn query(
@@ -2981,6 +3006,7 @@ fn invoke_core(
                 fan_out: 0,
                 data,
                 request,
+                script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -3155,6 +3181,7 @@ fn invoke_native(
         fan_out: 0,
         data,
         request,
+        script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.

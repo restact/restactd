@@ -86,9 +86,13 @@ const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 /// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
 /// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
 /// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
+/// The script heap. The host decides it (`SCRIPT_HEAP_BYTES` in `host/src/wasm_exec/frame.rs`) and
+/// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
+const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
+
 fn new_runtime() -> Result<Runtime, InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
-    rt.set_memory_limit(24 * 1024 * 1024); // < the host's 32 MiB memory limiter — this one bites.
+    rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep

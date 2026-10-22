@@ -66,7 +66,7 @@ const FRAME_VALIDATE: u8 = 0x02;
 
 /// Heap memory cap set BELOW the host's 32 MiB Store limiter, so a runaway
 /// allocation faults catchably here before tripping the outer wasm memory trap.
-const MAX_HEAP_BYTES: usize = 24 * 1024 * 1024;
+const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// Recursion cap (monty's default). Bounds deep recursion as a catchable
 /// `RecursionError` BEFORE the wasm guard page — a cleaner `script-error` than a
 /// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (so the
@@ -82,7 +82,7 @@ fn limits() -> ResourceTracker {
     // when the run starts (the runner and its parsed script are not charged).
     BASELINE_MEMORY.store(LIVE_MEMORY.load(Ordering::Relaxed), Ordering::Relaxed);
     ResourceTracker::new(
-        ResourceLimits::default().max_memory(MAX_HEAP_BYTES).max_recursion_depth(MAX_RECURSION),
+        ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES).max_recursion_depth(MAX_RECURSION),
     )
 }
 

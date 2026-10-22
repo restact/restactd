@@ -12,6 +12,21 @@ use super::types::Limits;
 pub(crate) const FRAME_RUN: u8 = 0x01;
 pub(crate) const FRAME_VALIDATE: u8 = 0x02;
 
+/// The heap both script runners give a verb's interpreter (ADR-0126 D5). The runners pin the
+/// same value in their own `SCRIPT_HEAP_BYTES`; a host unit test fails if either drifts.
+pub(crate) const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
+
+/// Prefix of a host error the runners raise as a catchable exception (ADR-0126 D3). The host
+/// writes it, followed by `code`, U+0001 and the detail, as the content type of a refused
+/// script-frame `get-bytes`.
+pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
+
+/// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
+/// `source_sha256`), `None` for a compiled or native verb.
+pub(crate) fn script_heap_for(source_sha256: Option<&str>) -> Option<usize> {
+    source_sha256.map(|_| SCRIPT_HEAP_BYTES)
+}
+
 /// Cap on the source bytes a runtime parses at upload (sec-F1) — far below the
 /// wasm `MAX_MODULE_BYTES`, since a single verb script is small.
 pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
