@@ -61,7 +61,6 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 restact-cwasm = { path = "host/cwasm", version = "=$v" }
-restactd = { path = "host", version = "=$v" }
 TOML
   cat > "$d/host/Cargo.toml" <<TOML
 [package]
@@ -211,14 +210,13 @@ bump "$D" 0.1.0 --date 2026-11-01
 [ "$(changed_files "$D")" = "CHANGELOG.md Cargo.lock Cargo.toml " ] \
   && ok "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml (no member manifest, no SDK file)" \
   || bad "final bump touches only CHANGELOG.md, Cargo.lock, Cargo.toml" "changed: $(changed_files "$D")"
-[ "$(n_changed "$D" Cargo.toml)" = 6 ] \
-  && ok "root Cargo.toml: exactly the version line and the two = requirements change (3 lines out, 3 in)" \
-  || bad "root Cargo.toml: exactly 3 lines change" "$(changed_lines "$D" Cargo.toml)"
+[ "$(n_changed "$D" Cargo.toml)" = 4 ] \
+  && ok "root Cargo.toml: exactly the version line and the = requirement change (2 lines out, 2 in)" \
+  || bad "root Cargo.toml: exactly 2 lines change" "$(changed_lines "$D" Cargo.toml)"
 ( cd "$D" && grep -q '^version = "0.1.0"$' Cargo.toml \
-  && grep -q 'restact-cwasm = { path = "host/cwasm", version = "=0.1.0" }' Cargo.toml \
-  && grep -q 'restactd = { path = "host", version = "=0.1.0" }' Cargo.toml ) \
-  && ok "root Cargo.toml carries 0.1.0 in the version and both = requirements" \
-  || bad "root Cargo.toml carries 0.1.0 in the version and both = requirements"
+  && grep -q 'restact-cwasm = { path = "host/cwasm", version = "=0.1.0" }' Cargo.toml ) \
+  && ok "root Cargo.toml carries 0.1.0 in the version and the = requirement" \
+  || bad "root Cargo.toml carries 0.1.0 in the version and the = requirement"
 [ "$(n_changed "$D" Cargo.lock)" = 8 ] \
   && ok "Cargo.lock: only the four members' version lines change" \
   || bad "Cargo.lock: only the four members' version lines change" "$(changed_lines "$D" Cargo.lock)"
@@ -297,6 +295,17 @@ cp "$D/CHANGELOG.md" "$D2/CHANGELOG.md"
 bump "$D2" 0.1.0-rc.1
 [ "$RC" -eq 0 ] && ok "an rc bump does not need a non-empty Unreleased section" || bad "an rc bump does not need a non-empty Unreleased section" "$OUT"
 
+# M2: subheadings with no entries under them are still an empty section.
+D="$(new_fixture emptysub)"
+printf '# Changelog\n\n## [Unreleased]\n\n### Added\n\n### Fixed\n\n## [0.0.0] - 2026-01-01\n\n- The first entry.\n' > "$D/CHANGELOG.md"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m emptysub ) >/dev/null 2>&1
+expect_fail_untouched "a final bump whose Unreleased holds only empty ### subheadings is refused" "$D" 0.1.0
+# pin: duplicate Unreleased headings
+D="$(new_fixture dupunrel)"
+printf '\n## [Unreleased]\n\n- again\n' >> "$D/CHANGELOG.md"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m dupunrel ) >/dev/null 2>&1
+expect_fail_untouched "duplicate ## [Unreleased] headings are refused" "$D" 0.1.0
+
 # ---- 4. bad or lower versions fail, with nothing edited --------------------------------------
 D="$(new_fixture badver)"
 for v in v0.1.0 0.1 1 0.1.0.0 abc 0.1.0- 0.1.0-rc. 01.0.0 0.1.0+build ' 0.1.0' '0.1.0 ' '-0.1.0'; do
@@ -310,6 +319,36 @@ expect_fail_untouched "lower rc of the same line (0.2.0 -> 0.2.0-rc.1) is refuse
 D="$(new_fixture lowerrc 0.1.0-rc.2)"
 expect_fail_untouched "equal rc is refused" "$D" 0.1.0-rc.2
 expect_fail_untouched "lower rc (rc.2 -> rc.1) is refused" "$D" 0.1.0-rc.1
+# pin: pre-release ordering
+D="$(new_fixture pre1 0.1.0-1)"
+bump "$D" 0.1.0-rc
+[ "$RC" -eq 0 ] && ok "0.1.0-1 -> 0.1.0-rc is an increase (numeric < alphanumeric)" || bad "0.1.0-1 -> 0.1.0-rc is an increase" "$OUT"
+D="$(new_fixture pre2 0.1.0-rc)"
+expect_fail_untouched "0.1.0-rc -> 0.1.0-1 is refused" "$D" 0.1.0-1
+bump "$D" 0.1.0-rc.1
+[ "$RC" -eq 0 ] && ok "0.1.0-rc -> 0.1.0-rc.1 is an increase (longer set wins)" || bad "0.1.0-rc -> 0.1.0-rc.1 is an increase" "$OUT"
+D="$(new_fixture pre3 0.1.0-rc.1)"
+expect_fail_untouched "0.1.0-rc.1 -> 0.1.0-rc is refused" "$D" 0.1.0-rc
+# pin: the script's own LC_ALL=C, not the suite's
+if locale -a 2>/dev/null | grep -qix 'en_US.utf-\?8'; then
+  D="$(new_fixture loc 0.1.0-rc.2)"
+  OUT="$( cd "$D" && env LC_ALL=en_US.UTF-8 ./scripts/release/bump-version.sh 0.1.0-rc.10 2>&1 )"; RC=$?
+  [ "$RC" -eq 0 ] && ok "under LC_ALL=en_US.UTF-8, rc.2 -> rc.10 still compares numerically" || bad "under en_US.UTF-8, rc.2 -> rc.10 compares numerically" "$OUT"
+  D="$(new_fixture loc2 0.1.0-1)"
+  OUT="$( cd "$D" && env LC_ALL=en_US.UTF-8 ./scripts/release/bump-version.sh 0.1.0-rc 2>&1 )"; RC=$?
+  [ "$RC" -eq 0 ] && ok "under LC_ALL=en_US.UTF-8, 0.1.0-1 -> 0.1.0-rc still orders by semver" || bad "under en_US.UTF-8, 0.1.0-1 -> 0.1.0-rc orders by semver" "$OUT"
+else
+  ok "(skipped) en_US.UTF-8 is not installed; the internal LC_ALL=C is untested here"
+fi
+# pin: a bump onto a stale lock is refused
+D="$(new_fixture stalelock)"
+awk '/name = "restact-cwasm"/ {print; getline; print "version = \"0.0.7\""; next} {print}' "$D/Cargo.lock" > "$D/x" && mv "$D/x" "$D/Cargo.lock"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m stalelock ) >/dev/null 2>&1
+expect_fail_untouched "a bump onto a stale root Cargo.lock is refused" "$D" 0.1.0
+D="$(new_fixture stalesdklock)"
+awk '/name = "restact-sdk"/ {print; getline; print "version = \"0.1.1\""; next} {print}' "$D/sdk/rust/Cargo.lock" > "$D/x" && mv "$D/x" "$D/sdk/rust/Cargo.lock"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m stalesdklock ) >/dev/null 2>&1
+expect_fail_untouched "a bump --sdk onto a stale SDK Cargo.lock is refused" "$D" 0.1.0 --sdk 0.2.0
 D="$(new_fixture badflag)"
 expect_fail_untouched "an unknown flag is refused" "$D" 0.1.0 --frobnicate
 expect_fail_untouched "a malformed --date is refused" "$D" 0.1.0 --date 11/01/2026
@@ -323,16 +362,48 @@ expect_fail_untouched "a version with sed metacharacters is refused" "$D" '0.1.0
 
 # ---- 5. the root manifest must hit exactly one line per edit ---------------------------------
 D="$(new_fixture noreq)"
-grep -v '^restactd = ' "$D/Cargo.toml" > "$D/Cargo.toml.new" && mv "$D/Cargo.toml.new" "$D/Cargo.toml"
+grep -v '^restact-cwasm = ' "$D/Cargo.toml" > "$D/Cargo.toml.new" && mv "$D/Cargo.toml.new" "$D/Cargo.toml"
 ( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m noreq ) >/dev/null 2>&1
 expect_fail_untouched "a missing = requirement (edit would hit zero lines) fails" "$D" 0.1.0
+# A real duplicate: a second version line inside [workspace.package] (the edited section).
 D="$(new_fixture dupver)"
-printf '\n[package]\nversion = "0.0.0"\n' >> "$D/Cargo.toml"
+awk '{print} /^rust-version = / {print "version = \"0.0.0\""}' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
 ( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m dup ) >/dev/null 2>&1
-bump "$D" 0.1.0
-[ "$RC" -ne 0 ] || [ "$(grep -c '^version = "0.0.0"$' "$D/Cargo.toml")" = 1 ] \
-  && ok "a second matching version line is never silently half-edited" \
-  || bad "a second matching version line is never silently half-edited" "rc=$RC"
+[ "$(grep -c '^version = "0.0.0"$' "$D/Cargo.toml")" = 2 ] \
+  && ok "(fixture) [workspace.package] carries two version lines" || bad "(fixture) [workspace.package] carries two version lines"
+expect_fail_untouched "a second version line inside [workspace.package] is refused, never half-edited" "$D" 0.1.0
+
+# I1: only member crates are lockstep. An external exact pin is not ours to rewrite or to refuse.
+D="$(new_fixture extpin)"
+printf 'rmcp = { version = "=3.5.1", default-features = false }\n' >> "$D/Cargo.toml"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m extpin ) >/dev/null 2>&1
+bump "$D" --check
+[ "$RC" -eq 0 ] && ok "--check passes with an external exact pin in [workspace.dependencies]" \
+  || bad "--check passes with an external exact pin in [workspace.dependencies]" "rc=$RC $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+bump "$D" 0.1.0 --date 2026-11-01
+[ "$RC" -eq 0 ] && ok "a bump succeeds with an external exact pin present" \
+  || bad "a bump succeeds with an external exact pin present" "rc=$RC $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"
+grep -qxF 'rmcp = { version = "=3.5.1", default-features = false }' "$D/Cargo.toml" \
+  && ok "the external pin line is byte-identical after the bump" || bad "the external pin line is byte-identical after the bump" "$(grep rmcp "$D/Cargo.toml")"
+bump "$D" --check
+[ "$RC" -eq 0 ] && ok "--check passes after a bump with an external pin" || bad "--check passes after a bump with an external pin" "$OUT"
+
+# I1: a stale internal requirement makes the bump refuse, naming the crate.
+D="$(new_fixture staleint)"
+sed 's|version = "=0.0.0"|version = "=0.0.9"|' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
+( cd "$D" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -q -m stale ) >/dev/null 2>&1
+expect_fail_untouched "a stale internal requirement (restact-cwasm =0.0.9 vs 0.0.0) makes the bump refuse" "$D" 0.1.0
+printf '%s' "$OUT" | grep -q 'restact-cwasm' \
+  && ok "the stale-requirement refusal names restact-cwasm" || bad "the stale-requirement refusal names restact-cwasm" "$OUT"
+
+# I2: a member with no [workspace.dependencies] entry that is not required (restactd) is fine.
+D="$(new_fixture nomemberdep)"
+! grep -q '^restactd' "$D/Cargo.toml" && ok "(fixture) restactd has no workspace dependency entry" || bad "(fixture) restactd has no workspace dependency entry"
+bump "$D" --check
+[ "$RC" -eq 0 ] && ok "--check passes without a restactd workspace dependency" || bad "--check passes without a restactd workspace dependency" "$OUT"
+bump "$D" 0.1.0 --date 2026-11-01
+[ "$RC" -eq 0 ] && ! grep -q '^restactd' "$D/Cargo.toml" \
+  && ok "a bump succeeds without a restactd workspace dependency and adds none" || bad "a bump succeeds without a restactd workspace dependency and adds none" "rc=$RC $OUT"
 
 # ---- 6. --sdk touches the SDK's files and only those -----------------------------------------
 D="$(new_fixture sdk)"
@@ -399,8 +470,8 @@ D="$(new_fixture drift-req)"
 sed 's/version = "=0.0.0"/version = "=0.0.1"/' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
 check_drift "--check fails on a stale = requirement" "$D" "restact"
 D="$(new_fixture drift-reqone)"
-sed 's|^restactd = { path = "host", version = "=0.0.0" }|restactd = { path = "host", version = "=0.0.9" }|' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
-check_drift "--check fails when only ONE of the = requirements is stale" "$D" "restactd"
+sed 's|^restact-cwasm = { path = "host/cwasm", version = "=0.0.0" }|restact-cwasm = { path = "host/cwasm", version = "=0.0.9" }|' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
+check_drift "--check fails when the restact-cwasm = requirement is stale" "$D" "restact-cwasm"
 D="$(new_fixture drift-lock)"
 awk '/name = "restact-cwasm"/ {print; getline; print "version = \"0.0.7\""; next} {print}' "$D/Cargo.lock" > "$D/x" && mv "$D/x" "$D/Cargo.lock"
 check_drift "--check fails on a stale Cargo.lock member entry" "$D" "cwasm"
