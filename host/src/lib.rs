@@ -163,6 +163,9 @@ mod sec_principal_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+/// restact#571: the index load reads each distinct blob at most once.
+#[cfg(test)]
+mod blob_read_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
