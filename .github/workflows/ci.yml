@@ -143,6 +143,8 @@ jobs:
         run: make check-toolchain-pin
       - name: every Cargo.toml survives `cargo install --git` (restactd#520)
         run: make check-cargo-manifests
+      - name: script-tier editor types match wit/ and the runners (restactd#483)
+        run: make check-verb-types
       - name: the retired protocol name has not reappeared
         run: make check-old-name
       - name: the host binary is named restactd
@@ -597,9 +599,7 @@ jobs:
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
-        # umask 022: the self-hosted runner image's ambient umask is 002, and the
-        # integration binaries' bare tempdir()s land at 0775, which the host refuses (restact#500).
-        run: 'umask 022 && cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
+        run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
       # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
@@ -688,9 +688,7 @@ jobs:
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       - name: host tests (--features otel, JS required)
-        # umask 022: the runner image's ambient umask is 002 and the integration binaries
-        # use bare tempdir()s (0775, refused by the host); restact#500.
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

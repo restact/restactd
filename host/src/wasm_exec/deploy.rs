@@ -653,17 +653,33 @@ impl WasmtimeExecutor {
         media_type: &str,
         wasm: &[u8],
     ) -> std::result::Result<String, DeployError> {
-        // A non-component upload fails in compile_code as InvalidComponent.
-        let (component, imports) = self.compile_code(wasm)?;
-        check_imports(&imports).map_err(DeployError::DisallowedImport)?;
         let sha256 = sha256_hex(wasm);
-        self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
-        // Warm the lazy pre-cache so the first script invocation doesn't compile.
-        if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
-                self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
+        // Re-registration of a runner this executor already compiled (the post-`reset`
+        // bootstrap, restact#381): the content hash fixes the bytes, so its import list and
+        // warm pre-instantiation are still valid and the multi-second load is skipped.
+        let warm = self.ctx.pre_cache.lock_safe().contains_key(&sha256);
+        let known = if warm { self.ctx.runner_imports.lock_safe().get(&sha256).cloned() } else { None };
+        let imports = match known {
+            Some(imports) => {
+                check_imports(&imports).map_err(DeployError::DisallowedImport)?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                imports
             }
-        }
+            None => {
+                // A non-component upload fails in compile_code as InvalidComponent.
+                let (component, imports) = self.compile_code(wasm)?;
+                check_imports(&imports).map_err(DeployError::DisallowedImport)?;
+                self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
+                // Warm the lazy pre-cache so the first script invocation doesn't compile.
+                if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
+                    if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
+                        self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
+                    }
+                }
+                self.ctx.runner_imports.lock_safe().insert(sha256.clone(), imports.clone());
+                imports
+            }
+        };
         self.ctx
             .script_runners
             .lock_safe()

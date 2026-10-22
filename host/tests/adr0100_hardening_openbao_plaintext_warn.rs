@@ -38,6 +38,9 @@ mod c7a_host;
 #[path = "support/openbao_stub.rs"]
 mod openbao_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::time::Duration;
 
 use c7a_host::{fatal_lines, free_port, spawn_expect_exit, HostProc};
@@ -46,7 +49,7 @@ use openbao_stub::{local_nonloopback_ipv4, OpenBaoStub};
 const BOUNDED_WAIT: Duration = Duration::from_secs(15);
 
 fn make_token_file() -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = private_tempdir::private_tempdir();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
