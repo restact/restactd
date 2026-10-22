@@ -2897,6 +2897,11 @@ fn invoke_core(
         }
     }
 
+    // A worker past its wasm deadline starts no further frame.
+    if worker_deadline_passed() {
+        return Err(InvokeError::Timeout);
+    }
+
     // Shared budget: cheap early-out if the pool is already drained (skips the
     // compile below). The actual reservation is atomic, just before instantiation.
     if pool.load(Ordering::Acquire) == 0 {
@@ -3016,6 +3021,17 @@ pub(crate) fn set_worker_deadline(unix_ms: u64) {
         .set(std::time::Instant::now() + std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms)));
 }
 
+/// Has `at` (a worker deadline, when one is set) been reached by `now`?
+fn deadline_passed(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|at| now >= at)
+}
+
+/// Is this a worker whose wasm deadline has passed? No new frame (root, composed child or
+/// lifecycle hook) may start then, so the worker returns its response before the parent's kill.
+fn worker_deadline_passed() -> bool {
+    deadline_passed(WORKER_DEADLINE.get().copied(), std::time::Instant::now())
+}
+
 /// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
 fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
     match WORKER_DEADLINE.get() {
@@ -3024,6 +3040,21 @@ fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
             let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
             ticks.min(left_ms.div_ceil(tick_ms.max(1)).max(1))
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_deadline_tests {
+    use super::deadline_passed;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_frame_may_not_start_once_the_worker_deadline_has_passed() {
+        let now = Instant::now();
+        assert!(!deadline_passed(None, now), "no worker deadline: never passed");
+        assert!(!deadline_passed(Some(now + Duration::from_secs(5)), now), "time left: may start");
+        assert!(deadline_passed(Some(now), now), "at the deadline: may not start");
+        assert!(deadline_passed(Some(now - Duration::from_millis(1)), now), "past it: may not start");
     }
 }
 

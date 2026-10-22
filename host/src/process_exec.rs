@@ -1069,11 +1069,13 @@ impl Executor for ProcessExecutor {
             self.run_in_worker(route, required, principal, input);
         // A worker the parent had to kill reports nothing, so the caller is charged the root
         // verb's whole fuel limit: a run cut off outside wasm is never free.
-        let consumed_fuel = match (&result, &info) {
+        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
+        // the limit is a charge, not consumption.
+        let charged_fuel = match (&result, &info) {
             (Err(InvokeError::Timeout), Some(i)) => i.limits.fuel,
             _ => consumed_fuel,
         };
-        self.inner.quota_debit(&label, consumed_fuel);
+        self.inner.quota_debit(&label, charged_fuel);
         if let Some(span) = &span {
             // Record the WORKER's own native
             // classification when it sent one — computed in-process, on the
