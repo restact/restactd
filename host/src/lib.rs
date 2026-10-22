@@ -2812,7 +2812,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
     // handler Arcs are cheap to clone) so the worker can register the native verbs.
     let builder = builder.clone();
-    let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
+    std::thread::spawn(move || -> anyhow::Result<()> {
         // ADR-0100 C.8 (D9): held for the whole invocation so every span
         // this worker creates gets a real trace id for stderr correlation
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
@@ -2872,7 +2872,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        Ok(match result {
+        let resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -2898,15 +2898,18 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     hook_usage,
                 }
             }
-        })
+        };
+        // The response goes out before the executor and the telemetry guard are dropped, which
+        // takes a noticeable part of the margin before the parent's kill; a kill that lands
+        // after this point still finds the whole response in the pipe.
+        let json = serde_json::to_vec(&resp)?;
+        let mut out = std::io::stdout();
+        out.write_all(&json)?;
+        out.flush()?;
+        Ok(())
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
-
-    let json = serde_json::to_vec(&resp)?;
-    let mut out = std::io::stdout();
-    out.write_all(&json)?;
-    out.flush()?;
     Ok(())
 }
 

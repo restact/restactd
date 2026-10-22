@@ -562,7 +562,10 @@ impl ProcessExecutor {
                 )
             }
         };
-        if timed_out {
+        // A worker killed at the deadline may already have written its whole response; that
+        // response, with its fuel and hook usage, is used. Only a kill with nothing complete
+        // to decode is a timeout.
+        if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -1825,6 +1828,40 @@ mod tests {
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    /// A worker whose wasm deadline has already passed starts no frame: the response is a
+    /// timeout (408) that consumed no fuel. Drives the real worker binary with a raw request, so
+    /// it pins the call site in `invoke_core`, not only the deadline helper.
+    #[test]
+    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_408_with_no_fuel() {
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        pe.deploy("pw:echo", &demo, opts()).expect("deploy");
+        let mut req = serde_json::json!({
+            "root": "pw:echo", "input_b64": b64(b"echo hi"), "principal": null, "required": null,
+        });
+        let run = |req: &serde_json::Value| -> WireResponse {
+            let mut child = pe.worker_command().spawn().expect("spawn worker");
+            child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            let _ = child.wait();
+            serde_json::from_slice(&out).expect("a WireResponse on stdout")
+        };
+        let ok = run(&req);
+        assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
+        req["deadline_unix_ms"] = serde_json::json!(1);
+        let late = run(&req);
+        assert!(!late.ok);
+        assert_eq!(late.status, Some(408), "{:?}", late.detail);
+        assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 
     /// ADR-0108 D7 (Task 10), process backend: the `readers:<path>` execute gate

@@ -2917,7 +2917,7 @@ fn invoke_core(
     // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
     // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
     // tracked as a refinement.
-    let deadline = clamp_to_worker_deadline((dv.limits.wall_clock_ms / ctx.tick_ms).max(1), ctx.tick_ms);
+    let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
 
@@ -2980,6 +2980,15 @@ fn invoke_core(
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
             let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+                // The clamp is taken here, right before the epoch deadline is armed, after the
+                // component load and snapshot above, and a frame that is already late never starts.
+                if worker_deadline_passed() {
+                    // Nothing ran: the store carries the whole grant back so it is refunded.
+                    let mut store = Store::new(&ctx.engine, state);
+                    let _ = store.set_fuel(grant);
+                    return (Err(InvokeError::Timeout), store);
+                }
+                let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
                 let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
