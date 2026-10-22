@@ -307,6 +307,9 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh
+.PHONY: py-parity-test
+py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends (restact#321, #264)
+	./scripts/py-parity-test.sh
 
 .PHONY: body-deadline-test
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
@@ -348,6 +351,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
 	./scripts/object-parity-test.sh
+	./scripts/py-parity-test.sh
 	./scripts/transport-test.sh
 	./scripts/body-deadline-test.sh
 	./scripts/reset-test.sh

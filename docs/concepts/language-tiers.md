@@ -24,7 +24,7 @@ The runner exposes the host capabilities as globals: `log`, `compose`, `publish`
 
 A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python interpreter written in Rust, embedded in a runner component. monty implements a subset of the language, and the runner narrows it further:
 
-- `log`, `compose` and `publish` are functions. `obj` and `caller` are host-provided objects in snake_case: `obj.get`, `set`, `get_at`, `set_at`, `shape`, `shape_at` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`. `obj.path`, `obj.query` and `obj.set_at_if` exist only in JavaScript.
+- `log`, `compose` and `publish` are functions. `obj` and `caller` are host-provided objects in snake_case: `obj.get`, `set`, `get_at`, `set_at`, `shape`, `shape_at`, `set_at_if`, `path`, `query` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
 - Input is a `str`. Return a string, or a dict or list that is serialised as JSON; `None` gives an empty body.
 
 What runs, checked against the pinned runner:

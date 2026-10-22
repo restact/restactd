@@ -227,7 +227,7 @@ root linked to its kickoff (D8).
 | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` | semconv stable | span, metric | `http.route` is the axum template (absent when unmatched). Method is one of the nine standard methods verbatim, else `_OTHER`. `url.scheme` is `http`/`https` only, else absent. |
 | `server.address` | raw `Host`, grammar-checked | span | Recorded only if it parses as `host[:port]` (DNS labels or bracketed IPv6, ≤ 253 bytes), else absent, never truncated. The check bounds, it does not authenticate: it stays off every metric label. |
 | `restact.verb.route` | deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric only through D5's view | Never the concrete path. Deployer-minted and caller-extensible under `implicit` binding. |
-| `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist. The host never emits `py` today: a Python verb is labelled `js` (a known defect, restact#309), so `py` is reserved. |
+| `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist, one value each, chosen from the verb's source media type. |
 | `restact.invoke.depth` | `0` root, `n` composed | span | |
 | `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
@@ -243,6 +243,7 @@ root linked to its kickoff (D8).
 | `restact.auth.outcome` | `ok`/`rejected` | span, metric | On every `restact.auth` span. |
 | `restact.connector` | connector id | span only | Caller-mintable, so unbounded: never on a metric. The `validate` refusal arm records `__unvalidated__`, never the caller's bytes; other arms record it only after it resolved to a readable, governed connector. |
 | `restact.egress.outcome` | ADR-0094 D9's taxonomy | span, metric | Shared with `restact.llm.*`. |
+| `restact.llm.provider` | a registered provider row (`anthropic-messages/v1`) | metric | Set only once the connector record resolved to a registered provider; never the model or the connector. |
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed`: the worker never started or the parent lost its handle. A stdin-write failure is classified from what the child then did. |
 | `restact.events.topic_class` | `object`, `anchor` (`gap` on `.dropped`) | metric | `anchor` for an `@host/...` virtual topic, else `object`. |
 | `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
@@ -293,7 +294,7 @@ is bounded.
 | `restact.schedule.fired` | counter | outcome (schedule ticks only) |
 | `restact.verb.lifecycle` | counter | op, outcome, caller kind, **route pattern (view)** |
 | `restact.egress.calls`, `.duration`, `.bytes` | counter, histogram, counter | outcome class, status class; direction (`restact.connector` struck) |
-| `restact.llm.calls`, `.tokens` | counters | outcome; direction (`model` and connector struck; `provider` omitted, [#222](https://github.com/stackumi/restactd/issues/222)) |
+| `restact.llm.calls`, `.tokens` | counters | outcome; direction; provider (`model` and connector struck) |
 | `restact.auth.decisions` | counter | mechanism (never `anonymous`), outcome |
 | `restact.policy.decisions` | counter | decision, reason class |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) and nothing else |
@@ -706,8 +707,7 @@ sake: a diagnostic site converts only if its stderr bytes are preserved. No clai
   conversion lane and scripts that grep exact lines.
 - **The worker boundary** (D9): per-invocation guest-log buckets and a one-span invocation tree under
   process isolation.
-- Implementation gaps tracked as issues: Python verbs labelled `js` (D4), `restact.llm.provider`
-  (#222), and graft/metric performance details (D5, D8).
+- Implementation gaps tracked as issues: graft/metric performance details (D5, D8).
 
 ## Verification principles
 

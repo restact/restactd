@@ -2958,12 +2958,51 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         r.skip("IDENT/INVOKER", "§Caller identity", "needs a JS source tier");
     }
 
+    // The same contract from a Python guest (restact#264): `caller.invoker()` is the real
+    // caller under a `runs_as=owner` switch and `None` without the deploy-time grant.
+    if has_py {
+        r.run("IDENT/INVOKER-PY", "§Caller identity", Level::Optional("identity-invoker"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
+            let probe = b"def invoke(i):\n    return {\"subj\": caller.subject(), \"inv\": caller.invoker()}\n";
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let resp = c.send("POST", "/v1/invpy:who", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp, 200)
+                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            // Deny-by-default control: the same script without the grant reads None.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let resp2 = c.send("POST", "/v1/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp2, 200)
+                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+        });
+    } else {
+        r.skip("IDENT/INVOKER-PY", "§Caller identity", "text/x-python not advertised");
+    }
+
     sub_read_gate_checks(r, &ah, &bh, has_js);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
+    deleg_actor_py_checks(r, &ah, &bh, has_py);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -5023,6 +5062,67 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     let _ = any(c).send("DELETE", &format!("/v1/schedules/{id}"), &hj, None);
                 }
             }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+}
+
+/// `AUTHZ/DELEG-ACTOR-PY`: the Python twin of `AUTHZ/DELEG-ACTOR` (restact#264).
+fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
+    // The same contract from a Python guest (restact#264): `caller.actor()` is bob in a direct
+    // delegated call and a composition hop, and None under alice's own, bob's own and anonymous.
+    let has_deleg = r.features.contains("delegated-tokens");
+    const D: &str = "§Delegated tokens";
+    let any = |c: &Client| c.anonymous();
+    if !(has_py && has_deleg) {
+        r.skip("AUTHZ/DELEG-ACTOR-PY", D, "needs delegated-tokens and a Python tier");
+        return;
+    }
+    r.run("AUTHZ/DELEG-ACTOR-PY", D, Level::Optional("identity-actor"), |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let u = run_uid();
+            let (d, hop) = (format!("dgacpy{u}d"), format!("dgacpy{u}h"));
+            for o in [&d, &hop] {
+                put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
+            }
+            let h = [("authorization", ah), ("content-type", "text/x-python")];
+            let deploy_py = |verb: &str, q: &str, src: &str| -> Result<Resp, String> {
+                any(c).send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/x-python&wall_ms=30000{q}"), &h, Some(src.as_bytes()))
+            };
+            status(&deploy_py(&format!("{d}:run"), "&exec=public", "def invoke(i):\n    return {\"s\": caller.subject(), \"a\": caller.actor()}\n")?, 201)?;
+            status(
+                &deploy_py(
+                    &format!("{hop}:run"),
+                    &format!("&exec=public&calls={d}:run"),
+                    &format!("def invoke(i):\n    return {{\"o\": {{\"s\": caller.subject(), \"a\": caller.actor()}}, \"i\": compose(\"{d}:run\", \"\")}}\n"),
+                )?,
+                201,
+            )?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            let call = |auth: Option<&str>, route: &str| -> Result<serde_json::Value, String> {
+                let hh: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+                let resp = any(c).send("POST", &format!("/v1/{route}"), &hh, Some(b"{}"))?;
+                status(&resp, 200)?;
+                serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
+            };
+            let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
+                if v["s"].as_str() != s || v["a"].as_str() != a {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                }
+                Ok(())
+            };
+            let dr = format!("{d}:run");
+            want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
+            want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
+            want(&call(None, &dr)?, None, None, "an anonymous caller")?;
+            want(&call(Some(&dt), &dr)?, Some("alice"), Some("bob"), "delegated direct call")?;
+            let v = call(Some(&dt), &format!("{hop}:run"))?;
+            want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
+            let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
+            want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
             Ok(())
         })();
         reap.reap(c);

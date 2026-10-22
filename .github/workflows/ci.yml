@@ -431,6 +431,11 @@ jobs:
       # consistency levels. Needs the JS runner. Mirror of `make suites`.
       - name: object-capability parity
         run: bash scripts/object-parity-test.sh
+      # Python-tier parity with the JS tier: obj.path/query/set_at_if and
+      # caller.invoker/actor from a Python verb, on BOTH backends. Needs the Python
+      # runner (built by the suites job's build-runners step).
+      - name: Python-tier parity
+        run: bash scripts/py-parity-test.sh
       # Host allowlist and cross-origin checks (ADR-0117): a forged Host and a
       # cross-site unsafe request are refused (403) on the data plane and /mcp, the
       # trusted-identity-header CSRF exploit is pinned, and a non-loopback bind
