@@ -720,6 +720,25 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+/// The start of the host's warning for a filesystem that cannot lock. A copy of
+/// `datadir_lock::CANNOT_LOCK_PREFIX`, which an integration test cannot see; a unit test in
+/// `datadir_lock/tests.rs` pins the host's text to this literal.
+const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
+
+/// Deploy a JS verb, retrying a 408 (a loaded machine can trip the short request timeout the
+/// test sets for the later invoke). Any other status is returned at once.
+fn deploy_js_retry(h: &Host, verb: &str, wall_ms: u32, fuel: u64, src: &str) -> u16 {
+    let mut code = 0;
+    for _ in 0..6 {
+        code = h.deploy_js_with_fuel(verb, wall_ms, fuel, src);
+        if code != 408 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    code
+}
+
 fn fatal_open_prefix(dir: &Path) -> String {
     format!("fatal: cannot open RESTACT_DATA_DIR={}: ", dir.display())
 }
@@ -738,12 +757,7 @@ fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
     let mut a = boot(d.path(), &env);
     // Ends on its 8 s wall budget, not on fuel.
     assert_eq!(
-        a.deploy_js_with_fuel(
-            "spin/1:burn",
-            8000,
-            100_000_000_000,
-            "function invoke(i){ while(true){} }"
-        ),
+        deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
@@ -807,7 +821,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(
-        a.deploy_js_with_fuel("spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
+        deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
         201
     );
     let (code, _) = a.post("/v1/spin/1:burn", "x");
@@ -845,7 +859,7 @@ fn i1_unopenable_lock_file_is_fatal_not_warn_and_serve() {
     let err = expect_refused(d.path(), INPROC, "lock path is a directory");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
     assert!(err.contains("RESTACT_DATA_DIR asks for a durable store"), "static second line: {err}");
-    assert!(!err.contains("serving without"), "no warn-and-serve: {err}");
+    assert!(!err.contains(CANNOT_LOCK_PREFIX), "no warn-and-serve: {err}");
 
     if is_root() {
         eprintln!("SKIP: running as root, mode 0444 and mode 000 do not stop root");
@@ -857,13 +871,13 @@ fn i1_unopenable_lock_file_is_fatal_not_warn_and_serve() {
     std::fs::set_permissions(lock_path(d.path()), std::fs::Permissions::from_mode(0o444)).unwrap();
     let err = expect_refused(d.path(), INPROC, "lock file mode 0444");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
-    assert!(!err.contains("serving without"), "no warn-and-serve: {err}");
+    assert!(!err.contains(CANNOT_LOCK_PREFIX), "no warn-and-serve: {err}");
 }
 
 /// I1: on a wholly unwritable data directory the only complaint is the fatal pair; no
-/// contradictory "serving without the lock" warning comes first.
+/// contradictory "cannot lock" warning comes first.
 #[test]
-fn i1_unwritable_data_dir_prints_no_serving_without_lock_warning() {
+fn i1_unwritable_data_dir_prints_no_cannot_lock_warning() {
     use std::os::unix::fs::PermissionsExt;
     if is_root() {
         eprintln!("SKIP: running as root, mode 000 does not stop root");
@@ -881,9 +895,44 @@ fn i1_unwritable_data_dir_prints_no_serving_without_lock_warning() {
     let err = expect_refused(d.path(), INPROC, "mode 000 data dir");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
     assert!(
-        !err.contains("serving without the one-server-per-directory lock"),
+        !err.contains(CANNOT_LOCK_PREFIX),
         "no contradictory warning before the fatal pair: {err}"
     );
+}
+
+/// m-A: a regular file where `locks` should be, without isolation. FsStore never touches `locks`,
+/// so only the lock code can refuse this.
+#[test]
+fn locks_path_that_is_a_file_is_the_cannot_open_pair_without_isolation() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("locks"), "x").unwrap();
+    let err = expect_refused(d.path(), INPROC, "locks is a regular file");
+    assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
+    assert!(!err.contains(CANNOT_LOCK_PREFIX), "no warn-and-serve: {err}");
+}
+
+/// m-E: a data directory that cannot be written, under process isolation, gets the cannot-open
+/// pair and its permissions advice, not the coordinator's lock-directory fatal.
+#[test]
+fn unwritable_data_dir_under_process_isolation_is_the_cannot_open_pair() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        eprintln!("SKIP: running as root, mode 000 does not stop root");
+        return;
+    }
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _r = Restore(d.path().to_path_buf());
+    let err = expect_refused(d.path(), &[("RESTACT_ISOLATION", "process")], "mode 000 data dir, isolation");
+    assert!(err.contains(&fatal_open_prefix(d.path())), "cannot-open pair expected: {err}");
+    assert!(err.contains("fix the directory's permissions"), "permissions advice: {err}");
+    assert!(!err.contains("cross-process"), "not the coordinator's fatal: {err}");
 }
 
 /// M1: a symlinked lock file is refused and its target is left alone.

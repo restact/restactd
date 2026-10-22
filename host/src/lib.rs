@@ -394,8 +394,9 @@ fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
 /// directory another process holds is fatal. The lock comes before the restore-marker check, so a
 /// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
 /// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
-/// coordinator's probe then refuses the same filesystem. A `locks` directory that cannot be created
-/// under process isolation exits through the coordinator's own fatal pair. Parent-only: a worker
+/// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
+/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// it is the cannot-open pair. Parent-only: a worker
 /// never calls this and inherits the descriptor instead.
 fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
     let path = std::path::Path::new(dir);
@@ -407,7 +408,15 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
         }
         // Under process isolation a `locks` directory that cannot be created is the
         // coordinator's own fatal, in its own words (ADR-0072).
-        Err(datadir_lock::ServerRefusal::LocksDir(e)) if cross_process => {
+        // Only a non-directory standing in `locks` goes there; any other failure (a permissions
+        // problem) gets the cannot-open pair and its advice, in both modes.
+        Err(datadir_lock::ServerRefusal::LocksDir(e))
+            if cross_process
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
             let locks = path.join(coordinator::LOCK_SUBDIR);
             fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
         }

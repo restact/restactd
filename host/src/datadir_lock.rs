@@ -35,10 +35,13 @@ pub(crate) struct FlockProbe;
 
 impl LockProbe for FlockProbe {
     fn try_lock_exclusive(&self, file: &File) -> io::Result<bool> {
-        match file.try_lock() {
-            Ok(()) => Ok(true),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(true),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
         }
     }
 }
@@ -97,6 +100,11 @@ impl DataDirLock {
         }
     }
 }
+
+/// The stable start of the warning for a filesystem that cannot lock. The integration tests in
+/// `host/tests/data_dir_lock_508.rs` repeat this text (`CANNOT_LOCK_PREFIX` there); a unit test
+/// here pins the two together.
+pub(crate) const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
 
 /// The result of a server's attempt on the lock.
 pub(crate) enum ServerLock {
@@ -278,7 +286,7 @@ pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<Server
         Ok(false) => Err(ServerRefusal::InUse(in_use(dir, &file))),
         Err(e) => Ok(ServerLock::Unlocked {
             warning: format!(
-                "cannot lock data directory {} ({e}); the one-server-per-directory lock is not held",
+                "{CANNOT_LOCK_PREFIX} {} ({e}); the one-server-per-directory lock is not held",
                 one_line(&dir.display().to_string())
             ),
         }),

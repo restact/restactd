@@ -38,6 +38,12 @@ fn server_serves_unlocked_with_one_warning_when_the_filesystem_cannot_lock() {
     let d = tempfile::tempdir().unwrap();
     match acquire_server(d.path(), &Unsupported) {
         Ok(ServerLock::Unlocked { warning }) => {
+            // The integration tests look for this literal; keep the two in step.
+            assert!(
+                warning.starts_with("cannot lock data directory "),
+                "warning keeps its stable prefix: {warning}"
+            );
+            assert!(warning.starts_with(super::CANNOT_LOCK_PREFIX));
             assert!(
                 warning.contains(&d.path().display().to_string()),
                 "warning names the directory: {warning}"

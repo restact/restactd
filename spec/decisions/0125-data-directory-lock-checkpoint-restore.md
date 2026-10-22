@@ -56,10 +56,10 @@ stripe files.
   on its offline path, `restore`, and later an offline `reown`) holds it while it works.
 - The process-isolation worker, an in-memory host, a PostgreSQL host (ADR-0050's advisory locks
   cover its nodes) and `restactd audit ancestry` (ADR-0124 D1) take no lock.
-- Under `RESTACT_ISOLATION=process`, a `locks` path that is not a directory exits through the
-  coordinator's own fatal pair (ADR-0072), in its words, not as a failure to open the data
-  directory. A filesystem whose `flock` fails warns only without process isolation; with it, the
-  coordinator's probe refuses to start.
+- Under `RESTACT_ISOLATION=process`, a non-directory standing in `locks` (the create fails with
+  `AlreadyExists` or `NotADirectory`) exits through the coordinator's own fatal pair (ADR-0072), in
+  its words. Any other failure to create `locks`, such as a permissions error, is the
+  cannot-open-data-dir pair with its "fix the directory's permissions" advice, in both modes.
 - Workers keep the lock held. The parent clears close-on-exec on the lock's descriptor (a safe
   `rustix` call), so every worker inherits it. A `flock` belongs to the open file description, so
   it is released only when the parent and every worker have exited. The worker never touches the
@@ -86,8 +86,8 @@ stripe files.
   the Tokio runtime, which waits for verbs still running on blocking threads.
 - When the filesystem cannot lock (the `flock` itself fails with any error other than "would
   block", as on some network filesystems), the server warns once and serves unlocked, and the offline commands refuse with
-  exit 3 because they cannot prove the directory is free. ADR-0072's boot probe still makes process
-  isolation fatal on such a filesystem.
+  exit 3 because they cannot prove the directory is free. Under process isolation the host warns
+  the same way and the coordinator's boot probe (ADR-0072) then exits 1 on such a filesystem.
 - A host that takes the lock and then finds `<data-dir>/RESTORE-IN-PROGRESS.json` (an interrupted
   restore, D3), readable or not, refuses to start, exit 1, and names the `restactd restore` command that finishes it.
 
