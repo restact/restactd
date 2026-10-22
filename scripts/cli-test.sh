@@ -9,12 +9,14 @@
 # HOME and a private RESTACT_CONFIG, so the suite never reads or writes the real ~/.config.
 #
 # Ports: RESTACT_TEST_PORT (the host), +1 (fixture), +2 (the fixture's redirect landing), +3 (nothing
-# listens: a connection-refused target). On pathfinder use 9300.
+# listens: a connection-refused target). Pick a free port such as 9300.
 #
 # Covered: --version / --help / usage grammar, config location, context add/use/ls/rm/show, target
 # and token precedence (3.2, 3.3), the credentials-file permission refusal, the plaintext refusal,
 # discover (human, --json, --raw), exit codes 1-5, and against a hostile server: no redirect
-# followed and no Authorization sent on, terminal escapes sanitized, response body capped.
+# followed and no Authorization sent on, terminal escapes sanitized, response body capped (also when
+# chunked or ended by close), a trickled body cut at --timeout, no ambient proxy for http:// targets,
+# credentials checked on the open handle, origin-bound tokens, one-line fields, --json usage errors.
 #
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
@@ -28,6 +30,13 @@ command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JW
 command -v python3 >/dev/null 2>&1 || { echo "this test needs python3 for the hostile-server fixture"; exit 2; }
 
 P=$RESTACT_TEST_PORT; P1=$((P+1)); P2=$((P+2)); DEAD=$((P+3))
+# The fixture, its landing server and the dead port must be free too: a stray listener there would
+# turn "nothing listens" and "nothing was received" assertions into noise.
+for pp in "$P1" "$P2" "$DEAD"; do
+  if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$pp"; then
+    echo "cli-test: port $pp (RESTACT_TEST_PORT+$((pp-P))) is in use; pick a RESTACT_TEST_PORT whose next three ports are free"; exit 2
+  fi
+done
 HOSTBIN="${RESTACTD_BIN:-$ROOT/target/debug/restactd}"
 CLI="${RESTACT_BIN:-$ROOT/target/debug/restact}"
 SECRET="cli-test-secret-$$-padding-to-32-bytes"
@@ -63,13 +72,13 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
 # ---- running the CLI -------------------------------------------------------------------------
 # cli [NAME=VAL | -NAME]... ARGS... : runs `restact ARGS` in a clean env (PATH, HOME=$HOMED,
 # RESTACT_CONFIG=$CFG) plus the NAME=VAL assignments; -NAME drops a default. Stdin is /dev/null
-# unless STDIN_DATA is set. Sets RC, OUT (stdout), ERR (stderr), ALL (both).
+# unless STDIN_DATA is set. CLI_TMO=N kills a hung run after N seconds (RC 124). Sets RC, OUT (stdout), ERR (stderr), ALL (both).
 cli() {
   local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
   while :; do
     case "${1:-}" in
       -[A-Z][A-Z0-9_][A-Z0-9_]*) unset "E[${1#-}]"; shift ;;
-      [A-Z]*=*) E[${1%%=*}]="${1#*=}"; shift ;;
+      [A-Za-z]*=*) E[${1%%=*}]="${1#*=}"; shift ;;
       *) break ;;
     esac
   done
@@ -77,9 +86,9 @@ cli() {
   for k in "${!E[@]}"; do args+=("$k=${E[$k]}"); done
   local so="$TMP/stdout" se="$TMP/stderr"
   if [ -n "${STDIN_DATA+x}" ]; then
-    printf '%s' "$STDIN_DATA" | env -i "${args[@]}" "$CLI" "$@" >"$so" 2>"$se"; RC=$?
+    printf '%s' "$STDIN_DATA" | timeout "${CLI_TMO:-120}" env -i "${args[@]}" "$CLI" "$@" >"$so" 2>"$se"; RC=$?
   else
-    env -i "${args[@]}" "$CLI" "$@" >"$so" 2>"$se" </dev/null; RC=$?
+    timeout "${CLI_TMO:-120}" env -i "${args[@]}" "$CLI" "$@" >"$so" 2>"$se" </dev/null; RC=$?
   fi
   OUT="$(cat "$so")"; ERR="$(cat "$se")"; ALL="$OUT"$'\n'"$ERR"
 }
@@ -271,6 +280,52 @@ class H(BaseHTTPRequestHandler):
         if m == "stall":
             time.sleep(30)
             return
+        if m == "evilroute":
+            doc = {"service": {"version": "1", "features": ["a"]},
+                   "verbs": [{"route": "x\nfeatures:  FAKE\u202e", "verb": {"name": "n", "kind": "function", "description": "d"}}]}
+            return self.reply(200, json.dumps(doc).encode())
+        if m == "chunked":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            total, chunk = 0, b"a" * 65536
+            try:
+                while total < (256 << 20):
+                    self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                    total += len(chunk)
+            except Exception:
+                pass
+            note("SENT %d" % total)
+            return
+        if m == "close":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            total, chunk = 0, b"a" * 65536
+            try:
+                while total < (256 << 20):
+                    self.wfile.write(chunk)
+                    total += len(chunk)
+            except Exception:
+                pass
+            note("SENT %d" % total)
+            self.close_connection = True
+            return
+        if m == "trickle":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            try:
+                for _ in range(40):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    time.sleep(1)
+            except Exception:
+                pass
+            return
         if m == "huge":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -459,7 +514,139 @@ sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d
 if [ -z "$sent" ]; then bad "the fixture never saw the client drop the connection (huge intercept did not fire or the client kept reading)"
 elif [ "$sent" -lt $((32<<20)) ]; then ok "the server was cut off after $sent bytes, far below the 1 GiB it offered"
 else bad "the client read $sent bytes against a 4096-byte cap"; fi
+# A body with no Content-Length (chunked, or ended by the connection closing) is capped as it streams.
+for m in chunked close; do
+  fmode "$m"; : > "$FLOG"; t0=$(date +%s)
+  cli --max-bytes 4096 discover
+  t1=$(date +%s)
+  rc_is "[$m, no Content-Length] a body over --max-bytes is exit 5" 5
+  [ $((t1-t0)) -le 30 ] && ok "[$m] the cap stopped the read promptly" || bad "[$m] reading took $((t1-t0))s"
+  sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d' ' -f2)"; [ -n "$sent" ] && break; sleep 0.1; done
+  if [ -z "$sent" ]; then bad "[$m] the fixture never saw the client drop the connection (intercept did not fire or the client kept reading)"
+  elif [ "$sent" -lt $((32<<20)) ]; then ok "[$m] the server was cut off after $sent bytes, far below the 256 MiB it offered"
+  else bad "[$m] the client read $sent bytes against a 4096-byte cap"; fi
+done
+fmode trickle; : > "$FLOG"; t0=$(date +%s)
+cli --timeout 2 discover
+t1=$(date +%s)
+[ "$(hits $P1)" = 1 ] && ok "[trickle] the fixture saw the request (the intercept fired)" || bad "[trickle] fixture saw $(hits $P1) requests"
+rc_is "[trickle] a body trickled past --timeout is exit 5" 5
+[ $((t1-t0)) -le 4 ] && ok "[trickle] the deadline covered the body (${t1}-${t0}s)" || bad "[trickle] gave up after $((t1-t0))s, wanted about 2"
 fmode ok
+
+say "no ambient proxy for an http:// target (restact#588)"
+# The fixture plays the proxy: the target is the dead port, so a direct connection is refused (exit 5)
+# while a proxied one reaches the fixture, with the bearer in the clear.
+fmode ok
+for pv in HTTP_PROXY http_proxy ALL_PROXY; do
+  : > "$FLOG"
+  cli RESTACT_TOKEN=proxy-token-LEAK "$pv=http://127.0.0.1:$P1" --url "http://127.0.0.1:$DEAD" --timeout 5 discover
+  eq "[$pv] the proxy received nothing" 0 "$(hits $P1)"
+  file_hasnt "[$pv] no bearer reached the proxy" "$FLOG" "proxy-token-LEAK"
+  rc_is "[$pv] the direct connection to the dead port fails as transport" 5
+done
+
+say "credentials and config are opened once and checked on the handle"
+rm -rf "$CFGDIR"; : > "$FLOG"
+STDIN_DATA="$TOK_FX"$'\n' cli context add fx --url "http://127.0.0.1:$P1" --token-stdin --use; unset STDIN_DATA
+mode_is "context add writes config.toml 0600" "$CFG" 600
+mode_is "context add writes credentials.toml 0600" "$CRED" 600
+cp "$CRED" "$TMP/real-creds"; chmod 600 "$TMP/real-creds"
+rm -f "$CRED"; mkfifo "$CRED"; chmod 600 "$CRED"
+CLI_TMO=5 cli discover
+[ "$RC" = 124 ] && bad "a FIFO at credentials.toml hangs the CLI" || rc_is "a FIFO at credentials.toml is refused" 2
+rm -f "$CRED"
+ln -s "$TMP/real-creds" "$CRED"
+cli discover
+rc_is "a symlink at credentials.toml (to a 0600 file) is refused" 2
+rm -f "$CRED"; cp "$TMP/real-creds" "$CRED"; chmod 600 "$CRED"
+eq "a symlink or FIFO refusal sent nothing" 0 "$(hits $P1)"
+cli discover
+rc_is "a regular 0600 credentials.toml works again" 0
+: > "$FLOG"; chmod 664 "$CFG"
+cli discover
+rc_is "a group-writable config.toml with a stored token in use is refused" 2
+err_has "the refusal names the fix" chmod
+eq "the fixture received nothing" 0 "$(hits $P1)"
+cli --url "http://127.0.0.1:$P1" discover
+rc_is "a group-writable config.toml is fine when no stored token is used" 0
+chmod 600 "$CFG"
+
+say "a context's token is bound to its origin"
+rm -rf "$CFGDIR"; : > "$FLOG"
+TOK_PROD="prod-stored-token-9999999"
+STDIN_DATA="$TOK_PROD"$'\n' cli context add prod --url https://prod.invalid --token-stdin --use; unset STDIN_DATA
+rc_is "prod added with a token at https://prod.invalid" 0
+cli context add prod --url "http://127.0.0.1:$P1" --use
+rc_is "prod re-added at another origin" 0
+[ -n "$ERR" ] && ok "a one-line notice is on stderr" || bad "no notice on stderr when the origin changed"
+case "$ERR" in *prod*) ok "the notice names the context" ;; *) bad "the notice does not name the context: $ERR" ;; esac
+all_hasnt "the notice never prints the token" "$TOK_PROD"
+cli discover
+rc_is "discover through the re-added context" 0
+eq "the old origin's token is NOT sent to the new origin" "-" "$(last_auth $P1)"
+file_hasnt "the dropped token is gone from credentials.toml" "$CRED" "$TOK_PROD"
+STDIN_DATA="$TOK_PROD"$'\n' cli context add prod --url "http://127.0.0.1:$P2" --token-stdin
+rc_is "another origin change with --token-stdin" 0
+file_has "--token-stdin in the same command keeps the new token" "$CRED" "$TOK_PROD"
+unset STDIN_DATA
+cli context add prod --url "http://127.0.0.1:$P2" --allow-plaintext
+file_has "the same origin keeps its token" "$CRED" "$TOK_PROD"
+rm -rf "$CFGDIR"
+STDIN_DATA="$TOK_FX"$'\n' cli context add fx --url "http://127.0.0.1:$P1" --token-stdin --use; unset STDIN_DATA
+
+say "server text on one line cannot forge another line"
+fmode evilroute
+cli discover
+rc_is "discover of a document with a hostile route" 0
+if printf '%s\n' "$OUT" | grep -q '^features:  FAKE'; then bad "a route name forged a 'features:' line"; else ok "no forged 'features:' line"; fi
+if printf '%s' "$OUT" | LC_ALL=C grep -q $'\xe2\x80\xae'; then bad "U+202E (bidi override) reached the terminal"; else ok "no U+202E in the output"; fi
+fmode ok
+
+say "usage errors under --json"
+cli --json frobnicate
+rc_is "--json with an unknown subcommand" 2
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 2'; then ok "the usage error is one {error:{exit:2}} JSON document on stdout"; else bad "usage error under --json: stdout was: $(printf '%s' "$OUT" | head -c 200)"; fi
+cli --json --no-such-flag
+rc_is "--json with an unknown flag" 2
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 2'; then ok "the unknown-flag error is a JSON envelope"; else bad "unknown flag under --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+cli context add --json
+rc_is "--json after the subcommand, missing arguments" 2
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 2'; then ok "the missing-argument error is a JSON envelope"; else bad "missing args under --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+
+say "--token-stdin is strict"
+rm -rf "$CFGDIR"
+LONG="$(head -c 9000 /dev/zero | tr '\0' 'a')"
+STDIN_DATA="$LONG" cli context add t1 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "a 9000-byte line with no newline" 2
+[ -e "$CRED" ] && file_hasnt "no truncated token was stored" "$CRED" "aaaaaaaa" || ok "no truncated token was stored (no credentials file)"
+STDIN_DATA=$'tok en\n' cli context add t2 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "a token with a space" 2
+all_hasnt "the token is not echoed (space)" "tok en"
+STDIN_DATA=$'tok\x01en\n' cli context add t3 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "a token with a control character" 2
+STDIN_DATA=$'t\xc3\xb6k\xc3\xa9n\n' cli context add t4 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "a token that is not visible ASCII" 2
+all_hasnt "the token is not echoed (non-ASCII)" $'t\xc3\xb6k'
+STDIN_DATA=$'\n' cli context add t5 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "an empty token" 2
+STDIN_DATA=$'good-token-123\n' cli context add t6 --url "http://127.0.0.1:$P1" --token-stdin; unset STDIN_DATA
+rc_is "a good token is still accepted" 0
+for c in t1 t2 t3 t4 t5; do file_hasnt "refused context $c was not added" "$CFG" "[contexts.$c]"; done
+
+say "server URLs"
+cli context add x --url 'ftp://user:SECRETPW@h'
+rc_is "a non-http scheme with userinfo" 2
+all_hasnt "the error does not echo the userinfo" SECRETPW
+cli context add x --url 'http://user:SECRETPW@127.0.0.1:1'
+rc_is "userinfo in an http URL" 2
+all_hasnt "the userinfo error does not echo the password" SECRETPW
+cli context add x --url 'http://127.0.0.1:1/?a=b'
+rc_is "a URL with a query" 2
+cli context add x --url 'http://127.0.0.1:1/#f'
+rc_is "a URL with a fragment" 2
+cli context add x --url 'http://127.0.0.1:1/'
+rc_is "a trailing slash is fine" 0
 
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
