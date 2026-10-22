@@ -3,8 +3,11 @@
 //! bytes, with a message that names the variable and never prints the secret.
 //! Spawns the REAL `restactd` binary, like `config_fail_closed_boot.rs`.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test hs256_secret_floor_boot`.
+//! Run with `cargo test -p restactd --test hs256_secret_floor_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -54,7 +57,7 @@ fn text(log: &Log) -> String {
 /// Boot with `secret`; assert it exits non-zero by itself, names the variable and
 /// leaks neither the secret nor any slice of it on stderr or stdout.
 fn assert_refused(secret: &str) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), secret);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
@@ -83,7 +86,7 @@ fn assert_refused(secret: &str) {
 
 /// Boot with `secret`; assert it binds and serves, then stop it.
 fn assert_boots(secret: &str) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), secret);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));

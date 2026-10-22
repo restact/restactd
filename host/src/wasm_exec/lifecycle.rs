@@ -179,6 +179,7 @@ impl WasmtimeExecutor {
             page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            runner_imports: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
             // ADR-0050: the injected coordinator (single-node by default; the

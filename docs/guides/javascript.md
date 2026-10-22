@@ -262,6 +262,12 @@ Every invocation runs under per-request limits, which discovery reports under `d
 
 Source is parsed on every invocation, so keep hot scripts small. The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
 
+## Editor completion and type checks
+
+The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+
+The file declares what the runner exposes through the host. It does not declare `atob`, `btoa`, `performance` or `queueMicrotask`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration.
+
 ## Next steps
 
 - [Store and query object data](object-data.md): conditional writes, collections, `obj.query`.

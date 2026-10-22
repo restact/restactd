@@ -146,13 +146,21 @@ Helpers (exported, pure unless noted):
 
 ## check-public-leaks.mjs / embargo.json
 
-`scan(text, denylist) -> [{match, index}]`: `denylist` is an array of regex source strings, compiled with
-flags `gi`; results from all patterns, ordered by index. CLI `node check-public-leaks.mjs --dir DIST
-[--denylist FILE]` (FILE = `{ "patterns": [...] }`, default `embargo.json` beside the script): scans
-`.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1 printing `<path relative to DIST>: <match>` per
-hit, exit 2 for a missing dir. `embargo.json` is the embargo list (tests pin its behaviour and derive their
-inputs from it). "discovery" is only denied as a host (`ssh ... discovery`,
+`scan(text, denylist, allow = [], rel = '') -> [{match, index}]`: `denylist` is an array of regex source
+strings, compiled with flags `gi`; results from all patterns, ordered by index. CLI `node check-public-leaks.mjs
+--dir DIST [--denylist FILE]` (FILE = `{ "patterns": [...], "allow": [...] }`, default `embargo.json` beside the
+script; any FILE may carry `allow`): scans `.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1
+printing `<path relative to DIST>: <match>` per hit, exit 2 for a missing dir or a malformed `allow`. `embargo.json`
+is the embargo list (tests pin its behaviour and derive their inputs from it). Any design-record id (`ADR` or
+`ADRs`, an optional separator of up to three characters from space, `#`, any dash or the minus sign, then 1-4 digits) is a leak. "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
+
+`allow` entries are `{ file, text, max?, why }`. A hit is skipped only when it lies wholly inside one of the first
+`max` (default all) occurrences of `text` in a file whose DIST-relative path matches `^(?:file)$` (the code adds the
+anchors). `text` is an exact, case-sensitive match on the raw output, not tag-stripped, so it must fit in one
+text run of the built HTML. `file`, `text` and `why` must be non-empty strings, `max` a positive integer, `file` a valid regex (else exit 2). An entry whose `text` occurs in no scanned file matching `file` is stale: exit 1 with `allow entry … matched nothing in <file>; remove it`. The shipped entries are the three server
+messages quoted on the troubleshooting page; each `why` names #425, which removes them. Known limit: an id split
+by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not strip tags.
 
 ## CI
 
