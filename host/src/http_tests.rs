@@ -7066,9 +7066,9 @@ fn binary_object_value_honors_read_and_write_policy() {
     assert!(
         matches!(
             exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
-            Err(crate::wasm_exec::InvokeError::Forbidden(_))
+            Err(crate::wasm_exec::InvokeError::NotFound)
         ),
-        "write-denied"
+        "write-denied, and as bob may not read it, answered as for an absent object"
     );
 }
 
@@ -19518,8 +19518,9 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             if ps != StatusCode::FORBIDDEN || !pb.contains("data properties may not be declared") {
                 fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
             }
-            // The owner-only object is unreadable to bob (404, as for an absent one); the governed
-            // child is readable to him but not writable (403).
+            // The owner-only object is unreadable to bob (404, as for an absent one); `app/doc1`
+            // is readable to him (inheritance is off here, so its own default policy applies)
+            // but not writable (403).
             for (uri, expect, want) in [
                 ("/v1/alicepriv", "alice-priv", StatusCode::NOT_FOUND),
                 ("/v1/app/doc1", "doc-secret", StatusCode::FORBIDDEN),
@@ -22371,16 +22372,6 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
 // an absent object (404); a caller who may read it but not change it gets 403.
 // =========================================================================
 
-async fn patch_as(state: &Arc<AppState>, uri: &str, token: &str, body: &[u8]) -> StatusCode {
-    let req = Request::builder()
-        .method("PATCH")
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_vec()))
-        .unwrap();
-    send(state, req).await.0
-}
 
 /// alice owns `p/priv` (read/write/delete owner-only) and `p/shared` (bob may read, only the
 /// owner may write or delete).
@@ -23540,4 +23531,50 @@ async fn verb_set_at_if_gives_the_same_answer_for_unreadable_and_absent_atomic_i
     let absent = verb_write(&st, &bob, "ws/ghost").await;
     assert!(absent.contains("unsupported-consistency"), "the intercept must fire: {absent}");
     assert_eq!(verb_write(&st, &bob, "ws/priv").await, absent);
+}
+
+/// A coupled DELETE by a caller who may delete the object but not read it, and who lacks authority
+/// over a bound verb, is answered as for an absent object; a reader gets the honest 403.
+#[tokio::test]
+async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("exec"));
+    let st = mk_state_bound(
+        exec.clone(),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let (alice, bob) = alice_bob();
+    assert_eq!(upload_as(&st, "verb=r3np:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    let mut rec = store.deployment("r3np:v").unwrap().expect("record exists");
+    rec.owner = "bob".to_string();
+    store.put_deployment(&rec).unwrap();
+    exec.reload_route("r3np:v");
+    // Alice may read, so the refusal is the honest 403.
+    let r = send(&st, raw_req("DELETE", "/v1/r3np", Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
+    // Alice keeps delete rights but loses read access.
+    let pol = br#"{"$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/r3np", &alice, pol).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, "/v1/r3np", &alice).await.0, StatusCode::NOT_FOUND, "alice cannot read it");
+    let r = answer(&st, req_as("DELETE", "r3np", &alice, "", b""), "r3np").await;
+    let absent = answer(&st, req_as("DELETE", "r3none", &alice, "", b""), "r3none").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert_eq!(r, absent, "answered exactly as an absent object");
+    assert_eq!(get_as(&st, "/v1/r3np:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
+}
+
+/// A write that no client may make at all (a host-managed system field) is refused the same way
+/// whether the target exists and is unreadable or holds nothing: the refusal never depends on
+/// stored state, so it is not turned into not-found.
+#[tokio::test]
+async fn reserved_field_write_answers_alike_for_unreadable_and_absent() {
+    let (st, _alice, bob) = governed_private_state().await;
+    let body = br#"{"$create_time":"x"}"#;
+    let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/json", body), "ws/ghost").await;
+    let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
+    assert_ne!(absent.status, StatusCode::NOT_FOUND, "a reserved-field refusal is not a not-found: {}", absent.body);
+    assert_eq!(unreadable, absent);
 }

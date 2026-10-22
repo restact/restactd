@@ -399,11 +399,11 @@ impl WasmtimeExecutor {
     }
 
     /// The locked body of [`object_delete`](Self::object_delete): existence, delete
-    /// authority, `pre_step`, preconditions, the cascade and the store delete all run
+    /// authority, (coupled mode) verb authority, preconditions, `pre_step`, the cascade and the store delete all run
     /// under one `with_locks`, and the pre-delete attrs snapshot is returned so the
     /// caller fires `onDelete` AFTER the lock is released (the mutex is not
-    /// reentrant). `pre_step` runs once the delete is authorized and before anything
-    /// is removed; the secrets mount uses it to purge the backend inside the same
+    /// reentrant). `pre_step` runs once the delete is authorized and its preconditions hold,
+    /// before anything is removed; the secrets mount uses it to purge the backend inside the same
     /// critical section as the reference removal.
     fn object_delete_locked(
         &self,
@@ -447,7 +447,8 @@ impl WasmtimeExecutor {
             let effective = self.ctx.effective_object_policy(object_path, &attrs);
             effective.require_resolved()?;
             let delete_allowed = effective.allows_delete(principal);
-            let may_read = delete_allowed || effective.allows_read(principal);
+            let can_read = effective.allows_read(principal);
+            let may_read = delete_allowed || can_read;
             drop(effective);
             if delete_allowed {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
@@ -466,7 +467,6 @@ impl WasmtimeExecutor {
                     principal.label()
                 )));
             }
-            pre_step(&attrs)?;
             // Conditional DELETE (ADR-0061, RFC 9110 13.2.1): the data-plane
             // `If-Match` / `If-None-Match` run inside the lock, after the
             // existence, delete-authority and (coupled mode) bound-verb authority
@@ -499,6 +499,11 @@ impl WasmtimeExecutor {
                             .policy
                             .allows(crate::policy::Action::Write, principal, readers_resolver)
                         {
+                            // A caller who may not read the object is answered as for an
+                            // absent one; a reader gets the honest refusal.
+                            if !can_read {
+                                return Err(InvokeError::NotFound);
+                            }
                             return Err(InvokeError::Forbidden(format!(
                                 "object '{object_path}' carries a verb ('{route}') you may not remove; \
                                  delete or reassign it before deleting the object"
@@ -509,6 +514,7 @@ impl WasmtimeExecutor {
                 if let Some(pre) = pending_pre.take() {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
+                pre_step(&attrs)?;
                 // Authorized: a verb bound to a concrete object has that object AS its
                 // definition path, so the only shared-state key to prune is `@shared/<object>`.
                 // I-1 (review-F2.md): the store write happens FIRST and its error
@@ -548,6 +554,10 @@ impl WasmtimeExecutor {
             }
             if let Some(pre) = pending_pre {
                 self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
+            }
+            if !cascade {
+                // (the cascade branch above already ran it, after its own gates)
+                pre_step(&attrs)?;
             }
             // ADR-0100 D4: `restact.store.op` (`op="delete"`) around the
             // actual store delete (which fires regardless of `cascade`).
@@ -720,8 +730,9 @@ filled: delete and recreate the slot as the anchor owner"
                     candidate.insert(name.clone(), val.clone());
                 }
                 candidate.insert("version".to_string(), u64::MAX.to_string());
-                candidate.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(0));
-                candidate.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(0));
+                // The widest instant the fixed-width renderer emits (9999-12-31T23:59:59Z).
+                candidate.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(253_402_300_799));
+                candidate.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(253_402_300_799));
                 if stamp_policy {
                     candidate.insert("$policy".to_string(), crate::secrets::birth_policy_json());
                 }
@@ -1416,6 +1427,9 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
+            // Refusals independent of stored state come first, so they answer alike
+            // for an existing unreadable object and an absent path.
+            write_stateless_refusal(&self.registry, object_path, principal, &incoming)?;
             let mut fresh = self
                 .store
                 .get_attrs(object_path)
@@ -1470,15 +1484,21 @@ impl ExecCtx {
             // Each returns `false` (not an error) when it doesn't apply — an
             // ungoverned/unmarked object is unaffected and ADR-0031's write-gated
             // `$policy` rule (inside `check_object_write`) stands unchanged.
+            // The readability decision comes first: a caller who may not read an
+            // existing object is answered as for an absent one, by these gates too.
+            let effective = self.effective_object_policy(object_path, &fresh);
+            effective.require_resolved()?;
             let policy_write_authorized = if incoming.contains_key("$policy") {
-                let governed_descendant = self.authorize_governed_policy_write(object_path, principal)?;
-                let marked_self = self.authorize_marked_self_policy_rewrite(object_path, &fresh, principal)?;
+                let governed_descendant = self
+                    .authorize_governed_policy_write(object_path, principal)
+                    .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
+                let marked_self = self
+                    .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
+                    .map_err(|e| hide_unreadable(&effective, principal, &fresh, e))?;
                 governed_descendant || marked_self
             } else {
                 false
             };
-            let effective = self.effective_object_policy(object_path, &fresh);
-            effective.require_resolved()?;
             check_object_write(
                 &self.registry,
                 object_path,
@@ -1638,10 +1658,16 @@ impl ExecCtx {
             // `check_object_write`'s span for the JSON path (previously only
             // the JSON write gate and the delete gate minted one; the binary
             // path minted none).
+            let mut unreadable = false;
             let blob_write_allowed = if owner_existing.is_some() {
                 let policy_span = crate::telemetry::facade::policy_span();
                 let _policy_entered = policy_span.enter();
-                let allowed = self.effective_object_policy(path, &attrs).allows_write(principal);
+                let effective = self.effective_object_policy(path, &attrs);
+                let allowed = effective.allows_write(principal);
+                // A caller who may not READ the object is answered as for an
+                // absent one; a reader who may not write gets the 403.
+                unreadable = !allowed && !effective.allows_read(principal);
+                drop(effective);
                 if allowed {
                     crate::telemetry::facade::record_policy_allow(&policy_span);
                 } else {
@@ -1655,6 +1681,9 @@ impl ExecCtx {
                 true
             };
             if !blob_write_allowed {
+                if unreadable {
+                    return Err(InvokeError::NotFound);
+                }
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
                 )));
@@ -3240,7 +3269,7 @@ type DeletePreStep<'a> = dyn FnMut(&BTreeMap<String, String>) -> std::result::Re
 /// an absent object is (`NotFound`), the same as `GET`; a reader who may not write keeps the
 /// honest `Forbidden`. Decided inside the check that refuses, so the body and timing of the two
 /// cases do not differ.
-fn hide_unreadable(
+pub(crate) fn hide_unreadable(
     effective: &EffectivePolicy<'_>,
     principal: &Principal,
     current: &BTreeMap<String, String>,
@@ -3251,6 +3280,51 @@ fn hide_unreadable(
     } else {
         err
     }
+}
+
+/// The write refusals that never depend on what is stored at the path: a reserved path, a
+/// reserved system field, a shared-scoped member. They are answered `403` whether or not the
+/// object exists, so callers run this BEFORE any step that could answer not-found for a
+/// caller who may not read the object.
+pub(crate) fn write_stateless_refusal(
+    registry: &Registry,
+    object_path: &str,
+    principal: &Principal,
+    incoming: &BTreeMap<String, String>,
+) -> std::result::Result<(), InvokeError> {
+    let caller = principal.label();
+    // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
+    // The data plane already answers them 404; this is the wasm host-import write
+    // paths' (set-at, set-at-if, the atomic foreign buffer and commit) refusal,
+    // surfaced like a policy denial and naming nothing about the path's contents.
+    if crate::grants::is_reserved_object_path(object_path) {
+        return Err(InvokeError::Forbidden(format!(
+            "'{caller}' may not write '{object_path}' (reserved path)"
+        )));
+    }
+    for name in incoming.keys() {
+        match registry.resolve_property(object_path, name) {
+            // `shared` state is single-valued on the definition object and not part of a
+            // concrete object's representation; it is written through a verb's
+            // `object::set` (review H-sec1).
+            Some((p, _, _)) if p.scope == PropScope::Shared => {
+                return Err(InvokeError::Forbidden(format!(
+                    "property '{name}' is shared-scoped; write it through a verb"
+                )));
+            }
+            Some(_) => {}
+            // `$policy` and `$owner` are the only reserved fields a client may write
+            // (ADR-0031/ADR-0034); every other `$`-name is host-managed.
+            None => {
+                if is_reserved_property(name) && name != "$policy" && name != "$owner" {
+                    return Err(InvokeError::Forbidden(format!(
+                        "'{name}' is a reserved system field"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
@@ -3288,15 +3362,7 @@ pub(crate) fn check_object_write(
 ) -> std::result::Result<(), InvokeError> {
     let WriteFlags { policy_write_authorized, pending_create } = flags;
     let caller = principal.label();
-    // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
-    // The data plane already answers them 404; this is the wasm host-import write
-    // paths' (set-at, set-at-if, the atomic foreign buffer and commit) refusal,
-    // surfaced like a policy denial and naming nothing about the path's contents.
-    if crate::grants::is_reserved_object_path(object_path) {
-        return Err(InvokeError::Forbidden(format!(
-            "'{caller}' may not write '{object_path}' (reserved path)"
-        )));
-    }
+    write_stateless_refusal(registry, object_path, principal, incoming)?;
     let object_owner = current.get("$owner").cloned();
     // `effective.allows_write(principal)` does
     // NOT depend on `name` — cached after the FIRST property that needs it,
@@ -3324,11 +3390,7 @@ pub(crate) fn check_object_write(
                 // `shared` state is single-valued on the definition object and
                 // not part of a concrete object's representation; it must be
                 // written through a verb's `object::set` (review H-sec1).
-                if p.scope == PropScope::Shared {
-                    return Err(InvokeError::Forbidden(format!(
-                        "property '{name}' is shared-scoped; write it through a verb"
-                    )));
-                }
+                // (a shared-scoped member is refused up front by `write_stateless_refusal`)
                 // Ruling 124 (restact#284): the object's own write grant first — a
                 // declared ACL only NARROWS it — then the ACL, then `final`, so a
                 // caller without the grant never learns whether a member is set.
@@ -3368,11 +3430,6 @@ pub(crate) fn check_object_write(
                     // client may write (ADR-0031/ADR-0034); every other `$`-name
                     // is a host-managed system field. `$policy` is gated by the
                     // object's write policy below.
-                    if is_reserved_property(name) && name != "$policy" {
-                        return Err(InvokeError::Forbidden(format!(
-                            "'{name}' is a reserved system field"
-                        )));
-                    }
                     // A `$policy` write on a governed descendant that already
                     // cleared the manage gate (anchor owner, ADR-0062 Q3) skips
                     // the object's own write-policy self-gate below.

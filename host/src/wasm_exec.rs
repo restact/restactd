@@ -1786,6 +1786,13 @@ impl HostState {
             ));
         }
         let ctx = self.ctx.clone();
+        {
+            let mut probe = BTreeMap::new();
+            probe.insert(name.clone(), value.clone());
+            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
+                return Err(invoke_error_to_ie(e));
+            }
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -1854,6 +1861,9 @@ impl HostState {
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
+                    // The same shaping the direct write applies: a non-reader is
+                    // answered as for an absent object.
+                    .map_err(|e| data::hide_unreadable(&effective, &self.principal, &buf.attrs, e))
                 })
                 // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
                 // AFTER the authorization gates (no existence oracle for the prefix),
@@ -1863,7 +1873,7 @@ impl HostState {
                     ctx.connector_birth_check(&path, !buf.attrs.contains_key("$owner"))
                 });
             if let Err(e) = checked {
-                return Err(invoke_error_to_ie(e));
+                return Err(object_write_error_to_ie(e));
             }
         }
         // Size caps against the candidate post-merge view.
@@ -2088,7 +2098,7 @@ impl rest_act::plugin::object::Host for HostState {
         // confused deputy.
         self.ctx
             .object_set_at(&path, &name, value, &self.principal)
-            .map_err(invoke_error_to_ie)
+            .map_err(object_write_error_to_ie)
     }
 
     fn set_at_if(
@@ -2146,7 +2156,7 @@ impl rest_act::plugin::object::Host for HostState {
         // (cross-object write-policy intersection).
         self.ctx
             .object_set_at_if(&path, &name, value, expected, &self.principal)
-            .map_err(invoke_error_to_ie)
+            .map_err(object_write_error_to_ie)
     }
 
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
@@ -2567,6 +2577,15 @@ fn ie(code: &str, message: String) -> InvocationError {
     InvocationError {
         code: code.to_string(),
         message,
+    }
+}
+
+/// The guest-visible form of a refused object write. A not-found here is the target object
+/// (absent, or hidden from a caller who may not read it), never a sub-verb.
+fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
+    match e {
+        InvokeError::NotFound => ie("not-found", "object not found".into()),
+        other => invoke_error_to_ie(other),
     }
 }
 
