@@ -9,8 +9,11 @@
 //! - `off` over an fs data dir that holds a grant leaves the grant gone once the
 //!   host is healthy; `on` over the same kind of dir keeps it.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test adr0109_delegation_switch_boot`.
+//! Run with `cargo test -p restactd --test adr0109_delegation_switch_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -108,7 +111,7 @@ fn run_to_exit(data: &std::path::Path, delegation: &str) -> (Option<std::process
 
 #[test]
 fn an_unrecognised_restact_delegation_refuses_boot() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let (status, stderr) = run_to_exit(data.path(), "maybe");
     let status = status.expect("a bad RESTACT_DELEGATION must exit, not serve");
     assert!(!status.success(), "must exit non-zero; stderr:\n{stderr}");
@@ -118,7 +121,7 @@ fn an_unrecognised_restact_delegation_refuses_boot() {
 #[test]
 fn off_revokes_every_stored_grant_before_serving_and_on_keeps_them() {
     // Seed: boot once so the store stamps its layout, then write a grant.
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let _ = run_to_boot_line(data.path(), "on");
     std::fs::write(data.path().join("grants.json"), grants_json()).expect("seed a grant");
     assert_eq!(stored_grant_count(data.path()), 1);
@@ -158,7 +161,7 @@ fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
 #[test]
 fn serve_wires_the_switch_into_discovery_and_the_routes() {
     for (mode, live) in [("off", false), ("on", true)] {
-        let data = tempfile::tempdir().expect("data dir");
+        let data = private_tempdir::private_tempdir();
         let mut child = spawn(data.path(), mode);
         let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
         let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));

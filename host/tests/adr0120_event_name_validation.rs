@@ -8,6 +8,8 @@
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0120_event_name_validation`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
 

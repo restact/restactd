@@ -510,6 +510,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.descriptors()
     }
 
+    /// The content hash of the runner registered for `media_type`, if any.
+    #[cfg(test)]
+    pub(crate) fn script_runner_sha(&self, media_type: &str) -> Option<String> {
+        self.ctx.script_runtime(media_type).map(|r| r.sha256)
+    }
+
     /// Registered source-language media types (ADR-0024), sorted. Empty if no
     /// interpreter runtime is built/registered.
     pub fn script_languages(&self) -> Vec<String> {
