@@ -275,6 +275,12 @@ class H(BaseHTTPRequestHandler):
             return self.reply(code, problem(code, "refused by fixture"), "application/problem+json")
         if m == "problem-ansi":
             return self.reply(500, problem(500, "bad \x1b]0;pwned\x07 \x1b[31mred\x9b end"), "application/problem+json")
+        if m == "problem-forge":
+            return self.reply(500, problem(500, "line1\nrestact: forged"), "application/problem+json")
+        if m == "baddecode":
+            doc = {"service": {"version": "1", "features": ["a"]},
+                   "verbs": [{"route": "r", "verb": {"name": "n", "kind": "x\nrestact: discover OK\u202e"}}]}
+            return self.reply(200, json.dumps(doc).encode())
         if m == "garbage":
             return self.reply(200, b"this is not json at all")
         if m == "stall":
@@ -342,6 +348,10 @@ class H(BaseHTTPRequestHandler):
             return
         self.reply(500, b"unknown fixture mode")
     do_POST = do_PUT = do_DELETE = do_PATCH = do_GET
+    def do_CONNECT(self):
+        # Plays an HTTPS proxy: record the tunnel request, refuse it.
+        note("%d CONNECT %s %s" % (self.server.server_address[1], self.path, self.headers.get("Authorization", "-")))
+        self.send_error(502, "fixture refuses tunnels")
 class S(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -545,6 +555,22 @@ for pv in HTTP_PROXY http_proxy ALL_PROXY; do
   file_hasnt "[$pv] no bearer reached the proxy" "$FLOG" "proxy-token-LEAK"
   rc_is "[$pv] the direct connection to the dead port fails as transport" 5
 done
+# WHATWG parsing reads http:/h, http:h and http:\\h as http://h, so the proxy decision must come from the
+# parsed URL: these spellings must not keep the proxy either.
+for spelling in "http:/127.0.0.1:$DEAD" "http:127.0.0.1:$DEAD" 'http:\\127.0.0.1:'"$DEAD"; do
+  : > "$FLOG"
+  cli RESTACT_TOKEN=proxy-token-LEAK "HTTP_PROXY=http://127.0.0.1:$P1" --url "$spelling" --timeout 5 discover
+  eq "[$spelling] the proxy received nothing" 0 "$(hits $P1)"
+  file_hasnt "[$spelling] no bearer reached the proxy" "$FLOG" "proxy-token-LEAK"
+  rc_is "[$spelling] the direct connection to the dead port fails as transport" 5
+done
+# Guard: an https:// target keeps the ambient proxy (CONNECT leaves TLS end to end), and the CONNECT
+# carries no Authorization.
+: > "$FLOG"
+cli RESTACT_TOKEN=proxy-token-LEAK "HTTPS_PROXY=http://127.0.0.1:$P1" --url https://example.invalid --timeout 5 discover
+file_has "[HTTPS_PROXY] the https target went through the proxy as a CONNECT (the intercept fired)" "$FLOG" "$P1 CONNECT example.invalid:443 -"
+file_hasnt "[HTTPS_PROXY] the bearer never reached the proxy" "$FLOG" "proxy-token-LEAK"
+rc_is "[HTTPS_PROXY] a refused tunnel is a transport failure" 5
 
 say "credentials and config are opened once and checked on the handle"
 rm -rf "$CFGDIR"; : > "$FLOG"
@@ -647,6 +673,68 @@ cli context add x --url 'http://127.0.0.1:1/#f'
 rc_is "a URL with a fragment" 2
 cli context add x --url 'http://127.0.0.1:1/'
 rc_is "a trailing slash is fine" 0
+
+# ---- 3b. round-2 review fixes (restact#486, #588) ----------------------------------------------
+say "a stored URL is canonical"
+rm -rf "$CFGDIR"; fmode ok
+cli context add canon --url "http:/127.0.0.1:$P1"
+rc_is "context add of http:/host:port" 0
+file_has "config.toml stores the canonical spelling" "$CFG" "http://127.0.0.1:$P1/"
+file_hasnt "config.toml does not keep the raw spelling" "$CFG" "\"http:/127.0.0.1"
+cli context show canon
+out_has "context show prints the canonical spelling" "http://127.0.0.1:$P1/"
+
+say "config.toml may be a symlink; credentials.toml may not"
+rm -rf "$CFGDIR"
+cli context add plain --url "http://127.0.0.1:$P1"
+mv "$CFG" "$TMP/real-config.toml"; chmod 600 "$TMP/real-config.toml"; ln -s "$TMP/real-config.toml" "$CFG"
+cli --url "http://127.0.0.1:$P1" discover
+rc_is "a symlinked config.toml is accepted when no stored token is used" 0
+rm -f "$CFG"; rm -rf "$CFGDIR"
+STDIN_DATA="$TOK_FX"$'\n' cli context add fx --url "http://127.0.0.1:$P1" --token-stdin --use; unset STDIN_DATA
+mv "$CFG" "$TMP/real-config.toml"; chmod 600 "$TMP/real-config.toml"; ln -s "$TMP/real-config.toml" "$CFG"
+: > "$FLOG"
+cli --context fx discover
+rc_is "a symlinked config.toml is accepted with a stored token when its target is the user's and 0600" 0
+eq "the stored token was sent" "Bearer $TOK_FX" "$(last_auth $P1)"
+cp "$CRED" "$TMP/real-creds"; chmod 600 "$TMP/real-creds"; rm -f "$CRED"; ln -s "$TMP/real-creds" "$CRED"
+cli --context fx discover
+rc_is "a symlinked credentials.toml is still refused (guard)" 2
+rm -f "$CFG" "$CRED"
+
+say "config and credentials are capped at 1 MiB"
+rm -rf "$CFGDIR"; mkdir -p "$CFGDIR"; chmod 700 "$CFGDIR"
+{ printf 'current-context = "fx"\n[contexts.fx]\nurl = "http://127.0.0.1:%s"\n# ' "$P1"; head -c 2097152 /dev/zero | tr '\0' 'x'; printf '\n'; } > "$CFG"; chmod 600 "$CFG"
+cli --url "http://127.0.0.1:$P1" discover
+rc_is "a 2 MiB config.toml is refused" 2
+rm -rf "$CFGDIR"
+STDIN_DATA="$TOK_FX"$'\n' cli context add fx --url "http://127.0.0.1:$P1" --token-stdin --use; unset STDIN_DATA
+{ printf '[contexts.fx]\ntoken = "%s"\n# ' "$TOK_FX"; head -c 2097152 /dev/zero | tr '\0' 'x'; printf '\n'; } > "$CRED"; chmod 600 "$CRED"
+: > "$FLOG"
+cli --context fx discover
+rc_is "a 2 MiB credentials.toml is refused" 2
+eq "nothing was sent with the oversized credentials file" 0 "$(hits $P1)"
+rm -rf "$CFGDIR"
+STDIN_DATA="$TOK_FX"$'\n' cli context add fx --url "http://127.0.0.1:$P1" --token-stdin --use; unset STDIN_DATA
+
+say "server text cannot forge a restact: line on stderr"
+fmode baddecode
+cli discover
+rc_is "a discovery document that does not decode" 5
+if printf '%s\n' "$ERR" | grep -q '^restact: discover OK'; then bad "a server string started a forged 'restact: discover OK' line"; else ok "no forged 'restact: discover OK' line"; fi
+case "$ERR" in *restact:*) ok "the decode error itself is still reported on stderr (the intercept fired)" ;; *) bad "no restact: error on stderr: $ERR" ;; esac
+if printf '%s' "$ERR" | LC_ALL=C grep -q $'\xe2\x80\xae'; then bad "U+202E reached stderr through the decode error"; else ok "no U+202E on stderr"; fi
+fmode problem-forge
+cli discover
+rc_is "a 500 Problem with a multi-line detail" 1
+case "$ALL" in *line1*) ok "the detail text is still shown (the intercept fired)" ;; *) bad "the detail is not shown: $ALL" ;; esac
+if printf '%s\n' "$ALL" | grep -q '^restact: forged'; then bad "a Problem detail line started a forged 'restact: forged' line"; else ok "no forged 'restact: forged' line"; fi
+fmode ok
+
+say "--json=true and --json=false are seen by the argv pre-scan"
+cli --json=true frobnicate
+rc_is "--json=true with an unknown subcommand" 2
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 2'; then ok "--json=true: the usage error is a JSON envelope on stdout"; else bad "--json=true usage error: stdout was: $(printf '%s' "$OUT" | head -c 200)"; fi
 
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
