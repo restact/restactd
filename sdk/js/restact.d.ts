@@ -4,8 +4,9 @@
 // global. The runner is QuickJS: there is no DOM and no Node, so build the project with
 // "lib": ["ES2023"] and "types": [] to keep browser and Node-only names out of reach.
 //
-// The engine also provides atob, btoa, performance and queueMicrotask. They are not declared here;
-// take their types from a lib that has them if you use them.
+// The engine also provides atob, btoa, performance and queueMicrotask. They are not declared here.
+// If a verb uses one, declare it in the project, for example
+// `declare function atob(data: string): string;`.
 //
 // Property values and verb input are strings. Pass numbers and objects through String() or
 // JSON.stringify() and read them back with Number() or JSON.parse().
@@ -95,8 +96,7 @@ interface RestactObj {
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
   setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
   /** Read one page of objects under a path prefix, with the properties the caller can read. */
-  query(): RestactQueryPage;
-  query(options: RestactQueryOptions): RestactQueryPage;
+  query(...args: [] | [options: RestactQueryOptions]): RestactQueryPage;
   /** List the property, child and verb names of the bound object. */
   shape(): RestactShape;
   /** List the property, child and verb names of another object. */
