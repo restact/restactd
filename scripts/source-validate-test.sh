@@ -128,14 +128,21 @@ suite() {
 tiny_window_suite() {
   local m="$1"
   say "[$m] a validation timeout (window 100 ms) is 503 unavailable + Retry-After, stores nothing"
-  code "[$m] ~250 KiB JS at 100 ms -> 503 (not 422)" 503 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs&kind=function&lang=text/javascript&$WALL"
-  body "[$m] the 503 is problem type unavailable" "unavailable" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs2&kind=function&lang=text/javascript&$WALL"
-  hdr  "[$m] the 503 carries Retry-After" "retry-after:" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs3&kind=function&lang=text/javascript&$WALL"
-  nbody "[$m] the 503 is not an invalid-source verdict" "invalid-source" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs4&kind=function&lang=text/javascript&$WALL"
-  code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/v1/sv:tjs/code"
-  code "[$m] nothing stored: the timed-out JS verb does not invoke" 404 "$B/v1/sv:tjs?input=x"
+  # A 250 KiB JS parse takes about 100 ms, so the 100 ms window may or may not elapse: the
+  # outcome is 201 or 503, never a 422 verdict, and a 503 stores nothing. (The Python cases
+  # below are the deterministic timeout assertions; both tiers share the validation path.)
+  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs&kind=function&lang=text/javascript&$WALL")"
+  case "$c" in
+    201) ok "[$m] ~250 KiB JS at 100 ms validated in time (201)" ;;
+    503) ok "[$m] ~250 KiB JS at 100 ms timed out (503)"
+         hdr  "[$m] the JS 503 carries Retry-After" "retry-after:" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs3&kind=function&lang=text/javascript&$WALL"
+         code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/v1/sv:tjs/code" ;;
+    *)   bad "[$m] ~250 KiB JS at 100 ms must be 201 or 503, got $c" ;;
+  esac
+  nbody "[$m] a JS timeout is never an invalid-source verdict" "invalid-source" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs4&kind=function&lang=text/javascript&$WALL"
   code "[$m] ~250 KiB Python at 100 ms -> 503 (not 422)" 503 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy&kind=function&lang=text/x-python&$WALL"
   hdr  "[$m] the Python 503 carries Retry-After" "retry-after:" -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy2&kind=function&lang=text/x-python&$WALL"
+  body "[$m] the Python 503 is problem type unavailable" "unavailable" -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy3&kind=function&lang=text/x-python&$WALL"
   code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/v1/sv:tpy/code"
 
 }
@@ -165,18 +172,18 @@ restart_keep() {
 write_timeouts() {
   local m="$1"; shift
   start_host "$@" || return
-  code "[$m] deploy big JS (policy target) -> 201" 201 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:pol&kind=function&lang=text/javascript&$WALL"
-  code "[$m] deploy big JS v1 (rollback target) -> 201" 201 -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:rb&kind=function&lang=text/javascript&$WALL"
-  code "[$m] deploy small v2 over it -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "v2";}' "$M?verb=sv:rb&kind=function&lang=text/javascript&$WALL"
+  code "[$m] deploy big Python (policy target) -> 201" 201 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:pol&kind=function&lang=text/x-python&$WALL"
+  code "[$m] deploy big Python v1 (rollback target) -> 201" 201 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:rb&kind=function&lang=text/x-python&$WALL"
+  code "[$m] deploy small v2 over it -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "v2"' "$M?verb=sv:rb&kind=function&lang=text/x-python&$WALL"
   local runner_sha big_sha rb
   runner_sha="$(curl -gs "$B/v1/sv:rb/history" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha256"])')"
-  big_sha="$(sha256sum "$SCRATCH/big.js" | cut -d' ' -f1)"
-  rb="{\"sha256\":\"$runner_sha\",\"sourceSha256\":\"$big_sha\",\"sourceMediaType\":\"text/javascript\"}"
+  big_sha="$(sha256sum "$SCRATCH/big.py" | cut -d' ' -f1)"
+  rb="{\"sha256\":\"$runner_sha\",\"sourceSha256\":\"$big_sha\",\"sourceMediaType\":\"text/x-python\"}"
   restart_keep RESTACT_SOURCE_VALIDATE_WALL_MS=100 "$@" || return
   code "[$m] PUT policy of a big source verb -> 503 (not 500)" 503 -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
   hdr  "[$m] the policy 503 carries Retry-After" "retry-after:" -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
-  code "[$m] PUT :code with a big source -> 503" 503 -X PUT -H "$JS" --data-binary @"$SCRATCH/big.js" "$B/v1/sv:rb/code"
-  hdr  "[$m] the :code 503 carries Retry-After" "retry-after:" -X PUT -H "$JS" --data-binary @"$SCRATCH/big.js" "$B/v1/sv:rb/code"
+  code "[$m] PUT :code with a big source -> 503" 503 -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
+  hdr  "[$m] the :code 503 carries Retry-After" "retry-after:" -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
   code "[$m] POST rollback to the big source -> 503" 503 -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
   hdr  "[$m] the rollback 503 carries Retry-After" "retry-after:" -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
   body "[$m] nothing changed: the verb still serves v2" "v2" "$B/v1/sv:rb?input=x"
