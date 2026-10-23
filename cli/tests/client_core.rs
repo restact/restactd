@@ -437,6 +437,9 @@ fn kind_for_route_identically_shaped_templates_that_disagree_refuse_in_any_order
     ] {
         assert_eq!(kind_for_route(&entries, 0, "s/x/y:go"), Some(VerbKind::Action));
     }
+    // A tie on the new best, after it replaced a lower tied pair, refuses too.
+    let top_fn = entry(0, "s/x/{m}:go", VerbKind::Function);
+    assert_eq!(kind_for_route(&[f, g, top, top_fn], 0, "s/x/y:go"), None);
     let agree = [entry(0, "amb/{id}:go", VerbKind::Action), entry(0, "amb/{a}:go", VerbKind::Action)];
     assert_eq!(
         kind_for_route(&agree, 0, "amb/x:go"),
