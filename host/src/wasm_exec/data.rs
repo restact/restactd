@@ -4011,7 +4011,13 @@ mod tests {
     /// (the single-route reload path).
     #[test]
     fn reload_route_does_not_undo_a_local_removal() {
-        let demo = demo_component().expect("demo.wasm");
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
         let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
         node.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
@@ -4028,8 +4034,20 @@ mod tests {
     /// blob read of a changed record) is not undone.
     #[test]
     fn reload_all_does_not_undo_a_removal_during_its_blob_read() {
-        let demo = demo_component().expect("demo.wasm");
-        let other = word_count_component().expect("word_count.wasm");
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let other = match word_count_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+                return;
+            }
+        };
         let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
@@ -4050,7 +4068,13 @@ mod tests {
     /// applies the record's changed policy.
     #[test]
     fn reload_all_skips_the_blob_read_for_unchanged_code() {
-        let demo = demo_component().expect("demo.wasm");
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
         let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("same:run", &demo, deploy_opts()).expect("deploy");
@@ -4074,7 +4098,13 @@ mod tests {
     #[test]
     fn a_concurrent_reconcile_does_not_suppress_a_peer_policy_change() {
         use std::sync::mpsc::channel;
-        let demo = demo_component().expect("demo.wasm");
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
         let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("pol:run", &demo, deploy_opts()).expect("deploy");
@@ -4095,9 +4125,10 @@ mod tests {
         let mut o = deploy_opts();
         o.policy.execute.clear();
         node_a.deploy("pol:run", &demo, o).expect("peer revoke");
-        // B's NOTIFY-driven reload reads the new record; when it reads the code blob the periodic
-        // reconcile is released to apply its older snapshot.
-        store.after_next_get_blob(Box::new(move || {
+        // B's NOTIFY-driven reload reads the new record; at that store read the periodic
+        // reconcile is released to apply its older snapshot. With reconciles serialized the
+        // reload waits for the lock and this hook runs only after the periodic one is done.
+        store.after_next_deployments_snapshot(Box::new(move || {
             let _ = go_tx.send(());
             std::thread::sleep(std::time::Duration::from_millis(300));
         }));

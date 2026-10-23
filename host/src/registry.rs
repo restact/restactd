@@ -245,9 +245,25 @@ impl Registry {
         r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native).map(|e| e.dv.sha256.clone())
     }
 
+    /// Record a local removal, only while a reconcile that could undo it may be running.
+    ///
+    /// A reconcile takes its floor after acquiring `reconcile`, and every removal's store delete
+    /// precedes this call. So a reconcile that has not yet started reads a store that already lacks
+    /// the verb and cannot re-add it; only one holding the lock now (floor taken, snapshot possibly
+    /// older than the delete) can. If the lock is free there is no such reconcile, and no tombstone
+    /// is kept: the set stays empty on a backend that never reconciles.
     fn tombstone(&self, path: Vec<Seg>, verb: String) {
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            return;
+        }
         self.tombs.lock().unwrap_or_else(|e| e.into_inner()).push(Tombstone { path, verb, stamp });
+    }
+
+    /// Tombstones currently held (tests).
+    #[cfg(test)]
+    pub fn tombstone_count(&self) -> usize {
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
@@ -1129,5 +1145,25 @@ mod tests {
             r.exists_exact_uploaded("feed/{id}", "list"),
             "an uploaded verb shadowing a native default must be reported as present"
         );
+    }
+
+    #[test]
+    fn a_removal_leaves_a_tombstone_only_while_a_reconcile_is_in_flight() {
+        let r = Registry::new();
+        for i in 0..50 {
+            let path = format!("obj{i}");
+            r.insert(&path, "act", dv(VerbKind::Action));
+            assert!(r.remove_exact(&path, "act"));
+        }
+        assert_eq!(r.tombstone_count(), 0, "no reconcile ran, so no removal needs a tombstone");
+        r.insert("held", "act", dv(VerbKind::Action));
+        let (guard, floor) = r.begin_reconcile();
+        r.remove_exact("held", "act");
+        assert_eq!(r.tombstone_count(), 1, "a removal during a reconcile is remembered");
+        r.with_floor(floor, || r.insert("held", "act", dv(VerbKind::Action)));
+        assert!(!r.exists_exact_uploaded("held", "act"), "an older read cannot re-add it");
+        drop(guard);
+        let _next = r.begin_reconcile();
+        assert_eq!(r.tombstone_count(), 0, "the next reconcile discards it");
     }
 }
