@@ -92,6 +92,7 @@ pub type NativeHandler = std::sync::Arc<
 use frame::{
     frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
+pub(crate) use frame::resolve_source_validate_wall_ms;
 use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 
 // The host binds the SUPERSET world (host + compose + object + event + llm), so
@@ -161,6 +162,9 @@ pub(crate) struct ExecCtx {
     /// engine is backend-agnostic.
     coordinator: Arc<dyn Coordinator>,
     tick_ms: u64,
+    /// The operator's compile-only validation window (`RESTACT_SOURCE_VALIDATE_WALL_MS`,
+    /// restact#491, ADR-0123). Set once at boot via `set_source_validate_wall_ms`.
+    validate_wall_ms: u64,
     /// Registered source-language runtimes (ADR-0024): media type → the shared
     /// interpreter component. Populated at bootstrap and rebuilt from the store
     /// on restart; consulted by `deploy_source`.
@@ -3346,6 +3350,12 @@ impl WasmtimeExecutor {
     /// `RESTACT_ISOLATION=process` worker is handed explicitly by its parent.
     pub fn set_delegation_enabled(&mut self, enabled: bool) {
         self.ctx.delegation_enabled = enabled;
+    }
+
+    /// Set the compile-only source validation window (ADR-0123); `serve()` passes the
+    /// boot-resolved `RESTACT_SOURCE_VALIDATE_WALL_MS`.
+    pub fn set_source_validate_wall_ms(&mut self, ms: u64) {
+        self.ctx.validate_wall_ms = ms;
     }
 
     /// Is delegation live on this node (the value the stamp checks read)?

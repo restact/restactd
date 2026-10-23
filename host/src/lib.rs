@@ -165,6 +165,8 @@ mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
 #[cfg(test)]
+mod source_validate_budget_tests;
+#[cfg(test)]
 mod sec_principal_tests;
 #[cfg(test)]
 mod reserved_external_subject_tests;
@@ -262,8 +264,10 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
-/// against the per-tenant quota (security-F1 / MOD-D1). Matches the compile-only
-/// validation budget; the actual work is bounded well under it.
+/// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
+/// source deploy debits the larger of this and the fuel its validation actually consumed
+/// (up to 1.44G for a 256 KiB source, ADR-0123). A refused deploy debits nothing
+/// (restact#541).
 const DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
@@ -1289,6 +1293,18 @@ async fn serve(
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
     }
+    // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
+    // refuses boot, with the other env checks, before the store opens.
+    let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
+        std::env::var("RESTACT_SOURCE_VALIDATE_WALL_MS").ok().as_deref(),
+        env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    ) {
+        Ok(ms) => ms,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
     // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
     // unreachable/unusable backend, or an OpenBao URL this binary can't yet
@@ -1404,6 +1420,7 @@ async fn serve(
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
+    wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
@@ -4337,13 +4354,33 @@ async fn handle_v1_inner(
             // are silently dropped by a thread-local-only subscriber.
             let carry_span = tracing::Span::current();
             let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-            tokio::task::spawn_blocking(move || {
+            // restact#491 / ADR-0123: the three writes that re-validate a source verb hold an
+            // in-flight wasm permit like an invocation. It is taken HERE, before the blocking
+            // task takes the per-verb lock, so the order (permit, then lock) matches
+            // `POST /v1/modules`; a bounded wait, then 503 + Retry-After.
+            let validates = matches!(
+                (prop.as_str(), &method),
+                ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
+            );
+            let permit = if validates {
+                match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
+                    Some(p) => Some(p),
+                    None => return http_util::wasm_saturated_problem(&route),
+                }
+            } else {
+                None
+            };
+            let run = move || {
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
                 })
-            })
-                .await
+            };
+            let joined = match permit {
+                Some(p) => invoke::run_with_permit(p, run).await,
+                None => tokio::task::spawn_blocking(run).await,
+            };
+            joined
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,

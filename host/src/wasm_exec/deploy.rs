@@ -225,7 +225,7 @@ pub struct PreparedDeploy(Prepared);
 
 enum Prepared {
     Wasm { component: Component, imports: Vec<String> },
-    Source { runtime: ScriptRuntime },
+    Source { runtime: ScriptRuntime, validate_fuel: u64 },
 }
 
 impl WasmtimeExecutor {
@@ -273,7 +273,9 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { component, imports }) => self.commit_wasm(route, bytes, component, imports, opts),
-            PreparedDeploy(Prepared::Source { runtime }) => self.commit_source(route, bytes, runtime, opts),
+            PreparedDeploy(Prepared::Source { runtime, validate_fuel }) => {
+                self.commit_source(route, bytes, runtime, validate_fuel, opts)
+            }
         }
     }
 
@@ -477,7 +479,7 @@ impl WasmtimeExecutor {
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
-        Ok(DeployInfo { sha256, imports })
+        Ok(DeployInfo { sha256, imports, validate_fuel: 0 })
     }
 
     /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
@@ -495,8 +497,11 @@ impl WasmtimeExecutor {
         runner_sha: &str,
         payload: Vec<u8>,
         limits: Limits,
-    ) -> std::result::Result<Vec<u8>, InvokeError> {
-        let pre = self.ctx.pre_for_sha(runner_sha)?;
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+        let pre = match self.ctx.pre_for_sha(runner_sha) {
+            Ok(p) => p,
+            Err(e) => return (Err(e), 0),
+        };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             wasi: super::clocks::verb_wasi_ctx(),
@@ -526,7 +531,10 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload).0
+        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload);
+        // Fuel actually burned (a trap that left none reports the whole budget).
+        let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+        (r, consumed)
     }
 
     pub fn deploy_source(
@@ -540,8 +548,8 @@ impl WasmtimeExecutor {
 
     /// `deploy_source`, optionally bound to the runner a verb's own record already names
     /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
-    /// running verb passes it: the source is unchanged and already validated, and the verb
-    /// must stay manageable on a tier that has been withdrawn.
+    /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;
+    /// its source is still re-validated, against that runner.
     pub(super) fn deploy_source_bound(
         &self,
         route: &str,
@@ -584,7 +592,6 @@ impl WasmtimeExecutor {
         // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
         // verb class, and belt-and-braces for a wasm-component verb (already
         // refused at deploy by `validate_function_llm_purity`).
-        let revalidate = bound.is_none();
         let runtime = match bound {
             Some(r) => r,
             None => self
@@ -607,17 +614,20 @@ impl WasmtimeExecutor {
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
         // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
         // Runtime errors still surface at invoke.
-        if revalidate {
-            match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
-                Ok(_) => {}
-                Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
-                // A trap / limit hit while *parsing* means the source is rejected, not
-                // a clean syntax diagnostic — still 422, with the engine's detail.
-                Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
-            }
+        let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
+        let (validated, validate_fuel) =
+            self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits);
+        match validated {
+            Ok(_) => {}
+            // The operator's window elapsed: not a verdict on the source (restact#491).
+            Err(InvokeError::Timeout) => return Err(DeployError::ValidationTimeout),
+            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
+            // A trap / limit hit while *parsing* means the source is rejected, not
+            // a clean syntax diagnostic — still 422, with the engine's detail.
+            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
         }
 
-        Ok(PreparedDeploy(Prepared::Source { runtime }))
+        Ok(PreparedDeploy(Prepared::Source { runtime, validate_fuel }))
     }
 
     fn commit_source(
@@ -625,6 +635,7 @@ impl WasmtimeExecutor {
         route: &str,
         source: &[u8],
         runtime: ScriptRuntime,
+        validate_fuel: u64,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
@@ -762,7 +773,7 @@ impl WasmtimeExecutor {
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
-        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
+        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports, validate_fuel })
     }
 
     /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
