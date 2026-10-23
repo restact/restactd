@@ -311,8 +311,23 @@ E1S = "c0de1111" + "1" * 56
 E1R = "ba5e0000" + "0" * 56
 E2 = "aaaa2222" + "2" * 56
 E3 = "aaaa3333" + "3" * 56
+def hist_variant():
+    try:
+        return open(ctrl + ".hist").read().strip()
+    except OSError:
+        return ""
 def hist_doc(evil=False):
     by = "al\x1b[31mice\x07\u202e" if evil else "alice"
+    hv = hist_variant()
+    if hv == "long":
+        by = "x" * 300
+    doc = hist_doc_base(by)
+    if hv == "badhash":
+        doc["history"][1]["sha256"] = "zz" * 32
+    if hv == "dup":
+        doc["history"][2]["sha256"] = E2
+    return doc
+def hist_doc_base(by):
     return {"route": "docs:rec", "kind": "action", "sha256": CUR, "owner": "alice", "deployedBy": "alice",
             "firstDeployedAtUnix": 1700000000, "codeDeployedAtUnix": 1700000300,
             "history": [{"sha256": E1R, "sourceSha256": E1S, "sourceMediaType": "text/javascript", "kind": "action",
@@ -410,6 +425,10 @@ class H(BaseHTTPRequestHandler):
                     time.sleep(1)
                 self.sw(b"id: 1\nevent: ping\ndata: after-keepalive\n\n")
                 time.sleep(40)
+            elif script == "storm":
+                # retry 0, a comment and an empty line, then the connection closes: bytes but no event.
+                self.sse_head()
+                self.sw(b"retry: 0\n: c\n\n\n")
             elif script == "redir":
                 self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
             elif script == "redir-reconnect":
@@ -466,6 +485,8 @@ class H(BaseHTTPRequestHandler):
                 t = codetag()
                 if os.path.exists(ctrl + ".race"):
                     open(ctrl + ".codetag", "w").write(str(t + 1))
+                if os.path.exists(ctrl + ".noetag"):
+                    return self.reply(200, b"function invoke(i){}", "text/javascript")
                 return self.reply(200, b"function invoke(i){}", "text/javascript", [("ETag", '"code-%d"' % t)])
             if u.path.endswith("/rollback") and self.command == "POST":
                 if self.headers.get("If-Match") != '"code-%d"' % codetag():
@@ -473,6 +494,15 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(204, b"", "text/plain", [("ETag", '"code-%d"' % (codetag() + 1))])
             if u.path == "/admin/reset" and self.command == "POST":
                 return self.reply(200, b'{"reset":true}')
+            ev = "\x1b[31m\u009b2J\x7f\u202e\x07"
+            if os.path.exists(ctrl + ".eviladmin") and u.path == "/admin/checkpoint" and self.command == "POST":
+                return self.reply(200, json.dumps({"checkpoint": True, "snapshot": "CKPT" + ev + "end", "durationMs": 3,
+                                                   "note": "CKNOTE" + ev}, ensure_ascii=False).encode())
+            if os.path.exists(ctrl + ".eviladmin") and u.path == "/admin/reown" and self.command == "POST":
+                plan = {"from": "EVILfrom" + ev, "to": "EVILto" + ev, "path": "EVILpath" + ev, "subtree": False, "dryRun": True,
+                        "verbs": [{"route": "EVILroute" + ev, "runsAsCleared": False, "invokerCleared": False, "paused": True}],
+                        "objects": 12, "skipped": {"secretSlots": "PWNED" + ev, "other": ["PWNED2" + ev]}}
+                return self.reply(200, json.dumps(plan, ensure_ascii=False).encode())
             if u.path == "/admin/checkpoint" and self.command == "POST":
                 return self.reply(200, b'{"checkpoint":true,"snapshot":"checkpoint-1700-1","durationMs":3}')
             if u.path == "/admin/reown" and self.command == "POST":
@@ -2050,6 +2080,119 @@ fmode h-problem-ansi; CLI_TMO=30 cli events tail docs/room
 has_ctl "$ALL" && bad "[events tail] control bytes in a problem" || ok "[events tail] the problem text is sanitized"
 all_has "GUARD (M4): [events tail] the problem detail was printed" "red"
 fmode ok; fdisc full
+
+# ---- 3e. T8 review round 1 (restact#486) --------------------------------------------------------
+say "T8 round 1 (I1): admin success paths sanitize every server string, off a terminal and on one"
+# A bidi override or isolate reaches a terminal as invisible reordering; has_ctl does not look for it.
+has_bidi() { printf '%s' "$1" | LC_ALL=C python3 -I -c '
+import sys
+t = sys.stdin.buffer.read().decode("utf-8", "replace")
+bad = [c for c in t if c in "\u061c\u200e\u200f" or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069"]
+sys.exit(0 if bad else 1)'; }
+clean_of() { # clean_of LABEL: no control, C1, DEL, ESC or bidi character in $ALL
+  if has_ctl "$ALL" || has_bidi "$ALL"; then bad "$1: control or bidi characters reached the output: $(printf '%s' "$ALL" | head -c 200 | cat -v)"; else ok "$1"; fi
+}
+fmode rec; fdisc full; touch "$CTRL.eviladmin"; : > "$RLOG"
+cli admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "admin reown --dry-run against a hostile plan" 0
+all_has "GUARD (I1): the plan was printed (the intercept fired)" PWNED
+all_has "GUARD (I1): ...with its verb route" EVILroute
+clean_of "I1: reown plan, off a terminal"
+cli admin reown --from bob --to carol --path ws/acme --yes
+rc_is "admin reown --yes against a hostile plan" 0
+clean_of "I1: reown (real), off a terminal"
+ptycli "" admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "admin reown --dry-run on a terminal against a hostile plan" 0
+all_has "GUARD (I1): the plan was printed on the terminal" PWNED
+clean_of "I1: reown plan, on a terminal"
+ptycli "" --json admin reown --from bob --to carol --path ws/acme --dry-run
+all_has "GUARD (I1): the --json plan was printed on the terminal" PWNED
+clean_of "I1: reown --json, on a terminal"
+cli admin checkpoint
+rc_is "admin checkpoint against a hostile answer" 0
+all_has "GUARD (I1): the snapshot name was printed" CKPT
+clean_of "I1: checkpoint, off a terminal"
+ptycli "" admin checkpoint
+all_has "GUARD (I1): the snapshot name was printed on the terminal" CKPT
+clean_of "I1: checkpoint, on a terminal"
+ptycli "" --json admin checkpoint
+all_has "GUARD (I1): the --json answer was printed on the terminal" CKPT
+clean_of "I1: checkpoint --json, on a terminal"
+[ "$(rcount POST /admin/checkpoint)" -ge 3 ] && ok "GUARD (I1): the hostile checkpoint requests reached the fixture" || bad "GUARD (I1): checkpoint requests: $(rcount POST /admin/checkpoint)"
+rm -f "$CTRL.eviladmin"
+
+say "T8 round 1 (M1): rollback reads the code tag first, then the history, then sends"
+: > "$RLOG"; rm -f "$CTRL.race" "$CTRL.codetag"
+cli rollback docs:rec --to 2 --yes
+rc_is "rollback for the request-order check" 0
+order="$(python3 -I -c '
+import sys, json
+seq = []
+for line in open(sys.argv[1]):
+    r = json.loads(line)
+    p = r["path"].replace("%3A", ":").replace("%3a", ":")
+    if p.endswith("/code") and r["method"] == "GET": seq.append("code")
+    elif p.endswith("/history") and r["method"] == "GET": seq.append("history")
+    elif p.endswith("/rollback") and r["method"] == "POST": seq.append("rollback")
+print(",".join(seq))' "$RLOG")"
+eq "M1: the requests go code, history, rollback (a change after the tag read is then a 412)" "code,history,rollback" "$order"
+
+say "T8 round 1 (M2): a stream of comments and empty lines is not a healthy connection"
+fmode sse-storm; : > "$RLOG"
+start=$SECONDS
+CLI_TMO=25 cli events tail docs/room
+rc_is "M2: retry 0 plus a comment, closed again and again, ends in exit 5" 5
+[ $((SECONDS - start)) -le 20 ] && ok "M2: ...within seconds ($((SECONDS - start)) s)" || bad "M2: took $((SECONDS - start)) s"
+n="$(rcount GET /v1/docs/room)"
+[ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "M2: a bounded number of connects ($n)" || bad "M2: $n connects (wanted 2 to 12)"
+fmode ok
+
+say "T8 round 1 (M3): long history fields are truncated, a malformed hash still fails"
+fmode rec; : > "$RLOG"; printf long > "$CTRL.hist"
+cli history docs:rec
+rc_is "M3: a history with a 300-character deployedBy lists" 0
+all_has "GUARD (M3): the rows were printed" c0de1111
+all_has "M3: the long cell is cut with an ellipsis" "…"
+all_hasnt "M3: ...not printed whole" "$(rpt x 300)"
+cli rollback docs:rec --to 1 --yes
+rc_is "M3: a rollback by row works against that history" 0
+printf badhash > "$CTRL.hist"
+cli history docs:rec
+[ "$RC" != 0 ] && [ "$RC" != 124 ] && ok "M3: a malformed hash still fails the parse (exit $RC)" || bad "M3: malformed hash gave exit $RC"
+rm -f "$CTRL.hist"
+
+say "T8 round 1 (M5): a missing code ETag is exit 3 and names the feature"
+touch "$CTRL.noetag"; : > "$RLOG"
+cli rollback docs:rec --to 2 --yes
+rc_is "M5: no ETag on the code is exit 3" 3
+eq "M5: ...nothing was rolled back" 0 "$(rcount POST /v1/docs:rec/rollback)"
+err_has "M5: ...the message names verb-conditional-requests" verb-conditional-requests
+err_has "M5: ...and the race check" "race"
+rm -f "$CTRL.noetag"
+
+say "T8 round 1 (M6, M7, M8, M9)"
+: > "$RLOG"
+cli events tail docs:summarize
+own_usage "M6: events tail on a path with a colon"
+err_has "M6: ...the hint says topics are object paths" "object path"
+eq "M6: ...nothing was sent, not even discovery" 0 "$(rcount '' '')"
+cli --help
+case "$(printf '%s\n' "$OUT" | grep -- '--timeout')" in *idle*"events tail"*|*"events tail"*idle*) ok "M7: --timeout's help names the idle timeout of events tail" ;; *) bad "M7: --timeout help is: $(printf '%s\n' "$OUT" | grep -- '--timeout')" ;; esac
+for t in zzzz a abc "" "12g"; do
+  : > "$RLOG"
+  cli rollback docs:rec --to "$t" --yes
+  own_usage "M8: rollback --to '$t' is a bad form"
+  eq "M8: --to '$t' sent nothing at all, not even discovery" 0 "$(rcount '' '')"
+done
+printf dup > "$CTRL.hist"; : > "$RLOG"
+cli rollback docs:rec --to aaaa22 --yes
+own_usage "M9: a hash shared by two entries is ambiguous"
+err_has "M9: ...the hint points to the row number" "row"
+eq "M9: ...nothing was rolled back" 0 "$(rcount POST /v1/docs:rec/rollback)"
+cli rollback docs:rec --to 2 --yes
+rc_is "GUARD (M9): the row number still resolves one of the two" 0
+rm -f "$CTRL.hist"; fmode ok; fdisc full
+
 
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
