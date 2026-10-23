@@ -287,7 +287,12 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
         cmd.env("RESTACT_JS_RUNNER_WASM", r);
     }
     for (k, v) in env {
-        cmd.env(k, v);
+        if *k == "RESTACT_DATA_DIR" && v.is_empty() {
+            // An in-memory host: no data directory at all.
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
     }
     let mut child = cmd.spawn().expect("spawn restactd");
     let stdout = reader(child.stdout.take().unwrap());
@@ -1110,6 +1115,8 @@ fn pre_with_a(dp: &Path, a: &Tree) -> bool {
 enum Reply {
     Status(u16, String),
     Silent,
+    /// Read the request head, then close the connection without a reply.
+    Close,
 }
 
 struct Listener {
@@ -1161,6 +1168,7 @@ impl Listener {
                                     );
                                     let _ = st.write_all(r.as_bytes());
                                 }
+                                Reply::Close => {}
                                 Reply::Silent => {
                                     while !stop3.load(Ordering::SeqCst) {
                                         std::thread::sleep(Duration::from_millis(50));
@@ -1422,7 +1430,7 @@ fn c1_a_rollback_cut_off_after_the_originals_are_back_keeps_them() {
     let o = restore(dp, &s);
     assert_eq!(o.code, 0, "{}", o.dump());
     assert!(pre_with_a(dp, &a_before), "the originals are whole in the printed pre-restore directory: {:?}", names(dp));
-    assert!(same_dir(&o.path(), &o.path()) && art(&o.path(), true) == a_before, "{}", o.dump());
+    assert!(art(&o.path(), true) == a_before, "{}", o.dump());
 }
 
 /// The rollback does not depend on which snapshot the re-run names.
@@ -1727,16 +1735,16 @@ fn c2_a_squatter_on_the_other_loopback_family_receives_nothing() {
     // bind 127.0.0.1:P, nothing there, a squatter on [::1]:P.
     let Some(v6) = Listener::on("[::1]:0", not_found()) else { return };
     let p = v6.port;
-    if TcpListener::bind(format!("127.0.0.1:{p}")).is_err() {
-        return;
-    }
-    let o = live(d.path(), &format!("127.0.0.1:{p}"), &["checkpoint"]);
+    // The probe stays bound for the whole run: nothing else can take 127.0.0.1:P, and nothing
+    // accepts there, so the request times out (exit 5) without ever reaching the squatter.
+    let Ok(_probe) = TcpListener::bind(format!("127.0.0.1:{p}")) else { return };
+    let o = live(d.path(), &format!("127.0.0.1:{p}"), &["checkpoint", "--timeout", "2s"]);
     assert_eq!(o.code, 5, "nothing answers at the address: {}", o.dump());
     assert!(v6.heads().is_empty(), "the [::1] squatter received a connection");
     // bind [::]:P maps to [::1]; a squatter on 127.0.0.1:P receives nothing.
     let v4 = Listener::local(not_found());
-    if TcpListener::bind(format!("[::1]:{}", v4.port)).is_ok() {
-        let o = live(d.path(), &format!("[::]:{}", v4.port), &["checkpoint"]);
+    if let Ok(_probe6) = TcpListener::bind(format!("[::1]:{}", v4.port)) {
+        let o = live(d.path(), &format!("[::]:{}", v4.port), &["checkpoint", "--timeout", "2s"]);
         assert_eq!(o.code, 5, "{}", o.dump());
         assert!(v4.heads().is_empty(), "the 127.0.0.1 squatter received a connection");
     }
@@ -1995,4 +2003,247 @@ fn partial_a_snapshot_is_named_only_when_it_is_whole() {
         assert!(bad.is_empty(), "out={use_out}: {:?}", &bad[..bad.len().min(3)]);
         assert!(in_progress.load(Ordering::SeqCst), "out={use_out}: the copy was never seen under a .partial name");
     }
+}
+
+// ================================================================================================
+// T3b round 2 (ADR-0125 D2, D3). The restore's own steps are in `src/cli/restore_tests.rs`.
+// ================================================================================================
+
+/// Run a command to completion within `secs`; a command still running then is killed and `None`
+/// is returned (the hang the test is about).
+fn bounded(mut c: Command, secs: u64) -> Option<(i32, String, String)> {
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("spawn");
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let o = child.wait_with_output().unwrap();
+            return Some((
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            ));
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn restactd(dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    c.env_remove("RESTACT_DATABASE_URL")
+        .env_remove("RESTACT_ISOLATION")
+        .env_remove("RESTACT_JWT_SECRET")
+        .env_remove("RESTACT_ADMIN_CHECKPOINT")
+        .env_remove("RESTACT_CHECKPOINT_DIR")
+        .env_remove("RESTACT_BIND")
+        .env("RESTACT_DATA_DIR", dir);
+    c
+}
+
+fn mkfifo(p: &Path) {
+    assert!(Command::new("mkfifo").arg(p).status().unwrap().success(), "setup: mkfifo");
+}
+
+/// m2: a restore marker that is a FIFO or a symlink is unreadable (exit 1, nothing touched), and
+/// the command does not hang opening it.
+#[test]
+fn m2_restore_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging() {
+    let work = private_tempdir::private_tempdir();
+    let s = make_snapshot(work.path(), "S", None);
+    for kind in ["symlink", "fifo"] {
+        let d = fresh_store();
+        let m = d.path().join(MARKER);
+        if kind == "fifo" {
+            mkfifo(&m);
+        } else {
+            let real = work.path().join("real-marker");
+            std::fs::write(&real, marker_json(&s)).unwrap();
+            std::os::unix::fs::symlink(&real, &m).unwrap();
+        }
+        let before = names(d.path());
+        let mut c = restactd(d.path());
+        c.args(["restore", "--from", s.to_str().unwrap()]);
+        let (code, stdout, stderr) = bounded(c, 15).unwrap_or_else(|| panic!("{kind}: restore hung on the marker"));
+        assert_eq!(code, 1, "{kind}: stdout {stdout:?} stderr {stderr:?}");
+        assert_eq!(stdout, "", "{kind}");
+        assert!(stderr.contains(MARKER), "{kind}: names the marker: {stderr}");
+        let strip = |v: Vec<String>| v.into_iter().filter(|n| n != "locks").collect::<Vec<_>>();
+        let (before, after) = (strip(before), strip(names(d.path())));
+        assert_eq!(after, before, "{kind}: nothing was touched");
+    }
+}
+
+/// m2: the same marker at boot is the existing refusal (exit 1, naming the restore command), and
+/// the host does not hang reading it.
+#[test]
+fn m2_boot_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging() {
+    let work = private_tempdir::private_tempdir();
+    for kind in ["symlink", "fifo"] {
+        let d = fresh_store();
+        let m = d.path().join(MARKER);
+        if kind == "fifo" {
+            mkfifo(&m);
+        } else {
+            let real = work.path().join("real-marker");
+            std::fs::write(&real, marker_json(work.path())).unwrap();
+            std::os::unix::fs::symlink(&real, &m).unwrap();
+        }
+        let mut c = restactd(d.path());
+        c.env("RESTACT_BIND", "127.0.0.1:0");
+        let (code, _out, stderr) = bounded(c, 20).unwrap_or_else(|| panic!("{kind}: the host hung (or served) over the marker"));
+        assert_eq!(code, 1, "{kind}: {stderr}");
+        assert!(stderr.contains("restactd restore"), "{kind}: names the restore command: {stderr}");
+    }
+}
+
+/// m5: `--out`'s `.DIR.partial-<pid>` is created create-new. One already there (the shell makes it
+/// under its own pid, which `exec` keeps) is an error naming it, and is left alone.
+#[test]
+fn m5_checkpoint_out_refuses_an_existing_partial_sibling() {
+    let d = fresh_store();
+    let work = private_tempdir::private_tempdir();
+    let out = work.path().join("S");
+    let script = r#"mkdir "$1/.S.partial-$$" && echo precious > "$1/.S.partial-$$/keep" && exec "$2" checkpoint --out "$1/S""#;
+    let mut c = Command::new("sh");
+    c.args(["-c", script, "sh", work.path().to_str().unwrap(), env!("CARGO_BIN_EXE_restactd")])
+        .env_remove("RESTACT_CHECKPOINT_DIR")
+        .env_remove("RESTACT_DATABASE_URL")
+        .env("RESTACT_DATA_DIR", d.path());
+    let (code, stdout, stderr) = bounded(c, 60).expect("checkpoint --out hung");
+    assert_eq!(code, 1, "stdout {stdout:?} stderr {stderr:?}");
+    assert_eq!(stdout, "", "no path is printed");
+    assert!(stderr.contains(".S.partial-"), "names the path in the way: {stderr}");
+    let left = dirs_named(work.path(), ".S.partial-");
+    assert_eq!(left.len(), 1, "the existing sibling is not deleted: {:?}", names(work.path()));
+    assert_eq!(std::fs::read_to_string(left[0].join("keep")).unwrap().trim(), "precious", "its contents are untouched");
+    assert!(!out.exists(), "no snapshot was named");
+}
+
+/// m6: the `--timeout` clock starts when the request is sent. Stdin arrives 3 s late and the
+/// server then drops the connection at once: that is a transport failure (exit 1), not a timeout
+/// (exit 5), because the 2 s timeout did not pass while waiting on the reply.
+#[test]
+fn m6_the_timeout_clock_starts_when_the_request_is_sent() {
+    let d = fresh_store();
+    let _lock = hold(d.path(), SERVER_TEXT.as_bytes());
+    let l = Listener::local(Reply::Close);
+    let mut c = restactd(d.path());
+    c.args(["checkpoint", "--token-stdin", "--timeout", "2s"])
+        .env("RESTACT_BIND", format!("127.0.0.1:{}", l.port))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    stdin.write_all(b"slow-token\n").unwrap();
+    drop(stdin);
+    let o = child.wait_with_output().unwrap();
+    let (code, err) = (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).into_owned());
+    assert_eq!(l.heads().len(), 1, "the request reached the listener (the intercept fired)");
+    assert_eq!(code, 1, "a dropped connection is not a timeout: {err}");
+    assert!(!err.contains("--timeout passed"), "{err}");
+}
+
+// ---- I-2: the server-side `.partial` ---------------------------------------------------------------
+
+fn stale_partial_is_swept_at_boot(env: &[(&str, &str)]) {
+    let d = fresh_store();
+    let snaps = d.path().join("snapshots");
+    let stale = snaps.join(".partial-x");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("junk"), "x").unwrap();
+    let h = boot(d.path(), env);
+    assert!(!stale.exists(), "the stale .partial-x is gone once the host serves: {:?}", names(&snaps));
+    assert_eq!(h.get("/healthz").0, 200);
+    h.stop();
+}
+
+#[test]
+fn i2_boot_removes_a_stale_partial_in_process() {
+    stale_partial_is_swept_at_boot(INPROC);
+}
+
+#[test]
+fn i2_boot_removes_a_stale_partial_process_isolation() {
+    stale_partial_is_swept_at_boot(PROCESS);
+}
+
+/// m3: only a filesystem-store host sweeps. An in-memory host pointed at a checkpoint directory
+/// (two hosts may share one by mistake) leaves another host's `.partial-*` alone.
+#[test]
+fn m3_an_in_memory_host_does_not_sweep_partials() {
+    let shared = private_tempdir::private_tempdir();
+    let live_copy = shared.path().join(".partial-checkpoint-1-0");
+    std::fs::create_dir_all(&live_copy).unwrap();
+    std::fs::write(live_copy.join("junk"), "x").unwrap();
+    let scratch = private_tempdir::private_tempdir();
+    let ckpt = shared.path().to_str().unwrap().to_string();
+    match spawn(scratch.path(), &[("RESTACT_DATA_DIR", ""), ("RESTACT_CHECKPOINT_DIR", &ckpt)], None) {
+        Outcome::Booted(h) => {
+            assert!(live_copy.exists(), "another host's .partial-* was removed by an in-memory host");
+            h.stop();
+        }
+        Outcome::Exited { code, stderr } => panic!("an in-memory host did not boot ({code:?}): {stderr}"),
+    }
+}
+
+/// The endpoint's copy is named only when whole: a poller over `snapshots/` while `POST
+/// /admin/checkpoint` copies a filler store never sees a `checkpoint-*` without its stamp, and
+/// sees the copy going on under a `.partial` name.
+fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
+    let d = fresh_store();
+    for n in 0..8000 {
+        std::fs::write(d.path().join("state").join(format!("filler-{n}.json")), r#"{"a":"b"}"#).unwrap();
+    }
+    let cfg: Vec<(&str, &str)> = env.iter().chain([("RESTACT_ADMIN_CHECKPOINT", "public")].iter()).copied().collect();
+    let h = boot(d.path(), &cfg);
+    let snaps = d.path().join("snapshots");
+    std::fs::create_dir_all(&snaps).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_partial = Arc::new(AtomicBool::new(false));
+    let seen_final = Arc::new(AtomicBool::new(false));
+    let (s2, b2, p2, f2, w2) = (stop.clone(), bad.clone(), seen_partial.clone(), seen_final.clone(), snaps.clone());
+    let poller = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            if let Ok(rd) = std::fs::read_dir(&w2) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.starts_with(".partial") {
+                        p2.store(true, Ordering::SeqCst);
+                    } else if n.starts_with("checkpoint-") {
+                        f2.store(true, Ordering::SeqCst);
+                        if !e.path().join("CHECKPOINT.json").is_file() {
+                            b2.lock().unwrap().push(format!("{n} was visible without CHECKPOINT.json"));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let (code, body) = h.call("POST", "/admin/checkpoint", "application/json", b"");
+    stop.store(true, Ordering::SeqCst);
+    poller.join().unwrap();
+    assert_eq!(code, 200, "{body}");
+    let bad = bad.lock().unwrap();
+    assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(3)]);
+    assert!(seen_partial.load(Ordering::SeqCst), "the copy was never seen under a .partial name (the intercept did not fire)");
+    assert!(seen_final.load(Ordering::SeqCst), "the finished checkpoint-* was never seen");
+    h.stop();
+}
+
+#[test]
+fn i2_the_endpoint_names_a_snapshot_only_when_whole_in_process() {
+    endpoint_names_a_snapshot_only_when_whole(INPROC);
+}
+
+#[test]
+fn i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation() {
+    endpoint_names_a_snapshot_only_when_whole(PROCESS);
 }

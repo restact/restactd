@@ -348,3 +348,7 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
     let _ = remove_any(&staging);
     Ok(Done { from: shown_from.to_path_buf(), previous })
 }
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod tests;

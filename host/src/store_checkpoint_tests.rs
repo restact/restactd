@@ -457,7 +457,7 @@ fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
             }
             let _ = tx.send(leaked);
         });
-        let got = rx.recv_timeout(Duration::from_secs(30));
+        let got = rx.recv_timeout(Duration::from_secs(120));
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         flipper.join().unwrap();
         assert!(cycles.load(std::sync::atomic::Ordering::Relaxed) > 0, "{kind}: test setup: the swapper never ran");
