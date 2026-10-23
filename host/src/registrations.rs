@@ -214,11 +214,15 @@ impl RegState {
     /// store, where this is idempotent with `Store::wipe_all`. The firing loops
     /// re-read `live` each sweep/delivery, so no loop restart is needed.
     pub(crate) fn clear(&self) {
-        let ids: Vec<String> = self.live.read_safe().keys().cloned().collect();
-        for id in &ids {
-            let _ = self.store.delete_registration(id);
+        // Rows and live entries go under one live write lock, as in DELETE, so a schedule
+        // sweep's claim (which holds it too) cannot write a row back after the reset.
+        {
+            let mut live = self.live.write_safe();
+            for id in live.keys() {
+                let _ = self.store.delete_registration(id);
+            }
+            live.clear();
         }
-        self.live.write_safe().clear();
         self.sub_last_fired.lock_safe().clear();
     }
 
@@ -712,15 +716,23 @@ async fn fire(
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
+    // A schedule removed while this firing waited for its permit must not start: re-check
+    // once the permit is held (a read lock, released before the invoke).
+    let regs = state.regs.clone();
+    let (is_schedule, rec_id) = (rec.kind == "schedule", rec.id.clone());
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        crate::delegation::with_invoke_actor(actor, || {
+        if is_schedule && !regs.live.read_safe().contains_key(&rec_id) {
+            return None;
+        }
+        Some(crate::delegation::with_invoke_actor(actor, || {
             exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
-        })
+        }))
     })
     .await;
     match res {
-        Ok(Ok(_)) => Some(ScheduleOutcome::Ok),
-        Ok(Err(e)) => {
+        Ok(None) => None,
+        Ok(Some(Ok(_))) => Some(ScheduleOutcome::Ok),
+        Ok(Some(Err(e))) => {
             // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
             // failing invocation's `e` can itself carry a guest-thrown raw
