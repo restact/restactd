@@ -234,6 +234,36 @@ auto_create_hidden_gate() {
   stop_host
 }
 
+# empty_write_authority <label> [extra KEY=VAL env...] — a data-plane write whose body carries no
+# properties is still a write: a caller without write authority over an existing object gets the
+# refusal a write with a property gets (403 for a reader, 404 for a non-reader), and the object and
+# its provenance are left as they were (restact#612).
+empty_write_authority() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates ew/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ew/priv"
+  code "[$L] alice creates ew/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ew/pub"
+  code "[$L] bob cannot read ew/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ew/priv"
+  code "[$L] bob reads ew/pub -> 200"             200 -H "$BH" -X GET "$B/v1/ew/pub"
+  # The baselines: a write with a property.
+  code "[$L] non-reader's write with a property -> 404"  404 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ew/priv"
+  code "[$L] reader's write with a property -> 403"      403 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ew/pub"
+  # The same write with an empty body.
+  code "[$L] non-reader's EMPTY write -> 404"            404 -H "$BH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/priv"
+  code "[$L] reader's EMPTY write -> 403"                403 -H "$BH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  body "[$L] ew/priv unchanged"                          '"t":"a"' -H "$AH" -X GET "$B/v1/ew/priv"
+  body "[$L] ew/priv provenance still names alice"       '"subject":"alice"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
+  nbody "[$L] ew/priv provenance never names bob"        '"bob"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
+  nbody "[$L] ew/pub provenance never names bob"         '"bob"' -H "$AH" -X GET "$B/v1/ew/pub?meta=provenance"
+  code "[$L] the owner's empty write still proceeds"     204 -H "$AH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  stop_host
+}
+
 # anchored_definitions <label> [extra KEY=VAL env...] — a definition never outlives the object it
 # hangs from. A pattern definition (`x/{id}:v`, `x/{id}/sub/{id}:v`) is anchored at its leading
 # literal prefix `x`. In a coupled mode:
@@ -326,6 +356,8 @@ auto_create_hidden_gate "auto-create/auth"
 
 say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
+say "An empty-body write needs write authority (restact#612)"
+empty_write_authority "strict/auth"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -391,6 +423,8 @@ fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
 auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
+say "Empty-body write authority under process isolation"
+empty_write_authority "strict/auth/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

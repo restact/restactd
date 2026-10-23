@@ -6464,7 +6464,18 @@ mod tests {
         let err = exec
             .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .unwrap_err();
-        assert!(matches!(err, InvokeError::NotFound), "the editor is out after the stamp, got {err:?}");
+        // The refusal is the one the same write gets at an ABSENT slot under the anchor.
+        let absent = exec
+            .secret_mount_put(
+                "ws/w1/secrets/r4-absent-sibling",
+                &bob(),
+                Zeroizing::new(b"v2".to_vec()),
+                BTreeMap::new(),
+                &crate::Preconditions::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(absent, InvokeError::Forbidden(_)), "absent-slot baseline, got {absent:?}");
+        assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, answered as at an absent slot, got {err:?}");
     }
 
     /// Rule 2 is the OWNER's act: a writer who is not the slot's `$owner` is

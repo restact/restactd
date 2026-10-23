@@ -14080,7 +14080,13 @@ async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, Stri
     (st, backend, alice, bob)
 }
 
-/// The editor sees nothing of the slot: 404 on read and on a `value` write
+/// What the same write gets at an ABSENT slot under the same anchor (the answer a write to an
+/// existing slot the caller may not read must equal).
+async fn r4_absent_slot_status(st: &Arc<AppState>, who: &str, body: &[u8]) -> StatusCode {
+    put_json_as(st, "/v1/ws/w1/secrets/r4-absent-sibling", who, body).await
+}
+
+/// The editor sees nothing of the slot: 404 on read, and a `value` write answered as at an absent slot
 /// (and the refused write never reaches the backend), absent from the listing.
 async fn assert_slot_owner_only_for_editor(
     st: &Arc<AppState>,
@@ -14093,7 +14099,12 @@ async fn assert_slot_owner_only_for_editor(
     assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
     let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
-    assert_eq!(ws, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not write the slot's value");
+    assert_eq!(
+        ws,
+        r4_absent_slot_status(st, bob, br#"{"value":"sk_editor_substitution"}"#).await,
+        "{what}: an ungranted editor's value write is answered as the same write on an absent slot"
+    );
+    assert_ne!(ws, StatusCode::NO_CONTENT, "{what}: an ungranted editor must not write the slot's value");
     assert_eq!(
         backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
         before,
@@ -14135,7 +14146,12 @@ async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
     let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "editor substitution into an empty slot must be refused");
+    assert_eq!(
+        status,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_attacker_chosen"}"#).await,
+        "editor substitution into an empty slot is answered as the same write on an absent slot"
+    );
+    assert_ne!(status, StatusCode::NO_CONTENT, "editor substitution into an empty slot must be refused");
     assert!(
         !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
         "the refused substitution must never have reached the backend"
@@ -14272,7 +14288,12 @@ async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::NOT_FOUND, "an editor must never be able to substitute the owner's value");
+    assert_eq!(
+        sub,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+        "an editor's substitution is answered as the same write on an absent slot"
+    );
+    assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
 }
 
@@ -14289,7 +14310,12 @@ async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::NOT_FOUND, "an editor must never be able to substitute the owner's value");
+    assert_eq!(
+        sub,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+        "an editor's substitution is answered as the same write on an absent slot"
+    );
+    assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
 }
 
 /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
@@ -24966,13 +24992,23 @@ async fn overlap_case(binding: crate::policy::ObjectBinding, pattern: bool, w: P
     let park = fx.fs.park_next_put_deployment();
     let wfx = fx.clone();
     let write = tokio::spawn(async move { prop_write(&wfx, w).await });
-    let reached = tokio::task::spawn_blocking({
-        let park = park.clone();
-        move || park.wait_reached(std::time::Duration::from_secs(10))
-    })
-    .await
-    .unwrap();
-    assert!(reached, "{ctx}: the write never reached its save (the hook did not fire)");
+    // Deadline-driven, not a fixed short wait: the write recompiles a module on some paths
+    // (a rollback), and on a loaded box that alone can outlast any small constant. The wait
+    // ends the moment the write parks, or as soon as the write task has finished without
+    // parking (the hook did not fire), and only a generous ceiling bounds a true hang.
+    let started = std::time::Instant::now();
+    let mut reached = false;
+    while started.elapsed() < std::time::Duration::from_secs(120) {
+        let p = park.clone();
+        reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_millis(200)))
+            .await
+            .unwrap();
+        if reached || write.is_finished() {
+            break;
+        }
+    }
+    assert!(reached, "{ctx}: the write never reached its save (the hook did not fire) after {:?}", started.elapsed());
+    eprintln!("{ctx}: the write parked after {:?}", started.elapsed());
 
     let dfx = fx.clone();
     let mut del = tokio::spawn(async move { delete_as(&dfx.st, "/v1/o1", &dfx.alice).await });
@@ -25331,4 +25367,176 @@ async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_e
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the intercept must fire: {body}");
     assert!(h.contains_key(header::CONTENT_TYPE));
     assert!(!body.contains(R3P_INTERNAL_TEXT), "the 503 body must not carry the internal error text: {body}");
+}
+
+// =========================================================================
+// Round 4 (restact#583, restact#612): a refused write to an existing object the caller may not
+// read is answered exactly as the same request is where nothing is stored, in every case: a
+// secrets slot under a marked anchor, a write with no properties, and the host operator.
+// =========================================================================
+
+const R4_ABSENT_SLOT: &str = "ws/w1/secrets/r4-absent-sibling";
+
+/// An editor the anchor admits to write is refused for an existing owner-only slot exactly as for
+/// an absent slot under the same anchor (a create under a marked anchor is the anchor owner's
+/// act), whatever the body carries, and the slot is left as it was.
+#[tokio::test]
+async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the editor cannot read the slot");
+    let before = get_as(&st, &uri, &alice).await;
+    let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    let mut mismatches = Vec::new();
+    for (what, body) in [
+        ("value", &br#"{"value":"sk_editor"}"#[..]),
+        ("notes", &br#"{"notes":"x"}"#[..]),
+        ("empty object", &b"{}"[..]),
+    ] {
+        let absent = answer(&st, req_as("PUT", R4_ABSENT_SLOT, &bob, "application/json", body), R4_ABSENT_SLOT).await;
+        assert_eq!(
+            absent.status,
+            StatusCode::FORBIDDEN,
+            "{what}: the absent-slot baseline is the anchor's refusal: {}",
+            absent.body
+        );
+        let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+        if hidden != absent {
+            mismatches.push(format!("{what}: hidden {} vs absent {}", hidden.status, absent.status));
+        }
+    }
+    assert!(mismatches.is_empty(), "an existing hidden slot answers as an absent one: {mismatches:?}");
+    assert_eq!(get_as(&st, &uri, &alice).await, before, "the owner's slot is unchanged");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was never reached");
+}
+
+/// `updated.subject` of `path` as the owner reads it through the provenance facet.
+async fn r4_updated_subject(fx: &R3Fx, path: &str) -> String {
+    let (s, b) = get_as(&fx.st, &format!("/v1/{path}?meta=provenance"), &fx.alice).await;
+    assert_eq!(s, StatusCode::OK, "provenance of {path}: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    v["updated"]["subject"].as_str().unwrap_or_else(|| panic!("no updated.subject: {b}")).to_string()
+}
+
+/// A write with no properties is a write: for an object the caller may not write it is the
+/// refusal the same write gets on an absent path, and leaves the object and its provenance as
+/// they were.
+async fn r4_empty_put_changes_nothing(fx: &R3Fx, n: &str, hidden: &str, free: &str, baseline: StatusCode) {
+    let before = fx.snapshot(hidden).await;
+    assert_eq!(r4_updated_subject(fx, hidden).await, "alice", "[{n}] the prior writer");
+    let absent = fx.json_as(&fx.bob, free, "{}").await;
+    assert_eq!(absent.status, baseline, "[{n}] absent baseline: {}", absent.body);
+    let h = fx.json_as(&fx.bob, hidden, "{}").await;
+    assert_eq!(h, absent, "[{n}] an empty-body write answers as at an absent path");
+    assert_eq!(fx.snapshot(hidden).await, before, "[{n}] the object is unchanged");
+    assert_eq!(r4_updated_subject(fx, hidden).await, "alice", "[{n}] provenance still names the prior writer");
+}
+
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_under_a_readable_anchor_equals_the_absent_path_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/secret"), &fx.p("ws/free"), StatusCode::FORBIDDEN).await;
+    }
+}
+
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_under_a_private_anchor_equals_the_absent_path_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_private_anchor(b.store.clone(), R3 { inherit: true, governed: true, atomic: false, js: false })
+            .await
+            .unwrap();
+        r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/priv"), &fx.p("ws/ghost"), StatusCode::NOT_FOUND).await;
+    }
+}
+
+/// Where a free path would accept the write, a non-reader's write to the existing object is the
+/// answer its same write with a property gets, never a success.
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_on_a_default_host_answers_as_a_write_with_a_property() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3p_hidden_fixture(b.store.clone()).await;
+        let hid = fx.p("hid");
+        let before = fx.snapshot(&hid).await;
+        assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] the prior writer");
+        let with_prop = fx.json_as(&fx.bob, &hid, r#"{"k":"mine"}"#).await;
+        assert_eq!(with_prop.status, StatusCode::NOT_FOUND, "[{n}] baseline: {}", with_prop.body);
+        let empty = fx.json_as(&fx.bob, &hid, "{}").await;
+        assert_eq!(empty, with_prop, "[{n}] an empty body is refused like any other body");
+        assert_eq!(fx.snapshot(&hid).await, before, "[{n}] the object is unchanged");
+        assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] provenance still names the prior writer");
+    }
+}
+
+/// A caller who can read an object but not write it gets the 403 a non-empty body gets.
+#[tokio::test]
+async fn r4_empty_put_by_a_reader_without_write_authority_is_the_403_a_property_write_gets() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        let open = fx.p("ws/open");
+        fx.must_put(&fx.alice, &open, r#"{"k":"v"}"#).await;
+        assert_eq!(get_as(&fx.st, &format!("/v1/{open}"), &fx.bob).await.0, StatusCode::OK, "[{n}] bob reads it");
+        let before = fx.snapshot(&open).await;
+        assert_eq!(r4_updated_subject(&fx, &open).await, "alice", "[{n}] the prior writer");
+        let with_prop = fx.json_as(&fx.bob, &open, r#"{"k":"mine"}"#).await;
+        assert_eq!(with_prop.status, StatusCode::FORBIDDEN, "[{n}] baseline: {}", with_prop.body);
+        let empty = fx.json_as(&fx.bob, &open, "{}").await;
+        assert_eq!(empty, with_prop, "[{n}] an empty body is refused like any other body");
+        assert_eq!(fx.snapshot(&open).await, before, "[{n}] the object is unchanged");
+        assert_eq!(r4_updated_subject(&fx, &open).await, "alice", "[{n}] provenance still names the prior writer");
+        // The authority holder's own empty write still proceeds (it is not refused outright).
+        assert_eq!(fx.put(&fx.alice, &open, "{}").await, StatusCode::NO_CONTENT, "[{n}] the owner's empty write");
+    }
+}
+
+/// The host operator holds no read-all: on a pattern-route verb its property write at an
+/// existing instance it cannot read is answered as at an absent instance, the answer a
+/// non-operator gets.
+#[tokio::test]
+async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the_absent_instance_answer() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(
+            b.store.clone(),
+            R3 { inherit: false, governed: false, atomic: false, js: false },
+            crate::policy::ObjectBinding::Strict,
+        )
+        .unwrap();
+        let fx = r3_fx(with_reset_policy(st, &["sub:ops"]));
+        let ops = tok("ops");
+        let coll = fx.p("coll");
+        fx.must_put(&fx.alice, &coll, r#"{"k":"v"}"#).await;
+        let (s, body) = upload_as(&fx.st, &format!("verb={coll}/%7Bid%7D:a&kind=action&wall_ms=30000"), &fx.alice, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] deploy the pattern verb: {body}");
+        let (hidden, nope) = (format!("{coll}/x"), format!("{coll}/nope"));
+        fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}"), &ops).await.0, StatusCode::NOT_FOUND, "[{n}] the operator cannot read it");
+        let meta = format!("/v1/{coll}/%7Bid%7D:a/meta");
+        let meta_before = get_as(&fx.st, &meta, &fx.alice).await;
+        assert_eq!(meta_before.0, StatusCode::OK, "[{n}] {}", meta_before.1);
+        for (who_name, who) in [("operator", &ops), ("non-operator", &fx.bob)] {
+            let mk = |obj: &str, prop: &str, method: &str| -> Request<Body> {
+                let (ct, body): (&str, &[u8]) = match (prop, method) {
+                    ("code", "PUT") => ("application/wasm", &demo),
+                    ("policy", "PUT") => ("application/json", br#"{"execute":["public"]}"#),
+                    _ => ("", b""),
+                };
+                raw_req(method, &format!("/v1/{obj}:a/{prop}"), Some(who), ct, body, &[])
+            };
+            for (prop, method) in [("code", "PUT"), ("code", "DELETE"), ("policy", "PUT")] {
+                let absent = answer(&fx.st, mk(&nope, prop, method), &nope).await;
+                assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {who_name} {method} :{prop} absent baseline: {}", absent.body);
+                assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
+                let h = answer(&fx.st, mk(&hidden, prop, method), &hidden).await;
+                assert_eq!(h, absent, "[{n}] {who_name} {method} :{prop}: a hidden instance answers as an absent one");
+            }
+        }
+        assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
+    }
 }
