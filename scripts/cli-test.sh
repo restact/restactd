@@ -1071,6 +1071,9 @@ for r in 'a?b:c' 'a/../b:c' 'a#b:c' 'a%2fb:c' 'a/b:c d'; do
   cli deploy "$T7/v.js" --verb "$r";                   own_usage "deploy --verb '$r' is refused locally"
 done
 cli deploy "$T7/nosuch.js" --verb docs:x;              own_usage "deploy of a missing file is refused locally"
+rm -f "$T7/fifo.js"; mkfifo "$T7/fifo.js"
+CLI_TMO=5 cli deploy "$T7/fifo.js" --verb docs:x;      own_usage "deploy of a FIFO is refused at once, not opened"
+rm -f "$T7/fifo.js"
 cli deploy "$T7/v.js" --verb docs:x --update --create-only; own_usage "deploy --update with --create-only is refused"
 unsent "deploy: none of the refused runs sent a module" POST /v1/modules "$n0"
 
@@ -1252,7 +1255,7 @@ eq "GUARD: no --limit sends no pageSize" "<none>" "$(rlast GET /v1 q:pageSize)"
 # I1: a total byte budget across pages (--max-bytes), and a repeated token.
 fmode h-pages-endless; : > "$RLOG"
 CLI_TMO=60 cli ls objects --max-bytes 20000
-rc_is "GUARD (I1): an endless listing of fresh tokens ends in exit 5 (today by the page limit)" 5
+rc_is "GUARD (I1): an endless listing of fresh tokens ends in exit 5 (by the byte budget)" 5
 err_has "I1: ...with the larger-than-max-bytes message" "larger than --max-bytes"
 np="$(rcount GET /v1)"
 [ "$np" -ge 1 ] && ok "GUARD (I1): the endless-pages fixture was reached ($np requests)" || bad "I1: the pages-endless intercept did not fire"

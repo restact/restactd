@@ -14,8 +14,8 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use restact::route::{drop_empty_segments, kind_for_route, CatalogEntry};
-use serde_json::{json, Value};
+use restact::route::{CatalogEntry, drop_empty_segments, kind_for_route};
+use serde_json::{Value, json};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
 /// The most pages `ls objects` follows before it gives up on a server that never stops.
@@ -230,17 +230,20 @@ fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
     }
 }
 
-/// Read a local file for upload, within the byte cap. The file is opened once and read through
-/// the cap, so a file that grows after the check cannot get past it.
+/// Read a local file for upload, within the byte cap. A non-regular file is refused before it
+/// is opened (opening a FIFO blocks until a writer appears); the type is checked again on the
+/// open handle, and the read goes through the cap, so a file swapped or grown after the first
+/// check cannot get past either.
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
     let cannot =
         |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
+    let not_a_file = || CliError::usage(format!("{} is not a file", sanitize_line(path)));
+    if !std::fs::metadata(path).map_err(cannot)?.is_file() {
+        return Err(not_a_file());
+    }
     let f = std::fs::File::open(path).map_err(cannot)?;
     if !f.metadata().map_err(cannot)?.is_file() {
-        return Err(CliError::usage(format!(
-            "{} is not a file",
-            sanitize_line(path)
-        )));
+        return Err(not_a_file());
     }
     read_capped(f, max).map_err(cannot)?.ok_or_else(|| {
         CliError::usage(format!(
