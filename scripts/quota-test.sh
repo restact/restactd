@@ -174,8 +174,10 @@ secs() { # secs <desc> <min-seconds> <curl-args...>: the call took at least that
 timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at its time limit is still charged
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" Ca="Authorization: Bearer $(mint carol)"
-  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=20000 RESTACT_WORKER_TIMEOUT_MS=20000 "$@" || return 1
-  local TW='wall_ms=20000&fuel=100000000000'
+  # The fuel ceiling is lifted far above anything 20s of wall clock can burn (the default 100G is
+  # ~11s of QuickJS on a fast CPU), so the wall clock, not the instruction budget, ends the spin.
+  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=20000 RESTACT_WORKER_TIMEOUT_MS=20000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
+  local TW='wall_ms=20000&fuel=100000000000000'
   local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
   local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a hook that spins to its time limit" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$SPIN" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$TW"
@@ -201,8 +203,9 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
   hq_start "$p" 1000000000 RESTACT_MAX_VERB_WALL_MS=60000 RESTACT_WORKER_TIMEOUT_MS=60000 "$@" || return 1
   local W='wall_ms=60000&fuel=100000000000'
-  # Finite but long: burns well over the cap and runs for several seconds, then returns normally.
-  local LONG='function invoke(i){ var x=0; for(var k=0;k<24000000;k++){ x=(x+k)%1000003; } obj.setAt("hqlog","n","1"); return String(x); }'
+  # Finite but long: spins for 6s of wall clock whatever the CPU speed (burns well over the cap),
+  # then returns normally.
+  local LONG='function invoke(i){ var x=0, e=Date.now()+6000; while(Date.now()<e){ for(var k=0;k<200000;k++){ x=(x+k)%1000003; } } obj.setAt("hqlog","n","1"); return String(x); }'
   local PING='function invoke(i){ return "pong"; }' POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
   code "[$p] bob deploys bobping:ping" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$PING" "$B/v1/modules?verb=bobping:ping&kind=action&exec=public&lang=text/javascript&$W"
