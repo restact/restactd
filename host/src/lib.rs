@@ -283,6 +283,11 @@ struct Backends {
     data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
 }
 
+/// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
+/// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
+/// `restore` all word it this way.
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
+
 /// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
 /// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
 pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
@@ -340,7 +345,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     if pg_url.is_some() {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL"
+            "fatal: {NO_POSTGRES_MESSAGE}"
         );
         std::process::exit(1);
     }
@@ -447,7 +452,7 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
             "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
-            path.display(),
+            datadir_lock::one_line(&path.display().to_string()),
             datadir_lock::RESTORE_MARKER,
             datadir_lock::interrupted_restore_source(path)
         );
@@ -1631,6 +1636,8 @@ async fn serve(
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
     let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
+    // A copy cut off by an earlier run left `.partial-*` behind; none can be running yet.
+    checkpoint::remove_stale_partials(&checkpoint_dir);
     match &checkpoint_policy {
         Some(subs) => println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",

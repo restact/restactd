@@ -2657,6 +2657,27 @@ fn ensure_regular_tree(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Copy one regular file. The source is opened without following a link and without blocking
+/// (`O_NOFOLLOW|O_NONBLOCK`) and the descriptor is `fstat`ed, so a file swapped for a symlink or a
+/// FIFO after the tree was checked is refused rather than followed or waited on. The copy gets the
+/// process's default file mode (`0o666 & !umask`), never the source's bits.
+fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let mut from = match fs::OpenOptions::new().read(true).custom_flags(flags).open(src) {
+        Ok(f) => f,
+        // ELOOP: the path is a symlink now.
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(not_regular(src)),
+        Err(e) => return Err(e),
+    };
+    if !from.metadata()?.is_file() {
+        return Err(not_regular(src));
+    }
+    let mut to = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    io::copy(&mut from, &mut to)?;
+    Ok(())
+}
+
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
@@ -2664,7 +2685,7 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     if meta.is_file() {
-        fs::copy(src, dst)?;
+        copy_file(src, dst)?;
     } else if meta.is_dir() {
         fs::create_dir_all(dst)?;
         for e in fs::read_dir(src)? {
@@ -2675,6 +2696,33 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(not_regular(src));
     }
     Ok(())
+}
+
+/// Flush everything written under `dir` to disk: one `syncfs` on the filesystem that holds it.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
+    let f = fs::File::open(dir)?;
+    rustix::fs::syncfs(&f).map_err(io::Error::from)
+}
+
+/// Flush everything written under `dir` to disk, file by file where there is no `syncfs`.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        let m = fs::symlink_metadata(&p)?;
+        if m.is_dir() {
+            sync_tree(&p)?;
+        } else if m.is_file() {
+            fs::File::open(&p)?.sync_all()?;
+        }
+    }
+    sync_dir(dir)
+}
+
+/// Flush a directory's entries (a rename into it) to disk.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
 }
 
 /// Copy `plan`'s artifacts into `dest` in the order given, calling `done` after each. A missing
@@ -2768,6 +2816,11 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
     for d in &deployments {
         wanted.insert(d.sha256.clone());
         wanted.extend(d.source_sha256.clone());
+        // The history ring names the blobs a rollback would redeploy (ADR-0089).
+        for h in &d.history {
+            wanted.insert(h.sha256.clone());
+            wanted.extend(h.source_sha256.clone());
+        }
     }
     match fs::read_dir(dir.join("state")) {
         Ok(entries) => {

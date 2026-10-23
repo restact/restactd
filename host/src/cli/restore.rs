@@ -1,27 +1,43 @@
-//! `restactd restore` (restact#522, ADR-0125): replace a stopped host's store with a snapshot.
+//! `restactd restore` (restact#522, ADR-0125 D3): replace a stopped host's store with a snapshot.
 //!
-//! The steps, in order, with the directory lock held throughout:
+//! The steps, in order, with the directory lock held from step 3:
 //!
-//! 1. roll back an interrupted restore, if a `RESTORE-IN-PROGRESS.json` marker is found;
-//! 2. copy the snapshot's artifacts into `<data-dir>/.restore-staging-<ts>/` and verify the copy
-//!    (nothing live is touched until it passes);
-//! 3. write the marker, move every current artifact (and `page-token.key`) into
-//!    `<data-dir>/pre-restore-<ts>/`, then rename the staged artifacts into place and remove the
-//!    marker.
+//! 1. `--from` must be a snapshot outside the data directory's store artifacts;
+//! 2. the data directory is created if missing, and must be a store root, hold a restore marker or
+//!    hold nothing but the entries a data directory may carry;
+//! 3. the lock;
+//! 4. an interrupted restore (a `RESTORE-IN-PROGRESS.json` marker) is rolled back, and a staging
+//!    directory no marker names is removed;
+//! 5. the snapshot's artifacts are copied into `<data-dir>/.restore-staging-<ts>/` and verified;
+//! 6. the marker is written, every current artifact is renamed into `<data-dir>/pre-restore-<ts>/`
+//!    (phase A) and every staged artifact is renamed into place, `format.json` first (phase B);
+//!    removing the marker is the commit point.
 //!
-//! Everything is a rename inside the data directory, so each step is atomic and a crash leaves the
-//! marker for the next run to roll back. The previous state is kept and never deleted here.
+//! Every step is a rename that first checks where its artifact is, so a run cut off anywhere is
+//! finished or undone by the next run from the same marker. The marker holds only `ts` and `from`:
+//! the directories are derived from `ts` here and never read from the marker.
 
 use std::path::{Path, PathBuf};
 
-use super::checkpoint::{data_dir, fail, inside_artifacts};
+use super::checkpoint::{data_dir, fail, inside_artifacts, is_store_root};
 use super::healthcheck::Failure;
-use crate::datadir_lock::{acquire_offline, FlockProbe, OfflineRefusal, RESTORE_MARKER};
-use crate::store::{copy_store_root, verify_store_root, write_atomic, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS};
+use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, RESTORE_MARKER};
+use crate::store::{
+    copy_store_root, sync_dir, sync_tree, verify_store_root, write_atomic, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS,
+};
 
-/// A file inside the previous-state directory, written once every artifact has been moved aside.
-/// It tells a rollback whether the staged artifacts may already have been renamed into place.
-const MOVED_ASIDE: &str = ".moved-aside";
+const STAGING_PREFIX: &str = ".restore-staging-";
+const PRE_PREFIX: &str = "pre-restore-";
+
+/// Phase B installs `format.json` first, then the rest; the rollback undoes them in reverse, so
+/// `format.json` goes back to staging last.
+const INSTALL_ORDER: [&str; 7] = ["format.json", "blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json"];
+
+/// Entries a data directory without a store may hold (D3 step 2).
+const ALLOWED_BESIDES: [&str; 4] = ["lost+found", "locks", "snapshots", PAGE_TOKEN_KEY_FILE];
+
+/// The most marker text the command reads.
+const MARKER_CAP: u64 = 64 * 1024;
 
 pub(super) struct Args {
     pub(super) from: PathBuf,
@@ -36,7 +52,18 @@ fn io_fail(what: &str, e: std::io::Error) -> Failure {
     fail(1, format!("{what}: {e}"))
 }
 
-/// Remove a file, a symlink or a directory tree, whichever `path` is. A missing path is fine.
+/// Whether anything stands at `path`, without following a link.
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A real directory (not a link to one).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+/// Remove a file, a link or a directory tree, whichever `path` is, without following a link. A
+/// missing path is fine.
 fn remove_any(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
@@ -46,100 +73,196 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
-/// Create `<parent>/<prefix><ts>` (with a numeric suffix if taken) and return it.
-fn create_unique_dir(parent: &Path, prefix: &str, ts: u64) -> std::io::Result<PathBuf> {
-    for n in 0u32.. {
-        let name = if n == 0 { format!("{prefix}{ts}") } else { format!("{prefix}{ts}-{n}") };
-        let p = parent.join(name);
-        match std::fs::create_dir(&p) {
-            Ok(()) => return Ok(p),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
+/// Rename `from` to `to`, which must not exist.
+fn move_to(from: &Path, to: &Path) -> Result<(), String> {
+    if exists(to) {
+        return Err(format!("{} is in the way of {}", one_line(&to.display().to_string()), one_line(&from.display().to_string())));
     }
-    Err(std::io::Error::other("no free directory name"))
+    std::fs::rename(from, to)
+        .map_err(|e| format!("cannot move {} to {}: {e}", one_line(&from.display().to_string()), one_line(&to.display().to_string())))
 }
 
-/// A marker path must name a direct child of the data directory with the expected prefix, so a
-/// forged marker cannot steer the rollback outside it.
-fn marker_child(data: &Path, raw: Option<&str>, prefix: &str) -> Result<PathBuf, Failure> {
-    let bad = || {
+/// `<digits>` or `<digits>-<digits>`: the only `ts` this command writes.
+fn valid_ts(ts: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    match ts.split_once('-') {
+        None => digits(ts),
+        Some((a, b)) => digits(a) && digits(b),
+    }
+}
+
+/// What an interrupted restore's marker says.
+struct Marker {
+    ts: String,
+}
+
+impl Marker {
+    fn staging(&self, data: &Path) -> PathBuf {
+        data.join(format!("{STAGING_PREFIX}{}", self.ts))
+    }
+    fn previous(&self, data: &Path) -> PathBuf {
+        data.join(format!("{PRE_PREFIX}{}", self.ts))
+    }
+}
+
+fn marker_body(ts: &str, from: &Path) -> String {
+    serde_json::json!({ "ts": ts, "from": from.display().to_string() }).to_string()
+}
+
+/// Read the marker through a size cap, without following a link; its `ts` must be in this
+/// command's format. Anything else is unreadable (exit 1, nothing touched).
+fn read_marker(data: &Path) -> Result<Marker, Failure> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = data.join(RESTORE_MARKER);
+    let unreadable = |why: String| {
         fail(
             1,
             format!(
-                "{} is damaged (it must name a {prefix}* directory inside {}); inspect it, move it aside and run the command again",
-                data.join(RESTORE_MARKER).display(),
-                data.display()
+                "{} is unreadable ({why}); inspect it, move it aside and run the command again",
+                one_line(&path.display().to_string())
             ),
         )
     };
-    let path = PathBuf::from(raw.ok_or_else(bad)?);
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?;
-    let parent = path.parent().ok_or_else(bad)?;
-    let same = std::fs::canonicalize(parent).ok() == std::fs::canonicalize(data).ok();
-    if !name.starts_with(prefix) || !same {
-        return Err(bad());
+    let flags = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(&path)
+        .map_err(|e| unreadable(e.to_string()))?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(unreadable("not a regular file".into()));
     }
-    Ok(path)
+    let mut buf = Vec::new();
+    f.take(MARKER_CAP).read_to_end(&mut buf).map_err(|e| unreadable(e.to_string()))?;
+    let v: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| unreadable(format!("not valid JSON: {e}")))?;
+    let ts = v.get("ts").and_then(|t| t.as_str()).filter(|t| valid_ts(t)).ok_or_else(|| unreadable("no usable ts".into()))?;
+    Ok(Marker { ts: ts.to_string() })
 }
 
-/// Undo an interrupted restore: move the previous artifacts back over whatever stands in their
-/// place, drop artifacts that came from the staged copy, remove the staging directory and the
-/// marker.
-fn roll_back(data: &Path) -> Result<(), Failure> {
-    let marker = data.join(RESTORE_MARKER);
-    let raw = std::fs::read(&marker).map_err(|e| io_fail("cannot read the restore marker", e))?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
-        fail(1, format!("{} is not valid JSON ({e}); inspect it, move it aside and run the command again", marker.display()))
-    })?;
-    let staging = marker_child(data, v.get("staging").and_then(|s| s.as_str()), ".restore-staging-")?;
-    let previous = marker_child(data, v.get("previous").and_then(|s| s.as_str()), "pre-restore-")?;
-    let moved_aside = exists(&previous.join(MOVED_ASIDE));
-    for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
-        let kept = previous.join(name);
-        let live = data.join(name);
-        if exists(&kept) {
-            remove_any(&live).map_err(|e| io_fail(&format!("cannot clear {}", live.display()), e))?;
-            std::fs::rename(&kept, &live).map_err(|e| io_fail(&format!("cannot move {} back", kept.display()), e))?;
-        } else if moved_aside && *name != PAGE_TOKEN_KEY_FILE {
-            // Every original artifact was moved aside, so one standing here came from the staged
-            // copy and the original had none.
-            remove_any(&live).map_err(|e| io_fail(&format!("cannot clear {}", live.display()), e))?;
+/// Undo an interrupted restore. Staging tells which side of phase B the run reached: a verified
+/// staged copy always holds `format.json`, phase B moves it out first and this moves it back last,
+/// so staging holds it exactly when no live artifact came from staging. Nothing is deleted until
+/// every original is back.
+fn roll_back(data: &Path, marker: &Marker) -> Result<(), String> {
+    let staging = marker.staging(data);
+    let previous = marker.previous(data);
+    let staged_has_format = std::fs::symlink_metadata(staging.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false);
+    if !staged_has_format {
+        // Every live artifact came from staging: send each back, `format.json` last.
+        for name in INSTALL_ORDER.iter().rev() {
+            let live = data.join(name);
+            if exists(&live) {
+                move_to(&live, &staging.join(name))?;
+            }
         }
     }
-    remove_any(&staging).map_err(|e| io_fail("cannot remove the staging directory", e))?;
-    let _ = std::fs::remove_file(previous.join(MOVED_ASIDE));
+    if is_real_dir(&previous) {
+        for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
+            let kept = previous.join(name);
+            if exists(&kept) {
+                move_to(&kept, &data.join(name))?;
+            }
+        }
+    }
+    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
+    remove_any(&data.join(RESTORE_MARKER)).map_err(|e| format!("cannot remove the restore marker: {e}"))?;
+    remove_any(&staging).map_err(|e| format!("cannot remove the staging directory: {e}"))?;
+    // Empty now; a pre-restore directory that holds anything else is left for the operator.
     let _ = std::fs::remove_dir(&previous);
-    remove_any(&marker).map_err(|e| io_fail("cannot remove the restore marker", e))
+    Ok(())
+}
+
+/// Step 4: finish off whatever an earlier run left behind.
+fn recover(data: &Path) -> Result<(), Failure> {
+    if restore_marker_present(data) {
+        let marker = read_marker(data)?;
+        let (staging, previous) = (marker.staging(data), marker.previous(data));
+        if !is_real_dir(&staging) {
+            return Err(fail(
+                1,
+                format!(
+                    "{} names a staging directory ({}) that is not there as a directory; inspect it, move it aside and run the command again",
+                    one_line(&data.join(RESTORE_MARKER).display().to_string()),
+                    one_line(&staging.display().to_string())
+                ),
+            ));
+        }
+        if exists(&previous) && !is_real_dir(&previous) {
+            return Err(fail(
+                1,
+                format!("{} is not a directory; inspect it and run the command again", one_line(&previous.display().to_string())),
+            ));
+        }
+        roll_back(data, &marker).map_err(|e| fail(1, format!("rolling back the interrupted restore failed ({e}); run the command again")))?;
+    }
+    // A staging directory no marker names is a copy that never reached its marker.
+    if let Ok(entries) = std::fs::read_dir(data) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(STAGING_PREFIX) {
+                remove_any(&e.path()).map_err(|e| io_fail("cannot remove a leftover staging directory", e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Step 2 on an existing directory: a store root, one holding a marker, or one holding only what a
+/// data directory may carry.
+fn check_data_dir_contents(dir: &Path) -> Result<(), Failure> {
+    if is_store_root(dir) || restore_marker_present(dir) {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", one_line(&dir.display().to_string()))))?;
+    for e in entries {
+        let e = e.map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", one_line(&dir.display().to_string()))))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ok = ALLOWED_BESIDES.contains(&name.as_str()) || name.starts_with(PRE_PREFIX) || name.starts_with(STAGING_PREFIX);
+        if !ok {
+            return Err(fail(
+                2,
+                format!(
+                    "RESTACT_DATA_DIR {} is neither a store nor empty (it holds {}); refusing to restore into it",
+                    one_line(&dir.display().to_string()),
+                    one_line(&name)
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run(args: Args) -> Result<Done, Failure> {
-    let dir = data_dir("restore into")?;
-    let data = std::fs::canonicalize(&dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", dir.display())))?;
+    let dir = data_dir("restore into", true)?;
+    let shown = |p: &Path| one_line(&p.display().to_string());
     let from = match std::fs::canonicalize(&args.from) {
         Ok(p) => p,
-        Err(e) => return Err(fail(2, format!("--from {} cannot be used: {e}", args.from.display()))),
+        Err(e) => return Err(fail(2, format!("--from {} cannot be used: {e}", shown(&args.from)))),
     };
     if !from.is_dir() {
-        return Err(fail(2, format!("--from {} is not a directory", args.from.display())));
+        return Err(fail(2, format!("--from {} is not a directory", shown(&args.from))));
     }
-    if from == data {
-        return Err(fail(2, format!("--from {} is the data directory itself", args.from.display())));
-    }
-    if inside_artifacts(&from, &data) {
-        return Err(fail(2, format!("--from {} lies inside the store artifacts of {}", args.from.display(), data.display())));
+    let data = std::fs::canonicalize(&dir).ok();
+    if let Some(data) = &data {
+        if from == *data {
+            return Err(fail(2, format!("--from {} is the data directory itself", shown(&args.from))));
+        }
+        if inside_artifacts(&from, data) {
+            return Err(fail(2, format!("--from {} lies inside the store artifacts of {}", shown(&args.from), shown(data))));
+        }
     }
     if !from.join(FORMAT_FILE).is_file() {
         // A diagnostic in-memory dump, or not a store at all: say which, touch nothing.
         return Err(fail(1, verify_store_root(&from).err().unwrap_or_else(|| "not a store root".into())));
     }
+    if data.is_some() {
+        check_data_dir_contents(&dir)?;
+    } else {
+        // D3.2: a missing data directory is created, so a restore onto a fresh volume works.
+        std::fs::create_dir_all(&dir).map_err(|e| fail(2, format!("cannot create RESTACT_DATA_DIR {}: {e}", shown(&dir))))?;
+    }
     let lock = match acquire_offline(&dir, "restore", &FlockProbe) {
         Ok(l) => l,
-        Err(e @ OfflineRefusal::Busy { .. }) => return Err(fail(6, e.to_string())),
         Err(e) => return Err(fail(e.exit_code() as u8, e.to_string())),
     };
     let result = restore_locked(&dir, &args.from, &from);
@@ -147,55 +270,81 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
     result
 }
 
-fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Failure> {
-    if crate::datadir_lock::restore_marker_present(dir) {
-        roll_back(dir)?;
+/// A `ts` for which neither derived directory exists: the unix time, with a counter when two
+/// restores share a second.
+fn pick_ts(data: &Path) -> String {
+    let now = crate::store::now_unix();
+    for n in 0u32.. {
+        let ts = if n == 0 { now.to_string() } else { format!("{now}-{n}") };
+        let m = Marker { ts: ts.clone() };
+        if !exists(&m.staging(data)) && !exists(&m.previous(data)) {
+            return ts;
+        }
     }
-    let ts = crate::store::now_unix();
-    let staging =
-        create_unique_dir(dir, ".restore-staging-", ts).map_err(|e| io_fail("cannot create the staging directory", e))?;
+    now.to_string()
+}
+
+fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Failure> {
+    recover(dir)?;
+    // Step 5: the staging directory is created create-new; a lost race picks the next counter.
+    let (marker, staging) = loop {
+        let m = Marker { ts: pick_ts(dir) };
+        let st = m.staging(dir);
+        match std::fs::create_dir(&st) {
+            Ok(()) => break (m, st),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_fail("cannot create the staging directory", e)),
+        }
+    };
     let abandon = |msg: String| {
         let _ = remove_any(&staging);
         fail(1, msg)
     };
     copy_store_root(from, &staging).map_err(|e| abandon(format!("copying the snapshot failed: {e}")))?;
+    // Step 6.
     verify_store_root(&staging).map_err(|e| abandon(format!("the snapshot failed verification: {e}")))?;
+    sync_tree(&staging).map_err(|e| abandon(format!("cannot flush the staged copy: {e}")))?;
 
-    let previous = create_unique_dir(dir, "pre-restore-", ts).map_err(|e| abandon(format!("cannot create the pre-restore directory: {e}")))?;
-    let marker = dir.join(RESTORE_MARKER);
-    let body = serde_json::json!({ "from": from, "staging": staging, "previous": previous }).to_string();
-    if let Err(e) = write_atomic(&marker, body.as_bytes()) {
-        let _ = std::fs::remove_dir(&previous);
-        return Err(abandon(format!("cannot write the restore marker: {e}")));
-    }
-    // From here a failure leaves the marker, so the next run rolls back; try to do that now.
+    // Step 7: the marker, then phase A, then phase B.
+    let marker_path = dir.join(RESTORE_MARKER);
+    write_atomic(&marker_path, marker_body(&marker.ts, from).as_bytes())
+        .and_then(|()| sync_dir(dir))
+        .map_err(|e| {
+            let _ = remove_any(&marker_path);
+            abandon(format!("cannot write the restore marker: {e}"))
+        })?;
+    let previous = marker.previous(dir);
     let swap = || -> Result<(), String> {
+        std::fs::create_dir(&previous).map_err(|e| format!("cannot create {}: {e}", one_line(&previous.display().to_string())))?;
         for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
             let live = dir.join(name);
             if exists(&live) {
-                std::fs::rename(&live, previous.join(name)).map_err(|e| format!("cannot move {} aside: {e}", live.display()))?;
+                move_to(&live, &previous.join(name))?;
             }
         }
-        std::fs::write(previous.join(MOVED_ASIDE), b"").map_err(|e| format!("cannot record the move-aside: {e}"))?;
-        for name in STORE_ARTIFACTS {
+        for name in INSTALL_ORDER {
             let staged = staging.join(name);
             if exists(&staged) {
-                std::fs::rename(&staged, dir.join(name)).map_err(|e| format!("cannot move {} into place: {e}", staged.display()))?;
+                move_to(&staged, &dir.join(name))?;
             }
         }
-        Ok(())
+        sync_dir(dir).map_err(|e| format!("cannot flush the data directory: {e}"))
     };
     if let Err(msg) = swap() {
-        return Err(match roll_back(dir) {
+        return Err(match roll_back(dir, &marker) {
             Ok(()) => fail(1, format!("{msg}; the previous state was put back")),
-            Err(f) => fail(
+            Err(why) => fail(
                 1,
-                format!("{msg}; rolling back failed ({}); run `restactd restore --from {}` to finish", f.msg, shown_from.display()),
+                format!(
+                    "{msg}; rolling back failed ({why}); run `restactd restore --from {}` to finish",
+                    one_line(&shown_from.display().to_string())
+                ),
             ),
         });
     }
-    let _ = std::fs::remove_file(previous.join(MOVED_ASIDE));
-    remove_any(&marker).map_err(|e| io_fail("cannot remove the restore marker", e))?;
-    let _ = std::fs::remove_dir_all(&staging);
+    // The commit point is the marker's removal; the staging directory is empty by now.
+    remove_any(&marker_path).map_err(|e| io_fail("cannot remove the restore marker", e))?;
+    let _ = sync_dir(dir);
+    let _ = remove_any(&staging);
     Ok(Done { from: shown_from.to_path_buf(), previous })
 }

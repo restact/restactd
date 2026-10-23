@@ -136,7 +136,7 @@ impl std::fmt::Display for ServerRefusal {
 }
 
 /// Text from the lock file or a path, with control characters escaped so a refusal stays one line.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
             if c.is_control() {
@@ -186,14 +186,6 @@ pub(crate) enum OfflineRefusal {
 }
 
 impl OfflineRefusal {
-    /// Whether the recorded holder is another restactd command (not a server, and not unknown).
-    pub(crate) fn held_by_command(&self) -> bool {
-        matches!(
-            self,
-            OfflineRefusal::Busy { holder: Some(h), .. } if matches!(h.as_str(), "checkpoint" | "restore" | "reown")
-        )
-    }
-
     /// ADR-0125 D4: busy is 6, a filesystem that cannot lock is 3.
     pub(crate) fn exit_code(&self) -> i32 {
         match self {

@@ -1612,7 +1612,9 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL",
+        // The text is `lib.rs`'s `NO_POSTGRES_MESSAGE`, shared with `restactd checkpoint` and `restore`
+        // (restact#522); the byte-identical line is still pinned at process level above.
+        fragment: "fatal: {NO_POSTGRES_MESSAGE}",
         level: "error",
         target: "TARGET_BOOT",
         args: "",

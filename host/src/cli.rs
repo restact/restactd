@@ -56,8 +56,11 @@ enum Cmd {
     /// asks that server (POST /admin/checkpoint on the loopback form of RESTACT_BIND), so
     /// RESTACT_ADMIN_CHECKPOINT and, under auth, a bearer apply. The snapshot path is printed alone
     /// on stdout. Exit codes: 0 done; 1 failed; 2 usage or configuration; 3 not available
-    /// (PostgreSQL, no endpoint, no file locks); 4 the server refused the bearer; 5 a server holds
-    /// the directory but nothing answers; 6 another restactd command holds it.
+    /// (PostgreSQL, no endpoint, no file locks); 4 the server refused the bearer; 5 transport: a
+    /// server holds the directory but nothing answers, or --timeout passed before it replied (the
+    /// server still finishes the snapshot and announces it on @host/checkpoint); 6 busy: another
+    /// restactd command holds the directory, a server that is not yet or no longer serving does,
+    /// or the server answered 409 because a reset or another checkpoint is running.
     Checkpoint {
         /// Write the snapshot to DIR, which must not exist (default: the checkpoint directory)
         #[arg(long, value_name = "DIR")]
@@ -161,7 +164,7 @@ fn run_checkpoint(args: checkpoint::Args, json: bool) -> std::process::ExitCode 
             std::process::ExitCode::SUCCESS
         }
         Err(f) => {
-            let msg = f.msg;
+            let msg = crate::datadir_lock::one_line(&f.msg);
             eprintln!("restactd checkpoint: {msg}");
             std::process::ExitCode::from(f.code)
         }
@@ -185,7 +188,7 @@ fn run_restore(args: restore::Args, json: bool) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(f) => {
-            let msg = f.msg;
+            let msg = crate::datadir_lock::one_line(&f.msg);
             eprintln!("restactd restore: {msg}");
             std::process::ExitCode::from(f.code)
         }

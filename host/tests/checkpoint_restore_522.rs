@@ -1516,11 +1516,13 @@ fn i2_a_symlinked_pre_restore_or_staging_directory_is_refused() {
             "previous": dp.join(format!("pre-restore-{TS}")),
         });
         std::fs::write(dp.join(MARKER), body.to_string()).unwrap();
-        let (before_d, before_out) = (tree_nf(dp), tree(outside.path(), false));
+        // `locks/` is not a store artifact: D3 step 3 takes the lock before step 4 reads the marker.
+        let no_locks = |t: Tree| -> Tree { t.into_iter().filter(|(k, _)| k != "locks/" && !k.starts_with("locks/")).collect() };
+        let (before_d, before_out) = (no_locks(tree_nf(dp)), tree(outside.path(), false));
         let o = restore(dp, &s);
         assert_eq!(o.code, 1, "{which} as a symlink: {}", o.dump());
         assert_eq!(o.stdout, "", "{which}");
-        assert_eq!(tree_nf(dp), before_d, "{which}: the data directory is untouched");
+        assert_eq!(no_locks(tree_nf(dp)), before_d, "{which}: the data directory is untouched");
         assert_eq!(tree(outside.path(), false), before_out, "{which}: nothing outside was touched");
     }
 }

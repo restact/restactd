@@ -10,9 +10,12 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::healthcheck::{targets, Failure};
-use crate::datadir_lock::{acquire_offline, FlockProbe, OfflineRefusal};
-use crate::store::{copy_store_root, verify_store_root, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS};
+use super::healthcheck::Failure;
+use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
+use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
+use crate::store::{
+    copy_store_root, sync_dir, sync_tree, verify_store_root, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS,
+};
 
 /// What the command line asked for.
 pub(super) struct Args {
@@ -37,9 +40,10 @@ pub(super) fn fail(code: u8, msg: impl Into<String>) -> Failure {
 
 /// The store decision both commands share: PostgreSQL is backed up with its own tools, a build
 /// without PostgreSQL refuses the variable as the server does, and no `RESTACT_DATA_DIR` means an
-/// in-memory host with nothing durable. Nothing connects to a database. The directory must exist:
-/// taking the lock would otherwise create it.
-pub(super) fn data_dir(what: &str) -> Result<PathBuf, Failure> {
+/// in-memory host with nothing durable. Nothing connects to a database. The directory must exist
+/// (taking the lock would otherwise create it) unless `may_be_missing`, which `restore` sets: it
+/// creates a missing one.
+pub(super) fn data_dir(what: &str, may_be_missing: bool) -> Result<PathBuf, Failure> {
     if crate::env_opt("RESTACT_DATABASE_URL").is_some() {
         return Err(if cfg!(feature = "postgres") {
             fail(
@@ -48,10 +52,7 @@ pub(super) fn data_dir(what: &str) -> Result<PathBuf, Failure> {
             )
         } else {
             // The same refusal the server gives at boot (restact#477), without its `fatal:` prefix.
-            fail(
-                2,
-                "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL",
-            )
+            fail(2, crate::NO_POSTGRES_MESSAGE)
         });
     }
     let Some(dir) = crate::env_opt("RESTACT_DATA_DIR") else {
@@ -61,11 +62,18 @@ pub(super) fn data_dir(what: &str) -> Result<PathBuf, Failure> {
         ));
     };
     let dir = PathBuf::from(dir);
+    let shown = one_line(&dir.display().to_string());
     match std::fs::metadata(&dir) {
         Ok(m) if m.is_dir() => Ok(dir),
-        Ok(_) => Err(fail(2, format!("RESTACT_DATA_DIR {} is not a directory", dir.display()))),
-        Err(e) => Err(fail(2, format!("RESTACT_DATA_DIR {} cannot be read: {e}", dir.display()))),
+        Ok(_) => Err(fail(2, format!("RESTACT_DATA_DIR {shown} is not a directory"))),
+        Err(e) if may_be_missing && e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(fail(2, format!("RESTACT_DATA_DIR {shown} cannot be read: {e}"))),
     }
+}
+
+/// Whether `dir` holds a regular `format.json`: the mark of a filesystem store root.
+pub(super) fn is_store_root(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
 }
 
 /// Whether `path` is one of the store artifacts of `data` (or inside one). Both are canonical.
@@ -73,18 +81,52 @@ pub(super) fn inside_artifacts(path: &Path, data: &Path) -> bool {
     STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()).any(|a| path.starts_with(data.join(a)))
 }
 
+/// A path for a message: control characters escaped, so it stays on one line.
+pub(super) fn shown(p: &Path) -> String {
+    one_line(&p.display().to_string())
+}
+
+/// A path that may not exist yet, made absolute and resolved through its deepest existing
+/// ancestor (links and `..` included), without creating anything.
+fn resolve_loose(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                if part == ".." {
+                    out.pop();
+                } else if part != "." {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(p)) => {
+                rest.push(n.to_os_string());
+                cur = p;
+            }
+            _ => return abs,
+        }
+    }
+}
+
 /// A path that does not exist yet, resolved through its parent: the parent must exist.
 fn resolve_new(flag: &str, path: &Path) -> Result<PathBuf, Failure> {
-    let name = path.file_name().ok_or_else(|| fail(2, format!("{flag} {} has no final name", path.display())))?;
+    let name = path.file_name().ok_or_else(|| fail(2, format!("{flag} {} has no final name", shown(path))))?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    let parent_arg = parent.to_path_buf();
     let parent = std::fs::canonicalize(parent).map_err(|e| {
-        fail(2, format!("{flag} {}: the parent directory {} cannot be used: {e}", path.display(), parent.display()))
+        fail(2, format!("{flag} {}: the parent directory {} cannot be used: {e}", shown(path), shown(&parent_arg)))
     })?;
     if !parent.is_dir() {
-        return Err(fail(2, format!("{flag} {}: {} is not a directory", path.display(), parent.display())));
+        return Err(fail(2, format!("{flag} {}: {} is not a directory", shown(path), shown(&parent))));
     }
     Ok(parent.join(name))
 }
@@ -93,25 +135,13 @@ fn resolve_new(flag: &str, path: &Path) -> Result<PathBuf, Failure> {
 /// it must not lie inside the store artifacts. Returns the path to write to.
 fn check_out(out: &Path, data: &Path) -> Result<PathBuf, Failure> {
     if std::fs::symlink_metadata(out).is_ok() {
-        return Err(fail(2, format!("--out {} already exists", out.display())));
+        return Err(fail(2, format!("--out {} already exists", shown(out))));
     }
     let resolved = resolve_new("--out", out)?;
     if inside_artifacts(&resolved, data) {
-        return Err(fail(2, format!("--out {} lies inside the store artifacts of {}", out.display(), data.display())));
+        return Err(fail(2, format!("--out {} lies inside the store artifacts of {}", shown(out), shown(data))));
     }
     Ok(resolved)
-}
-
-fn now() -> u64 {
-    crate::store::now_unix()
-}
-
-/// A snapshot name in `dir` the way the server names them, with the first free sequence number.
-fn fresh_name(dir: &Path, ts: u64) -> String {
-    (0u64..)
-        .map(|n| format!("checkpoint-{ts}-{n}"))
-        .find(|name| std::fs::symlink_metadata(dir.join(name)).is_err())
-        .unwrap_or_else(|| format!("checkpoint-{ts}-0"))
 }
 
 pub(super) fn run(args: Args) -> Result<Done, Failure> {
@@ -119,8 +149,23 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
         Ok(t) => t.unwrap_or(DEFAULT_TIMEOUT),
         Err(msg) => return Err(fail(2, msg)),
     };
-    let dir = data_dir("checkpoint")?;
-    let data = std::fs::canonicalize(&dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", dir.display())))?;
+    let dir = data_dir("checkpoint", false)?;
+    // Before the lock file or anything else is created (ADR-0125 D2): a restore marker, then a
+    // directory that is not a store root.
+    if restore_marker_present(&dir) {
+        return Err(fail(
+            1,
+            format!(
+                "data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from <snapshot>` first",
+                shown(&dir),
+                crate::datadir_lock::RESTORE_MARKER
+            ),
+        ));
+    }
+    if !is_store_root(&dir) {
+        return Err(fail(2, format!("RESTACT_DATA_DIR {} is not a store root (it has no {FORMAT_FILE})", shown(&dir))));
+    }
+    let data = std::fs::canonicalize(&dir).map_err(|e| fail(2, format!("RESTACT_DATA_DIR {}: {e}", shown(&dir))))?;
     let out = match &args.out {
         Some(o) => Some((o.clone(), check_out(o, &data)?)),
         None => None,
@@ -132,50 +177,95 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
             drop(lock);
             r
         }
-        Err(e @ OfflineRefusal::Unsupported(_)) => Err(fail(e.exit_code() as u8, e.to_string())),
-        Err(e) if e.held_by_command() => Err(fail(6, e.to_string())),
-        Err(OfflineRefusal::Busy { .. }) => live(&dir, &args, out, timeout, started),
+        Err(OfflineRefusal::Busy { holder: Some(h), .. }) if h == "server" => live(&dir, &args, out, timeout, started),
+        // Any other holder text (`starting`, `stopping`, an offline command, nothing readable) is
+        // another holder, never a server to send a bearer to.
+        Err(e) => Err(fail(e.exit_code() as u8, e.to_string())),
     }
 }
 
+fn now() -> u64 {
+    crate::store::now_unix()
+}
+
+/// A snapshot name in `dir` the way the server names them, with the first free sequence number.
+fn fresh_name(dir: &Path, ts: u64) -> String {
+    (0u64..)
+        .map(|n| format!("checkpoint-{ts}-{n}"))
+        .find(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_err()
+                && std::fs::symlink_metadata(dir.join(format!("{PARTIAL_PREFIX}{name}"))).is_err()
+        })
+        .unwrap_or_else(|| format!("checkpoint-{ts}-0"))
+}
+
+/// Where a snapshot is written and what it is called: `dest` takes its name from a rename of
+/// `partial`, a sibling in the same directory (ADR-0125 D2).
+struct Target {
+    shown: PathBuf,
+    dest: PathBuf,
+    partial: PathBuf,
+    /// The checkpoint directory to prune, for a snapshot named by the server's scheme.
+    retention: Option<PathBuf>,
+}
+
+/// The sibling a `--out` copy is written into.
+fn out_target(shown: PathBuf, resolved: PathBuf) -> Target {
+    let name = resolved.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
+    let partial = parent.join(format!(".{name}.partial-{}", std::process::id()));
+    Target { shown, dest: resolved, partial, retention: None }
+}
+
+/// Copy with `fill`, then stamp, verify, flush and give the snapshot its name. A failure removes
+/// the partial directory.
+fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), Failure> {
+    // A leftover from an earlier process with this pid is not ours to extend.
+    let _ = std::fs::remove_dir_all(&t.partial);
+    let run = || -> Result<(), String> {
+        fill(&t.partial)?;
+        write_stamp(&t.partial, created, reason).map_err(|e| format!("cannot stamp the snapshot: {e}"))?;
+        verify_store_root(&t.partial).map_err(|e| format!("the snapshot failed verification: {e}"))?;
+        sync_tree(&t.partial).map_err(|e| format!("cannot flush the snapshot: {e}"))?;
+        std::fs::rename(&t.partial, &t.dest).map_err(|e| format!("cannot name the snapshot: {e}"))?;
+        sync_dir(t.dest.parent().unwrap_or(Path::new("."))).map_err(|e| format!("cannot flush the snapshot's directory: {e}"))
+    };
+    run().map_err(|msg| {
+        let _ = std::fs::remove_dir_all(&t.partial);
+        fail(1, msg)
+    })
+}
+
 /// The directory is free: copy the artifacts here, under the lock.
-fn offline(
-    dir: &Path,
-    data: &Path,
-    out: Option<(PathBuf, PathBuf)>,
-    started: Instant,
-) -> Result<Done, Failure> {
+fn offline(dir: &Path, data: &Path, out: Option<(PathBuf, PathBuf)>, started: Instant) -> Result<Done, Failure> {
     let created = now();
-    let (shown, dest, retention) = match out {
-        Some((shown, resolved)) => (shown, resolved, None),
+    let target = match out {
+        Some((shown, resolved)) => out_target(shown, resolved),
         None => {
             let ckpt = crate::checkpoint_dir_setting(Some(&dir.to_string_lossy()));
-            std::fs::create_dir_all(&ckpt)
-                .map_err(|e| fail(1, format!("cannot create the checkpoint directory {}: {e}", ckpt.display())))?;
-            let canon = std::fs::canonicalize(&ckpt).unwrap_or_else(|_| ckpt.clone());
-            if inside_artifacts(&canon, data) {
+            // Checked before anything is created: a directory inside the artifacts would be
+            // copied into itself, and `wipe_all` would remove it.
+            if inside_artifacts(&resolve_loose(&ckpt), data) {
                 return Err(fail(
                     2,
-                    format!("RESTACT_CHECKPOINT_DIR {} lies inside the store artifacts of {}", ckpt.display(), data.display()),
+                    format!("RESTACT_CHECKPOINT_DIR {} lies inside the store artifacts of {}", shown(&ckpt), shown(data)),
                 ));
             }
-            let dest = ckpt.join(fresh_name(&ckpt, created));
-            (dest.clone(), dest, Some(ckpt))
+            std::fs::create_dir_all(&ckpt)
+                .map_err(|e| fail(1, format!("cannot create the checkpoint directory {}: {e}", shown(&ckpt))))?;
+            remove_stale_partials(&ckpt);
+            let name = fresh_name(&ckpt, created);
+            let dest = ckpt.join(&name);
+            Target { shown: dest.clone(), partial: ckpt.join(format!("{PARTIAL_PREFIX}{name}")), dest, retention: Some(ckpt) }
         }
     };
-    copy_store_root(data, &dest).map_err(|e| fail(1, format!("copying the store failed: {e}")))?;
-    let finish = || -> Result<(), String> {
-        crate::checkpoint::write_stamp(&dest, created, "offline").map_err(|e| format!("cannot stamp the snapshot: {e}"))?;
-        verify_store_root(&dest).map_err(|e| format!("the snapshot failed verification: {e}"))
-    };
-    if let Err(msg) = finish() {
-        let _ = std::fs::remove_dir_all(&dest);
-        return Err(fail(1, msg));
+    publish(&target, created, "offline", |p| {
+        copy_store_root(data, p).map_err(|e| format!("copying the store failed: {e}"))
+    })?;
+    if let Some(ckpt) = &target.retention {
+        crate::checkpoint::prune_old(ckpt);
     }
-    if let Some(ckpt) = retention {
-        crate::checkpoint::prune_old(&ckpt);
-    }
-    Ok(Done { snapshot: shown, mode: "offline", duration_ms: started.elapsed().as_millis() })
+    Ok(Done { snapshot: target.shown, mode: "offline", duration_ms: started.elapsed().as_millis() })
 }
 
 /// One bearer line from stdin: visible ASCII only, so it can sit in a header.
@@ -205,6 +295,45 @@ fn detail(resp: ureq::Response) -> String {
         .unwrap_or_default()
 }
 
+/// The one address the bearer goes to (ADR-0125 D2): `RESTACT_BIND` must be an IP literal, an
+/// unspecified address maps to its loopback, and a host name (`localhost` included) is refused,
+/// because a name could resolve to an address another process holds.
+fn live_target(bind: &str) -> Result<std::net::SocketAddr, Failure> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let Ok(addr) = bind.parse::<std::net::SocketAddr>() else {
+        return Err(fail(
+            2,
+            format!(
+                "RESTACT_BIND {} is not an IP address and port, and the live path sends the bearer to exactly one address: write 127.0.0.1:PORT or [::1]:PORT",
+                one_line(&format!("{bind:?}"))
+            ),
+        ));
+    };
+    if addr.port() == 0 {
+        return Err(fail(2, "RESTACT_BIND has port 0, so the port to send the request to is not known"));
+    }
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    Ok(std::net::SocketAddr::new(ip, addr.port()))
+}
+
+/// Whether a transport error is the `--timeout` passing (or the socket's own timeout).
+fn timed_out(t: &ureq::Transport) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(t);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// A server holds the directory: ask it to checkpoint, then verify its snapshot.
 fn live(
     dir: &Path,
@@ -215,36 +344,21 @@ fn live(
 ) -> Result<Done, Failure> {
     let token = if args.token_stdin { Some(read_token()?) } else { None };
     let bind = crate::bind_setting();
-    let addrs = targets(&bind)?;
+    let addr = live_target(&bind)?;
     let agent = ureq::AgentBuilder::new()
         .timeout(timeout)
         .timeout_connect(timeout.min(Duration::from_secs(10)))
         .redirects(0)
         .build();
-    let mut answered = None;
-    for addr in &addrs {
-        let mut req = agent.post(&format!("http://{addr}/admin/checkpoint"));
-        if let Some(t) = &token {
-            req = req.set("Authorization", &format!("Bearer {t}"));
-        }
-        match req.send_bytes(b"") {
-            Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => continue,
-            other => {
-                answered = Some(other);
-                break;
-            }
-        }
+    // The address may be an IP that ADR-0117's allowlist does not name, so the request says it is
+    // for `localhost`; it sends no `Origin`.
+    let mut req = agent
+        .post(&format!("http://{addr}/admin/checkpoint"))
+        .set("Host", &format!("localhost:{}", addr.port()));
+    if let Some(t) = &token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
     }
-    let Some(answer) = answered else {
-        return Err(fail(
-            5,
-            format!(
-                "a server holds data directory {} but nothing answers at {bind:?} (RESTACT_BIND, probed on loopback)",
-                dir.display()
-            ),
-        ));
-    };
-    let resp = match answer {
+    let resp = match req.send_bytes(b"") {
         Ok(r) => r,
         Err(ureq::Error::Status(code @ (401 | 403), r)) => {
             return Err(fail(4, format!("the server refused the credential (HTTP {code}){}", detail(r))))
@@ -255,8 +369,26 @@ fn live(
                 "the server has no checkpoint endpoint: set RESTACT_ADMIN_CHECKPOINT on it, or stop it and run the command again for an offline snapshot",
             ))
         }
+        Err(ureq::Error::Status(409, r)) => {
+            return Err(fail(6, format!("the server is busy with a reset or another checkpoint (HTTP 409){}", detail(r))))
+        }
         Err(ureq::Error::Status(code, r)) => {
             return Err(fail(1, format!("the server answered HTTP {code}{}", detail(r))))
+        }
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
+            return Err(fail(
+                5,
+                format!(
+                    "a server holds data directory {} but nothing answers at {addr} (RESTACT_BIND)",
+                    shown(dir)
+                ),
+            ))
+        }
+        Err(ureq::Error::Transport(t)) if timed_out(&t) || started.elapsed() >= timeout => {
+            return Err(fail(
+                5,
+                "--timeout passed before the server replied; the server will still finish the snapshot and announce it on @host/checkpoint",
+            ))
         }
         Err(e) => {
             return Err(fail(
@@ -270,18 +402,20 @@ fn live(
         .ok()
         .and_then(|b| serde_json::from_str(&b).ok())
         .ok_or_else(|| fail(1, "the server's answer was not JSON"))?;
+    // One path component, so the answer cannot point outside the checkpoint directory.
     let name = body
         .get("snapshot")
         .and_then(|n| n.as_str())
-        .filter(|n| n.starts_with("checkpoint-") && !n.contains(['/', '\\']) && !n.contains(".."))
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\', '\0']))
         .ok_or_else(|| fail(1, "the server's answer names no usable snapshot"))?;
     let snapshot = crate::checkpoint_dir_setting(Some(&dir.to_string_lossy())).join(name);
-    if !snapshot.is_dir() {
+    if !is_real_dir(&snapshot) {
         return Err(fail(
             1,
             format!(
-                "the server wrote snapshot {name}, but {} does not exist here; this command ran with a different environment from the server's (RESTACT_DATA_DIR, RESTACT_CHECKPOINT_DIR)",
-                snapshot.display()
+                "the server wrote snapshot {}, but {} does not exist here; this command ran with a different environment from the server's (RESTACT_DATA_DIR, RESTACT_CHECKPOINT_DIR)",
+                one_line(name),
+                shown(&snapshot)
             ),
         ));
     }
@@ -293,22 +427,21 @@ fn live(
         .unwrap_or_else(now);
     let reported = match out {
         None => {
-            let _ = crate::checkpoint::write_stamp(&snapshot, created, "live");
+            // The stamp records how the snapshot was asked for.
+            write_stamp(&snapshot, created, "live").map_err(|e| fail(1, format!("cannot stamp the snapshot: {e}")))?;
             snapshot
         }
-        Some((shown, resolved)) => {
-            copy_store_root(&snapshot, &resolved).map_err(|e| fail(1, format!("copying the snapshot failed: {e}")))?;
-            let finish = || -> Result<(), String> {
-                crate::checkpoint::write_stamp(&resolved, created, "live")
-                    .map_err(|e| format!("cannot stamp the copy: {e}"))?;
-                verify_store_root(&resolved).map_err(|e| format!("the copy failed verification: {e}"))
-            };
-            if let Err(msg) = finish() {
-                let _ = std::fs::remove_dir_all(&resolved);
-                return Err(fail(1, msg));
-            }
-            shown
+        Some((shown_out, resolved)) => {
+            let target = out_target(shown_out, resolved);
+            publish(&target, created, "live", |p| {
+                copy_store_root(&snapshot, p).map_err(|e| format!("copying the snapshot failed: {e}"))
+            })?;
+            target.shown
         }
     };
     Ok(Done { snapshot: reported, mode: "live", duration_ms: started.elapsed().as_millis() })
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
