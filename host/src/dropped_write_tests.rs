@@ -243,7 +243,7 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
 /// Status of the invocation whose write was dropped. Both modes answer 200 (observed): the
 /// guest returned normally, and the commit-time drop (best-effort) or discard (atomic) is not
 /// reported to the caller. Pinned so a change to that is a deliberate one.
-fn assert_dropped_status(case: &str, _atomic: bool, status: StatusCode) {
+fn assert_dropped_status(case: &str, status: StatusCode) {
     assert_eq!(status, StatusCode::OK, "{case}: a commit-time drop is silent to the caller");
 }
 
@@ -279,7 +279,7 @@ async fn grant_withdrawn(atomic: bool) {
             })
             .await;
         assert_eq!(before.provenance["updated"]["subject"], "alice", "{case}: the withdrawal is alice's own write");
-        assert_dropped_status(&case, atomic, status);
+        assert_dropped_status(&case, status);
         assert_no_trace(&case, &before, &after);
     }
 }
@@ -303,7 +303,7 @@ async fn final_already_set(atomic: bool) {
             })
             .await;
         assert!(before.body.contains("by-alice"), "{case}: setup: {}", before.body);
-        assert_dropped_status(&case, atomic, status);
+        assert_dropped_status(&case, status);
         assert_no_trace(&case, &before, &after);
     }
 }
@@ -363,14 +363,15 @@ async fn creating_write(atomic: bool) {
         // published and hooked.
         let (status, exists, events, hooks) = creating_commit(&fx, "go", "ctl", &seed()).await;
         if atomic {
-            // atomic mode commits through its own path; the control only needs to be live
-            eprintln!("{case}: control status {status}, exists {exists}, events {events}, hooks {hooks}");
+            // atomic mode commits through its own path; the control proves the write is live
+            // there too, so the dropped case below is not vacuous
+            assert_eq!((status, exists), (StatusCode::OK, StatusCode::OK), "{case}: control: an admitted creating write creates (events {events}, hooks {hooks})");
         } else {
             assert_eq!((status, exists, events, hooks), (StatusCode::OK, StatusCode::OK, 1, 1), "{case}: control: an admitted creating write creates, publishes and fires");
         }
         // Rule: the only member's ACL (`prop:assignee`) no longer holds at commit.
         let (status, exists, events, hooks) = creating_commit(&fx, "assign", "drop", &seed()).await;
-        assert_dropped_status(&case, atomic, status);
+        assert_dropped_status(&case, status);
         let mut bad: Vec<String> = Vec::new();
         if exists != StatusCode::NOT_FOUND {
             bad.push(format!("{case}: a creating write dropped entirely must leave the object absent, got {exists}"));

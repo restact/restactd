@@ -85,8 +85,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
 
         cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
             core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
+                client = component "client" "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes." "Rust module" "Component"
+                config = component "config" "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals." "Rust module" "Component"
+                context = component "context" "The context commands: add, use, ls, rm and show." "Rust module" "Component"
                 discovery = component "discovery" "The model of the discovery document at GET /.well-known/restact." "Rust module" "Component"
+                exit = component "exit" "The command line's exit codes and the HTTP status mapping." "Rust module" "Component"
                 host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
+                main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module" "Component"
+                output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module" "Component"
                 problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
                 route = component "route" "The one safe route and URL builder." "Rust module" "Component"
             }
@@ -254,6 +260,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
+        cli.core.context -> cli.core.client "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
         cli.core.route -> cli.core.discovery "uses"

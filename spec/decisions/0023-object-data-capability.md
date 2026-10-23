@@ -203,7 +203,7 @@ and A3 adds that nothing is created. **Backends and stores.** The data-plane dec
 shared write and delete cores that the process-isolation worker also runs; the binding gate runs in
 the HTTP handler on both backends, over two in-process executor reads. Both executor backends and
 every store (Mem, Fs, PostgreSQL) answer alike. **Channel reach.** HTTP API: the data-plane write
-and `DELETE` statuses, and the deploy and verb-property statuses under a coupled mode. Verbsmith
+and `DELETE` statuses, and the deploy and verb-property statuses under a coupled mode. restact-mcp
 bridge: it relays the host's status, no change. Plugins: the `restact-data-plane` objects
 cheat-sheet and the deploy guidance state the split, and `docs/configuration.md`'s object-binding
 table gains the non-reader case. No feature token: this is the plain rule (no deployments to stay
