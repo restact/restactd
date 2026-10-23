@@ -252,6 +252,12 @@ fi
 say "Process isolation (ADR-0019): the firing path runs in a worker"
 start_host RESTACT_ISOLATION=process || exit 1
 deploy_targets "isolation"
+# ADR-0110: a subscription binds an EXISTING topic (see widget/7 above). Both
+# topics are created here, seconds before anything subscribes, so the tap has
+# long finished with their creating events and none can arrive late as a
+# delivery to a subscription registered afterwards.
+code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
+code "PUT widget/10 (creates the fence topic object)" 204 -X PUT -H "$JA" -d '{"f":"0"}' "$B/v1/widget/10"
 IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
 ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
@@ -261,33 +267,82 @@ ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 CI=0
 for _ in $(seq 1 24); do CI="$(count_or_zero)"; [ "$CI" -ge 2 ] && break; sleep 0.5; done
 [ "$CI" -ge 2 ] && ok "schedule fires through the worker backend (count=$CI)" || bad "no firing under isolation (count=$CI)"
-# ADR-0110: create the topic object before subscribing (see widget/7 above).
-code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
-SUBI="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/9","target":"npc:tick"}' "$B/v1/subscriptions")"
+# The subscription targets get their OWN objects (`sub`, `fence`), so a schedule
+# firing can never touch their records (restact#610: one shared counter let a
+# schedule's last in-flight firing, or the late delivery of the topic-creating
+# PUT, be mistaken for the delivery under test). Each delivery APPENDS the event
+# it carried to `log`, so the assertions attribute by content: which event (its
+# seq) reached the subscription, never how many things moved a counter. Quotes
+# and slashes are stripped so the log is a plain JSON string a sed can read
+# back; one delivery looks like `{data:{...},event:onChange,seq:N,...}`.
+SUBTICK='function invoke(i){ obj.set("log", (obj.get("log")||"") + "|" + String(i).replace(/[^A-Za-z0-9:,_{}]/g, "")); return "ok"; }'
+code "[isolation] deploy sub:tick (subscription target, own object)" 201 -X POST -H 'Content-Type: text/javascript' \
+  --data-binary "$SUBTICK" "$B/v1/modules?verb=sub:tick&kind=action&lang=text/javascript&$WALL"
+code "[isolation] deploy fence:tick (ordering fence, own object)" 201 -X POST -H 'Content-Type: text/javascript' \
+  --data-binary "$SUBTICK" "$B/v1/modules?verb=fence:tick&kind=action&lang=text/javascript&$WALL"
+sublog()   { curl -gs "$B/v1/sub"   | sed -n 's/.*"log":"\([^"]*\)".*/\1/p'; }
+fencelog() { curl -gs "$B/v1/fence" | sed -n 's/.*"log":"\([^"]*\)".*/\1/p'; }
+entries()  { printf '%s' "$1" | tr -cd '|' | wc -c | tr -d ' '; }
+maxseq()   { local m; m="$(printf '%s' "$1" | grep -o 'seq:[0-9]*' | cut -d: -f2 | sort -n | tail -1)"; echo "${m:-0}"; }
+FENCES=0
+# fence — publish on the fence topic and wait (bounded) for its delivery. The
+# event tap delivers one event at a time in publish order, so once the fence
+# lands, every event published before it has already been decided (delivered or
+# skipped): a settled point to assert on, with no sleep standing in for it. The
+# fence landing is also the proof the host processed what came before.
+fence() {
+  FENCES=$((FENCES+1))
+  curl -gs -o /dev/null -X PUT -H "$JA" -d "{\"f\":\"$FENCES\"}" "$B/v1/widget/10"
+  local _
+  for _ in $(seq 1 60); do [ "$(entries "$(fencelog)")" -ge "$FENCES" ] && return 0; sleep 0.5; done
+  bad "isolation: fence $FENCES never landed (log: '$(fencelog)')"; return 1
+}
+
+SUBI="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/9","target":"sub:tick"}' "$B/v1/subscriptions")"
 SIDI="$(printf '%s' "$SUBI" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
-# Stop the schedule first so the count delta below is attributable to the
-# SUBSCRIPTION firing alone (and poll for the async worker-backed delivery).
+[ -n "$SIDI" ] && ok "subscription registered under isolation ($SIDI)" || bad "subscription registration failed: $SUBI"
+FENI="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/10","target":"fence:tick"}' "$B/v1/subscriptions")"
+FIDI="$(printf '%s' "$FENI" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+[ -n "$FIDI" ] && ok "fence subscription registered ($FIDI)" || bad "fence subscription registration failed: $FENI"
+
+# Settle the schedule: DELETE, then wait (bounded) until the listing is empty
+# and the schedule's counter has not moved across reads a worker-latency apart,
+# so no in-flight firing is left over.
 [ -n "$ISID" ] && code "delete isolation schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ISID"
-sleep 4   # let a schedule firing already inside a (cold, ~1s+) worker land, so it cannot be mistaken for the delivery below
-CI="$(count_or_zero)"
+SETTLED=0; PREV=-1
+for _ in $(seq 1 15); do
+  LISTING="$(curl -gs "$B/v1/schedules")"; NOW="$(count_or_zero)"
+  if [ "$NOW" = "$PREV" ] && ! printf '%s' "$LISTING" | grep -q '"id"'; then SETTLED=1; break; fi
+  PREV="$NOW"; sleep 2
+done
+[ "$SETTLED" = 1 ] && ok "isolation: schedule gone and its counter settled (npc=$NOW)" || bad "isolation: schedule did not settle within 30s (npc=$PREV -> $NOW; listing: $LISTING)"
+
+# Everything published so far is decided once a fence lands; read the high-water
+# mark of delivered event seqs, then make the write under test.
+fence
+sleep 1.3   # beyond the default 1000ms min gap
+S0="$(maxseq "$(sublog)")"
 code "PUT widget/9 (auto-publish onChange under isolation)" 204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/widget/9"
-CJ="$CI"
-for _ in $(seq 1 24); do CJ="$(count_or_zero)"; [ "$CJ" -gt "$CI" ] && break; sleep 0.5; done
-[ "$CJ" -gt "$CI" ] && ok "subscription fires under isolation ($CI -> $CJ)" || bad "subscription did not fire under isolation ($CI -> $CJ)"
+fence
+S1="$(maxseq "$(sublog)")"
+[ "$S1" -gt "$S0" ] && ok "subscription fires under isolation (delivered event seq $S0 -> $S1)" || bad "subscription did not fire under isolation (seq $S0 -> $S1; log: '$(sublog)')"
 # ADR-0110: the read gate runs in the PARENT under process isolation, but this
 # repo requires both backends to execute the skip path. The anonymous owner can
 # still write; revoking with an unmatched reader makes nobody able to read.
 sleep 1.3   # beyond the default 1000ms min gap
 code "isolation: revoke read on widget/9 (this write is the probe event)" 204 -X PUT -H "$JA" \
   -d '{"x":"2","$policy":{"read":["sub:nobody"]}}' "$B/v1/widget/9"
-sleep 4   # a would-be delivery spawns a worker (~1s+ cold)
-CK="$(count_or_zero)"
-[ "$CK" = "$CJ" ] && ok "isolation: revoked, no delivery (count stable at $CK)" || bad "isolation: a delivery fired after the revocation ($CJ -> $CK)"
+fence   # the probe's delivery decision is made by the time this returns
+S2="$(maxseq "$(sublog)")"
+[ "$S2" = "$S1" ] && ok "isolation: revoked, the probe event was never delivered (newest delivered seq stays $S2)" || bad "isolation: the revoked probe event was delivered (seq $S1 -> $S2; log: '$(sublog)')"
 # A PUT merges attributes (it does not drop the stored $policy), so the re-grant writes one.
 code "isolation: re-grant (read: public)" 204 -X PUT -H "$JA" -d '{"x":"3","$policy":{"read":["public"]}}' "$B/v1/widget/9"
-CL="$CK"; for _ in $(seq 1 24); do CL="$(count_or_zero)"; [ "$CL" -gt "$CK" ] && break; sleep 0.5; done
-[ "$CL" -gt "$CK" ] && ok "isolation: re-granted, deliveries resume ($CK -> $CL)" || bad "isolation: no delivery after the re-grant ($CK -> $CL)"
+sleep 1.3   # past the fence subscription's min gap since the previous fence
+fence
+S3="$(maxseq "$(sublog)")"
+[ "$S3" -gt "$S2" ] && ok "isolation: re-granted, deliveries resume (delivered event seq $S2 -> $S3)" || bad "isolation: no delivery after the re-grant (seq $S2 -> $S3; log: '$(sublog)')"
 [ -n "$SIDI" ] && code "delete isolation subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDI"
+[ -n "$FIDI" ] && code "delete fence subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$FIDI"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
