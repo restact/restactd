@@ -487,3 +487,40 @@ async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
         assert!(!live.contains_key(&a) && !live.contains_key(&b), "[{}] a restarted host loaded a schedule that was reset", leg.name);
     }
 }
+
+/// `fire` re-checks the live table once it holds its wasm permit. A schedule claimed by a sweep
+/// that is then parked on the permit, and deleted (204) while it waits, must not run its target.
+#[tokio::test]
+async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        eprintln!("backend: {}", leg.name);
+        let f = fx(&leg, &runner);
+        let t0 = base_time();
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = format!("sdp{n}");
+        let id = f.schedule(&root).await;
+        // Take every wasm permit, as the admin reset does: the firing parks after its claim.
+        let held = f.st.wasm_limiter.clone().acquire_many_owned(f.st.wasm_limiter.available_permits() as u32).await.expect("take all wasm permits");
+        let sweep = tokio::spawn({
+            let st = f.st.clone();
+            async move { crate::registrations::fire_due_schedules(&st, t0 + 10).await }
+        });
+        // The claim is done once last_fired advanced; the task is then parked on the permit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let claimed = f.st.regs.live.read().unwrap().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
+            if claimed {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "[{}] the sweep never claimed the schedule (the intercept did not fire)", leg.name);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!sweep.is_finished(), "[{}] the firing was not parked on the permit", leg.name);
+        let (s, b) = raw(&f.st, "DELETE", &format!("/v1/schedules/{id}"), &f.tok, None, "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the firing waits: {b}", leg.name);
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("the sweep finishes once permits return").expect("sweep task");
+        assert_eq!(f.count(&root).await, None, "[{}] the schedule deleted while waiting for a permit ran its target", leg.name);
+    }
+}
