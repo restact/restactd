@@ -10,9 +10,16 @@
 //!
 //! Needs the JS runner (target verbs are JavaScript): skips with a note when absent, panics when
 //! `RESTACT_REQUIRE_JS=1`. The PostgreSQL leg runs when `RESTACT_DATABASE_URL` is set.
+//!
+//! The reset test covers the same rule for the operator reset: once it returns, nothing that
+//! existed before it fires again or comes back on a restart. The registry's store handle is a
+//! wrapper that parks the reset after its last row delete, so a sweep claim can land in the gap
+//! before the live table is cleared.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -22,7 +29,7 @@ use crate::app_state::AppState;
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::grants_tests::{token, SECRET};
 use crate::registrations::RegState;
-use crate::store::{FsStore, MemStore, RegistrationRecord, Store};
+use crate::store::{FsStore, GrantPatch, GrantRecord, MemStore, RegistrationRecord, Store};
 use crate::wasm_exec::{InvokeError, WasmtimeExecutor};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -54,6 +61,16 @@ struct HoldCoord {
     armed: AtomicBool,
     /// The id the hook deleted and the status its DELETE answered.
     deleted: Mutex<Option<(String, StatusCode)>>,
+    /// Reset mode: at the hold point, run the registry reset on its own thread and wait until it
+    /// is parked after its last row delete; the next claim releases it.
+    reset: Mutex<Option<ResetPlan>>,
+    release: Mutex<Option<Sender<()>>>,
+    reset_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct ResetPlan {
+    parked: Receiver<()>,
+    release: Sender<()>,
 }
 
 impl HoldCoord {
@@ -62,6 +79,13 @@ impl HoldCoord {
             return;
         }
         let Some(claimed) = self.last_claimed.lock().unwrap().clone() else { return };
+        if let Some(plan) = self.reset.lock().unwrap().take() {
+            let st = self.state.get().and_then(Weak::upgrade).expect("state wired");
+            *self.release.lock().unwrap() = Some(plan.release);
+            *self.reset_thread.lock().unwrap() = Some(std::thread::spawn(move || st.regs.clear()));
+            plan.parked.recv_timeout(Duration::from_secs(10)).expect("the reset reached its park after the last row delete");
+            return;
+        }
         let Some(victim) = self.ids.lock().unwrap().iter().find(|i| **i != claimed).cloned() else { return };
         let st = self.state.get().and_then(Weak::upgrade).expect("state wired");
         let tok = self.token.clone();
@@ -94,6 +118,9 @@ impl Coordinator for HoldCoord {
         let won = self.inner.claim_schedule(rec, prev)?;
         if won {
             *self.last_claimed.lock().unwrap() = Some(rec.id.clone());
+            if let Some(tx) = self.release.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
         }
         Ok(won)
     }
@@ -102,11 +129,107 @@ impl Coordinator for HoldCoord {
     fn notify_registration_change(&self) { self.inner.notify_registration_change() }
 }
 
+/// A store handle for the registry that parks a caller after its Nth `delete_registration`
+/// (once armed), until released or a timeout passes. The timeout keeps a correct implementation,
+/// where the park holds the live lock the sweep needs, from deadlocking the test.
+struct ParkStore {
+    inner: Arc<dyn Store>,
+    remaining: AtomicUsize,
+    parked: Mutex<Option<Sender<()>>>,
+    release: Mutex<Option<Receiver<()>>>,
+}
+
+impl ParkStore {
+    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(ParkStore { inner, remaining: AtomicUsize::new(usize::MAX), parked: Mutex::new(None), release: Mutex::new(None) })
+    }
+
+    /// Park after `n` more deletes; returns the signal that the park was reached and the releaser.
+    fn arm(&self, n: usize) -> (Receiver<()>, Sender<()>) {
+        let (ptx, prx) = channel();
+        let (rtx, rrx) = channel();
+        *self.parked.lock().unwrap() = Some(ptx);
+        *self.release.lock().unwrap() = Some(rrx);
+        self.remaining.store(n, Ordering::SeqCst);
+        (prx, rtx)
+    }
+
+    fn after_delete(&self) {
+        let left = self.remaining.load(Ordering::SeqCst);
+        if left == usize::MAX {
+            return;
+        }
+        self.remaining.store(if left <= 1 { usize::MAX } else { left - 1 }, Ordering::SeqCst);
+        if left > 1 {
+            return;
+        }
+        if let Some(tx) = self.parked.lock().unwrap().take() {
+            tx.send(()).ok();
+        }
+        let rx = self.release.lock().unwrap().take();
+        if let Some(rx) = rx {
+            rx.recv_timeout(Duration::from_secs(3)).ok();
+        }
+    }
+}
+
+impl Store for ParkStore {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)?;
+        self.after_delete();
+        Ok(())
+    }
+    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> std::io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+
 struct Leg {
     name: &'static str,
     store: Arc<dyn Store>,
     inner: Arc<dyn Coordinator>,
     _dir: Option<tempfile::TempDir>,
+    #[cfg(feature = "postgres")]
+    _pg: Option<std::sync::RwLockReadGuard<'static, ()>>,
 }
 
 fn legs() -> Vec<Leg> {
@@ -115,6 +238,8 @@ fn legs() -> Vec<Leg> {
         store: Arc::new(MemStore::new()),
         inner: Arc::new(InProcessCoordinator::new(Arc::new(MemStore::new()))),
         _dir: None,
+        #[cfg(feature = "postgres")]
+        _pg: None,
     }];
     // The in-process coordinator persists a claim into ITS store: share it with the registry's.
     let mem: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -122,12 +247,14 @@ fn legs() -> Vec<Leg> {
     v[0].inner = Arc::new(InProcessCoordinator::new(mem));
     let dir = tempfile::tempdir().expect("tempdir");
     let fs: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).expect("FsStore"));
-    v.push(Leg { name: "fs", store: fs.clone(), inner: Arc::new(InProcessCoordinator::new(fs)), _dir: Some(dir) });
+    v.push(Leg { name: "fs", store: fs.clone(), inner: Arc::new(InProcessCoordinator::new(fs)), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
     #[cfg(feature = "postgres")]
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(url) if !url.is_empty() => {
+            // Shared with the other suites' PostgreSQL legs: this test deletes only its own rows.
+            let guard = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
             let pg = crate::pg::connect(&url).expect("connect the PostgreSQL test backend");
-            v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None });
+            v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: Some(guard) });
         }
         _ => {
             assert!(
@@ -161,12 +288,7 @@ fn base_time() -> u64 {
     crate::store::now_unix() + 30
 }
 
-/// The PostgreSQL leg shares one database across the tests, and `RegState::new` loads every
-/// row in it: the tests take turns and each starts from an empty registration table.
-static SERIAL: Mutex<()> = Mutex::new(());
-
 struct Fx {
-    _turn: std::sync::MutexGuard<'static, ()>,
     st: Arc<AppState>,
     coord: Arc<HoldCoord>,
     store: Arc<dyn Store>,
@@ -174,10 +296,11 @@ struct Fx {
 }
 
 fn fx(leg: &Leg, runner: &str) -> Fx {
-    let turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for r in leg.store.registrations().expect("registrations") {
-        leg.store.delete_registration(&r.id).expect("clear registrations");
-    }
+    fx_with(leg, runner, leg.store.clone())
+}
+
+/// `regs_store` is the registry's own handle onto the leg's store.
+fn fx_with(leg: &Leg, runner: &str, regs_store: Arc<dyn Store>) -> Fx {
     let tok = token("alice");
     let coord = Arc::new(HoldCoord {
         inner: leg.inner.clone(),
@@ -187,6 +310,9 @@ fn fx(leg: &Leg, runner: &str) -> Fx {
         last_claimed: Mutex::new(None),
         armed: AtomicBool::new(false),
         deleted: Mutex::new(None),
+        reset: Mutex::new(None),
+        release: Mutex::new(None),
+        reset_thread: Mutex::new(None),
     });
     let exec = WasmtimeExecutor::with_backends(
         leg.store.clone(),
@@ -199,11 +325,13 @@ fn fx(leg: &Leg, runner: &str) -> Fx {
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = leg.store.clone();
     st.coordinator = coord.clone();
-    st.regs = Arc::new(RegState::new(leg.store.clone(), true, 10, 32, 32, 1000));
+    st.regs = Arc::new(RegState::new(regs_store, true, 10, 32, 32, 1000));
+    // A shared database may hold other suites' rows: leave them be, and fire only this test's.
+    st.regs.live.write().unwrap().clear();
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     let st = Arc::new(st);
     coord.state.set(Arc::downgrade(&st)).ok();
-    Fx { _turn: turn, st, coord, store: leg.store.clone(), tok }
+    Fx { st, coord, store: leg.store.clone(), tok }
 }
 
 impl Fx {
@@ -311,5 +439,51 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
         let live = reloaded.live.read().unwrap();
         assert!(!live.contains_key(&victim), "[{}] a restarted host loaded the schedule that was deleted with 204", leg.name);
         assert!(live.contains_key(&survivor), "[{}] control: the other schedule survives a restart", leg.name);
+    }
+}
+
+/// Two schedules due together; the first one fired runs the operator reset from its hold point,
+/// and the reset is parked after its last row delete, before it clears the live table. The
+/// sweep's claim of the second schedule lands in that gap. Returns both (id, root) pairs once
+/// the sweep and the reset have both finished.
+async fn reset_race(f: &Fx, regs_store: &Arc<ParkStore>, t0: u64) -> ((String, String), (String, String)) {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let (ra, rb) = (format!("sra{n}"), format!("srb{n}"));
+    let a = f.schedule(&ra).await;
+    let b = f.schedule(&rb).await;
+    assert_eq!(f.st.regs.live.read().unwrap().len(), 2, "control: both schedules are live before the reset");
+    let (parked, release) = regs_store.arm(2);
+    *f.coord.reset.lock().unwrap() = Some(ResetPlan { parked, release });
+    f.coord.armed.store(true, Ordering::SeqCst);
+    crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
+    f.coord.reset_thread.lock().unwrap().take().expect("the hold point ran the reset (the intercept fired)").join().expect("reset thread");
+    ((a, ra), (b, rb))
+}
+
+#[tokio::test]
+async fn a_schedule_claimed_while_a_reset_runs_does_not_come_back() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        eprintln!("backend: {}", leg.name);
+        let parking = ParkStore::new(leg.store.clone());
+        let f = fx_with(&leg, &runner, parking.clone());
+        let t0 = base_time();
+        let ((a, ra), (b, rb)) = reset_race(&f, &parking, t0).await;
+        // Control: the sweep really was firing the schedules the reset removed.
+        let (ca, cb) = (f.count(&ra).await, f.count(&rb).await);
+        assert!(ca.is_some() || cb.is_some(), "[{}] control: a schedule fired before the reset returned", leg.name);
+        // After the reset returned: nothing live, nothing stored, nothing that fires.
+        assert!(f.st.regs.live.read().unwrap().is_empty(), "[{}] the live table is not empty after the reset", leg.name);
+        let ids = f.stored_ids();
+        assert!(!ids.contains(&a) && !ids.contains(&b), "[{}] a schedule row survived the reset: {ids:?}", leg.name);
+        for k in [20, 30, 40] {
+            let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
+            assert_eq!(n, 0, "[{}] sweep at +{k}s fired a schedule that existed before the reset", leg.name);
+        }
+        assert_eq!((f.count(&ra).await, f.count(&rb).await), (ca, cb), "[{}] a pre-reset target ran after the reset", leg.name);
+        // A restart rebuilds the registry from the store.
+        let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);
+        let live = reloaded.live.read().unwrap();
+        assert!(!live.contains_key(&a) && !live.contains_key(&b), "[{}] a restarted host loaded a schedule that was reset", leg.name);
     }
 }
