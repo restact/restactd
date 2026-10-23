@@ -659,7 +659,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

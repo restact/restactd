@@ -24,6 +24,12 @@
 #  (10) ADR-0110: verb subscriptions are read-gated -- registration on an
 #       unreadable or absent topic is 404, delivery stops on a revocation and
 #       resumes on a re-grant, and RESTACT_DISABLE_EVENTS withdraws both tokens.
+#  (11) restact#609: once DELETE answers 204 the schedule never fires again.
+#       N schedules are each deleted at a random point in their firing cycle
+#       (some land inside a sweep); after a settle none is listed, none is in
+#       the store (a restart does not bring one back) and the target's counter
+#       stops moving. Probabilistic by nature; on a main without the fix it is
+#       red on nearly every run at N=12.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -351,6 +357,38 @@ S3="$(maxseq "$(sublog)")"
 [ "$S3" -gt "$S2" ] && ok "isolation: re-granted, deliveries resume (delivered event seq $S2 -> $S3)" || bad "isolation: no delivery after the re-grant (seq $S2 -> $S3; log: '$(sublog)')"
 [ -n "$SIDI" ] && code "delete isolation subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDI"
 [ -n "$FIDI" ] && code "delete fence subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$FIDI"
+
+# ---------------------------------------------------------------------------
+# restact#609: a schedule deleted with 204 never fires again, in memory, in the store, or after a restart.
+# Each schedule is deleted at a random point in its firing cycle, so some DELETEs land inside a running sweep.
+resurrect_check() {
+  local p="$1" settle="$2" n=12 i id ids= alive c1 c2 c3
+  deploy_targets "$p"
+  for i in $(seq 1 $n); do
+    id="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+    [ -n "$id" ] || { bad "[$p] schedule $i not registered"; continue; }
+    sleep "1.$((RANDOM % 10))$((RANDOM % 10))"
+    code "[$p] delete schedule $i -> 204" 204 -X DELETE "$B/v1/schedules/$id"
+    ids="$ids $id"
+  done
+  sleep "$settle"
+  alive=0; for id in $ids; do case "$(curl -gs "$B/v1/schedules")" in *"$id"*) alive=$((alive+1));; esac; done
+  [ "$alive" = 0 ] && ok "[$p] no deleted schedule is listed after the settle" || bad "[$p] $alive of $n deleted schedules are still listed"
+  c1="$(count_or_zero)"; sleep 3; c2="$(count_or_zero)"
+  [ "$c1" = "$c2" ] && ok "[$p] the target stopped firing (count stable at $c1)" || bad "[$p] a deleted schedule kept firing ($c1 -> $c2)"
+  start_host_same ${RESTACT_RESURRECT_ISO:+RESTACT_ISOLATION=$RESTACT_RESURRECT_ISO} || return
+  sleep 3
+  alive=0; for id in $ids; do case "$(curl -gs "$B/v1/schedules")" in *"$id"*) alive=$((alive+1));; esac; done
+  [ "$alive" = 0 ] && ok "[$p] no deleted schedule is loaded after a restart" || bad "[$p] $alive deleted schedules came back after a restart"
+  c3="$(count_or_zero)"; sleep 3
+  [ "$c3" = "$(count_or_zero)" ] && ok "[$p] nothing fires after the restart" || bad "[$p] a deleted schedule fired after the restart"
+}
+say "restact#609: a deleted schedule never fires again (in-process)"
+start_host || exit 1
+RESTACT_RESURRECT_ISO= resurrect_check "delete-race" 3
+say "restact#609: a deleted schedule never fires again (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+RESTACT_RESURRECT_ISO=process resurrect_check "delete-race-isolation" 6
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
