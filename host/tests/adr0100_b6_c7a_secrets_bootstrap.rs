@@ -223,6 +223,8 @@ fn free_port() -> u16 {
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
+#[cfg(feature = "openbao")]
+use bound_port::closed_port;
 
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
@@ -1310,7 +1312,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 #[test]
 fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (code, stderr) = run_to_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/secret")),
@@ -1688,6 +1690,9 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
+        // The space in the header value is the point of this test; an external subject
+        // with whitespace is refused by default (restact#325).
+        ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
 
     // review-B6-c7a.md round 2's live probe: a caller-supplied `X-User`
@@ -2470,7 +2475,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_GUEST_AUDIT_SECRETS",
         args: "crate::store::now_unix()",
     },
-    // -- bootstrap.rs (9 sites) --
+    // -- bootstrap.rs (11 sites) --
     site_pin::SitePin {
         file: "src/bootstrap.rs",
         fragment: "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)",
@@ -2495,6 +2500,20 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/bootstrap.rs",
         fragment: "warning: could not register Python runtime from {path}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: JS runner file {path} not found but RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: Python runner file {path} not found but RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
@@ -2540,8 +2559,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c7a_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        18,
-        "cluster 7a's own re-inventory names 18 converted sites: 9 in secrets.rs, 9 in \
+        20,
+        "cluster 7a's own re-inventory names 20 converted sites: 9 in secrets.rs, 11 in \
          bootstrap.rs"
     );
     let failures = site_pin::check_sites(SITE_TABLE);

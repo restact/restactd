@@ -28,8 +28,8 @@
 //! example for this file (conversion rule 3: "one target per file cluster
 //! otherwise (`restact.store`, `restact.mgmt`, …)").
 //!
-//! `pg/` (the optional `postgres`-feature backend, ADR-0050 — 32 production
-//! sites across `coordinator.rs` (3), `events.rs` (12), `shared.rs` (12) and
+//! `pg/` (the optional `postgres`-feature backend, ADR-0050 — 33 production
+//! sites across `coordinator.rs` (3), `events.rs` (12), `shared.rs` (13) and
 //! `mod.rs` (5)): **there is no PostgreSQL on this box**, and the upstream
 //! postgres test scripts must never be run here (they kill port 8080, which
 //! k3d owns on this host) — so every `pg/` site is pinned STRUCTURALLY (its
@@ -545,8 +545,8 @@ fn b6c2_restact_log_warn_does_not_hide_the_warn_level_corrupt_objects_line() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 4 — structural: zero `eprintln!` left in this cluster's PRODUCTION
-// code (`store.rs` + all four `pg/` files). RED today (35 sites: 3 in
-// store.rs, 32 across pg/).
+// code (`store.rs` + all four `pg/` files). RED today (36 sites: 3 in
+// store.rs, 33 across pg/).
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Counts `eprintln!` occurrences in `rel`'s source, skipping the body of a
@@ -602,7 +602,7 @@ fn b6c2_zero_eprintln_remains_in_store_and_pg_production_code() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// The 32 `pg/` sites — no PostgreSQL on this box, so pinned STRUCTURALLY:
+// The 33 `pg/` sites — no PostgreSQL on this box, so pinned STRUCTURALLY:
 // each site's format-string TEXT (read straight out of the source file) must
 // survive the conversion verbatim (conversion rule 1), wherever the
 // implementer's `tracing::event!`/`tracing::warn!`/`tracing::error!` call
@@ -692,7 +692,7 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "event replay failed: {e}",
         "WARN by meaning (degrades to an empty backlog for that one replay call; lost work, not a crash)",
     ),
-    // ---- pg/shared.rs (12) ----
+    // ---- pg/shared.rs (13) ----
     (
         "src/pg/shared.rs",
         "claim_failed fail_closed=true err={e}",
@@ -742,6 +742,11 @@ const PG_SITES: &[(&str, &str, &str)] = &[
         "src/pg/shared.rs",
         "read_failed fail_open=true tenant={tenant} err={e}",
         "WARN by meaning (the call's own `fail_open=true` field and doc comment: \"Fail open: a DB blip opens the breaker rather than blocking everyone\" — an explicitly degraded posture, not a failure)",
+    ),
+    (
+        "src/pg/shared.rs",
+        "read_failed fail_open=true n={n} err={e}",
+        "WARN by meaning (the batched twin of the per-tenant read: the same explicit `fail_open=true` degraded posture)",
     ),
     (
         "src/pg/shared.rs",
@@ -816,9 +821,9 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
         });
     assert_eq!(counts.get("src/pg/coordinator.rs").copied().unwrap_or(0), 3);
     assert_eq!(counts.get("src/pg/events.rs").copied().unwrap_or(0), 12);
-    assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 12);
+    assert_eq!(counts.get("src/pg/shared.rs").copied().unwrap_or(0), 13);
     assert_eq!(counts.get("src/pg/mod.rs").copied().unwrap_or(0), 5);
-    assert_eq!(PG_SITES.len(), 32);
+    assert_eq!(PG_SITES.len(), 33);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -827,17 +832,17 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
 // clusters use it" — `b6c2_pg_message_text_survives_conversion` above pins
 // message TEXT only, and its own doc comment says outright "level is
 // documentation … not independently verified"). `SITE_TABLE` below covers
-// every one of this cluster's 35 sites (3 in `store.rs`, 32 in `pg/`) with
+// every one of this cluster's 36 sites (3 in `store.rs`, 33 in `pg/`) with
 // the shared `site_pin` helper's level/target/args check, structurally, from
 // source — the same mechanism cluster 1 uses, so a level dropped to
 // `debug!`, an arg swapped, or a target retargeted is caught here exactly as
 // it is there.
 //
 // Rule 8's guest-text-target question, applied to this cluster: every one of
-// these 35 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
+// these 36 sites' `{e}`/`{sql:?}` interpolation is a `sqlx`/postgres error or
 // a local `io::Error`/`serde_json::Error` — infrastructure-layer failures,
 // never a verb's own output — so NONE of them carries guest-derived text and
-// none needs a `restact.guest.*` target. All 35 keep their pre-existing
+// none needs a `restact.guest.*` target. All 36 keep their pre-existing
 // targets.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -974,7 +979,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_STORE_PG",
         args: "",
     },
-    // ---- pg/shared.rs (12) ----
+    // ---- pg/shared.rs (13) ----
     site_pin::SitePin {
         file: "src/pg/shared.rs",
         fragment: "{} claim_failed fail_closed=true err={e}",
@@ -1047,6 +1052,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/pg/shared.rs",
+        fragment: "{} read_failed fail_open=true n={n} err={e}",
+        level: "warn",
+        target: "TARGET_STORE_PG",
+        args: "crate::telemetry::facade::LOG_PG_QUOTA",
+    },
+    site_pin::SitePin {
+        file: "src/pg/shared.rs",
         fragment: "warning: quota debit failed for '{tenant}': {e}",
         level: "warn",
         target: "TARGET_STORE_PG",
@@ -1099,7 +1111,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 
 #[test]
 fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 35, "the brief names 35 sites for cluster 2 (3 + 32)");
+    assert_eq!(SITE_TABLE.len(), 36, "the brief names 36 sites for cluster 2 (3 + 33)");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),

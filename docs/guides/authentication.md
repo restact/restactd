@@ -251,6 +251,16 @@ curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
 
 At startup the host logs which header it trusts, so the mode is never silent.
 
+## Keep a subject namespace for your own services
+
+If you mint HS256 tokens for your own services under a naming scheme such as `agent:<workspace>:<name>`, reserve the prefix so an identity provider or proxy can never produce it:
+
+```sh
+RESTACT_RESERVED_SUBJECT_PREFIXES='agent:' restactd
+```
+
+A subject from OIDC or the trusted identity header that starts with a reserved prefix gets `401`; your HS256 tokens are unaffected. The same two sources also refuse subjects containing `:`, whitespace or an invisible format character. If your provider issues colon subjects on purpose (GitHub Actions, Kubernetes service accounts, SPIFFE), set `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`; the reserved prefixes still hold. Control characters in a subject are refused on every path.
+
 ## Check your setup
 
 - A request without a token can read but not write. Verify with the `PUT` shown in step 1.

@@ -128,7 +128,7 @@ run_against() {
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance')" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance'),${CONF_REQUIRE:-}" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" \
     RESTACT_TOKEN_DELEG_REG="$DELEG_REG" RESTACT_TOKEN_DELEG_DOOR="$DELEG_DOOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
@@ -148,6 +148,22 @@ run_against "process-isolation worker (ADR-0019)" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
+
+# Coupled binding modes (restact#214, #242). The shared fixtures deploy onto absent objects, which a
+# coupled host refuses, so these legs run only the object-binding items, with no fixture setup, and
+# require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
+# strict runs in-process and auto-create under process isolation: each mode and each backend once.
+if [ -n "$ALICE" ]; then
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,CORE/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE' RESTACT_CONFORMANCE_NO_SETUP=1
+  CONF_REQUIRE=object-binding
+  run_against "strict binding, in-process executor" \
+    env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
+  run_against "auto-create binding, process-isolation worker" \
+    env RESTACT_OBJECT_BINDING=auto-create RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  rm -rf "$DATA"
+  unset RESTACT_CONFORMANCE_ONLY RESTACT_CONFORMANCE_NO_SETUP CONF_REQUIRE
+fi
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
 exit "$RC"

@@ -52,6 +52,10 @@ struct Cfg {
     trusted: crate::auth::TrustedHeaders,
     oidc: bool,
     mcp: bool,
+    /// `RESTACT_EXTERNAL_SUBJECT_ALLOW`, fed through the real parser. These tests pin the
+    /// `client:` reservation, so the external-source legs relax the colon rule to keep it
+    /// from refusing `client:abc123` first.
+    external_allow: &'static str,
 }
 
 fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
@@ -62,6 +66,7 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     st.store = store;
     st.delegation_enabled = !cfg.off;
     st.mcp_enabled = cfg.mcp;
+    st.subject_rules.allow = crate::auth::parse_external_allow(Some(cfg.external_allow)).expect("allow");
     if cfg.oidc {
         let c = crate::oidc::OidcConfig {
             issuer: "https://issuer.test/".into(),
@@ -245,7 +250,7 @@ async fn d8cs_sub_token_with_client_subject_is_refused() {
 async fn d8cs_trusted_header_client_subject_is_refused() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         assert_probe_served(&st, None, &[("X-Forwarded-User", "alice")], "alice", &format!("[{n}] control")).await;
         for v in ["client:abc123", "  client:abc123  "] {
             assert_probe_refused(&st, None, &[("X-Forwarded-User", v)], &format!("[{n}] header {v:?}")).await;
@@ -259,7 +264,7 @@ async fn d8cs_trusted_header_client_subject_is_refused() {
 async fn d8cs_oidc_client_subject_is_refused() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { oidc: true, ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { oidc: true, external_allow: "colon", ..Cfg::default() });
         assert_probe_served(&st, Some(OIDC_ALICE_TOKEN), &[], "alice@example.com", &format!("[{n}] control")).await;
         assert_probe_refused(&st, Some(OIDC_CLIENT_TOKEN), &[], &format!("[{n}] oidc")).await;
     }
@@ -362,7 +367,7 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
         assert_eq!(r.text, ordinary.text, "[{n}] hs256 refusal body differs from the forged-signature 401");
 
         // OIDC: a token whose signature was damaged.
-        let st = build(b.store.clone(), Cfg { oidc: true, ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { oidc: true, external_allow: "colon", ..Cfg::default() });
         let mut damaged = OIDC_ALICE_TOKEN.to_string();
         let last = damaged.pop().unwrap();
         damaged.push(if last == 'A' { 'B' } else { 'A' });
@@ -372,7 +377,7 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
         assert_eq!(r.text, ordinary.text, "[{n}] oidc refusal body differs from the invalid-token 401");
 
         // Trusted header: no bearer was sent, so no refusal may speak of one.
-        let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         let r = req(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "client:abc123")], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
         assert!(!r.text.to_lowercase().contains("bearer"), "[{n}] the trusted-header refusal mentions a bearer: {}", r.text);
@@ -415,7 +420,7 @@ async fn d8cs_reservation_fails_closed_outside_the_router_task_local() {
 async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { off: true, trusted: trusted_x_user(), ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { off: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         assert!(!advertises(&st).await, "[{n}] off hosts do not advertise delegated-client-actors");
         let obj = uniq("probe");
         let p = req(&st, "PUT", &format!("/v1/{obj}"), Some(&client_sub_token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
@@ -433,7 +438,7 @@ async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
 async fn d8cs_without_a_signing_secret_does_not_reserve_the_prefix() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { no_secret: true, trusted: trusted_x_user(), ..Cfg::default() });
+        let st = build(b.store.clone(), Cfg { no_secret: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         assert!(!advertises(&st).await, "[{n}] a host with no secret does not advertise delegated-client-actors");
         let h = req(&st, "PUT", &format!("/v1/{}", uniq("probe")), None, &[("X-Forwarded-User", "client:abc123")], Some(json!({"k": "v"}))).await;
         assert_eq!(h.status, StatusCode::NO_CONTENT, "[{n}] {}", h.text);

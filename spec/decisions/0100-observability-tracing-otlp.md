@@ -227,7 +227,7 @@ root linked to its kickoff (D8).
 | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` | semconv stable | span, metric | `http.route` is the axum template (absent when unmatched). Method is one of the nine standard methods verbatim, else `_OTHER`. `url.scheme` is `http`/`https` only, else absent. |
 | `server.address` | raw `Host`, grammar-checked | span | Recorded only if it parses as `host[:port]` (DNS labels or bracketed IPv6, ≤ 253 bytes), else absent, never truncated. The check bounds, it does not authenticate: it stays off every metric label. |
 | `restact.verb.route` | deployed route pattern, e.g. `ws/{id}:budgetLedgerAppend` | span; metric only through D5's view | Never the concrete path. Deployer-minted and caller-extensible under `implicit` binding. |
-| `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist. The host never emits `py` today: a Python verb is labelled `js` (a known defect, restact#309), so `py` is reserved. |
+| `restact.verb.kind`, `restact.verb.tier` | `function`/`action`; `wasm`/`js`/`py` | span, metric | Three interpreted/compiled tiers exist, one value each, chosen from the verb's source media type. |
 | `restact.invoke.depth` | `0` root, `n` composed | span | |
 | `restact.invoke.outcome` | `ok`, `verb-error`, `policy-denied`, `fuel-exhausted`, `timeout`, `memory`, `worker-failed`, `precondition-failed` | span, metric | Closed enum, never an error message. `fuel-exhausted` covers every `InvokeError::Quota` hit. |
 | `restact.fuel.consumed` | integer | span, metric (histogram) | |
@@ -243,6 +243,7 @@ root linked to its kickoff (D8).
 | `restact.auth.outcome` | `ok`/`rejected` | span, metric | On every `restact.auth` span. |
 | `restact.connector` | connector id | span only | Caller-mintable, so unbounded: never on a metric. The `validate` refusal arm records `__unvalidated__`, never the caller's bytes; other arms record it only after it resolved to a readable, governed connector. |
 | `restact.egress.outcome` | ADR-0094 D9's taxonomy | span, metric | Shared with `restact.llm.*`. |
+| `restact.llm.provider` | a registered provider row (`anthropic-messages/v1`) | metric | Set only once the connector record resolved to a registered provider; never the model or the connector. |
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed`: the worker never started or the parent lost its handle. A stdin-write failure is classified from what the child then did. |
 | `restact.events.topic_class` | `object`, `anchor` (`gap` on `.dropped`) | metric | `anchor` for an `@host/...` virtual topic, else `object`. |
 | `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
@@ -293,7 +294,7 @@ is bounded.
 | `restact.schedule.fired` | counter | outcome (schedule ticks only) |
 | `restact.verb.lifecycle` | counter | op, outcome, caller kind, **route pattern (view)** |
 | `restact.egress.calls`, `.duration`, `.bytes` | counter, histogram, counter | outcome class, status class; direction (`restact.connector` struck) |
-| `restact.llm.calls`, `.tokens` | counters | outcome; direction (`model` and connector struck; `provider` omitted, [#222](https://github.com/stackumi/restactd/issues/222)) |
+| `restact.llm.calls`, `.tokens` | counters | outcome; direction; provider (`model` and connector struck) |
 | `restact.auth.decisions` | counter | mechanism (never `anonymous`), outcome |
 | `restact.policy.decisions` | counter | decision, reason class |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) and nothing else |
@@ -449,17 +450,20 @@ Tail sampling is a collector concern.
 **Which resolution decides.** Each principal-resolving handler's own authorizing resolution decides
 parent-vs-link for the requests it serves, and attachment happens once, there. Four call sites serve
 disjoint populations: `custom_route_handler` (embedder routes; the same resolution is the principal
-`RouteContext::mediated_call` spends, and an authentication **error** is swallowed to anonymous, so it
-yields a link, not a parent), `list_objects_handler` (`GET /v1`), `handle_v1_inner` (the data plane),
+`RouteContext::mediated_call` spends, and a credential that fails verification is refused `401` before
+any graft decision, so it neither parents nor links), `list_objects_handler` (`GET /v1`), `handle_v1_inner` (the data plane),
 and the verb-invocation/management arm. Management routes, sub-token minting, MCP and every other
 authenticating site never call the graft decision; an inbound `traceparent` there is inert.
 
 **The rule.** A request whose deciding resolution yields a **non-anonymous** principal has its inbound
-`traceparent` adopted as the exported root's **parent**; every other request (anonymous, or an
-authentication error swallowed to anonymous) records it as a **link** only. `restact.trace.parent_source`
+`traceparent` adopted as the exported root's **parent**; every other request (anonymous) records it
+as a **link** only; a request whose credential fails verification is refused `401` and records neither. `restact.trace.parent_source`
 is `remote` on every adopted parent and `local` otherwise, so a grafted span is a labelled assertion and
 never an invisible forgery. Adopted context is **never echoed**. A malformed `traceparent` is ignored
 entirely (neither parent nor link, never an error).
+
+*Amended 2026-10-21 (restact#419):* a custom route refuses a credential that fails verification with
+the `/v1` `401` before the graft decision, so a failed credential neither parents nor links.
 
 **Graft at export (C.8, R2).** `tracing-opentelemetry` 0.34 starts the OTel span at first enter, so
 `set_parent` always returns `AlreadyStarted` by the time an auth decision exists. The mechanism is
@@ -703,8 +707,7 @@ sake: a diagnostic site converts only if its stderr bytes are preserved. No clai
   conversion lane and scripts that grep exact lines.
 - **The worker boundary** (D9): per-invocation guest-log buckets and a one-span invocation tree under
   process isolation.
-- Implementation gaps tracked as issues: Python verbs labelled `js` (D4), `restact.llm.provider`
-  (#222), and graft/metric performance details (D5, D8).
+- Implementation gaps tracked as issues: graft/metric performance details (D5, D8).
 
 ## Verification principles
 

@@ -64,7 +64,7 @@ enum PgGuard {
     Exclusive(std::sync::RwLockWriteGuard<'static, ()>),
 }
 #[cfg(feature = "postgres")]
-static PG_SHARED: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static PG_SHARED: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(crate) fn backends() -> Vec<Backend> {
     backends_with(false)
