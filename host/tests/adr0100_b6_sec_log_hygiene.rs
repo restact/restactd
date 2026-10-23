@@ -694,40 +694,57 @@ fn as_refs<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> 
     v.iter().map(|(k, s)| (*k, s.as_str())).collect()
 }
 
-fn governed_drop_line(path: &str) -> String {
-    format!(
-        "warning: dropped bound object.set create of '{path}' (governed-tree admission denied: \
-         forbidden: creating '{path}' requires a governing anchor or a '$policy' in the creating write)"
-    )
+/// A bound `object.set` whose creation the governed-creation / anchor rules refuse fails AT THE
+/// CALL: the invocation answers 403 and nothing is created or dropped at commit. The problem body
+/// is JSON, so a hostile path rides it escaped (never a raw newline), and the refusal writes no
+/// log record at all, so no path byte reaches stderr. `barrier` is a request made after the
+/// refusal that logs a line of its own, so the absence is judged over everything the refusal
+/// could have written.
+fn assert_refused_at_the_call_and_unlogged(
+    host: &HostProc,
+    status: u16,
+    body: &str,
+    barrier: &str,
+    header: Option<(&str, &str)>,
+) {
+    assert_eq!(status, 403, "the refused create fails the invocation at the call: {body}");
+    assert!(!body.contains('\n'), "the problem body is JSON: no raw newline: {body:?}");
+    assert!(body.contains(MARK) || body.contains("things/plain"), "the refusal names the path: {body:?}");
+    assert_eq!(
+        host.deploy_js_with(
+            "ctl:go",
+            r#"function invoke(i){ log("c7sbarrier-done"); return "ok"; }"#,
+            &[("exec", "public")],
+            header
+        ),
+        201
+    );
+    assert_eq!(host.post_with(barrier, "", header), (200, "ok".to_string()));
+    let stderr = host.stderr_when(|s| s.contains("c7sbarrier-done"));
+    assert!(stderr.contains("c7sbarrier-done"), "the barrier line never arrived; full stderr:\n{stderr}");
+    let forged = stderr.lines().any(|l| l.starts_with(FORGED_PREFIX));
+    assert!(!forged, "a hostile path forged a stderr line; full stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("dropped bound object.set") && !stderr.contains("things/x") && !stderr.contains("things/plain"),
+        "a refusal at the call writes no record naming the path; full stderr:\n{stderr}"
+    );
 }
 
-/// `wasm_exec.rs:760`, CALLER-chosen: a `%0A` in the invoked route's object
-/// path. The value appears twice (the `'{}'` and inside `{e}`); both must
-/// stay on one line.
+/// CALLER-chosen: a `%0A` in the invoked route's object path.
 #[test]
-fn sec_p1_governed_create_drop_caller_path_is_one_escaped_record() {
+fn sec_p1_governed_create_refusal_caller_path_is_refused_at_the_call_and_unlogged() {
     let Some(runner) = js_runner() else { return };
     let env = governed_env(&runner);
     let host = HostProc::start(&as_refs(&env));
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
-    assert_eq!(
-        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
-        (200, "ok".to_string())
-    );
-    let stem = "warning: dropped bound object.set create of 'things/x";
-    let stderr = host.stderr_when(record_seen(stem));
-    assert_one_escaped_record(
-        &stderr,
-        &format!("warning: dropped bound object.set create of '{FORGED_PATH_ESC}' (governed-tree admission denied: "),
-        false,
-    );
+    let (status, body) = host.post(&format!("{FORGED_PATH_WIRE}:touch"), "");
+    assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
 }
 
-/// `wasm_exec.rs:760`, GUEST-chosen: the relay verb composes
-/// `"things/" + input`, and the input carries a RAW newline (no URL
-/// decoding involved -- the guest's own bytes).
+/// GUEST-chosen: the relay verb composes `"things/" + input`, and the input carries a RAW
+/// newline (no URL decoding involved -- the guest's own bytes).
 #[test]
-fn sec_p1_governed_create_drop_guest_composed_path_is_one_escaped_record() {
+fn sec_p1_governed_create_refusal_guest_composed_path_is_refused_at_the_call_and_unlogged() {
     let Some(runner) = js_runner() else { return };
     let env = governed_env(&runner);
     let host = HostProc::start(&as_refs(&env));
@@ -741,34 +758,24 @@ fn sec_p1_governed_create_drop_guest_composed_path_is_one_escaped_record() {
         ),
         201
     );
-    assert_eq!(
-        host.post("relay:go", "g\nfatal c7sforged"),
-        (200, "ok".to_string())
-    );
-    let stem = "warning: dropped bound object.set create of 'things/g";
-    let stderr = host.stderr_when(record_seen(stem));
-    assert_one_escaped_record(
-        &stderr,
-        "warning: dropped bound object.set create of 'things/g\\x0afatal\\x20c7sforged' (governed-tree admission denied: ",
-        false,
-    );
+    let (status, body) = host.post("relay:go", "g\nfatal c7sforged");
+    assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
 }
 
-/// Presence control for both pins above: an ordinary path prints the
-/// byte-identical line (full-line equality).
+/// Presence control for both pins above: an ordinary path is refused the same way, and the
+/// problem body carries the refusal text byte for byte.
 #[test]
-fn sec_p1_governed_create_drop_ordinary_path_byte_identical() {
+fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_exact_text() {
     let Some(runner) = js_runner() else { return };
     let env = governed_env(&runner);
     let host = HostProc::start(&as_refs(&env));
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
-    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
-    let expected = governed_drop_line("things/plain");
-    let stderr = host.stderr_when(|s| has_line(s, &expected));
+    let (status, body) = host.post("things/plain:touch", "");
     assert!(
-        has_line(&stderr, &expected),
-        "expected {expected:?}; full stderr:\n{stderr}"
+        body.contains("creating 'things/plain' requires a governing anchor or a '$policy' in the creating write"),
+        "{body}"
     );
+    assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", None);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -830,14 +837,13 @@ fn sec_b2_auto_create_governed_creation_denial_scrubs_the_whole_error_line() {
     );
 }
 
-/// `wasm_exec.rs:807-808`, B-2(b): the ANCHOR branch of
-/// `check_creation_gate` -- a real marked anchor exists (alice's own
-/// `$policy`), and a DIFFERENT principal (bob) is denied under it. The
-/// denial's text names the ANCESTOR anchor path (a strict prefix of bob's
-/// own path, so the targeted `.replace(d.object_path, esc)` never matches
-/// it) and `principal.label()` ("bob"), neither scrubbed today.
+/// B-2(b): the ANCHOR branch of `check_creation_gate` -- a real marked
+/// anchor exists (alice's own `$policy`), and a DIFFERENT principal (bob) is
+/// denied under it. The denial's text names the ANCESTOR anchor path and
+/// `principal.label()` ("bob"). The creation is refused at the call, so the
+/// text reaches bob only in the JSON problem body and no record carries it.
 #[test]
-fn sec_b2_governed_tree_admission_denied_anchor_branch_scrubs_the_whole_error_line() {
+fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_and_unlogged() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
@@ -867,23 +873,14 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_scrubs_the_whole_error_li
         201
     );
     // bob (not the anchor's owner, but admitted to READ it) triggers a
-    // bound create UNDER the anchor -- denied, dropped, but the invocation
-    // itself still answers 200 "ok" (best-effort).
+    // bound create UNDER the anchor -- refused at the call.
     let (status, body) =
         host.post_with(&format!("{FORGED_PATH_WIRE}/c:touch"), "", Some((ID_HEADER, "bob")));
-    assert_eq!((status, body.as_str()), (200, "ok"));
-    let stderr =
-        host.stderr_when(|s| s.contains("governed-tree admission denied") && s.contains(MARK));
     assert!(
-        !stderr.lines().any(|l| l.starts_with(FORGED_PREFIX)),
-        "B-2: no stderr line may start with the forged prefix {FORGED_PREFIX:?} (the ANCESTOR \
-         path inside `{{e}}`'s own 'governed prefix' text); full stderr:\n{stderr}"
+        body.contains("may not create objects under governed prefix"),
+        "presence control missing; the refusal names the anchor to a reader: {body}"
     );
-    // Presence control, same payload: the mechanism actually fired.
-    assert!(
-        stderr.contains("may not create objects under governed prefix"),
-        "presence control missing; full stderr:\n{stderr}"
-    );
+    assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
 /// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` writes the

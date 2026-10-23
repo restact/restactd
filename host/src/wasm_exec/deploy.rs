@@ -228,7 +228,70 @@ enum Prepared {
     Source { runtime: ScriptRuntime, validate_fuel: u64 },
 }
 
+/// A code replacement compiled ahead of the lock that serializes it (see
+/// [`WasmtimeExecutor::prepare_replace`]): the outcome of the lock-free half, tagged with what it
+/// was computed from. The commit uses it only when the verb's registration still matches the
+/// tag; otherwise it prepares again.
+pub struct PreparedReplace {
+    key: ReplaceKey,
+    result: std::result::Result<PreparedDeploy, DeployError>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReplaceKey {
+    want_wasm: bool,
+    content_sha256: String,
+    kind: VerbKind,
+    allowed_calls: Vec<String>,
+    source_media_type: String,
+}
+
+impl ReplaceKey {
+    fn new(want_wasm: bool, bytes: &[u8], opts: &DeployOptions) -> Self {
+        let mut allowed_calls: Vec<String> = opts.allowed_calls.iter().cloned().collect();
+        allowed_calls.sort();
+        ReplaceKey {
+            want_wasm,
+            content_sha256: crate::store::sha256_hex(bytes),
+            kind: opts.kind,
+            allowed_calls,
+            source_media_type: opts.source_media_type.clone(),
+        }
+    }
+}
+
 impl WasmtimeExecutor {
+    /// The lock-free half of a replacement, for a caller that takes the object and verb locks
+    /// before it commits: compile `bytes` against the options the verb is registered with now.
+    pub(super) fn prepare_for_replace(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> PreparedReplace {
+        PreparedReplace {
+            key: ReplaceKey::new(want_wasm, bytes, opts),
+            result: self.prepare_deploy(route, bytes, want_wasm, opts),
+        }
+    }
+
+    /// The prepared half for `opts`: the caller's `hint` when it was computed from the same
+    /// content and registration, else a fresh preparation.
+    pub(super) fn prepared_or_fresh(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        match hint {
+            Some(h) if h.key == ReplaceKey::new(want_wasm, bytes, opts) => h.result,
+            _ => self.prepare_deploy(route, bytes, want_wasm, opts),
+        }
+    }
+
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
     /// allow-list, persist (content-addressed blob + record), and index it.
@@ -1203,7 +1266,7 @@ mod tests {
         exec.deploy("rb:probe", &plain, opts(VerbKind::Function, true))
             .map(|_| ())
             .expect("function + no-llm redeploy admitted");
-        match exec.rollback("rb:probe", &sha_llm, None, None, None, None) {
+        match exec.rollback("rb:probe", &sha_llm, None, None, None, None, None) {
             Some(Err(DeployError::FunctionEffectfulImport(_))) => {}
             Some(Err(other)) => panic!("expected FunctionEffectfulImport, got {other:?}"),
             Some(Ok(_)) => panic!("rollback flipped a function into importing llm"),

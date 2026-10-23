@@ -550,3 +550,43 @@ async fn a_paused_hook_on_an_unreadable_object_logs_the_paused_line() {
     });
 }
 
+
+// ---- restact#612: a write with no properties needs write authority ----
+
+/// How many `onChange` events the bus retains for `topic`.
+fn r4_change_events(gx: &Gx, topic: &str) -> usize {
+    let (replay, _rx) = gx.exec.event_bus().subscribe(topic, 0);
+    replay.iter().filter(|e| e.name == "onChange").count()
+}
+
+/// An empty-body write by a caller with no write authority fires no `onChange` hook and publishes
+/// no change event, whether the caller can read the object or not; the same object's next write by
+/// its owner does both (the intercept is live).
+#[tokio::test]
+async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event() {
+    each_backend!(gx, Opts::default(), {
+        let route = format!("{}/{{id}}:onChange", gx.root());
+        gx.hook_as(&gx.alice, &route, "chg", &gx.tag).await;
+        let fired = |obj: String| {
+            let gx = &gx;
+            async move { gx.hits_of(&gx.alice, &gx.tag).await.contains(&key("chg", &obj)) }
+        };
+        for (what, readers, want) in [
+            ("reader without write", json!(["public"]), StatusCode::FORBIDDEN),
+            ("non-reader", json!(["sub:alice"]), StatusCode::NOT_FOUND),
+        ] {
+            let obj = format!("{}/{}", gx.root(), what.replace(' ', "_"));
+            assert_eq!(gx.put(&gx.alice, &obj, &Gx::body(readers)).await, StatusCode::NO_CONTENT, "{what}: create");
+            let events = r4_change_events(&gx, &obj);
+            assert!(!fired(obj.clone()).await, "{what}: the create does not fire onChange");
+            let s = gx.put(&gx.bob, &obj, "{}").await;
+            assert_eq!(s, want, "{what}: the empty write is refused");
+            assert!(!fired(obj.clone()).await, "{what}: no onChange hook fired for the refused write");
+            assert_eq!(r4_change_events(&gx, &obj), events, "{what}: no change event was published");
+            // Control: the owner's write to the same object fires the hook and publishes.
+            assert_eq!(gx.put(&gx.alice, &obj, r#"{"k":"v1"}"#).await, StatusCode::NO_CONTENT, "{what}: owner write");
+            assert!(fired(obj.clone()).await, "{what}: control: the owner's write fires the hook: {}", gx.hits_of(&gx.alice, &gx.tag).await);
+            assert_eq!(r4_change_events(&gx, &obj), events + 1, "{what}: control: the owner's write publishes an event");
+        }
+    });
+}

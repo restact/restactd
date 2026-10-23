@@ -103,6 +103,13 @@ fn write_error_to_problem(object_path: &str, e: InvokeError) -> Response {
         InvokeError::Refused { code, detail } if code == crate::wasm_exec::MALFORMED_PRECONDITION => {
             problem(StatusCode::BAD_REQUEST, "invalid-input", detail, object_path)
         }
+        // The 404 of a write or delete names object data, as a read's does.
+        InvokeError::NotFound => problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no object data at /v1/{object_path}"),
+            object_path,
+        ),
         e => invoke_error_to_problem(object_path, e),
     }
 }
@@ -578,7 +585,7 @@ pub(crate) fn data_plane_op(
             // not just `object_delete` with an extra step, so it is dispatched
             // here instead of falling through.
             if mount_match {
-                return match state.exec.secret_mount_delete(object_path, principal, &pre) {
+                return match state.exec.secret_mount_delete(object_path, principal, &pre, state.object_binding.is_coupled()) {
                     Ok(()) => empty_response(StatusCode::NO_CONTENT),
                     Err(e) => write_error_to_problem(object_path, e),
                 };

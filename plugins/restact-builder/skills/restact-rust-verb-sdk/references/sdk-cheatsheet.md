@@ -69,7 +69,7 @@ publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is 
 ```rust
 use restact_sdk::object;
 object::get("title")               -> Option<String>          // None if absent OR read-denied
-object::set("views", "42")         -> Result<(), Error>       // side effect; action-only
+object::set("views", "42")         -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
 object::get_at("docs/intro", "n")  -> Option<String>          // another object, ACL-gated
 object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
 object::shape()                    -> ObjectShape             // { properties, children, verbs }
