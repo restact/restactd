@@ -10,10 +10,12 @@
 pub mod cmdargs;
 pub mod discovery;
 pub mod exit;
+pub mod history;
 pub mod host;
 pub mod output;
 pub mod problem;
 pub mod route;
+pub mod sse;
 
 /// The `restact` command line's config, credentials and target resolution.
 #[cfg(feature = "cli")]

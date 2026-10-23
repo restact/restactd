@@ -23,6 +23,11 @@
 # Needs the JS/Python runners and the demo example for the real-host deploy legs; RESTACT_REQUIRE_JS=1 /
 # RESTACT_REQUIRE_PY=1 / RESTACT_REQUIRE_DEMO=1 turn a missing one into a failure.
 #
+# T8 (restact#486): history, rollback (If-Match from the code tag, 412 on a race, confirmation like rm), events tail
+# (reconnect with Last-Event-ID, gap events, idle timeout, SIGINT = 130, NDJSON, size caps, hostile streams), and
+# admin reset/checkpoint/reown (feature gates, --yes for reset, --dry-run), against scripted fixture modes and
+# restactd on both backends (RESTACT_SSE_MAX_SECS=2 for the live reconnect).
+#
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
 set -u
@@ -227,7 +232,7 @@ cli -RESTACT_CONFIG context add y --url http://127.0.0.1:1
 # ---- 3. the hostile / recording server fixture -----------------------------------------------
 say "starting the hostile-server fixture on :$P1 (landing :$P2)"
 read -r -d '' FIXTURE_PY <<'PY'
-import sys, json, time, threading
+import sys, json, time, threading, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ctrl, log, p1, p2, rlog = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 import base64, hashlib
@@ -250,7 +255,8 @@ def disc_variant():
 def disc_doc():
     v = disc_variant()
     feats = ["data-plane", "object-listing", "object-listing-prefix", "object-query", "verb-reference-deployment",
-             "verb-conditional-requests", "source-languages"]
+             "verb-conditional-requests", "source-languages", "verb-history", "event-subscriptions",
+             "admin-reset", "admin-checkpoint", "admin-reown"]
     langs = ["application/wasm", "text/javascript"]
     if v == "nolist":
         feats = [f for f in feats if not f.startswith("object-listing")]
@@ -264,6 +270,10 @@ def disc_doc():
         feats.remove("object-query")
     if v == "withpy":
         langs.append("text/x-python")
+    for var, tok in (("nohist", "verb-history"), ("noevents", "event-subscriptions"), ("noreset", "admin-reset"),
+                     ("nocheckpoint", "admin-checkpoint"), ("noreown", "admin-reown")):
+        if v == var:
+            feats.remove(tok)
     fn = lambda r, k, d="d": {"route": r, "verb": {"name": r.rsplit(":", 1)[1], "kind": k, "description": d}}
     return {"service": {"version": "1.0.0", "objectBinding": "strict", "features": feats, "acceptedSourceLanguages": langs},
             "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
@@ -289,6 +299,41 @@ def record(h, port, body):
     with lock:
         with open(rlog, "a") as f:
             f.write(json.dumps(rec) + "\n")
+def problem(code, detail):
+    return json.dumps({"type": "about:blank", "title": "t", "status": code, "detail": detail}).encode()
+def codetag():
+    try:
+        return int(open(ctrl + ".codetag").read().strip())
+    except (OSError, ValueError):
+        return 1
+CUR = "cafe0000" + "0" * 56
+E1S = "c0de1111" + "1" * 56
+E1R = "ba5e0000" + "0" * 56
+E2 = "aaaa2222" + "2" * 56
+E3 = "aaaa3333" + "3" * 56
+def hist_variant():
+    try:
+        return open(ctrl + ".hist").read().strip()
+    except OSError:
+        return ""
+def hist_doc(evil=False):
+    by = "al\x1b[31mice\x07\u202e" if evil else "alice"
+    hv = hist_variant()
+    if hv == "long":
+        by = "x" * 300
+    doc = hist_doc_base(by)
+    if hv == "badhash":
+        doc["history"][1]["sha256"] = "zz" * 32
+    if hv == "dup":
+        doc["history"][2]["sha256"] = E2
+    return doc
+def hist_doc_base(by):
+    return {"route": "docs:rec", "kind": "action", "sha256": CUR, "owner": "alice", "deployedBy": "alice",
+            "firstDeployedAtUnix": 1700000000, "codeDeployedAtUnix": 1700000300,
+            "history": [{"sha256": E1R, "sourceSha256": E1S, "sourceMediaType": "text/javascript", "kind": "action",
+                         "deployedBy": by, "supersededAtUnix": 1700000300},
+                        {"sha256": E2, "kind": "action", "deployedBy": "alice", "supersededAtUnix": 1700000200},
+                        {"sha256": E3, "kind": "action", "supersededAtUnix": 1700000100}]}
 DOC = {"service": {"version": "1.0.0", "objectBinding": "strict",
                    "features": ["data-plane", "object-listing"],
                    "acceptedSourceLanguages": ["application/wasm"]},
@@ -312,6 +357,100 @@ class H(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+    def sw(self, b):
+        self.wfile.write(b)
+        self.wfile.flush()
+    def sse_head(self, ctype="text/event-stream"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+    def sse(self, script, u):
+        # Scripted event streams (T8). The script sees the Last-Event-ID the client sent.
+        lei = self.headers.get("Last-Event-ID")
+        try:
+            n = int(lei) if lei is not None else 0
+        except ValueError:
+            n = 0
+        try:
+            if script == "basic":
+                self.sse_head()
+                if n < 2:
+                    self.sw(b"retry: 200\n: keepalive\n\nid: 1\nevent: ping\ndata: one\n\nid: 2\nevent: ping\ndata: two\n\n")
+                    return
+                if n < 3:
+                    self.sw(b"id: 3\nevent: ping\ndata: three\n\nevent: gap\ndata: 5\n\nid: 4\nevent: ping\ndata: four\n\n")
+                elif n < 4:
+                    self.sw(b"id: 4\nevent: ping\ndata: four\n\n")
+                time.sleep(40)
+            elif script == "multi":
+                self.sse_head()
+                self.sw(b"id: 7\nevent: note\ndata: line1\ndata: line2\n\n")
+                time.sleep(40)
+            elif script == "evil":
+                self.sse_head()
+                if n < 1:
+                    self.sw(b"retry: 100\nid: 1\nevent: ping\ndata: ok\n\n"
+                            b"id: 2\x01bad\nevent: e\x1b]0;pwned\x07\ndata: da\x1b[2Jta \xc2\x9b31m x\n\n")
+                    return
+                time.sleep(40)
+            elif script == "bigline":
+                self.sse_head()
+                for _ in range(300):
+                    self.sw(b"data: " + b"a" * 1000)
+                time.sleep(40)
+            elif script == "bigevent":
+                self.sse_head()
+                for _ in range(300):
+                    self.sw(b"data: " + b"b" * 1000 + b"\n")
+                self.sw(b"\n")
+                time.sleep(40)
+            elif script == "manysmall":
+                self.sse_head()
+                for i in range(1, 201):
+                    self.sw(b"id: %d\nevent: m\ndata: %s\n\n" % (i, b"x" * 1000))
+                time.sleep(40)
+            elif script == "drip":
+                self.sse_head()
+                for i in range(1, 9):
+                    self.sw(b"id: %d\nevent: d\ndata: drip-%d\n\n" % (i, i))
+                    time.sleep(1)
+                time.sleep(40)
+            elif script == "keepalive":
+                # Only comment lines for longer than the client's idle timeout, then one event.
+                self.sse_head()
+                for _ in range(6):
+                    self.sw(b": keep-alive\n\n")
+                    time.sleep(1)
+                self.sw(b"id: 1\nevent: ping\ndata: after-keepalive\n\n")
+                time.sleep(40)
+            elif script == "storm":
+                # retry 0, a comment and an empty line, then the connection closes: bytes but no event.
+                self.sse_head()
+                self.sw(b"retry: 0\n: c\n\n\n")
+            elif script == "idstorm":
+                # retry 0 and a frame that only moves the cursor (an increasing id), then close.
+                self.sse_head()
+                self.sw(b"retry: 0\nid: %d\n\n" % (n + 1))
+            elif script == "redir":
+                self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
+            elif script == "redir-reconnect":
+                if lei is None:
+                    self.sse_head()
+                    self.sw(b"retry: 100\nid: 1\nevent: ping\ndata: first\n\n")
+                else:
+                    self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
+            elif script == "json":
+                self.reply(200, b'{"a":1}', "application/json")
+            elif script == "text":
+                self.reply(200, b"hello \x1b[31mred\n", "text/plain")
+            elif script == "textframes":
+                self.reply(200, b"id: 1\nevent: ping\ndata: framesleak\n\n", "text/plain")
+            else:
+                self.reply(500, b"unknown sse script")
+        except (OSError, ValueError):
+            pass
     def do_GET(self):
         port = self.server.server_address[1]
         note("%d %s %s %s" % (port, self.command, self.path, self.headers.get("Authorization", "-")))
@@ -323,7 +462,7 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         # rec: a recording server for the T7 commands. h-<mode>: the same discovery document, then the
         # hostile <mode> for every other path.
-        if m == "rec" or m.startswith("h-"):
+        if m in ("rec", "hist-evil") or m.startswith("h-") or m.startswith("sse-"):
             if u.path == "/.well-known/restact":
                 return self.reply(200, json.dumps(disc_doc()).encode())
             if m.startswith("h-"):
@@ -338,7 +477,48 @@ class H(BaseHTTPRequestHandler):
             if m == "pages-endless":
                 return self.reply(200, json.dumps({"objects": [{"path": "p/%d/" % n + "x" * 9000}], "nextPageToken": str(n + 1)}).encode())
             return self.reply(200, json.dumps({"objects": [{"path": "r/1"}], "nextPageToken": "SAME"}).encode())
+        if m.startswith("sse-"):
+            return self.sse(m[4:], u)
+        if m in ("rec", "hist-evil"):
+            # T8: history, code tag, rollback, admin. The code tag is a counter in $CTRL.codetag; with
+            # $CTRL.race present, reading the code bumps it afterwards (a concurrent --update).
+            if u.path.endswith("/history") and self.command == "GET":
+                return self.reply(200, json.dumps(hist_doc(m == "hist-evil")).encode(), "application/json", [("ETag", '"hist-1"')])
         if m == "rec":
+            if u.path.endswith("/code") and self.command == "GET":
+                t = codetag()
+                if os.path.exists(ctrl + ".race"):
+                    open(ctrl + ".codetag", "w").write(str(t + 1))
+                if os.path.exists(ctrl + ".noetag"):
+                    return self.reply(200, b"function invoke(i){}", "text/javascript")
+                return self.reply(200, b"function invoke(i){}", "text/javascript", [("ETag", '"code-%d"' % t)])
+            if u.path.endswith("/rollback") and self.command == "POST":
+                if self.headers.get("If-Match") != '"code-%d"' % codetag():
+                    return self.reply(412, problem(412, "the code changed"), "application/problem+json")
+                return self.reply(204, b"", "text/plain", [("ETag", '"code-%d"' % (codetag() + 1))])
+            if u.path == "/admin/reset" and self.command == "POST":
+                return self.reply(200, b'{"reset":true}')
+            ev = "\x1b[31m\u009b2J\x7f\u202e\x07"
+            if os.path.exists(ctrl + ".eviladmin") and u.path == "/admin/checkpoint" and self.command == "POST":
+                return self.reply(200, json.dumps({"checkpoint": True, "snapshot": "CKPT" + ev + "end", "durationMs": 3,
+                                                   "note": "CKNOTE" + ev}, ensure_ascii=False).encode())
+            if os.path.exists(ctrl + ".eviladmin") and u.path == "/admin/reown" and self.command == "POST":
+                plan = {"from": "EVILfrom" + ev, "to": "EVILto" + ev, "path": "EVILpath" + ev, "subtree": False, "dryRun": True,
+                        "verbs": [{"route": "EVILroute" + ev, "runsAsCleared": False, "invokerCleared": False, "paused": True}],
+                        "objects": 12, "skipped": {"secretSlots": "PWNED" + ev, "other": ["PWNED2" + ev]}}
+                return self.reply(200, json.dumps(plan, ensure_ascii=False).encode())
+            if u.path == "/admin/checkpoint" and self.command == "POST":
+                return self.reply(200, b'{"checkpoint":true,"snapshot":"checkpoint-1700-1","durationMs":3}')
+            if u.path == "/admin/reown" and self.command == "POST":
+                try:
+                    rb = json.loads(body or b"{}")
+                except ValueError:
+                    rb = {}
+                plan = {"from": rb.get("from"), "to": rb.get("to"), "path": rb.get("path"), "subtree": rb.get("subtree", False),
+                        "dryRun": rb.get("dryRun", False),
+                        "verbs": [{"route": "ws/acme/{id}:onCreate", "runsAsCleared": False, "invokerCleared": False, "paused": True}],
+                        "objects": 12, "skipped": {"secretSlots": 1}}
+                return self.reply(200, json.dumps(plan).encode())
             q = parse_qs(u.query)
             if u.path == "/v1" and self.command == "GET":
                 if q.get("pageToken") == ["T1"]:
@@ -356,7 +536,6 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, b"hello \x1b[31mred\x1b]0;pwned\x07 \xc2\x9bC1 end\n", "text/plain")
         if m == "bin-body":
             return self.reply(200, b"\x00\x01\x02\xff\x1b[2JBODYMARK7", "application/octet-stream")
-        problem = lambda code, detail: json.dumps({"type": "about:blank", "title": "t", "status": code, "detail": detail}).encode()
         if m == "ok":
             return self.reply(200, json.dumps(DOC).encode())
         if m == "ansi":
@@ -888,6 +1067,7 @@ recs = []
 try:
     for line in open(sys.argv[1]):
         r = json.loads(line)
+        r["path"] = r["path"].replace("%3A", ":").replace("%3a", ":")
         if r["port"] == int(sys.argv[2]) and (not method or r["method"] == method) and r["path"].startswith(prefix):
             recs.append(r)
 except OSError:
@@ -896,7 +1076,7 @@ if op == "count":
     print(len(recs)); sys.exit(0)
 if not recs:
     print("<none>"); sys.exit(0)
-r = recs[-1]
+r = recs[0] if op == "first" else recs[-1]
 if field == "path": v = r["path"]
 elif field.startswith("q:"): v = (r["query"].get(field[2:]) or [None])[0]
 elif field.startswith("h:"): v = r["headers"].get(field[2:])
@@ -1479,6 +1659,11 @@ HOSTILE=(
   "get|get docs/a"
   "put|put docs/a $T7/data.json"
   "rm|rm docs/a --yes"
+  "history|history docs:h"
+  "rollback|rollback docs:h --to 1 --yes"
+  "admin-reset|admin reset --yes"
+  "admin-checkpoint|admin checkpoint"
+  "admin-reown|admin reown --from a --to b --path p --dry-run"
 )
 hcli() { local spec="$1"; shift; local a; read -ra a <<< "${spec#*|}"; cli "$@" "${a[@]}"; }
 for spec in "${HOSTILE[@]}"; do
@@ -1525,6 +1710,504 @@ fmode h-ansi-body
 cli ls objects
 has_ctl "$ALL" && bad "[ls-objects] control bytes in the output" || ok "[ls-objects] the output is clean"
 fmode ok; fdisc full
+
+# ---- 3d. T8 commands (history, rollback, events tail, admin) against the recording fixture (restact#486) --
+# Mode `rec` also serves: GET .../history (hash triples below), GET .../code with ETag "code-N" (N in
+# $CTRL.codetag; with $CTRL.race present the read bumps N, a concurrent --update), POST .../rollback (412
+# unless If-Match is the current tag), POST /admin/reset|checkpoint|reown. Mode `hist-evil` is the same
+# history with control bytes in a field. Mode `sse-<script>` serves discovery, then a scripted event stream
+# (basic, multi, evil, bigline, bigevent, manysmall, drip, keepalive, redir, redir-reconnect, json, text, textframes);
+# the scripts key on the Last-Event-ID the client sent. Discovery variants nohist, noevents, noreset,
+# nocheckpoint and noreown drop one feature token each.
+rpt() { printf "$1%.0s" $(seq 1 "$2"); }
+CURH="cafe0000$(rpt 0 56)"; E1S="c0de1111$(rpt 1 56)"; E1R="ba5e0000$(rpt 0 56)"
+E2H="aaaa2222$(rpt 2 56)"; E3H="aaaa3333$(rpt 3 56)"
+jeq() { python3 -I -c 'import sys,json; sys.exit(0 if json.loads(sys.argv[1]) == json.loads(sys.argv[2]) else 1)' "$1" "$2" 2>/dev/null; }
+rfirst() { rq first "$1" "$2" "$3"; }
+# envjson [NAME=VAL]...: the default CLI environment plus the assignments, as one JSON object.
+envjson() {
+  local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
+  while [[ "${1:-}" == [A-Za-z]*=* ]]; do E[${1%%=*}]="${1#*=}"; shift; done
+  for k in "${!E[@]}"; do printf '%s\0%s\0' "$k" "${E[$k]}"; done | python3 -I -c '
+import sys, json
+p = sys.stdin.buffer.read().split(b"\0")[:-1]
+print(json.dumps({p[i].decode(): p[i+1].decode() for i in range(0, len(p), 2)}))'
+}
+# A long-running command that the test interrupts: sigtail_start BASE MARKER COUNT SECS [NAME=VAL]... ARGS...
+# runs `restact ARGS` with stdout/stderr in BASE.out/.err, sends SIGINT once MARKER has appeared COUNT times
+# in stdout (or kills it after SECS), and records its exit status in BASE.rc ("N nohit" when the marker never
+# came). sigtail_finish BASE waits and sets RC (130 expected after SIGINT; a death by the signal is -2), OUT, ERR, ALL.
+SIGPY='
+import sys, json, time, signal, subprocess
+base, marker, count, tmo, env, cli = sys.argv[1:7]
+count = int(count); tmo = float(tmo); env = json.loads(env)
+fo = open(base + ".out", "wb"); fe = open(base + ".err", "wb")
+p = subprocess.Popen([cli] + sys.argv[7:], env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
+end = time.time() + tmo; hit = False
+while time.time() < end and p.poll() is None:
+    try:
+        n = open(base + ".out", "rb").read().count(marker.encode())
+    except OSError:
+        n = 0
+    if n >= count:
+        hit = True
+        break
+    time.sleep(0.1)
+if p.poll() is None:
+    if hit:
+        p.send_signal(signal.SIGINT)
+    else:
+        p.kill()
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait()
+open(base + ".rc", "w").write("%d%s" % (p.returncode, "" if hit else " nohit"))'
+SIGPID=
+sigtail_start() {
+  local base="$1" marker="$2" count="$3" secs="$4"; shift 4
+  local ej envs=()
+  while [[ "${1:-}" == [A-Za-z]*=* ]]; do envs+=("$1"); shift; done
+  ej="$(envjson "${envs[@]}")"
+  rm -f "$base.out" "$base.err" "$base.rc"
+  python3 -I -c "$SIGPY" "$base" "$marker" "$count" "$secs" "$ej" "$CLI" "$@" >/dev/null 2>&1 &
+  SIGPID=$!
+}
+sigtail_finish() {
+  local base="$1" r
+  wait "$SIGPID" 2>/dev/null; SIGPID=
+  r="$(cat "$base.rc" 2>/dev/null)"; RC="${r%% *}"; [ -n "$RC" ] || RC=-1
+  SIGNOHIT=; case "$r" in *nohit*) SIGNOHIT=1 ;; esac
+  OUT="$(cat "$base.out" 2>/dev/null)"; ERR="$(cat "$base.err" 2>/dev/null)"; ALL="$OUT"$'\n'"$ERR"
+}
+sigtail_run() { local base="$1" marker="$2" count="$3" secs="$4"; shift 4; sigtail_start "$base" "$marker" "$count" "$secs" "$@"; sigtail_finish "$base"; }
+SIG="$TMP/sig"
+
+cli context use fx
+say "the T8 subcommands exist"
+for c in "history" "rollback" "events" "events tail" "admin" "admin reset" "admin checkpoint" "admin reown"; do
+  cli $c --help
+  if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q "restact $c"; then ok "restact $c --help prints its usage"; else bad "restact $c --help: exit $RC; $(printf '%s' "$ERR" | head -c 120)"; fi
+done
+
+say "T8 gates: an absent feature token is exit 3 before any request is sent (3.1)"
+fmode rec; : > "$RLOG"
+fdisc nohist
+cli history docs:rec;                            rc_is "history without verb-history is exit 3" 3
+fails_own "history without verb-history"
+cli rollback docs:rec --to 1 --yes;              rc_is "rollback without verb-history is exit 3" 3
+eq "no history, code or rollback request was sent" "0 0 0" "$(rcount GET /v1/docs:rec/history) $(rcount GET /v1/docs:rec/code) $(rcount POST /v1/docs:rec/rollback)"
+fdisc noevents; : > "$RLOG"
+cli events tail docs/room;                       rc_is "events tail without event-subscriptions is exit 3" 3
+eq "no stream request was sent" 0 "$(rcount GET /v1/docs/room)"
+cli history docs:rec;                            rc_is "GUARD: history still works when only event-subscriptions is absent" 0
+for v in "noreset|admin reset --yes|/admin/reset" "nocheckpoint|admin checkpoint|/admin/checkpoint" "noreown|admin reown --from bob --to carol --path ws/acme --dry-run|/admin/reown"; do
+  IFS='|' read -r var cmd path <<< "$v"
+  fdisc "$var"; : > "$RLOG"
+  hcli "x|$cmd"; rc_is "[$var] '$cmd' is exit 3" 3
+  eq "[$var] nothing was sent to $path" 0 "$(rcount POST $path)"
+done
+fdisc noreset; : > "$RLOG"
+cli admin checkpoint;                            rc_is "GUARD: checkpoint works when only admin-reset is absent" 0
+fdisc full
+
+say "T8 history against the recording server"
+fmode rec; fdisc full; : > "$RLOG"
+cli history docs:rec
+rc_is "history" 0
+eq "history: one GET .../history, and nothing else for the verb" "1 1" "$(rcount GET /v1/docs:rec/history) $(rcount '' /v1/docs:rec)"
+eq "history sends the context's stored token" "Bearer $TOK_FX" "$(rlast GET /v1/docs:rec/history h:authorization)"
+for h in cafe0000 c0de1111 aaaa2222 aaaa3333; do out_has "history lists $h" "$h"; done
+out_has "history shows the deployer" alice
+rowidx() { printf '%s\n' "$OUT" | awk -v k="$1" 'index($0,k){print $1; exit}'; }
+eq "history: the newest superseded version is row 1" 1 "$(rowidx c0de1111)"
+eq "history: the next is row 2" 2 "$(rowidx aaaa2222)"
+eq "history: the oldest is row 3" 3 "$(rowidx aaaa3333)"
+cli --json history docs:rec
+if printf '%s' "$OUT" | E2H="$E2H" E1S="$E1S" python3 -I -c '
+import sys, os, json
+d = json.loads(sys.stdin.read())
+t = json.dumps(d)
+assert os.environ["E1S"] in t and os.environ["E2H"] in t and "cafe0000" in t'; then ok "history --json is one document carrying the versions"; else bad "history --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+cli --url "http://127.0.0.1:$P1" history docs:rec
+eq "history to an ad-hoc target: no stored token" "<none>" "$(rlast GET /v1/docs:rec/history h:authorization)"
+fmode hist-evil
+cli history docs:rec
+rc_is "history of a hostile document" 0
+has_ctl "$ALL" && bad "history: control bytes in the output" || ok "history: a hostile deployer name is sanitized"
+all_has "GUARD: the hostile row was printed" "c0de1111"
+ptycli "" history docs:rec
+has_ctl "$ALL" && bad "history on a terminal: control bytes" || ok "history on a terminal: sanitized"
+fmode rec
+
+say "T8 rollback against the recording server (If-Match from the code tag, 412 on a race)"
+rm -f "$CTRL.race" "$CTRL.codetag"; : > "$RLOG"
+cli rollback docs:rec --to 2 --yes
+rc_is "rollback --to 2 --yes" 0
+eq "rollback: one POST .../rollback" 1 "$(rcount POST /v1/docs:rec/rollback)"
+jeq "$(rlast POST /v1/docs:rec/rollback body)" "{\"sha256\":\"$E2H\"}" && ok "rollback by index: the body is the entry's hash triple and nothing else" || bad "rollback body: $(rlast POST /v1/docs:rec/rollback body)"
+eq "rollback: If-Match is the current code tag" '"code-1"' "$(rlast POST /v1/docs:rec/rollback h:if-match)"
+case "$(rlast POST /v1/docs:rec/rollback h:content-type)" in application/json*) ok "rollback: Content-Type is JSON" ;; *) bad "rollback Content-Type: $(rlast POST /v1/docs:rec/rollback h:content-type)" ;; esac
+eq "rollback sends the stored token" "Bearer $TOK_FX" "$(rlast POST /v1/docs:rec/rollback h:authorization)"
+: > "$RLOG"
+cli rollback docs:rec --to c0de11 --yes
+rc_is "rollback --to HASHPREFIX of a source version" 0
+jeq "$(rlast POST /v1/docs:rec/rollback body)" "{\"sha256\":\"$E1R\",\"sourceSha256\":\"$E1S\",\"sourceMediaType\":\"text/javascript\"}" && ok "rollback by prefix: the full triple of a source version" || bad "rollback body: $(rlast POST /v1/docs:rec/rollback body)"
+: > "$RLOG"
+cli rollback docs:rec --to 1 --yes
+jeq "$(rlast POST /v1/docs:rec/rollback body)" "{\"sha256\":\"$E1R\",\"sourceSha256\":\"$E1S\",\"sourceMediaType\":\"text/javascript\"}" && ok "rollback --to 1 is the newest superseded version" || bad "rollback --to 1 body: $(rlast POST /v1/docs:rec/rollback body)"
+cli rollback docs:rec --to AAAA22 --yes
+jeq "$(rlast POST /v1/docs:rec/rollback body)" "{\"sha256\":\"$E2H\"}" && ok "a hash prefix is matched without regard to case" || bad "uppercase prefix body: $(rlast POST /v1/docs:rec/rollback body)"
+# Targets that name no single older version are refused locally; nothing is sent.
+for t in aaaa zzzz 0 4 999 cafe00 ba5e0000 "" ; do
+  : > "$RLOG"
+  cli rollback docs:rec --to "$t" --yes
+  own_usage "rollback --to '$t' is refused (ambiguous, unknown, out of range or the current version)"
+  eq "rollback --to '$t': no POST was sent" 0 "$(rcount POST /v1/docs:rec/rollback)"
+done
+cli rollback docs:rec --yes
+own_usage "rollback without --to"
+# A concurrent --update between the read and the send: 412, exit 1, with a hint.
+rm -f "$CTRL.codetag"; touch "$CTRL.race"; : > "$RLOG"
+cli rollback docs:rec --to 2 --yes
+rc_is "rollback that loses a race (412) is exit 1" 1
+all_has "...the hint says the verb changed since it was read" "changed since"
+eq "...the tag sent was the one read, not a re-read" '"code-1"' "$(rlast POST /v1/docs:rec/rollback h:if-match)"
+eq "...exactly one POST (no silent retry with the new tag)" 1 "$(rcount POST /v1/docs:rec/rollback)"
+cli --json rollback docs:rec --to 2 --yes
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 412'; then ok "rollback --json on 412: one error envelope with status 412"; else bad "rollback --json 412: $(printf '%s' "$OUT" | head -c 200)"; fi
+rm -f "$CTRL.race"
+cli rollback docs:rec --to 2 --yes
+rc_is "after the race the next rollback re-reads the tag and succeeds" 0
+cli --json rollback docs:rec --to 2 --yes
+if [ "$RC" = 0 ] && printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "error" not in d'; then ok "rollback --json on success: one JSON document, no error"; else bad "rollback --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+# Confirmation works like rm.
+: > "$RLOG"
+cli rollback docs:rec --to 2
+own_usage "rollback without --yes and without a terminal"
+err_has "...says to pass --yes" "--yes"
+eq "...no POST was sent" 0 "$(rcount POST /v1/docs:rec/rollback)"
+ptycli $'n\n' rollback docs:rec --to 2
+rc_is "rollback on a terminal: n is exit 2" 2
+eq "...no POST was sent" 0 "$(rcount POST /v1/docs:rec/rollback)"
+ptymix pipe pty pty $'y\n' rollback docs:rec --to 2
+rc_is "a piped y with stdout and stderr on a terminal is not consent (exit 2)" 2
+eq "...no POST was sent" 0 "$(rcount POST /v1/docs:rec/rollback)"
+ptycli $'y\n' rollback docs:rec --to 2
+rc_is "rollback on a terminal: y proceeds" 0
+eq "...one POST was sent" 1 "$(rcount POST /v1/docs:rec/rollback)"
+
+say "T8 admin against the recording server"
+: > "$RLOG"
+cli admin reset
+own_usage "admin reset without --yes (no terminal)"
+ptycli $'y\n' admin reset
+rc_is "admin reset on a terminal: answering y is not enough, --yes is required (exit 2)" 2
+ptycli $'y\n' admin reset
+all_has "...and it says so" "--yes"
+eq "admin reset without --yes sent nothing" 0 "$(rcount POST /admin/reset)"
+cli admin reset --yes
+rc_is "admin reset --yes" 0
+eq "admin reset --yes: one POST /admin/reset" 1 "$(rcount POST /admin/reset)"
+eq "admin reset sends the stored token" "Bearer $TOK_FX" "$(rlast POST /admin/reset h:authorization)"
+out_has "admin reset prints the server's answer" reset
+cli --url "http://127.0.0.1:$P1" admin reset --yes
+eq "admin reset to an ad-hoc target: sent without the stored token" "<none>" "$(rlast POST /admin/reset h:authorization)"
+: > "$RLOG"
+cli admin checkpoint
+rc_is "admin checkpoint (no confirmation)" 0
+eq "admin checkpoint: one POST" 1 "$(rcount POST /admin/checkpoint)"
+out_has "admin checkpoint names the snapshot" checkpoint-1700-1
+cli --json admin checkpoint
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "checkpoint-1700-1" in json.dumps(d)'; then ok "admin checkpoint --json"; else bad "admin checkpoint --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+: > "$RLOG"
+cli admin reown --from bob --to carol --path ws/acme --subtree --dry-run
+rc_is "admin reown --dry-run" 0
+jeq "$(rlast POST /admin/reown body)" '{"from":"bob","to":"carol","path":"ws/acme","subtree":true,"dryRun":true}' && ok "admin reown: the body carries from, to, path, subtree and dryRun" || bad "reown body: $(rlast POST /admin/reown body)"
+out_has "admin reown prints the plan's verb" "ws/acme/{id}:onCreate"
+out_has "...and the object count" 12
+cli --json admin reown --from bob --to carol --path ws/acme --dry-run
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["objects"] == 12 and d["dryRun"] is True'; then ok "admin reown --json is the server's plan"; else bad "admin reown --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+if rlast POST /admin/reown body | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d.get("subtree", False) is False and d["dryRun"] is True'; then ok "without --subtree the body does not ask for one"; else bad "reown body: $(rlast POST /admin/reown body)"; fi
+# Without --dry-run the move is real: it confirms like rm.
+: > "$RLOG"
+cli admin reown --from bob --to carol --path ws/acme --subtree
+own_usage "admin reown without --dry-run and without --yes (no terminal)"
+err_has "...says to pass --yes" "--yes"
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+ptycli $'n\n' admin reown --from bob --to carol --path ws/acme --subtree
+rc_is "admin reown on a terminal: n is exit 2" 2
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+ptymix pipe pty pty $'y\n' admin reown --from bob --to carol --path ws/acme
+rc_is "a piped y with stdout and stderr on a terminal is not consent (exit 2)" 2
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+cli admin reown --from bob --to carol --path ws/acme --subtree --yes
+rc_is "admin reown --yes" 0
+eq "...one POST /admin/reown" 1 "$(rcount POST /admin/reown)"
+if rlast POST /admin/reown body | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d.get("dryRun", False) is False and d["from"] == "bob" and d["to"] == "carol" and d["subtree"] is True'; then ok "...the body is not a dry run"; else bad "reown --yes body: $(rlast POST /admin/reown body)"; fi
+ptycli $'y\n' admin reown --from bob --to carol --path ws/acme
+rc_is "admin reown on a terminal: y proceeds" 0
+eq "...a second POST was sent" 2 "$(rcount POST /admin/reown)"
+cli admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "GUARD: --dry-run needs no confirmation" 0
+cli admin reown --to carol --path ws/acme --dry-run
+own_usage "admin reown without --from"
+cli admin reown --from bob --path ws/acme --dry-run
+own_usage "admin reown without --to"
+
+say "T8 events tail against scripted streams"
+fdisc full; fmode sse-basic; : > "$RLOG"; : > "$FLOG"
+CLI_TMO=40 cli --timeout 3 events tail docs/room
+rc_is "events tail: the idle timeout ends it (exit 5)" 5
+for w in one two three four; do eq "event '$w' printed exactly once (no loss, no repeat across the reconnect)" 1 "$(printf '%s\n' "$OUT" | grep -cw "$w")"; done
+out_has "a gap event is printed" gap
+out_has "...with its count" 5
+eq "two connections: the first, then the reconnect" 2 "$(rcount GET /v1/docs/room)"
+case "$(rfirst GET /v1/docs/room h:last-event-id)" in "<none>"|0) ok "the first request has no Last-Event-ID cursor" ;; *) bad "first Last-Event-ID: $(rfirst GET /v1/docs/room h:last-event-id)" ;; esac
+eq "the reconnect resumes with Last-Event-ID of the last event seen" 2 "$(rlast GET /v1/docs/room h:last-event-id)"
+eq "every request asks for an event stream" "text/event-stream text/event-stream" "$(rfirst GET /v1/docs/room h:accept) $(rlast GET /v1/docs/room h:accept)"
+eq "...and carries the stored token on both connections" "Bearer $TOK_FX Bearer $TOK_FX" "$(rfirst GET /v1/docs/room h:authorization) $(rlast GET /v1/docs/room h:authorization)"
+eq "...with no request body" 0 "$(rlast GET /v1/docs/room len)"
+: > "$RLOG"
+CLI_TMO=40 cli --timeout 2 events tail docs/room --after 2
+rc_is "events tail --after 2 (idle exit 5)" 5
+eq "--after 2: the first request resumes at 2" 2 "$(rfirst GET /v1/docs/room h:last-event-id)"
+eq "--after 2: one connection" 1 "$(rcount GET /v1/docs/room)"
+out_has "--after 2: three is printed" three
+out_has "--after 2: four is printed" four
+eq "--after 2: one and two are not" 0 "$(printf '%s\n' "$OUT" | grep -cwE 'one|two')"
+for bad_after in abc "" "1 2" $'1\r\nX-Evil: 1'; do
+  : > "$RLOG"
+  cli events tail docs/room --after "$bad_after"
+  own_usage "events tail --after '$bad_after' is refused locally"
+  eq "--after '$bad_after': no request was sent" 0 "$(rcount GET /v1/docs/room)"
+done
+: > "$RLOG"
+CLI_TMO=40 cli --url "http://127.0.0.1:$P1" --timeout 2 events tail docs/room
+eq "events tail to an ad-hoc target: sent without the stored token" "<none>" "$(rfirst GET /v1/docs/room h:authorization)"
+# SIGINT is exit 130; --json is NDJSON.
+: > "$RLOG"
+sigtail_run "$SIG.a" '"event"' 5 40 --json events tail docs/room
+eq "events tail --json: SIGINT is exit 130" 130 "$RC"
+[ -z "$SIGNOHIT" ] && ok "events tail --json printed its events before the signal" || bad "events tail --json: the marker never came; stdout: $(printf '%s' "$OUT" | head -c 300)"
+if printf '%s\n' "$OUT" | python3 -I -c '
+import sys, json
+ev = [json.loads(l) for l in sys.stdin.read().split("\n") if l]
+got = [(str(e["id"]) if e.get("id") not in (None, "") else None, e["event"], e["data"]) for e in ev]
+want = [("1", "ping", "one"), ("2", "ping", "two"), ("3", "ping", "three"), (None, "gap", "5"), ("4", "ping", "four")]
+assert got == want, got'; then ok "events tail --json: one object per line with id, event and data, in order, each once"; else bad "events tail --json lines: $(printf '%s' "$OUT" | head -c 400)"; fi
+sigtail_run "$SIG.b" four 1 40 events tail docs/room
+eq "events tail (human): SIGINT is exit 130" 130 "$RC"
+fmode sse-multi
+sigtail_run "$SIG.c" line2 1 20 events tail docs/room
+out_has "a multi-line data field: first line" line1
+out_has "a multi-line data field: second line" line2
+sigtail_run "$SIG.d" '"event"' 1 20 --json events tail docs/room
+if printf '%s\n' "$OUT" | python3 -I -c 'import sys,json; e=json.loads(sys.stdin.read().split("\n")[0]); assert e["data"] == "line1\nline2" and e["event"] == "note" and str(e["id"]) == "7"'; then ok "--json joins data lines with a newline and keeps the event name and id"; else bad "multi --json: $(printf '%s' "$OUT" | head -c 300)"; fi
+# The timeout is an idle timeout, not a total one: 8 events one second apart outlive --timeout 3.
+fmode sse-drip
+CLI_TMO=60 cli --timeout 3 events tail docs/room
+rc_is "events keep a tail alive past --timeout while they flow; then idle ends it (exit 5)" 5
+out_has "...every drip event arrived (the last one is drip-8)" drip-8
+
+# Any received bytes reset the idle timer, comment lines included (the host sends a keep-alive comment every 15 s).
+fmode sse-keepalive
+sigtail_run "$SIG.k" after-keepalive 1 40 --timeout 3 events tail docs/room
+eq "a stream that sends only comments for longer than --timeout stays up: SIGINT is exit 130, not an idle exit 5" 130 "$RC"
+[ -z "$SIGNOHIT" ] && ok "...and the event after the comments was printed" || bad "keepalive: the event never came; stdout: $(printf '%s' "$OUT" | head -c 300)"
+
+say "T8 events tail: size caps"
+fmode sse-bigline; CLI_TMO=30 cli --max-bytes 100000 events tail docs/room
+rc_is "an event line with no end over --max-bytes is exit 5" 5
+[ "${#ALL}" -lt 5000 ] && ok "...none of it was printed" || bad "...${#ALL} chars were printed"
+fmode sse-bigevent; CLI_TMO=30 cli --max-bytes 100000 events tail docs/room
+rc_is "an event over --max-bytes (many data lines) is exit 5" 5
+[ "${#ALL}" -lt 5000 ] && ok "...none of it was printed" || bad "...${#ALL} chars were printed"
+fmode sse-manysmall
+sigtail_run "$SIG.e" '"event":"m"' 200 40 --max-bytes 100000 --json events tail docs/room
+eq "GUARD: 200 events totalling over --max-bytes are fine (the cap is per event): SIGINT is exit 130" 130 "$RC"
+eq "...all 200 were printed" 200 "$(printf '%s\n' "$OUT" | grep -c '"event":"m"')"
+
+say "T8 events tail: hostile server"
+fmode sse-evil; : > "$RLOG"
+ptycli "" --timeout 2 events tail docs/evil
+rc_is "a hostile stream on a terminal ends at the idle timeout (exit 5)" 5
+has_ctl "$ALL" && bad "events tail on a terminal: control bytes in the output" || ok "events tail on a terminal: names, ids and data are sanitized"
+all_has "GUARD: the events were printed" ping
+eq "an id holding a control byte is not the resume cursor: the reconnect sends the last good id" 1 "$(rlast GET /v1/docs/evil h:last-event-id)"
+eq "GUARD: the stream was reconnected (two requests)" 2 "$(rcount GET /v1/docs/evil)"
+ptycli "" --timeout 2 --json events tail docs/evil
+has_ctl "$ALL" && bad "events tail --json on a terminal: control bytes" || ok "events tail --json on a terminal: C0 and C1 are escaped"
+all_has "GUARD: the --json events were printed on the terminal" ping
+: > "$RLOG"
+CLI_TMO=30 cli --timeout 2 --json events tail docs/evil
+if printf '%s' "$OUT" | python3 -I -c '
+import sys, json
+b = sys.stdin.buffer.read()
+assert not [c for c in b if (c < 32 and c != 10) or c == 127], "raw control byte"
+for l in b.decode("utf-8").split("\n"):
+    if l: json.loads(l)'; then ok "events tail --json: no raw control byte, every line is JSON"; else bad "events tail --json bytes: $(printf '%s' "$OUT" | head -c 300)"; fi
+has_ctl "$ERR" && bad "events tail: control bytes on stderr" || ok "events tail: stderr is clean"
+for hm in redir json text textframes; do
+  fmode "sse-$hm"; : > "$FLOG"; : > "$RLOG"
+  CLI_TMO=30 cli events tail docs/room
+  case "$hm" in
+    redir) rc_is "[sse-$hm] a 3xx is exit 1" 1; all_has "[sse-$hm] the Location is reported" /landing
+           eq "[sse-$hm] the redirect target got no request, so no token" 0 "$(hits $P2)" ;;
+    *) rc_is "[sse-$hm] an answer that is not text/event-stream is refused (exit 1)" 1 ;;
+  esac
+  [ "$(hits $P1)" -ge 1 ] && ok "[sse-$hm] the stream request reached the fixture (the intercept fired)" || bad "[sse-$hm] no stream request"
+  all_hasnt "[sse-$hm] the body was not printed" framesleak
+  all_hasnt "[sse-$hm] ...nor its text" "hello"
+  has_ctl "$ALL" && bad "[sse-$hm] control bytes in the output" || ok "[sse-$hm] the output is clean"
+done
+fmode sse-redir-reconnect; : > "$FLOG"; : > "$RLOG"
+CLI_TMO=30 cli events tail docs/room
+rc_is "a redirect on a reconnect is exit 1" 1
+out_has "...the events before it were printed" first
+all_has "...and the Location is reported" /landing
+eq "...the redirect target got nothing, so no token on the reconnect" 0 "$(hits $P2)"
+eq "GUARD: the reconnect reached the fixture (two stream requests)" 2 "$(rcount GET /v1/docs/room)"
+eq "...the reconnect carried the token to its own origin only" "Bearer $TOK_FX" "$(rlast GET /v1/docs/room h:authorization)"
+CLI_TMO=30 cli --json events tail docs/room
+if printf '%s\n' "$OUT" | python3 -I -c '
+import sys, json
+ls = [json.loads(l) for l in sys.stdin.read().split("\n") if l]
+assert ls[0]["event"] == "ping" and ls[0]["data"] == "first"
+assert ls[-1]["error"]["exit"] == 1 and len(ls) == 2, ls'; then ok "events tail --json: the events, then one error envelope as the last line"; else bad "events tail --json on a reconnect redirect: $(printf '%s' "$OUT" | head -c 300)"; fi
+fmode h-s401; CLI_TMO=30 cli events tail docs/room; rc_is "[events tail] 401 is exit 4" 4
+fmode h-s403; CLI_TMO=30 cli events tail docs/room; rc_is "[events tail] 403 is exit 4" 4
+fmode h-s500; CLI_TMO=30 cli events tail docs/room; rc_is "[events tail] 500 is exit 1" 1
+fmode h-s500; CLI_TMO=30 cli --json events tail docs/room
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 500'; then ok "[events tail] --json: one error envelope with exit 1 and status 500"; else bad "[events tail] --json envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
+fmode h-problem-ansi; CLI_TMO=30 cli events tail docs/room
+has_ctl "$ALL" && bad "[events tail] control bytes in a problem" || ok "[events tail] the problem text is sanitized"
+all_has "GUARD (M4): [events tail] the problem detail was printed" "red"
+fmode ok; fdisc full
+
+# ---- 3e. T8 review round 1 (restact#486) --------------------------------------------------------
+say "T8 round 1 (I1): admin success paths sanitize every server string, off a terminal and on one"
+# A bidi override or isolate reaches a terminal as invisible reordering; has_ctl does not look for it.
+has_bidi() { printf '%s' "$1" | LC_ALL=C python3 -I -c '
+import sys
+t = sys.stdin.buffer.read().decode("utf-8", "replace")
+bad = [c for c in t if c in "\u061c\u200e\u200f" or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069"]
+sys.exit(0 if bad else 1)'; }
+clean_of() { # clean_of LABEL: no control, C1, DEL, ESC or bidi character in $ALL
+  if has_ctl "$ALL" || has_bidi "$ALL"; then bad "$1: control or bidi characters reached the output: $(printf '%s' "$ALL" | head -c 200 | cat -v)"; else ok "$1"; fi
+}
+fmode rec; fdisc full; touch "$CTRL.eviladmin"; : > "$RLOG"
+cli admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "admin reown --dry-run against a hostile plan" 0
+all_has "GUARD (I1): the plan was printed (the intercept fired)" PWNED
+all_has "GUARD (I1): ...with its verb route" EVILroute
+clean_of "I1: reown plan, off a terminal"
+cli admin reown --from bob --to carol --path ws/acme --yes
+rc_is "admin reown --yes against a hostile plan" 0
+clean_of "I1: reown (real), off a terminal"
+ptycli "" admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "admin reown --dry-run on a terminal against a hostile plan" 0
+all_has "GUARD (I1): the plan was printed on the terminal" PWNED
+clean_of "I1: reown plan, on a terminal"
+ptycli "" --json admin reown --from bob --to carol --path ws/acme --dry-run
+all_has "GUARD (I1): the --json plan was printed on the terminal" PWNED
+clean_of "I1: reown --json, on a terminal"
+cli admin checkpoint
+rc_is "admin checkpoint against a hostile answer" 0
+all_has "GUARD (I1): the snapshot name was printed" CKPT
+clean_of "I1: checkpoint, off a terminal"
+ptycli "" admin checkpoint
+all_has "GUARD (I1): the snapshot name was printed on the terminal" CKPT
+clean_of "I1: checkpoint, on a terminal"
+ptycli "" --json admin checkpoint
+all_has "GUARD (I1): the --json answer was printed on the terminal" CKPT
+clean_of "I1: checkpoint --json, on a terminal"
+[ "$(rcount POST /admin/checkpoint)" -ge 3 ] && ok "GUARD (I1): the hostile checkpoint requests reached the fixture" || bad "GUARD (I1): checkpoint requests: $(rcount POST /admin/checkpoint)"
+rm -f "$CTRL.eviladmin"
+
+say "T8 round 1 (M1): rollback reads the code tag first, then the history, then sends"
+: > "$RLOG"; rm -f "$CTRL.race" "$CTRL.codetag"
+cli rollback docs:rec --to 2 --yes
+rc_is "rollback for the request-order check" 0
+order="$(python3 -I -c '
+import sys, json
+seq = []
+for line in open(sys.argv[1]):
+    r = json.loads(line)
+    p = r["path"].replace("%3A", ":").replace("%3a", ":")
+    if p.endswith("/code") and r["method"] == "GET": seq.append("code")
+    elif p.endswith("/history") and r["method"] == "GET": seq.append("history")
+    elif p.endswith("/rollback") and r["method"] == "POST": seq.append("rollback")
+print(",".join(seq))' "$RLOG")"
+eq "M1: the requests go code, history, rollback (a change after the tag read is then a 412)" "code,history,rollback" "$order"
+
+say "T8 round 1 (M2): a stream of comments and empty lines is not a healthy connection"
+fmode sse-storm; : > "$RLOG"
+start=$SECONDS; start_ms=$(date +%s%3N)
+CLI_TMO=25 cli events tail docs/room
+took_ms=$(( $(date +%s%3N) - start_ms ))
+rc_is "M2: retry 0 plus a comment, closed again and again, ends in exit 5" 5
+[ $((SECONDS - start)) -le 20 ] && ok "M2: ...within seconds ($((SECONDS - start)) s)" || bad "M2: took $((SECONDS - start)) s"
+[ "$took_ms" -ge 1500 ] && ok "M2: ...with a growing delay between connects ($took_ms ms)" || bad "M2: retry 0 gave no backoff ($took_ms ms, wanted at least 1500)"
+n="$(rcount GET /v1/docs/room)"
+[ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "M2: a bounded number of connects ($n)" || bad "M2: $n connects (wanted 2 to 12)"
+
+say "T8 round 2: a stream of bare id lines is not a healthy connection"
+fmode sse-idstorm; : > "$RLOG"
+start=$SECONDS
+CLI_TMO=25 cli events tail docs/room
+rc_is "R2: retry 0 plus an id-only frame, closed again and again, ends in exit 5" 5
+[ $((SECONDS - start)) -le 20 ] && ok "R2: ...within seconds ($((SECONDS - start)) s)" || bad "R2: took $((SECONDS - start)) s"
+n="$(rcount GET /v1/docs/room)"
+[ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "R2: a bounded number of connects ($n)" || bad "R2: $n connects (wanted 2 to 12)"
+fmode ok
+
+say "T8 round 1 (M3): long history fields are truncated, a malformed hash still fails"
+fmode rec; : > "$RLOG"; printf long > "$CTRL.hist"
+cli history docs:rec
+rc_is "M3: a history with a 300-character deployedBy lists" 0
+all_has "GUARD (M3): the rows were printed" c0de1111
+all_has "M3: the long cell is cut with an ellipsis" "…"
+all_hasnt "M3: ...not printed whole" "$(rpt x 300)"
+cli rollback docs:rec --to 1 --yes
+rc_is "M3: a rollback by row works against that history" 0
+printf badhash > "$CTRL.hist"
+cli history docs:rec
+rc_is "M3: a malformed hash still fails the parse" 5
+rm -f "$CTRL.hist"
+
+say "T8 round 1 (M5): a missing code ETag is exit 3 and names the feature"
+touch "$CTRL.noetag"; : > "$RLOG"
+cli rollback docs:rec --to 2 --yes
+rc_is "M5: no ETag on the code is exit 3" 3
+eq "M5: ...nothing was rolled back" 0 "$(rcount POST /v1/docs:rec/rollback)"
+err_has "M5: ...the message names verb-conditional-requests" verb-conditional-requests
+err_has "M5: ...and the race check" "race"
+rm -f "$CTRL.noetag"
+
+say "T8 round 1 (M6, M7, M8, M9)"
+: > "$RLOG"
+cli events tail docs:summarize
+own_usage "M6: events tail on a path with a colon"
+err_has "M6: ...the hint says topics are object paths" "object path"
+eq "M6: ...nothing was sent, not even discovery" 0 "$(rcount '' '')"
+cli --help
+case "$(printf '%s\n' "$OUT" | grep -- '--timeout')" in *idle*"events tail"*|*"events tail"*idle*) ok "M7: --timeout's help names the idle timeout of events tail" ;; *) bad "M7: --timeout help is: $(printf '%s\n' "$OUT" | grep -- '--timeout')" ;; esac
+for t in zzzz a abc "" "12g"; do
+  : > "$RLOG"
+  cli rollback docs:rec --to "$t" --yes
+  own_usage "M8: rollback --to '$t' is a bad form"
+  eq "M8: --to '$t' sent nothing at all, not even discovery" 0 "$(rcount '' '')"
+done
+printf dup > "$CTRL.hist"; : > "$RLOG"
+cli rollback docs:rec --to aaaa22 --yes
+own_usage "M9: a hash shared by two entries is ambiguous"
+err_has "M9: ...the hint points to the row number" "row"
+eq "M9: ...nothing was rolled back" 0 "$(rcount POST /v1/docs:rec/rollback)"
+cli rollback docs:rec --to 2 --yes
+rc_is "GUARD (M9): the row number still resolves one of the two" 0
+rm -f "$CTRL.hist"; fmode ok; fdisc full
+
 
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
@@ -1748,6 +2431,147 @@ t7_real() {
   own_usage "[$L] an unknown extension is a usage error"
 }
 
+t8_real() {
+  local L="$1"; shift
+  local TOKA TOKB TOKC TOKOP B="http://127.0.0.1:$P" doc CK
+  TOKA="$(mint alice)"; TOKB="$(mint bob)"; TOKC="$(mint carol)"; TOKOP="$(mint t8op)"
+
+  say "[$L] T8: admin commands on a host that configures none are exit 3"
+  doc="$(curl -s "localhost:$P/.well-known/restact")"
+  case "$doc" in *admin-reset*|*admin-reown*|*admin-checkpoint*) bad "[$L] precondition: this host advertises an admin token" ;; *) ok "[$L] precondition: no admin token is advertised" ;; esac
+  cli put t8/keep "$T7/data.json"
+  cli admin reset --yes;      rc_is "[$L] admin reset without admin-reset is exit 3" 3
+  cli admin checkpoint;       rc_is "[$L] admin checkpoint without admin-checkpoint is exit 3" 3
+  cli admin reown --from alice --to bob --path t8 --dry-run; rc_is "[$L] admin reown without admin-reown is exit 3" 3
+  cli get t8/keep;            rc_is "[$L] ...and nothing was wiped" 0
+
+  say "[$L] T8: history and rollback on restactd"
+  if need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; then
+    local i
+    for i in 1 2 3; do printf 'function invoke(i){ return "t8v%s:"+i; }\n' "$i" > "$T7/t8e$i.js"; done
+    cli put t8js "$T7/data.json"
+    cli deploy "$T7/t8e1.js" --verb t8js:act --kind action
+    rc_is "[$L] deploy v1" 0
+    cli deploy "$T7/t8e2.js" --verb t8js:act --update
+    rc_is "[$L] --update to v2" 0
+    cli deploy "$T7/t8e3.js" --verb t8js:act --update
+    rc_is "[$L] --update to v3" 0
+    cli call t8js:act --input x;  out_has "[$L] v3 is live" t8v3:x
+    local HJ; HJ="$(curl_auth "$TOKA" -s "$B/v1/t8js:act/history")"
+    hj() { printf '%s' "$HJ" | python3 -I -c 'import sys,json; d=json.load(sys.stdin); print(d["history"][int(sys.argv[1])].get(sys.argv[2], ""))' "$1" "$2"; }
+    eq "[$L] precondition: the ring holds the two superseded versions" 2 "$(printf '%s' "$HJ" | python3 -I -c 'import sys,json; print(len(json.load(sys.stdin)["history"]))')"
+    local S1 S2; S1="$(hj 0 sourceSha256)"; S2="$(hj 1 sourceSha256)"
+    cli history t8js:act
+    rc_is "[$L] history" 0
+    out_has "[$L] history lists the newest superseded version (v2)" "${S1:0:10}"
+    out_has "[$L] history lists the older one (v1)" "${S2:0:10}"
+    out_has "[$L] history names the deployer" alice
+    rowidx() { printf '%s\n' "$OUT" | awk -v k="$1" 'index($0,k){print $1; exit}'; }
+    eq "[$L] the newest superseded version is row 1" 1 "$(rowidx "${S1:0:10}")"
+    eq "[$L] the older one is row 2" 2 "$(rowidx "${S2:0:10}")"
+    cli --json history t8js:act
+    if printf '%s' "$OUT" | S1="$S1" python3 -I -c 'import sys,os,json; assert os.environ["S1"] in json.dumps(json.loads(sys.stdin.read()))'; then ok "[$L] history --json"; else bad "[$L] history --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+    # authorization: history needs write on the verb
+    cli RESTACT_TOKEN="$TOKB" history t8js:act;                    rc_is "[$L] bob cannot read alice's verb history (exit 4)" 4
+    cli RESTACT_TOKEN="$TOKB" rollback t8js:act --to 2 --yes;      rc_is "[$L] bob cannot roll alice's verb back (exit 4)" 4
+    cli call t8js:act --input x;  out_has "[$L] ...the verb is unchanged" t8v3:x
+    cli rollback t8js:act --to 2
+    own_usage "[$L] rollback without --yes and without a terminal"
+    cli call t8js:act --input x;  out_has "[$L] ...nothing changed" t8v3:x
+    cli rollback t8js:act --to 9 --yes;  own_usage "[$L] rollback --to 9 (out of range) is refused"
+    cli rollback t8js:act --to 2 --yes
+    rc_is "[$L] rollback --to 2 (by index) to v1" 0
+    cli call t8js:act --input x;  out_has "[$L] ...v1 is live again" t8v1:x
+    HJ="$(curl_auth "$TOKA" -s "$B/v1/t8js:act/history")"
+    S1="$(hj 0 sourceSha256)"
+    cli rollback t8js:act --to "${S1:0:12}" --yes
+    rc_is "[$L] rollback by a hash prefix" 0
+    cli call t8js:act --input x;  out_has "[$L] ...the version with that hash is live (v3, the one rolled back from)" t8v3:x
+    cli rollback t8js:act --to 1 --yes
+    cli call t8js:act --input x;  out_has "[$L] roll-forward and back again: index 1 flips the two newest" t8v1:x
+  fi
+
+  say "[$L] T8: events tail on restactd (SSE_MAX_SECS=2, admin features on)"
+  CK="$TMP/ckpt.$RANDOM"
+  start_host RESTACT_SSE_MAX_SECS=2 RESTACT_ADMIN_RESET=sub:t8op RESTACT_ADMIN_REOWN=sub:t8op RESTACT_ADMIN_CHECKPOINT=sub:t8op RESTACT_CHECKPOINT_DIR="$CK" "$@" || return
+  cli put t8/room "$T7/data.json"
+  rc_is "[$L] t8/room exists" 0
+  sigtail_start "$SIG.r" '"event"' 3 60 --json events tail t8/room
+  sleep 1
+  printf '{"n":"2"}' > "$T7/n2.json"; printf '{"n":"3"}' > "$T7/n3.json"
+  cli put t8/room "$T7/n2.json"
+  sleep 4   # two stream lifetimes: the tail must have reconnected with Last-Event-ID
+  cli put t8/room "$T7/n3.json"
+  sigtail_finish "$SIG.r"
+  eq "[$L] events tail --json across reconnects: SIGINT is exit 130" 130 "$RC"
+  [ -z "$SIGNOHIT" ] && ok "[$L] three events arrived" || bad "[$L] only some events arrived: $(printf '%s' "$OUT" | head -c 400)"
+  if printf '%s\n' "$OUT" | python3 -I -c '
+import sys, json
+ev = [json.loads(l) for l in sys.stdin.read().split("\n") if l]
+ids = [int(e["id"]) for e in ev]
+assert len(ev) == 3, ev
+assert ids == sorted(set(ids)), ids
+assert [e["event"] for e in ev] == ["onCreate", "onChange", "onChange"], ev
+assert all("t8/room" in e["data"] for e in ev), ev'; then ok "[$L] each event arrived once, in order, with ids strictly increasing (nothing lost or repeated over the reconnect)"; else bad "[$L] events: $(printf '%s' "$OUT" | head -c 500)"; fi
+  local ID1; ID1="$(printf '%s\n' "$OUT" | python3 -I -c 'import sys,json; print(json.loads(sys.stdin.read().split("\n")[0])["id"])')"
+  sigtail_run "$SIG.s" '"event"' 2 30 --json events tail t8/room --after "$ID1"
+  eq "[$L] events tail --after ID: SIGINT is exit 130" 130 "$RC"
+  if printf '%s\n' "$OUT" | ID1="$ID1" python3 -I -c '
+import sys, json, os
+ev = [json.loads(l) for l in sys.stdin.read().split("\n") if l]
+assert [e["event"] for e in ev] == ["onChange", "onChange"] and all(int(e["id"]) > int(os.environ["ID1"]) for e in ev), ev' ; then ok "[$L] --after ID replays only what followed it"; else bad "[$L] --after ID: $(printf '%s' "$OUT" | head -c 400)"; fi
+  cli RESTACT_TOKEN=not-a-valid-token events tail t8/room
+  rc_is "[$L] events tail with a bad token is exit 4" 4
+  CLI_TMO=30 cli events tail t8/nope --timeout 3
+  fails_own "[$L] events tail of an object that does not exist fails (no stream)"
+
+  say "[$L] T8: admin on restactd"
+  STDIN_DATA="$TOKOP"$'\n' cli context add op --url "$B" --token-stdin; unset STDIN_DATA
+  doc="$(curl -s "localhost:$P/.well-known/restact")"
+  for f in admin-reset admin-reown admin-checkpoint; do case "$doc" in *"$f"*) ok "[$L] $f is advertised" ;; *) bad "[$L] $f not advertised" ;; esac; done
+  cli put t8/room "$T7/n2.json"
+  # a caller that is not the operator
+  cli admin checkpoint;                                   rc_is "[$L] alice is not the operator: admin checkpoint is exit 4" 4
+  cli admin reset --yes;                                  rc_is "[$L] alice is not the operator: admin reset is exit 4" 4
+  cli admin reown --from alice --to bob --path t8 --dry-run; rc_is "[$L] alice is not the operator: admin reown is exit 4" 4
+  cli get t8/room;                                        rc_is "[$L] ...nothing was wiped" 0
+  [ -z "$(ls "$CK" 2>/dev/null)" ] && ok "[$L] ...and no snapshot was taken" || bad "[$L] a snapshot exists: $(ls "$CK")"
+  # reset needs --yes, even on a terminal
+  cli --context op admin reset
+  own_usage "[$L] admin reset without --yes (no terminal)"
+  ptycli $'y\n' --context op admin reset
+  rc_is "[$L] admin reset on a terminal: y is not enough (exit 2)" 2
+  cli get t8/room;                                        rc_is "[$L] ...the store was not reset" 0
+  # checkpoint
+  cli --context op admin checkpoint
+  rc_is "[$L] admin checkpoint as the operator" 0
+  out_has "[$L] ...names the snapshot" checkpoint-
+  [ -n "$(ls "$CK" 2>/dev/null | grep '^checkpoint-')" ] && ok "[$L] ...a snapshot directory exists under RESTACT_CHECKPOINT_DIR" || bad "[$L] no snapshot in $CK"
+  # reown --dry-run
+  cli RESTACT_TOKEN="$TOKB" put t8/own/a "$T7/data.json"
+  rc_is "[$L] bob owns t8/own/a" 0
+  cli --context op admin reown --from bob --to carol --path t8/own --subtree --dry-run
+  rc_is "[$L] admin reown --dry-run" 0
+  all_has "[$L] ...the plan names the old owner" bob
+  all_has "[$L] ...and the new one" carol
+  cli --context op --json admin reown --from bob --to carol --path t8/own --subtree --dry-run
+  if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["dryRun"] is True and d["objects"] == 1, d'; then ok "[$L] admin reown --json prints the server's plan (1 object, dryRun)"; else bad "[$L] reown plan: $(printf '%s' "$OUT" | head -c 300)"; fi
+  cli --context op --json admin reown --from bob --to carol --path t8/own --subtree --dry-run
+  if printf '%s' "$OUT" | python3 -I -c 'import sys,json; assert json.loads(sys.stdin.read())["objects"] == 1'; then ok "[$L] ...and a second dry run plans the same move (nothing was changed)"; else bad "[$L] second dry run: $(printf '%s' "$OUT" | head -c 300)"; fi
+  cli RESTACT_TOKEN="$TOKB" put t8/own/a "$T7/n2.json"
+  rc_is "[$L] ...bob can still write his object" 0
+  cli RESTACT_TOKEN="$TOKC" put t8/own/a "$T7/n3.json"
+  rc_is "[$L] ...and carol cannot (exit 4)" 4
+  # reset --yes
+  cli --context op admin reset --yes
+  rc_is "[$L] admin reset --yes as the operator" 0
+  cli get t8/room;                                        rc_is "[$L] ...the objects are gone (exit 1)" 1
+  cli get t8/own/a;                                       rc_is "[$L] ...all of them" 1
+  [ -n "$(ls "$CK" 2>/dev/null | grep '^checkpoint-')" ] && ok "[$L] ...the snapshot survived the reset" || bad "[$L] the snapshot is gone"
+  cli --context op admin checkpoint
+  rc_is "[$L] the host still checkpoints after a reset" 0
+}
+
 host_section() { # host_section LABEL [extra env...]
   local label="$1"; shift
   say "restactd [$label]: HS256 auth on, strict binding"
@@ -1790,6 +2614,7 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
   rc_is "[$label] unknown context is exit 2" 2
 
   t7_real "$label"
+  t8_real "$label" "$@"
 }
 
 host_section in-process
