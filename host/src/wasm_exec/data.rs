@@ -4128,17 +4128,54 @@ mod tests {
         // B's NOTIFY-driven reload reads the new record; at that store read the periodic
         // reconcile is released to apply its older snapshot. With reconciles serialized the
         // reload waits for the lock and this hook runs only after the periodic one is done.
+        // Coupling: `reload_route` reads the record through the default `Store::deployment`, which
+        // filters `deployments()`, so this hook fires on that read. The count assert below keeps
+        // the test from passing vacuously if that path changes.
         store.after_next_deployments_snapshot(Box::new(move || {
             let _ = go_tx.send(());
             std::thread::sleep(std::time::Duration::from_millis(300));
         }));
         node_b.reload_route("pol:run");
         t.join().expect("periodic");
+        assert_eq!(store.snapshot_hooks_run(), 2, "both the periodic and the route reload hooks must have run");
         assert!(store.deployment("pol:run").unwrap().unwrap().execute.is_empty());
         assert!(
             node_b.verb_policy("pol:run").unwrap().execute.is_empty(),
             "the peer's revoke was suppressed by a concurrent reconcile's older snapshot"
         );
+    }
+
+    /// The operator reset holds the reconcile lock from the registry clear through the wipe: a
+    /// reconcile started in between waits, so it cannot re-add a verb from the not-yet-wiped store.
+    #[test]
+    fn reset_shuts_out_a_reconcile_between_the_clear_and_the_wipe() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("wipe:run", &demo, deploy_opts()).expect("deploy");
+        let seen = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let (hook_node, hook_seen) = (node.clone(), seen.clone());
+        let reconciler = Arc::new(std::sync::Mutex::new(None));
+        let hook_slot = reconciler.clone();
+        store.before_next_wipe(Box::new(move || {
+            // The registry is cleared and the store is not yet wiped. Start a reconcile and give
+            // it time to read the store; it must not have re-added the verb.
+            let r = hook_node.clone();
+            *hook_slot.lock().unwrap() = Some(std::thread::spawn(move || r.reload_all()));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            *hook_seen.lock().unwrap() = Some(hook_node.resolve_kind("wipe:run").is_some());
+        }));
+        node.reset().expect("reset");
+        let handle = reconciler.lock().unwrap().take().expect("the wipe hook ran");
+        handle.join().expect("reconcile");
+        assert_eq!(*seen.lock().unwrap(), Some(false), "a reconcile re-added a verb between the clear and the wipe");
+        assert!(node.resolve_kind("wipe:run").is_none(), "the verb is back after the reset");
     }
 
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +

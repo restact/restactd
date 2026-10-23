@@ -222,9 +222,12 @@ Rules that make a reconcile safe:
   floor (the registry's write sequence) only once it holds the lock, so a read is never older than
   an earlier reconcile's result.
 - Read-your-writes on the writing node: an entry written on this node after the floor is neither
-  replaced nor dropped by that reconcile, and a local removal leaves a tombstone (same sequence),
-  so a read older than the removal cannot re-add the verb. Tombstones are discarded at the start
-  of the next reconcile.
+  replaced nor dropped by that reconcile, and a local removal leaves a tombstone (same sequence)
+  only while a reconcile holds the lock, because only that reconcile can have read the store
+  before the removal; so a read older than the removal cannot re-add the verb. With the lock free
+  no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
+  operator reset holds the lock across the registry clear and the store wipe, so no reconcile
+  interleaves between them, and the clear records no tombstones.
 - A verb that is in the store is never dropped: each drop candidate is re-checked against the
   store with an indexed single-row read. Native defaults are never candidates.
 - A record that stays unindexable is logged once, not at every tick.

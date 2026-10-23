@@ -251,7 +251,8 @@ impl Registry {
     /// precedes this call. So a reconcile that has not yet started reads a store that already lacks
     /// the verb and cannot re-add it; only one holding the lock now (floor taken, snapshot possibly
     /// older than the delete) can. If the lock is free there is no such reconcile, and no tombstone
-    /// is kept: the set stays empty on a backend that never reconciles.
+    /// is kept: the set stays empty on a backend that never reconciles (the reset's clear records
+    /// none either).
     fn tombstone(&self, path: Vec<Seg>, verb: String) {
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
@@ -268,14 +269,12 @@ impl Registry {
 
     /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
     /// resolves 404 until bootstrap / new deploys repopulate the index.
+    ///
+    /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
+    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
+    /// could still re-add a cleared verb.
     pub fn clear(&self) {
-        let mut w = self.inner.write_safe();
-        let gone: Vec<(Vec<Seg>, String)> =
-            w.iter().filter(|e| !e.is_native).map(|e| (e.path.clone(), e.verb.clone())).collect();
-        w.clear();
-        for (path, verb) in gone {
-            self.tombstone(path, verb);
-        }
+        self.inner.write_safe().clear();
     }
 
     /// Find a data-property `name` in `names` that is already declared by a
