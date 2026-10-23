@@ -2541,7 +2541,7 @@ impl ExecCtx {
                         &mut None,
                     ) {
                         return Err(Deny::Forbidden(format!(
-                            "'{}' may not write property '{name}'",
+                            "'{}' may not write '{object_path}'",
                             principal.label()
                         )));
                     }
@@ -2580,7 +2580,7 @@ impl ExecCtx {
                     data_member_object_grant(instance_attrs, eff.as_ref(), principal, &mut None);
                 if !write_allowed {
                     return Err(Deny::Forbidden(format!(
-                        "'{}' may not write property '{name}'",
+                        "'{}' may not write '{object_path}'",
                         principal.label()
                     )));
                 }

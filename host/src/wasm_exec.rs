@@ -1122,6 +1122,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         admitted.push((name.clone(), v.clone()));
                     }
                 }
+                // Rule (restact#612): a refused write records no provenance,
+                // publishes no change event and fires no lifecycle hook. When every
+                // written name was dropped and the commit does not create the
+                // object, nothing is stored, stamped, published or fired.
+                if admitted.is_empty() && !created {
+                    return Ok(());
+                }
                 for (n, v) in admitted {
                     fresh.insert(n, v);
                 }
