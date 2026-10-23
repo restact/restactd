@@ -80,6 +80,10 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - **Storage:** `RESTACT_DATA_DIR` (durable FsStore; absent → in-memory, lost on restart; set but
   unopenable/corrupt → fatal boot refusal, exit 1) ·
   `RESTACT_DATABASE_URL` (PostgreSQL, takes precedence, needs `--features postgres`).
+- **Backup:** `restactd checkpoint` writes a verified snapshot of a filesystem store (offline, or through
+  `POST /admin/checkpoint` when a server runs; a snapshot is a valid store root). `restactd restore --from DIR`
+  replaces a stopped host's store with one and keeps the old store in `pre-restore-<time>`. Both refuse on
+  PostgreSQL (use `pg_dump`/`pg_restore`). A snapshot carries grants and verb code, so restore only your own.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
 - **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
