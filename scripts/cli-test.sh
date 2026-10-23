@@ -2340,7 +2340,7 @@ t8_real() {
   rc_is "[$L] t8/room exists" 0
   sigtail_start "$SIG.r" '"event"' 3 60 --json events tail t8/room
   sleep 1
-  printf '{"n":2}' > "$T7/n2.json"; printf '{"n":3}' > "$T7/n3.json"
+  printf '{"n":"2"}' > "$T7/n2.json"; printf '{"n":"3"}' > "$T7/n3.json"
   cli put t8/room "$T7/n2.json"
   sleep 4   # two stream lifetimes: the tail must have reconnected with Last-Event-ID
   cli put t8/room "$T7/n3.json"
