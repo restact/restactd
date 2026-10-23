@@ -8,13 +8,13 @@ use crate::client::{CliError, Client, Opts, Reply};
 use crate::out;
 use clap::{Args, Subcommand, ValueEnum};
 use restact::cmdargs::{
-    call_method, data_url_path, default_content_type, language_for_path, rm_url_path,
-    route_url_path, with_query,
+    base64_encode, call_method, data_url_path, default_content_type, language_for_path,
+    read_capped, rm_url_path, route_url_path, with_query,
 };
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use restact::route::{kind_for_route, CatalogEntry};
+use restact::route::{drop_empty_segments, kind_for_route, CatalogEntry};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
@@ -160,8 +160,8 @@ pub struct GetArgs {
 pub struct PutArgs {
     /// The object path
     pub path: String,
-    /// The file to store, or - for stdin
-    pub file: String,
+    /// The file to store, or - (or nothing) to read stdin
+    pub file: Option<String>,
     /// The Content-Type (default: application/json for a .json file, else application/octet-stream)
     #[arg(long, value_name = "T")]
     pub content_type: Option<String>,
@@ -186,20 +186,26 @@ pub struct Ctx<'a> {
     pub max_bytes: u64,
 }
 
-fn usage(m: impl Into<String>) -> CliError {
-    CliError::usage(m)
+/// The name clap gives a `ValueEnum` variant, which is the word the server takes.
+fn value_name<T: ValueEnum>(v: &T) -> String {
+    v.to_possible_value()
+        .map(|p| p.get_name().to_string())
+        .unwrap_or_default()
 }
 
 fn print_json(v: &Value) {
     out(&format!("{}\n", json_text(v, true)));
 }
 
-pub async fn read_discovery(client: &Client) -> Result<DiscoveryDoc, CliError> {
-    let reply = client.get("/.well-known/restact").await?;
-    let base = client.base();
-    let value: Value = serde_json::from_slice(&reply.body).map_err(|_| {
+/// The discovery body as JSON, or a transport error that names `base`.
+pub fn discovery_value(base: &str, body: &[u8]) -> Result<Value, CliError> {
+    serde_json::from_slice(body).map_err(|_| {
         CliError::transport(format!("{base} did not return a JSON discovery document"))
-    })?;
+    })
+}
+
+/// The typed discovery document, or a transport error that names `base`.
+pub fn discovery_doc(base: &str, value: Value) -> Result<DiscoveryDoc, CliError> {
     serde_json::from_value(value).map_err(|e| {
         CliError::transport(format!(
             "{base} returned a discovery document restact cannot read: {}",
@@ -208,45 +214,46 @@ pub async fn read_discovery(client: &Client) -> Result<DiscoveryDoc, CliError> {
     })
 }
 
+pub async fn read_discovery(client: &Client) -> Result<DiscoveryDoc, CliError> {
+    let reply = client.get("/.well-known/restact").await?;
+    let base = client.base();
+    discovery_doc(base, discovery_value(base, &reply.body)?)
+}
+
 fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
     if v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         Ok(())
     } else {
-        Err(usage(format!(
+        Err(CliError::usage(format!(
             "the {name} value must be printable ASCII on one line"
         )))
     }
 }
 
-/// Read a local file for upload, within the byte cap.
+/// Read a local file for upload, within the byte cap. The file is opened once and read through
+/// the cap, so a file that grows after the check cannot get past it.
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| usage(format!("cannot read {}: {e}", sanitize_line(path))))?;
-    if !meta.is_file() {
-        return Err(usage(format!("{} is not a file", sanitize_line(path))));
-    }
-    if meta.len() > max {
-        return Err(usage(format!(
-            "{} is larger than --max-bytes ({max} bytes)",
+    let cannot =
+        |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
+    let f = std::fs::File::open(path).map_err(cannot)?;
+    if !f.metadata().map_err(cannot)?.is_file() {
+        return Err(CliError::usage(format!(
+            "{} is not a file",
             sanitize_line(path)
         )));
     }
-    std::fs::read(path).map_err(|e| usage(format!("cannot read {}: {e}", sanitize_line(path))))
+    read_capped(f, max).map_err(cannot)?.ok_or_else(|| {
+        CliError::usage(format!(
+            "{} is larger than --max-bytes ({max} bytes)",
+            sanitize_line(path)
+        ))
+    })
 }
 
 fn read_stdin(max: u64) -> Result<Vec<u8>, CliError> {
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(max + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| usage(format!("cannot read stdin: {e}")))?;
-    if buf.len() as u64 > max {
-        return Err(usage(format!(
-            "stdin is larger than --max-bytes ({max} bytes)"
-        )));
-    }
-    Ok(buf)
+    read_capped(std::io::stdin().lock(), max)
+        .map_err(|e| CliError::usage(format!("cannot read stdin: {e}")))?
+        .ok_or_else(|| CliError::usage(format!("stdin is larger than --max-bytes ({max} bytes)")))
 }
 
 fn is_json(body: &[u8]) -> bool {
@@ -266,9 +273,9 @@ fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
 // ---- deploy ------------------------------------------------------------------------------
 
 pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
-    let route_path = route_url_path(&a.verb).map_err(usage)?;
+    let route_path = route_url_path(&a.verb).map_err(CliError::usage)?;
     let lang = language_for_path(&a.file).ok_or_else(|| {
-        usage(format!(
+        CliError::usage(format!(
             "cannot tell the language of {}: deploy takes a .wasm, .js or .py file",
             sanitize_line(&a.file)
         ))
@@ -284,11 +291,13 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
         || a.wall_ms.is_some()
         || a.runs_as.is_some();
     if a.update && has_options {
-        return Err(usage(
+        return Err(CliError::usage(
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
         ));
     }
     let body = read_file(&a.file, cx.max_bytes)?;
+    // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
+    // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
     if source || a.create_only {
         let doc = read_discovery(cx.client).await?;
@@ -324,14 +333,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     } else {
         let mut q: Vec<(String, String)> = vec![("verb".into(), a.verb.clone())];
         if let Some(k) = a.kind {
-            q.push((
-                "kind".into(),
-                match k {
-                    KindArg::Function => "function",
-                    KindArg::Action => "action",
-                }
-                .into(),
-            ));
+            q.push(("kind".into(), value_name(&k)));
         }
         if source {
             q.push(("lang".into(), lang.into()));
@@ -346,23 +348,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             q.push(("description".into(), d.clone()));
         }
         if let Some(e) = a.exec {
-            q.push((
-                "exec".into(),
-                match e {
-                    ExecArg::Public => "public",
-                    ExecArg::Owner => "owner",
-                }
-                .into(),
-            ));
+            q.push(("exec".into(), value_name(&e)));
         }
         for d in &a.deny {
-            let k = match d {
-                DenyArg::Object => "object",
-                DenyArg::Compose => "compose",
-                DenyArg::Event => "event",
-                DenyArg::Llm => "llm",
-            };
-            q.push((k.into(), "deny".into()));
+            q.push((value_name(d), "deny".into()));
         }
         for (k, v) in [
             ("fuel", a.fuel),
@@ -421,32 +410,10 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
 
 // ---- call, get: printing a response ------------------------------------------------------
 
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        s.push(if c.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    s
-}
-
-fn body_value(r: &Reply) -> Value {
+/// The `--json` body fields: `body` for JSON or UTF-8 text, `bodyBase64` for anything else.
+fn body_fields(r: &Reply) -> (&'static str, Value) {
     if r.body.is_empty() {
-        return Value::Null;
+        return ("body", Value::Null);
     }
     let jsonish = r
         .content_type
@@ -454,12 +421,12 @@ fn body_value(r: &Reply) -> Value {
         .is_some_and(|c| c.to_ascii_lowercase().contains("json"));
     if jsonish {
         if let Ok(v) = serde_json::from_slice::<Value>(&r.body) {
-            return v;
+            return ("body", v);
         }
     }
     match std::str::from_utf8(&r.body) {
-        Ok(s) => Value::String(s.to_string()),
-        Err(_) => json!({ "base64": base64(&r.body) }),
+        Ok(s) => ("body", Value::String(s.to_string())),
+        Err(_) => ("bodyBase64", Value::String(base64_encode(&r.body))),
     }
 }
 
@@ -478,7 +445,7 @@ fn write_stdout_bytes(b: &[u8]) {
 fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliError> {
     if let Some(file) = output {
         std::fs::write(file, &r.body)
-            .map_err(|e| usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
+            .map_err(|e| CliError::usage(format!("cannot write {}: {e}", sanitize_line(file))))?;
         if cx.json {
             print_json(&json!({
                 "status": r.status,
@@ -490,16 +457,15 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
         return Ok(());
     }
     if cx.json {
-        print_json(&json!({
-            "status": r.status,
-            "contentType": r.content_type,
-            "body": body_value(r),
-        }));
+        let (key, value) = body_fields(r);
+        let mut doc = json!({ "status": r.status, "contentType": r.content_type });
+        doc[key] = value;
+        print_json(&doc);
         return Ok(());
     }
     if std::io::stdout().is_terminal() {
         if !is_text(&r.body) {
-            return Err(usage(format!(
+            return Err(CliError::usage(format!(
                 "the response is binary ({} bytes{}); write it to a file with -o FILE",
                 r.body.len(),
                 r.content_type
@@ -525,13 +491,15 @@ fn emit_reply(cx: &Ctx<'_>, r: &Reply, output: Option<&str>) -> Result<(), CliEr
 // ---- call --------------------------------------------------------------------------------
 
 pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
-    let path = route_url_path(&a.route).map_err(usage)?;
+    let path = route_url_path(&a.route).map_err(CliError::usage)?;
     let mut q: Vec<(String, String)> = Vec::new();
     for kv in &a.query {
         let (k, v) = kv
             .split_once('=')
             .filter(|(k, _)| !k.is_empty())
-            .ok_or_else(|| usage(format!("--query takes K=V, got {}", sanitize_line(kv))))?;
+            .ok_or_else(|| {
+                CliError::usage(format!("--query takes K=V, got {}", sanitize_line(kv)))
+            })?;
         q.push((k.to_string(), v.to_string()));
     }
     let mut headers: Vec<(&'static str, String)> = Vec::new();
@@ -556,9 +524,9 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 kind: v.verb.kind,
             })
             .collect();
-        kind_for_route(&entries, 0, &a.route)
+        kind_for_route(&entries, 0, &drop_empty_segments(&a.route))
     };
-    let method = call_method(kind, a.get, a.post).map_err(usage)?;
+    let method = call_method(kind, a.get, a.post).map_err(CliError::usage)?;
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
     let body = if let Some(t) = &a.input {
         Some((t.clone().into_bytes(), None))
@@ -570,7 +538,7 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         None
     };
     if have_input && method == "GET" {
-        return Err(usage(
+        return Err(CliError::usage(
             "a GET carries no input; use --post, or --query for parameters",
         ));
     }
@@ -680,6 +648,7 @@ async fn ls_objects(
     let mut entries: Vec<Value> = Vec::new();
     let mut token: Option<String> = None;
     let mut seen: Vec<String> = Vec::new();
+    let mut total: u64 = 0;
     for _ in 0..MAX_PAGES {
         let mut q: Vec<(String, String)> = Vec::new();
         if let Some(p) = prefix {
@@ -695,6 +664,13 @@ async fn ls_objects(
             q.push(("pageToken".into(), t.clone()));
         }
         let reply = cx.client.get(&with_query("/v1", &q)).await?;
+        total = total.saturating_add(reply.body.len() as u64);
+        if total > cx.max_bytes {
+            return Err(CliError::transport(format!(
+                "the listing is larger than --max-bytes ({} bytes); narrow it with --prefix or --limit",
+                cx.max_bytes
+            )));
+        }
         let page: Value = serde_json::from_slice(&reply.body).map_err(|_| {
             CliError::transport(format!(
                 "{} did not return an object listing",
@@ -759,9 +735,12 @@ async fn ls_objects(
 // ---- get, put, rm ------------------------------------------------------------------------
 
 pub async fn get(cx: &Ctx<'_>, a: &GetArgs) -> Result<(), CliError> {
-    let path = data_url_path(&a.path).map_err(usage)?;
+    let path = data_url_path(&a.path).map_err(CliError::usage)?;
+    // A 404 on a verb property may be a server that names properties differently. On the verb
+    // itself (`docs:summarize`, no `/property`) it is plain absence.
+    let is_property = a.path.split_once(':').is_some_and(|(_, r)| r.contains('/'));
     let reply = cx.client.get(&path).await.map_err(|e| {
-        if a.path.contains(':') {
+        if is_property {
             unsupported_on_absent(e, "a server may name verb properties differently")
         } else {
             e
@@ -771,23 +750,22 @@ pub async fn get(cx: &Ctx<'_>, a: &GetArgs) -> Result<(), CliError> {
 }
 
 pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
-    let path = data_url_path(&a.path).map_err(usage)?;
+    let path = data_url_path(&a.path).map_err(CliError::usage)?;
     if let Some(v) = &a.content_type {
         header_ok("--content-type", v)?;
     }
     if let Some(v) = &a.if_match {
         header_ok("--if-match", v)?;
     }
-    let (body, ct) = if a.file == "-" {
-        (
+    let (body, ct) = match a.file.as_deref() {
+        None | Some("-") => (
             read_stdin(cx.max_bytes)?,
             default_content_type(None, a.content_type.as_deref()),
-        )
-    } else {
-        (
-            read_file(&a.file, cx.max_bytes)?,
-            default_content_type(Some(&a.file), a.content_type.as_deref()),
-        )
+        ),
+        Some(f) => (
+            read_file(f, cx.max_bytes)?,
+            default_content_type(Some(f), a.content_type.as_deref()),
+        ),
     };
     let mut headers = vec![("Content-Type", ct)];
     if let Some(t) = &a.if_match {
@@ -818,11 +796,13 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
 }
 
 pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
-    let path = rm_url_path(&a.path).map_err(usage)?;
+    let path = rm_url_path(&a.path).map_err(CliError::usage)?;
     if !a.yes {
-        if !std::io::stdout().is_terminal() {
-            return Err(usage(format!(
-                "refusing to remove {} without confirmation: pass --yes when stdout is not a terminal",
+        // The prompt goes to stderr and the answer comes from stdin, so both must be terminals.
+        // A piped `y` is not the user's consent.
+        if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+            return Err(CliError::usage(format!(
+                "refusing to remove {} without confirmation: pass --yes when stdin is not a terminal",
                 sanitize_line(&a.path)
             )));
         }
@@ -831,10 +811,7 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
         let mut line = String::new();
         let _ = std::io::stdin().lock().take(256).read_line(&mut line);
         if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Err(CliError::new(
-                exit::FAILED,
-                "not confirmed; nothing was removed",
-            ));
+            return Err(CliError::usage("not confirmed; nothing was removed"));
         }
     }
     let reply = cx

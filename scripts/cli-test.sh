@@ -1178,6 +1178,7 @@ eq "M7: ...as a GET of the same path" 1 "$(rcount GET /v1/docs/42)"
 cli call docs//42:rebuild --input x
 rc_is "M7: call docs//42:rebuild (an empty segment) resolves like docs/42:rebuild" 0
 eq "M7: ...as a POST of the same path" 1 "$(rcount POST /v1/docs/42)"
+: > "$RLOG"  # the M7 rows above sent a POST to this path; the next count starts clean
 cli call docs/42:read
 eq "a concrete instance of a function template is a GET" /v1/docs/42:read "$(rlast GET /v1/docs/42 path | sed 's/%3A/:/')"
 cli call docs/42:rebuild --input x

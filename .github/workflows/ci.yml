@@ -394,11 +394,13 @@ jobs:
       - name: binary object values + get-bytes (ADR-0053)
         run: bash scripts/binary-test.sh
       # The `restact` client CLI (restact#486): context commands, target and token precedence,
-      # the credentials-file and plaintext refusals, discover, exit codes, and a hostile-server
-      # fixture (no redirect followed, terminal escapes sanitized, body capped), on BOTH backends.
-      # Builds its own restactd and restact. Mirror of `make suites`.
-      - name: restact CLI skeleton (restact#486)
-        run: bash scripts/cli-test.sh
+      # the credentials-file and plaintext refusals, discover, deploy/call/ls/get/put/rm, exit
+      # codes, and a hostile-server fixture (no redirect followed, terminal escapes sanitized,
+      # body capped), on BOTH backends. Builds its own restactd and restact; the JS and Python
+      # runners and the demo example are built by the steps above and required here.
+      # Mirror of `make suites`.
+      - name: restact CLI (restact#486)
+        run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_REQUIRE_DEMO=1 bash scripts/cli-test.sh
       # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
       # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
       # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete

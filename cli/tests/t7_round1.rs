@@ -43,7 +43,7 @@ fn base64_covers_the_whole_alphabet_and_high_bytes() {
     let enc = base64_encode(&all);
     assert_eq!(enc.len(), 344);
     assert!(enc.starts_with("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v"));
-    assert!(enc.ends_with("/f7/"), "{enc}");
+    assert!(enc.ends_with("/P3+/w=="), "{enc}");
 }
 
 #[test]

@@ -148,3 +148,40 @@ pub fn with_query(path: &str, pairs: &[(String, String)]) -> String {
         .collect();
     format!("{path}?{}", q.join("&"))
 }
+
+/// `data` as standard base64 (RFC 4648, `=` padded). It is the encoder behind `bodyBase64`.
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        s.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    s
+}
+
+/// Everything `r` holds when that is at most `max` bytes, else `None`. It reads at most
+/// `max + 1` bytes (saturating), so an endless reader is never drained.
+pub fn read_capped(r: impl std::io::Read, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    r.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok(if buf.len() as u64 > max {
+        None
+    } else {
+        Some(buf)
+    })
+}

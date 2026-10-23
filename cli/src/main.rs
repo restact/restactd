@@ -1,5 +1,5 @@
-//! `restact`, the REST:ACT command line. This skeleton has the context commands and `discover`;
-//! the rest of the grammar (design: oss-readiness cli.md 3.1) lands on top of it.
+//! `restact`, the REST:ACT command line: context commands, `discover`, and the deploy, call, ls, get, put and rm commands;
+//! the grammar is in oss-readiness cli.md 3.1.
 //!
 //! clap never prints or exits by itself here: help, version and usage errors are rendered
 //! explicitly so stdout and stderr stay predictable.
@@ -15,10 +15,8 @@ use restact::config::{
     load_credentials, parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials,
     FileMeta, Target, TargetInputs, TokenSource,
 };
-use restact::discovery::DiscoveryDoc;
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use serde_json::Value;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -64,7 +62,7 @@ struct Cli {
     /// Whole-request timeout in seconds
     #[arg(long, global = true, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
-    /// Largest response body to read, in bytes
+    /// Largest body in bytes; caps request and response bodies, and the total of a listing
     #[arg(long, global = true, value_name = "N", default_value_t = 64 * 1024 * 1024)]
     max_bytes: u64,
     #[command(subcommand)]
@@ -257,7 +255,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Cmd::Get(a) => rt.block_on(commands::get(&cx, a)),
                 Cmd::Put(a) => rt.block_on(commands::put(&cx, a)),
                 Cmd::Rm(a) => rt.block_on(commands::rm(&cx, a)),
-                Cmd::Context { .. } | Cmd::Discover { .. } => Ok(()),
+                Cmd::Context { .. } | Cmd::Discover { .. } => {
+                    unreachable!("context and discover are handled in the outer match")
+                }
             }
         }
     }
@@ -326,19 +326,12 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
 }
 
 fn discover(cli: &Cli, raw: bool, base: &str, body: &[u8]) -> Result<(), CliError> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
-        CliError::transport(format!("{base} did not return a JSON discovery document"))
-    })?;
+    let value = commands::discovery_value(base, body)?;
     if cli.json || raw {
         out(&format!("{}\n", json_text(&value, true)));
         return Ok(());
     }
-    let doc: DiscoveryDoc = serde_json::from_value(value).map_err(|e| {
-        CliError::transport(format!(
-            "{base} returned a discovery document restact cannot read: {}",
-            sanitize_line(&e.to_string())
-        ))
-    })?;
+    let doc = commands::discovery_doc(base, value)?;
     let s = &doc.service;
     let line = |v: &str| sanitize_line(v);
     let mut h = format!("url:       {}\n", line(base));
