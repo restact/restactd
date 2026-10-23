@@ -69,6 +69,7 @@ judge() {
   case "$R_HDR" in *"retry-after:"*) ;; *) problems="$problems no-Retry-After";; esac
   [ -n "$R_BODY" ] || problems="$problems empty-body"
   case "$R_BODY" in *unavailable*) ;; *) problems="$problems type-not-unavailable";; esac
+  case "$R_BODY" in *"validation timed out"*) ;; *) problems="$problems not-the-validation-503";; esac
   case "$R_BODY" in *invalid-source*) problems="$problems invalid-source-verdict";; esac
   if [ "$route" != "-" ] && [ "$(snap "$route")" != "$before" ]; then problems="$problems store-changed"; fi
   if [ -z "$problems" ]; then ok "$d: timed out (503, Retry-After, unavailable, nothing changed)"; BRANCHES+=("$d=timeout")
@@ -200,6 +201,7 @@ write_timeouts() {
   start_host "$@" || return
   code "[$m] deploy big Python (policy target) -> 201" 201 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:pol&kind=function&lang=text/x-python&$WALL"
   code "[$m] deploy big Python v1 (rollback target) -> 201" 201 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:rb&kind=function&lang=text/x-python&$WALL"
+  code "[$m] deploy small Python (PUT :code target) -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "cd1"' "$M?verb=sv:cd&kind=function&lang=text/x-python&$WALL"
   code "[$m] deploy small v2 over it -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "v2"' "$M?verb=sv:rb&kind=function&lang=text/x-python&$WALL"
   local runner_sha big_sha rb
   runner_sha="$(curl -gs "$B/v1/sv:rb/history" | python3 -c 'import sys,json;print(json.load(sys.stdin)["sha256"])')"
@@ -210,9 +212,11 @@ write_timeouts() {
   before="$(snap sv:pol)"
   req -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
   judge "[$m] PUT policy of a big source verb" 204 sv:pol "$before"
-  before="$(snap sv:rb)"
-  req -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
-  judge "[$m] PUT :code with a big source" 204 sv:rb "$before"
+  # :code has its OWN verb: when it succeeds in time the big source becomes current and leaves
+  # sv:rb's history, which the rollback below still needs to hold it.
+  before="$(snap sv:cd)"
+  req -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:cd/code"
+  judge "[$m] PUT :code with a big source" 204 sv:cd "$before"
   before="$(snap sv:rb)"
   req -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
   judge "[$m] POST rollback to the big source" 204 sv:rb "$before"

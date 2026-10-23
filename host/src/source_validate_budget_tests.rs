@@ -4,9 +4,10 @@
 //!
 //! **Why these are host tests, not shell assertions.** The window is wall-clock, so a black-box
 //! suite can only race a real parse against it, and the outcome moves with the CPU. Here the
-//! executor under test gets a 1 ms window (one 10 ms epoch tick, the smallest the engine
-//! can express) while the source costs 60 to 300 ms of CPU to parse. That is a margin of a
-//! factor of six or more on the fastest hardware, and any slower machine only widens it.
+//! executor under test gets a 1 ms window, so the deadline fires at the first 10 ms epoch tick
+//! (the smallest the engine can express), while a ~250 KiB source costs 100 to 300 ms of CPU to
+//! parse on pathfinder. On a CPU twice as fast the estimate is Python 60 to 75 ms (6 to 7.5
+//! ticks) and JS 35 to 45 ms (3.5 to 4.5 ticks): a thin margin on JS, widened by any slower machine.
 //! The window is set on the one executor each test builds; nothing process-global changes.
 //!
 //! **Two phases.** The prior versions are deployed through an executor at the default window,
@@ -122,7 +123,7 @@ struct World {
 impl World {
     /// `window` None = the default; `process` wraps the executor in a `ProcessExecutor`
     /// (`data_dir` is the store's directory, needed only for that wrapper).
-    fn new(store: Arc<dyn Store>, window: Option<u64>, process_dir: Option<&std::path::Path>) -> World {
+    fn new(store: Arc<dyn Store>, window: Option<u64>, process_dir: Option<&std::path::Path>, t: Tier) -> World {
         let mut inner = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
         if let Some(ms) = window {
             inner.set_source_validate_wall_ms(ms);
@@ -138,8 +139,12 @@ impl World {
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
         let st = Arc::new(st);
-        crate::bootstrap::bootstrap_js_runner(&st, js_runner().to_str().unwrap());
-        crate::bootstrap::bootstrap_py_runner(&st, py_runner().to_str().unwrap());
+        // Only the tested tier's runner is compiled.
+        if t.media == JS {
+            crate::bootstrap::bootstrap_js_runner(&st, js_runner().to_str().unwrap());
+        } else {
+            crate::bootstrap::bootstrap_py_runner(&st, py_runner().to_str().unwrap());
+        }
         World { st }
     }
 
@@ -198,6 +203,8 @@ fn assert_timeout(r: &Resp, what: &str) {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: want 503, got {} {}", r.status, r.text());
     assert!(r.headers.get(header::RETRY_AFTER).is_some(), "{what}: 503 without Retry-After");
     assert!(!r.body.is_empty(), "{what}: empty 503 body");
+    // Pin the budget path's own detail: an in-flight-permit 503 is also `unavailable`.
+    assert!(r.text().contains("source validation timed out"), "{what}: a 503, but not the validation timeout: {}", r.text());
     let j = r.json();
     let ty = j.get("restact_code").or_else(|| j.get("type")).map(|v| v.to_string()).unwrap_or_default();
     assert!(ty.contains("unavailable"), "{what}: problem type must be unavailable: {}", r.text());
@@ -218,7 +225,7 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
 
     // Phase 1: the prior versions, deployed at the default window. A 201 for each big source is
     // the control: the same source the short window refuses below is valid.
-    let p1 = World::new(store.clone(), None, process_dir);
+    let p1 = World::new(store.clone(), None, process_dir, t);
     p1.must_deploy(&route_pol, t, &t.big("pol")).await;
     p1.must_deploy(&route_code, t, &t.small("v1")).await;
     p1.must_deploy(&route_rb, t, &t.big("big")).await;
@@ -229,7 +236,7 @@ async fn run_paths(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>,
     drop(p1);
 
     // Phase 2: the same store, a 1 ms validation window.
-    let w = World::new(store, Some(SHORT_WINDOW_MS), process_dir);
+    let w = World::new(store, Some(SHORT_WINDOW_MS), process_dir, t);
     let big = t.big("again");
     let ctx = |p: &str| format!("[{label}/{}] {p}", t.name);
 
