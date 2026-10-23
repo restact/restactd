@@ -429,7 +429,7 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
     assert_eq!(heads.lock().unwrap().len(), 1, "intercept fired");
 }
 
-/// The timeout bounds the TCP connect too (ureq's connect timeout is separate, 30 s by default).
+/// The timeout bounds the TCP connect too (ureq 3's global timeout covers the connect, and there is no default timeout without it).
 /// 192.0.2.1 is TEST-NET-1: an unreachable network fails fast, a black hole is cut at the
 /// timeout, and only a connect that ignores `--timeout` runs long. The child gets its own outer
 /// guard so a regression fails in 10 s instead of hanging.

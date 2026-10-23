@@ -57,12 +57,11 @@ enum Probe {
 /// One GET; healthy only on a 200.
 fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     let url = format!("http://{addr}{path}");
-    // The global timeout does not cover the connect (ureq's `timeout_connect` is separate and
-    // defaults to unlimited), so set both. A 3xx or 4xx/5xx is a response to report, not an error,
-    // and the probe never follows a redirect or reads a proxy variable.
+    // ureq 3's global timeout covers the whole call, the connect included, so it alone bounds the
+    // probe. A 3xx or 4xx/5xx is a response to report, not an error, and the probe never follows
+    // a redirect or reads a proxy variable.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
-        .timeout_connect(Some(timeout))
         .max_redirects(0)
         .http_status_as_error(false)
         .proxy(None)
@@ -79,15 +78,21 @@ fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
 }
 
 /// True when the error means no connection was made (so the next address may be tried).
+///
+/// ureq 3 reports a connect failure and a later read or write failure as the same `Io` error, so
+/// the rule is by kind: an I/O error moves on unless its kind can only arise on a connection that
+/// was already made (reset, aborted, broken pipe, unexpected end of stream), which decides the
+/// address. That covers every errno a connect can return, including EPERM, EACCES, EAFNOSUPPORT
+/// and ENETDOWN. A global timeout is not a connect failure: it spends the whole budget.
 fn no_connection(e: &ureq::Error) -> bool {
     match e {
-        ureq::Error::ConnectionFailed | ureq::Error::Timeout(ureq::Timeout::Connect) => true,
-        ureq::Error::Io(io) => matches!(
+        ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => !matches!(
             io.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::AddrNotAvailable
-                | std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
         ),
         _ => false,
     }
