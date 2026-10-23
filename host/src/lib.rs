@@ -160,6 +160,9 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+// restact#612: a write dropped entirely at commit leaves no trace.
+#[cfg(test)]
+mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
 #[cfg(test)]
@@ -181,6 +184,9 @@ mod custom_route_credential_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;

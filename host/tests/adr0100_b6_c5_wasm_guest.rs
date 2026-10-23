@@ -11,7 +11,7 @@
 //! argument, or an undeclared property name a guest passed to `obj.set` —
 //! moved from `TARGET_WASM` to `TARGET_GUEST_WASM`, proven live by
 //! the live probe from review B6-c5 and pinned below as
-//! `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`.
+//! `b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing`.
 //! The conversion itself (byte identity, levels, zero remaining
 //! `eprintln!`) is no longer RED — 0ca8676 already converted all
 //! seventeen sites; this fix round only reclassifies ten of their
@@ -73,7 +73,7 @@
 //!   var decision at boot, exactly like `egress.rs:1196`/`:1201` in cluster
 //!   3-4's own file, needing no JS runner at all;
 //! - `:754` — fix round 1 adds
-//!   `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm`,
+//!   `b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing`,
 //!   needing only `RESTACT_GOVERNED_CREATION=1` plus a composing relay verb
 //!   (review B6-c5's live-probe recipe) — no fault injection.
 //!
@@ -320,7 +320,7 @@ impl HostProc {
     /// the `log()` call, so a 200 body of exactly `"ok"` is live proof the
     /// invocation actually reached `HostState::log`, not merely that the
     /// HTTP layer answered.
-    fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
+    fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
         match http().post(&url).send(body) {
             Ok(resp) => {
@@ -528,7 +528,7 @@ fn b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry() {
 }
 
 /// Fix round 1 (B-1), the process-level pin for `:754`, driven exactly the
-/// way the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin does: a `things/{id}:touch`
+/// way the `b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing` pin does: a `things/{id}:touch`
 /// action that writes an object, and a `relay:go` action (deployed with
 /// `&calls=*:touch`) that composes into `"things/" + i + ":touch"` — the
 /// GUEST'S OWN `compose()` argument names the concrete object path this
@@ -537,11 +537,13 @@ fn b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry() {
 /// `RESTACT_POLICY_INHERITANCE=1`, ADR-0085 — the host refuses to boot
 /// otherwise) with no anchor and no `$policy` in the creating write,
 /// `check_creation_gate` refuses the create and `:754` fires with the
-/// message this test pins byte-for-byte.
+/// message the old test pinned byte-for-byte. That drop is gone: the bound `set` is refused at
+/// the call now, so this test pins the refusal (403 at the call, the path JSON-escaped in the
+/// body, no log record). The commit-time site stays as the race backstop (its `SitePin` below).
 /// Cheap and deterministic — no fault injection, unlike the other twelve
 /// `TARGET_GUEST_WASM`/`TARGET_WASM` sites this file pins only structurally.
 #[test]
-fn b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm() {
+fn b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing() {
     let runner = require_js_runner!();
     let host = HostProc::start(
         Some(&runner),
@@ -586,28 +588,24 @@ fn b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_gue
     // text proves the path landing in the pinned message is the GUEST'S,
     // not a fixed host template's own words.
     let guest_id = "b\nguest-chose-this-754";
-    let (status, _body) = host.post_route_body("relay:go", guest_id);
-    assert_eq!(
-        status, 200,
-        "the relay invocation itself must succeed — the denied create is a best-effort, \
-         swallowed side effect (rule 2), never a request failure"
-    );
+    let (status, body) = host.post_routebody("relay:go", guest_id);
     host.settle();
     let stderr = host.stderr_text();
 
-    let object_path = format!("things/{guest_id}");
-    // ADR-0100 ruling 9 (2026-09-24, P-1): this site's `object_path` (and its
-    // double-echoed copy inside `check_creation_gate`'s own `Forbidden`
-    // text) is now escaped before the line is built (`escape_field`) --
-    // the guest's raw `\n` becomes the literal four-character `\x0a`, never
-    // a real newline that could start a second, attacker-authored line.
-    let object_path_esc = object_path.replace('\n', "\\x0a");
-    let expected_message = format!(
-        "warning: dropped bound object.set create of '{object_path_esc}' (governed-tree admission \
-         denied: forbidden: creating '{object_path_esc}' requires a governing anchor or a '$policy' \
-         in the creating write)"
+    // The creation is refused AT THE CALL: the guest's own `obj.set` fails with
+    // `forbidden`, so the relay answers 403 and the host has nothing to drop at commit.
+    assert_eq!(status, 403, "the refused create fails the invocation at the call: {body}");
+    // The refusal text carries the guest-chosen path. It reaches the caller only as a
+    // JSON string (the control byte is the two characters `\n`, never a raw newline),
+    // and no log record is written for it: the path never reaches stderr.
+    assert!(
+        body.contains(r"things/b\nguest-chose-this-754") && !body.contains('\n'),
+        "the path rides the problem body JSON-escaped: {body:?}"
     );
-    assert_json_line(&stderr, &expected_message, "restact.guest.wasm", "WARN");
+    assert!(
+        !stderr.contains("guest-chose-this-754") && !stderr.contains("dropped bound object.set"),
+        "a refusal at the call writes no log record naming the guest-chosen path; stderr:\n{stderr}"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -654,7 +652,7 @@ fn b6c5_restact_log_error_hides_the_info_guest_line() {
     let runner = require_js_runner!();
     let host = HostProc::start(Some(&runner), &[("RESTACT_LOG", "error")]);
     assert_eq!(host.deploy_js("c5filter:t6", "action", LOG_PASSTHROUGH), 201);
-    let (status, body) = host.post_route_body("c5filter:t6", "hi");
+    let (status, body) = host.post_routebody("c5filter:t6", "hi");
     host.settle();
     let stderr = host.stderr_text();
     assert!(
@@ -1121,7 +1119,7 @@ impl PipedHostProc {
         status_of(req.send(src))
     }
 
-    fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
+    fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
         match http().post(&url).send(body) {
             Ok(resp) => {
@@ -1151,7 +1149,7 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
         "deploy of the passthrough fixture verb should succeed"
     );
     let msg = "worker-isolated guest message";
-    let (status, body) = host.post_route_body("c5worker:t8", msg);
+    let (status, body) = host.post_routebody("c5worker:t8", msg);
     assert_eq!(
         status, 200,
         "invoking the verb (which spawns a RESTACT_ISOLATION=process worker child) should succeed"
@@ -1206,7 +1204,7 @@ fn b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout() {
         "deploy of the passthrough fixture verb should succeed"
     );
     let msg = "in-process guest message";
-    let (status, body) = host.post_route_body("c5worker:t9", msg);
+    let (status, body) = host.post_routebody("c5worker:t9", msg);
     assert_eq!(status, 200, "the invocation itself should succeed");
     assert_eq!(body, "ok", "the invocation's response must be intact, not corrupted");
     host.settle();

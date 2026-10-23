@@ -416,6 +416,39 @@ fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_follow_the_lef
 }
 
 #[test]
+fn kind_for_route_identically_shaped_templates_that_disagree_refuse_in_any_order() {
+    let a = entry(0, "amb/{id}:go", VerbKind::Function);
+    let b = entry(0, "amb/{a}:go", VerbKind::Action);
+    for entries in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        assert_eq!(
+            kind_for_route(&entries, 0, "amb/x:go"),
+            None,
+            "neither template outranks the other: refuse, never let listing order decide"
+        );
+    }
+    // A template that outranks the tied pair decides, wherever it is listed.
+    let f = entry(0, "s/{i}/{j}:go", VerbKind::Function);
+    let g = entry(0, "s/{a}/{b}:go", VerbKind::Action);
+    let top = entry(0, "s/x/{k}:go", VerbKind::Action);
+    for entries in [
+        [f.clone(), g.clone(), top.clone()],
+        [top.clone(), f.clone(), g.clone()],
+        [f.clone(), top.clone(), g.clone()],
+    ] {
+        assert_eq!(kind_for_route(&entries, 0, "s/x/y:go"), Some(VerbKind::Action));
+    }
+    // A tie on the new best, after it replaced a lower tied pair, refuses too.
+    let top_fn = entry(0, "s/x/{m}:go", VerbKind::Function);
+    assert_eq!(kind_for_route(&[f, g, top, top_fn], 0, "s/x/y:go"), None);
+    let agree = [entry(0, "amb/{id}:go", VerbKind::Action), entry(0, "amb/{a}:go", VerbKind::Action)];
+    assert_eq!(
+        kind_for_route(&agree, 0, "amb/x:go"),
+        Some(VerbKind::Action),
+        "identically shaped templates that agree still resolve"
+    );
+}
+
+#[test]
 fn kind_for_route_is_scoped_to_the_given_host() {
     let entries = [
         entry(0, "demo:shout", VerbKind::Function),
