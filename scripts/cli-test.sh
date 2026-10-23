@@ -1026,6 +1026,7 @@ cli deploy "$T7/v.py" --verb docs:py
 rc_is "a .py file when the server accepts Python" 0
 eq "deploy .py is lang text/x-python" text/x-python "$(rlast POST /v1/modules q:lang)"
 fdisc full
+n0="$(rcount POST /v1/modules)"
 cli deploy "$T7/v.js" --verb docs:rec --update
 rc_is "deploy --update" 0
 eq "--update is one PUT of the verb's code" 1 "$(rcount PUT /v1/docs:rec/code)"
@@ -1299,7 +1300,8 @@ for spec in "${HOSTILE[@]}"; do
   fmode h-trickle; hcli "$spec" --timeout 2
   rc_is "[$nm] a trickled body is cut at --timeout (exit 5)" 5
 done
-fmode h-redirect; : > "$FLOG"
+# h-* modes serve discovery normally; ls verbs only reads discovery, so redirect it there.
+fmode redirect; : > "$FLOG"
 cli ls verbs
 rc_is "[ls-verbs] a 3xx on discovery is exit 1" 1
 eq "[ls-verbs] the redirect target got nothing" 0 "$(hits $P2)"
@@ -1387,7 +1389,8 @@ t7_real() {
   cli put t7/doc1 "$T7/data2.json" --if-match "$et"
   rc_is "[$L] put with the current --if-match" 0
   cli get t7/doc1
-  jeq "$OUT" '{"title":"second"}' && ok "[$L] ...and the object changed" || bad "[$L] doc1 after: $OUT"
+  # PUT merges string-valued fields (docs/http-api.md), so kind survives.
+  jeq "$OUT" '{"kind":"note","title":"second"}' && ok "[$L] ...and the object changed" || bad "[$L] doc1 after: $OUT"
   cli RESTACT_TOKEN=not-a-valid-token put t7/doc9 "$T7/data.json"
   rc_is "[$L] put with a bad token is exit 4" 4
   cli get t7/never-written
