@@ -1,0 +1,200 @@
+//! ADR-0118 D3, step 1b-i: `Store::probe_foreign_descendant(prefix, owner, bound)`, the
+//! foreign-descendant probe, on the Mem and Fs stores. `prefix` is X without a trailing slash;
+//! `owner` is the writer's subject (`None` = no owner to compare, every descendant is foreign);
+//! `bound` is K. The PostgreSQL override is covered by `pg_a_ancestry_*` in `pg/store.rs`.
+
+use std::collections::BTreeMap;
+
+use crate::store::{FsStore, MemStore, Probe, Store};
+
+fn put(s: &dyn Store, path: &str, owner: Option<&str>) {
+    let mut a = BTreeMap::new();
+    a.insert("k".to_string(), "v".to_string());
+    if let Some(o) = owner {
+        a.insert("$owner".to_string(), o.to_string());
+    }
+    s.put_attrs(path, &a).unwrap();
+}
+
+fn probe(s: &dyn Store, prefix: &str, owner: Option<&str>, bound: usize) -> Probe {
+    s.probe_foreign_descendant(prefix, owner, bound).unwrap()
+}
+
+fn is_none(p: &Probe) -> bool {
+    matches!(p, Probe::None)
+}
+
+/// Run one body against both stores.
+fn on_both(body: impl Fn(&dyn Store)) {
+    body(&MemStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    body(&FsStore::open(dir.path()).unwrap());
+}
+
+#[test]
+fn probe_default_bound_is_ten_thousand() {
+    assert_eq!(crate::store::FOREIGN_DESCENDANT_BOUND, 10_000);
+}
+
+#[test]
+fn probe_no_descendants_is_none() {
+    on_both(|s| {
+        assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
+        put(s, "other/x", Some("bob"));
+        assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
+    });
+}
+
+#[test]
+fn probe_own_descendants_only_is_none() {
+    on_both(|s| {
+        put(s, "ws/a", Some("alice"));
+        put(s, "ws/b/c", Some("alice"));
+        assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
+    });
+}
+
+#[test]
+fn probe_one_foreign_descendant_reports_path_and_owner() {
+    on_both(|s| {
+        put(s, "ws/a", Some("alice"));
+        put(s, "ws/b", Some("bob"));
+        match probe(s, "ws", Some("alice"), 100) {
+            Probe::Foreign { path, owner } => {
+                assert_eq!(path, "ws/b");
+                assert!(format!("{owner:?}").contains("bob"), "owner: {owner:?}");
+            }
+            other => panic!("expected Foreign, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn probe_foreign_row_after_many_own_rows_is_found() {
+    on_both(|s| {
+        for i in 0..30 {
+            put(s, &format!("ws/a{i:03}"), Some("alice"));
+        }
+        put(s, "ws/z", Some("bob"));
+        match probe(s, "ws", Some("alice"), 100) {
+            Probe::Foreign { path, .. } => assert_eq!(path, "ws/z"),
+            other => panic!("expected Foreign, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn probe_ownerless_descendant_is_foreign() {
+    on_both(|s| {
+        put(s, "ws/a", None);
+        assert!(matches!(probe(s, "ws", Some("alice"), 100), Probe::Foreign { .. }));
+    });
+}
+
+#[test]
+fn probe_anonymous_owned_descendant_is_foreign() {
+    on_both(|s| {
+        put(s, "ws/a", Some("anonymous"));
+        assert!(matches!(probe(s, "ws", Some("alice"), 100), Probe::Foreign { .. }));
+    });
+}
+
+#[test]
+fn probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous() {
+    on_both(|s| {
+        put(s, "ws/a", Some("anonymous"));
+        assert!(matches!(probe(s, "ws", Some("anonymous"), 100), Probe::Foreign { .. }));
+    });
+    on_both(|s| {
+        put(s, "ws/a", None);
+        assert!(matches!(probe(s, "ws", Some("anonymous"), 100), Probe::Foreign { .. }));
+    });
+}
+
+#[test]
+fn probe_without_an_owner_treats_every_descendant_as_foreign() {
+    on_both(|s| {
+        put(s, "ws/a", Some("alice"));
+        assert!(matches!(probe(s, "ws", None, 100), Probe::Foreign { .. }));
+    });
+}
+
+#[test]
+fn probe_the_prefix_itself_is_not_a_descendant() {
+    on_both(|s| {
+        put(s, "ws", Some("bob"));
+        assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
+    });
+}
+
+#[test]
+fn probe_sibling_prefixes_are_not_descendants() {
+    on_both(|s| {
+        for p in ["ws-a", "wsx", "ws.x", "ws0", "WS/a", "w/a"] {
+            put(s, p, Some("bob"));
+            put(s, &format!("{p}/child"), Some("bob"));
+        }
+        assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
+    });
+}
+
+#[test]
+fn probe_matches_percent_underscore_and_backslash_literally() {
+    on_both(|s| {
+        // Look-alikes that an unescaped LIKE would match.
+        put(s, "1000/y", Some("bob"));
+        put(s, "axb/y", Some("bob"));
+        put(s, "ab/y", Some("bob"));
+        assert!(is_none(&probe(s, "100%", Some("alice"), 100)));
+        assert!(is_none(&probe(s, "a_b", Some("alice"), 100)));
+        assert!(is_none(&probe(s, "a\\b", Some("alice"), 100)));
+        // The literal characters do match.
+        for (prefix, child) in [("100%", "100%/c"), ("a_b", "a_b/c"), ("a\\b", "a\\b/c")] {
+            put(s, child, Some("bob"));
+            match probe(s, prefix, Some("alice"), 100) {
+                Probe::Foreign { path, .. } => assert_eq!(path, child),
+                other => panic!("{prefix}: expected Foreign, got {other:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn probe_internal_at_keys_never_match() {
+    on_both(|s| {
+        put(s, "@shared/docs", None);
+        put(s, "@shared/docs/x", Some("bob"));
+        assert!(is_none(&probe(s, "@shared", Some("alice"), 100)));
+    });
+}
+
+#[test]
+fn probe_own_rows_up_to_the_bound_minus_one_are_none() {
+    on_both(|s| {
+        for i in 0..4 {
+            put(s, &format!("ws/a{i}"), Some("alice"));
+        }
+        assert!(is_none(&probe(s, "ws", Some("alice"), 5)));
+    });
+}
+
+#[test]
+fn probe_more_own_rows_than_the_bound_reaches_it() {
+    on_both(|s| {
+        for i in 0..6 {
+            put(s, &format!("ws/a{i}"), Some("alice"));
+        }
+        assert!(matches!(probe(s, "ws", Some("alice"), 5), Probe::BoundReached));
+    });
+}
+
+#[test]
+fn probe_a_foreign_row_past_the_bound_is_not_reached() {
+    on_both(|s| {
+        for i in 0..6 {
+            put(s, &format!("ws/a{i}"), Some("alice"));
+        }
+        put(s, "ws/z", Some("bob"));
+        assert!(matches!(probe(s, "ws", Some("alice"), 5), Probe::BoundReached));
+    });
+}
