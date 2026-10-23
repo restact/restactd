@@ -5,6 +5,7 @@
 //! explicitly so stdout and stderr stay predictable.
 
 mod client;
+mod commands;
 mod context;
 
 use clap::{Parser, Subcommand};
@@ -83,6 +84,21 @@ enum Cmd {
         #[arg(long)]
         raw: bool,
     },
+    /// Deploy a verb from a .wasm, .js or .py file
+    Deploy(commands::DeployArgs),
+    /// Call a verb; a function is a GET, an action a POST, from discovery
+    Call(commands::CallArgs),
+    /// List verbs or stored objects
+    Ls {
+        #[command(subcommand)]
+        what: commands::LsCmd,
+    },
+    /// Read an object, or a verb property such as docs:summarize/policy
+    Get(commands::GetArgs),
+    /// Store a file as an object
+    Put(commands::PutArgs),
+    /// Remove an object, or a verb (ROUTE:VERB)
+    Rm(commands::RmArgs),
 }
 
 #[derive(Subcommand)]
@@ -222,14 +238,36 @@ fn run(cli: Cli) -> Result<(), CliError> {
         }
         Cmd::Discover { raw } => {
             let client = connect(&cli, &env)?;
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| CliError::usage(format!("cannot start the runtime: {e}")))?;
+            let rt = runtime()?;
             let reply = rt.block_on(client.get("/.well-known/restact"))?;
             discover(&cli, *raw, client.base(), &reply.body)
         }
+        cmd => {
+            let client = connect(&cli, &env)?;
+            let cx = commands::Ctx {
+                client: &client,
+                json: cli.json,
+                max_bytes: cli.max_bytes,
+            };
+            let rt = runtime()?;
+            match cmd {
+                Cmd::Deploy(a) => rt.block_on(commands::deploy(&cx, a)),
+                Cmd::Call(a) => rt.block_on(commands::call(&cx, a)),
+                Cmd::Ls { what } => rt.block_on(commands::ls(&cx, what)),
+                Cmd::Get(a) => rt.block_on(commands::get(&cx, a)),
+                Cmd::Put(a) => rt.block_on(commands::put(&cx, a)),
+                Cmd::Rm(a) => rt.block_on(commands::rm(&cx, a)),
+                Cmd::Context { .. } | Cmd::Discover { .. } => Ok(()),
+            }
+        }
     }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::usage(format!("cannot start the runtime: {e}")))
 }
 
 /// Resolve the target and token, run the local refusals, and build the HTTP client. Nothing is

@@ -7,6 +7,7 @@
 //!
 //! The API is not yet a promise to outside users.
 
+pub mod cmdargs;
 pub mod discovery;
 pub mod exit;
 pub mod host;
