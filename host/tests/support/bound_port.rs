@@ -55,8 +55,8 @@
 //! `adr0106_builtin_site_env.rs`'s `HostProc::start` was the last
 //! reserve-and-drop harness; it now binds `127.0.0.1:0` and reads the port
 //! off the boot line through THIS file (restact#465). `free_port()` stays for
-//! a port that must be GUARANTEED closed (a misconfigured-endpoint target) or
-//! for a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds.
+//! a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds; a
+//! port that must refuse connections is `closed_port()`.
 #![allow(dead_code)]
 
 
@@ -73,6 +73,44 @@ use std::time::{Duration, Instant};
 pub fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
     l.local_addr().expect("local_addr").port()
+}
+
+/// A port that refuses connections and STAYS reserved while the guard lives
+/// (restact#605). `free_port()` releases its port, so a parallel test's local
+/// server can take it before the dial and answer where the test expects a
+/// refusal. The guard owns one socket that is bound but never `listen()`ed:
+/// Linux refuses the connect and no other bind on that port succeeds. The
+/// socket is a dual-stack `[::]:0` one, so the port is held on 127.0.0.1, ::1
+/// and every other local address; where AF_INET6 is unavailable it is a
+/// `127.0.0.1:0` socket and holds IPv4 loopback only. Keep the guard in a
+/// named binding across the host run; it formats as the port number.
+pub struct ClosedPort {
+    port: u16,
+    _socket: socket2::Socket,
+}
+
+impl std::fmt::Display for ClosedPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.port.fmt(f)
+    }
+}
+
+pub fn closed_port() -> ClosedPort {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let dual = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).ok().and_then(|s| {
+        s.set_only_v6(false).ok()?;
+        let any: std::net::SocketAddr = "[::]:0".parse().ok()?;
+        s.bind(&any.into()).ok()?;
+        Some(s)
+    });
+    let socket = dual.unwrap_or_else(|| {
+        let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        s.bind(&addr.into()).expect("bind ephemeral port to hold it closed");
+        s
+    });
+    let port = socket.local_addr().expect("local_addr").as_socket().expect("inet addr").port();
+    ClosedPort { port, _socket: socket }
 }
 
 /// Poll a live-growing stdout buffer (from a child spawned with

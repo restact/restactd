@@ -755,10 +755,10 @@ fn adr0100_d10_access_log_escapes_newline_in_subject() {
     );
     let token = mint_hs256(secret, "bob\nforged-subject-line");
     let status = host.get_url("/v1/probe-subject/1", Some(&token));
-    assert!(
-        status == 404 || status == 200 || status == 401,
-        "unexpected status {status} probing the data plane"
-    );
+    // A control character in an HS256 subject is refused on every ordinary path
+    // (restact#325), so no authentication path admits a newline subject; subject
+    // escaping stays covered by the `egress::escape_field` unit tests.
+    assert_eq!(status, 401, "an HS256 subject with a newline must be refused");
     host.settle();
     let stderr = host.stderr_text();
 

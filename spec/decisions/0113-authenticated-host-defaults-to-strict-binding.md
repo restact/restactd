@@ -36,7 +36,7 @@ observe their requests. Downstream deployments already ran `strict`; the referen
 - **D4 — Existing authenticated hosts.** The resolved mode becomes `strict`: a deploy onto an absent
   object is `409 object-binding`; onto an object the caller does not own, `403`; a route whose
   binding begins with a wildcard (`{id}:verb`) is `409` for everyone, operator included; `DELETE
-  /v1/{obj}` cascades to the verbs bound exactly to it. Nothing is retroactive: verbs already deployed
+  /v1/{obj}` cascades to the verbs bound to it and to every definition anchored at it. Nothing is retroactive: verbs already deployed
   keep running. An operator who needs the old behavior sets `implicit` explicitly.
 - **D5 — Normative text.** The draft's §Object Binding says a server that supports `strict` and has
   any authentication configured MUST default to `strict` unless its operator explicitly chooses

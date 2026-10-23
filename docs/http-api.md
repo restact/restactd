@@ -669,8 +669,9 @@ boolean. `from: "anonymous"` is allowed. The request body is limited to about 64
 What moves, and what does not:
 
 - Selection is literal and owner-filtered: an object whose path equals `path` (or, with `subtree`,
-  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route's
-  object part matches the same way **and** whose owner is `from`. Native verbs are never selected.
+  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route is
+  anchored at `path` (or, with `subtree`, under it) **and** whose owner is `from`. A route's anchor
+  is its leading run of literal segments, so `ws/acme/{id}:onCreate` is anchored at `ws/acme`. Native verbs are never selected.
 - A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.

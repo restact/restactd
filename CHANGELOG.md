@@ -14,6 +14,7 @@ All notable changes to this project are recorded here. The format follows
 - Script verbs: Python gains `llm.complete`, and both script tiers read stored binary values with `obj.getBytes()`/`obj.get_bytes()` (capped at 6 MiB, ADR-0126); a JavaScript verb can return a `Uint8Array` or `ArrayBuffer` as the response bytes (#558, #559, #561).
 - Editor types for script verbs: `sdk/js/restact.d.ts` and `sdk/python/restact.pyi`, checked against `wit/` and the runners by `make check-verb-types` (#483).
 - The `restact` command line: a skeleton with `context add|use|ls|rm|show` and `discover`, exit codes by failure class, `--json` output, and a config and credentials file that refuses unsafe permissions. The HTTP client core it shares with the MCP bridge now lives in the `restact` library crate (#486).
+- `restact deploy`, `call`, `ls verbs|objects`, `get`, `put` and `rm`: deploy a JavaScript, Python or Wasm verb, call a verb with the method taken from discovery, list and read and write objects, and remove objects or verbs. Uploads and listings stay within `--max-bytes`, binary output is not written to a terminal without `-o`, and `rm` asks for confirmation only when stdin and stderr are terminals, so a script must pass `--yes` (#486).
 
 ### Changed
 

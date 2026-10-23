@@ -1,8 +1,8 @@
 //! ADR-0100 D3(iv) — the misconfigured-endpoint control (ADR-0100 C.10).
 //!
 //! `OTEL_EXPORTER_OTLP_ENDPOINT` points at a port GUARANTEED closed
-//! (`c7a_host::free_port()` — reserved-and-dropped, never bound by anything
-//! in this test). D3's own text: "the misconfigured-endpoint control:
+//! (`c7a_host::closed_port()` — bound, never listening, held for the whole
+//! run). D3's own text: "the misconfigured-endpoint control:
 //! endpoint at a closed port, host boots, `/healthz` and `/readyz` stay 200,
 //! no request exceeds its bound, the line says `export=failed(...)`". M-1
 //! (ADR-0100 C.10 ruling) found that last clause FALSE as implemented: the
@@ -42,7 +42,7 @@ mod c7a_host;
 
 use std::time::{Duration, Instant};
 
-use c7a_host::{free_port, HostProc};
+use c7a_host::{closed_port, HostProc};
 
 /// ADR-0100 D12's 2s shutdown bound + 2s slack for everything else between
 /// `kill -TERM` and process exit — the same derivation
@@ -51,7 +51,7 @@ const EXIT_BOUND: Duration = Duration::from_secs(4);
 
 #[test]
 fn c10_d3iv_misconfigured_endpoint_boots_healthy_and_shuts_down_bounded() {
-    let closed = free_port();
+    let closed = closed_port();
     let endpoint = format!("http://127.0.0.1:{closed}");
     let mut host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)]);
 

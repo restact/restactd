@@ -158,6 +158,14 @@ fn selected(object: &str, path: &str, subtree: bool) -> bool {
     object == path || (subtree && object.starts_with(path) && object.as_bytes().get(path.len()) == Some(&b'/'))
 }
 
+/// Is the definition at `route` anchored at `path` (its concrete ancestor, the leading run of
+/// literal segments, is `path`), or under it when `subtree`? A definition with no anchor
+/// (unbound, or a leading wildcard) is never selected.
+fn definition_selected(route: &str, path: &str, subtree: bool) -> bool {
+    selected(crate::wasm_exec::split_route(route).0, path, subtree)
+        || crate::registry::concrete_ancestor(route).is_some_and(|a| selected(&a, path, subtree))
+}
+
 /// The progress of one call, for the response and the 500 body.
 #[derive(Default)]
 struct Progress {
@@ -194,7 +202,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         .deployments()
         .map_err(|e| format!("could not list deployments: {e}"))?
         .into_iter()
-        .filter(|r| r.owner == req.from && selected(crate::wasm_exec::split_route(&r.route).0, &req.path, req.subtree))
+        .filter(|r| r.owner == req.from && definition_selected(&r.route, &req.path, req.subtree))
         .collect();
     recs.sort_by(|a, b| a.route.cmp(&b.route));
     for rec in recs {

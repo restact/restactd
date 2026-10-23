@@ -515,6 +515,206 @@ fn verify_hs256(
     Ok((claims, extra))
 }
 
+// ---- subject rules (reserved external subjects, restact#325) ------------------------
+
+/// Why a credential's subject was refused. The name is what the operator log carries
+/// (never the subject, the matched prefix or a token byte).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubjectRefusal {
+    /// The exact subject `anonymous`.
+    Anonymous,
+    /// The `client:` prefix while delegation is live.
+    ClientPrefix,
+    /// A control character (Unicode Cc), tab included.
+    ControlCharacter,
+    /// An operator- or embedder-reserved prefix (external sources only).
+    ReservedPrefix,
+    /// A format character (Unicode Cf) (external sources only).
+    FormatCharacter,
+    /// `:` or U+FF1A (external sources only, unless relaxed).
+    Colon,
+    /// Unicode whitespace (external sources only, unless relaxed).
+    Whitespace,
+}
+
+impl SubjectRefusal {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SubjectRefusal::Anonymous => "anonymous",
+            SubjectRefusal::ClientPrefix => "client-prefix",
+            SubjectRefusal::ControlCharacter => "control-character",
+            SubjectRefusal::ReservedPrefix => "reserved-prefix",
+            SubjectRefusal::FormatCharacter => "format-character",
+            SubjectRefusal::Colon => "colon",
+            SubjectRefusal::Whitespace => "whitespace",
+        }
+    }
+}
+
+/// The character rules `RESTACT_EXTERNAL_SUBJECT_ALLOW` can relax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalAllow {
+    pub(crate) colon: bool,
+    pub(crate) whitespace: bool,
+}
+
+/// The parsed subject rules: the reserved prefixes (a floor no setting lowers) and the
+/// operator's relaxations of the character rules. `Default` is the shipped posture: no
+/// prefixes, colon and whitespace refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubjectRules {
+    pub(crate) prefixes: Vec<String>,
+    pub(crate) allow: ExternalAllow,
+}
+
+/// A prefix entry must be non-empty and carry no whitespace or control character.
+fn check_prefix(entry: &str) -> Result<(), String> {
+    if entry.is_empty() {
+        return Err("a reserved subject prefix may not be empty".into());
+    }
+    if entry.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "reserved subject prefix '{}' contains whitespace or a control character",
+            entry.escape_default()
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `RESTACT_RESERVED_SUBJECT_PREFIXES`: comma-separated, entries trimmed, empty
+/// entries ignored; unset or blank adds nothing. An entry that still holds whitespace or a
+/// control character is an error naming it.
+pub(crate) fn parse_reserved_prefixes(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for entry in raw.unwrap_or("").split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        check_prefix(entry)?;
+        if !out.iter().any(|p| p == entry) {
+            out.push(entry.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Parse `RESTACT_EXTERNAL_SUBJECT_ALLOW`: comma-separated tokens from `colon` and
+/// `whitespace`; unset or blank relaxes nothing; an unknown token is an error naming it.
+pub(crate) fn parse_external_allow(raw: Option<&str>) -> Result<ExternalAllow, String> {
+    let mut allow = ExternalAllow::default();
+    for tok in raw.unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match tok {
+            "colon" => allow.colon = true,
+            "whitespace" => allow.whitespace = true,
+            other => {
+                return Err(format!(
+                    "unknown token '{}' in RESTACT_EXTERNAL_SUBJECT_ALLOW (expected colon or whitespace)",
+                    other.escape_default()
+                ))
+            }
+        }
+    }
+    Ok(allow)
+}
+
+/// The union `serve()` uses: the builder's entries (an empty or malformed one is an
+/// error here, since an empty prefix would reserve every subject) plus the environment's.
+pub(crate) fn merge_reserved_prefixes(builder: &[String], env: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in builder {
+        check_prefix(p).map_err(|e| format!("HostBuilder::reserve_subject_prefix: {e}"))?;
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    for p in env {
+        check_prefix(&p)?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// Is `c` a Unicode format character (general category Cf)? The table has 170 code points,
+/// matches Unicode 15.1 and 17.0 (170 code points in both); a pinned test counts them, so a change to the
+/// table is deliberate.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+impl SubjectRules {
+    /// Classify `sub` for a credential from `mechanism` (`trusted-header`, `oidc` or
+    /// `hs256`). `client_reserved` is whether the `client:` prefix is reserved right now.
+    /// The subject is read as stored: bytes, case-sensitively, no normalization. The order
+    /// only picks which class is logged.
+    pub(crate) fn classify(&self, sub: &str, mechanism: &str, client_reserved: bool) -> Option<SubjectRefusal> {
+        if sub == "anonymous" {
+            return Some(SubjectRefusal::Anonymous);
+        }
+        if client_reserved && sub.starts_with("client:") {
+            return Some(SubjectRefusal::ClientPrefix);
+        }
+        if sub.chars().any(char::is_control) {
+            return Some(SubjectRefusal::ControlCharacter);
+        }
+        if mechanism == "hs256" {
+            return None;
+        }
+        if self.prefixes.iter().any(|p| sub.starts_with(p.as_str())) {
+            return Some(SubjectRefusal::ReservedPrefix);
+        }
+        if sub.chars().any(is_format_char) {
+            return Some(SubjectRefusal::FormatCharacter);
+        }
+        if !self.allow.colon && sub.chars().any(|c| c == ':' || c == '\u{FF1A}') {
+            return Some(SubjectRefusal::Colon);
+        }
+        if !self.allow.whitespace && sub.chars().any(char::is_whitespace) {
+            return Some(SubjectRefusal::Whitespace);
+        }
+        None
+    }
+
+    /// The operator-visible line for one refusal: mechanism and rule class, and for the
+    /// two relaxable classes the variable that relaxes them. Never the subject.
+    pub(crate) fn refusal_log(mechanism: &str, class: SubjectRefusal) -> String {
+        let hint = match class {
+            SubjectRefusal::Colon => " (relax with RESTACT_EXTERNAL_SUBJECT_ALLOW=colon)",
+            SubjectRefusal::Whitespace => " (relax with RESTACT_EXTERNAL_SUBJECT_ALLOW=whitespace)",
+            _ => "",
+        };
+        let article = if mechanism.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+        format!("auth: refused {article} {mechanism} credential, rule {}{hint}", class.as_str())
+    }
+
+    /// The one boot line: the reserved prefixes and which character rules are on, or that
+    /// the external rules are inactive when no external source is configured. `None` when
+    /// there is nothing to state (no prefix and no external source), so a host that never
+    /// uses the feature prints nothing new.
+    pub(crate) fn boot_line(&self, external_source: bool) -> Option<String> {
+        if self.prefixes.is_empty() && !external_source {
+            return None;
+        }
+        let prefixes = if self.prefixes.is_empty() {
+            "none".to_string()
+        } else {
+            self.prefixes.iter().map(|p| format!("'{p}'")).collect::<Vec<_>>().join(", ")
+        };
+        let state = |relaxed: bool| if relaxed { "relaxed" } else { "on" };
+        Some(if external_source {
+            format!(
+                "auth: subject rules for external sources: reserved prefixes {prefixes}; colon rule {}; whitespace rule {}",
+                state(self.allow.colon),
+                state(self.allow.whitespace)
+            )
+        } else {
+            format!("auth: subject rules for external sources are inactive (no OIDC or trusted identity header); reserved prefixes {prefixes}")
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

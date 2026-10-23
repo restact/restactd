@@ -152,7 +152,7 @@ const WAIT: Duration = Duration::from_secs(30);
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
-use bound_port::{free_port, wait_for_bound_port};
+use bound_port::{closed_port, free_port, wait_for_bound_port};
 
 fn strip_env(cmd: &mut Command) {
     for k in [
@@ -1096,6 +1096,9 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
         ("RESTACT_QUOTA_CALLS", "1"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
         ("RESTACT_OBJECT_BINDING", "implicit"),
+        // The space in the registrant's header value is the point of this test; an
+        // external subject with whitespace is refused by default (restact#325).
+        ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
     assert_eq!(
         host.deploy_js_with(
@@ -1955,7 +1958,7 @@ const JWKS_FETCH: &str = "auth: OIDC rejected token: jwks unavailable: fetch: ";
 
 #[test]
 fn sec_p3_jwks_fetch_error_never_carries_the_userinfo_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(
         &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/keys/jwks"),
         false,
@@ -1973,7 +1976,7 @@ fn sec_p3_jwks_fetch_error_never_carries_the_userinfo_password() {
 
 #[test]
 fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(
         &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/keys/jwks"),
         true,
@@ -2002,7 +2005,7 @@ fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
 
 #[test]
 fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(&format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/jwks"), false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
     assert!(
@@ -2013,7 +2016,7 @@ fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_passwo
 
 #[test]
 fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_colon_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(&format!("http://c7ru:SENTINEL:PW@127.0.0.1:{closed}/jwks"), false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
     assert!(
@@ -2024,7 +2027,7 @@ fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_colon_password() {
 
 #[test]
 fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_at_sign_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(&format!("http://c7ru:SENTINEL@PW@127.0.0.1:{closed}/jwks"), false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
     assert!(
@@ -2035,7 +2038,7 @@ fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_at_sign_password()
 
 #[test]
 fn sec_b1_json_format_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password() {
-    let closed = free_port();
+    let closed = closed_port();
     let stderr = oidc_reject(&format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/jwks"), true);
     let msg = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, true);
     assert!(
@@ -2443,7 +2446,7 @@ mod openbao {
     /// The original intent is preserved via the earlier, stronger refusal.
     #[test]
     fn sec_p4_boot_check_transport_error_never_carries_the_userinfo_password() {
-        let closed = free_port();
+        let closed = closed_port();
         let (code, stderr, _) = boot_to_exit(
             &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/secret"),
             false,
@@ -2458,7 +2461,7 @@ mod openbao {
 
     #[test]
     fn sec_p4_json_format_boot_check_transport_error_never_carries_the_userinfo_password() {
-        let closed = free_port();
+        let closed = closed_port();
         let (code, stderr, _) = boot_to_exit(
             &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/secret"),
             true,

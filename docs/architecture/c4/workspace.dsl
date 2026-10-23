@@ -86,6 +86,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
             core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
                 client = component "client" "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes." "Rust module" "Component"
+                cmdargs = component "cmdargs" "Argument helpers for deploy, call, get, put and rm: source language, call method, URL paths." "Rust module" "Component"
+                commands = component "commands" "The deploy, call, ls, get, put and rm commands: argument checks, requests and output." "Rust module" "Component"
                 config = component "config" "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals." "Rust module" "Component"
                 context = component "context" "The context commands: add, use, ls, rm and show." "Rust module" "Component"
                 discovery = component "discovery" "The model of the discovery document at GET /.well-known/restact." "Rust module" "Component"
@@ -192,7 +194,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses"
         r_management_auth = restactd.host.management -> restactd.host.auth "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
-        r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_policy = restactd.host.management -> restactd.host.policy "uses"
         r_management_telemetry = restactd.host.management -> restactd.host.telemetry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -263,6 +265,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
+        cli.core.cmdargs -> cli.core.discovery "uses"
+        cli.core.cmdargs -> cli.core.route "uses"
+        cli.core.commands -> cli.core.client "uses"
         cli.core.context -> cli.core.client "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
@@ -363,6 +368,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.policy
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.telemetry
@@ -392,7 +398,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_store
             exclude r_llm_budget
             exclude r_llm_store
-            exclude r_management_policy
             exclude r_process_exec_registry
             exclude r_process_exec_store
             exclude r_registry_policy
@@ -402,10 +407,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
             include restactd.host.cli
+            include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_management_auth
             exclude r_process_exec_auth
             exclude r_process_exec_store
             exclude r_wasm_exec_auth
