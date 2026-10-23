@@ -463,9 +463,10 @@ fn ppid_and_state(pid: u32) -> Option<(u32, char)> {
     Some((ppid, state))
 }
 
-/// Every process with an open descriptor on `path`, as `pid (cmdline)`. The lock is an flock on
-/// that file, so it is free exactly when this is empty.
+/// Every process with an open descriptor on `path`, as `pid (cmdline)`. Diagnostic only: the flock
+/// itself is the release proof, since a descriptor can linger after the kernel dropped the lock.
 fn fd_holders(path: &Path) -> Vec<String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return out;
@@ -477,7 +478,7 @@ fn fd_holders(path: &Path) -> Vec<String> {
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
         };
-        if fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t == path)) {
+        if fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t == *path)) {
             let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
             out.push(format!("{pid} ({}) ppid/state {:?}", cmd.trim(), ppid_and_state(pid)));
@@ -591,18 +592,25 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The workers are gone; the lock is free once no process holds the lock file open. Wait for
-    // that, and name the holders if it never happens, rather than racing the release.
+    // The workers are gone; wait for the flock itself to come free (an fd scan can see a holder the
+    // kernel has already released), and name the descriptor holders if it never does.
     let lock = lock_path(d.path());
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let holders = fd_holders(&lock);
-        if holders.is_empty() {
-            break;
+        let f = std::fs::File::open(&lock).expect("open the lock file");
+        match f.try_lock() {
+            Ok(()) => {
+                drop(f);
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(e) => panic!("probing the data-dir flock: {e}"),
         }
+        drop(f);
         assert!(
             Instant::now() < deadline,
-            "the lock file is still held 30 s after the workers {workers:?} exited: {holders:?}"
+            "the flock is still held 30 s after the workers {workers:?} exited: {:?}",
+            fd_holders(&lock)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
