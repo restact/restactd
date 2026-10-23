@@ -194,7 +194,9 @@ pub struct CatalogEntry {
 ///    has a literal and the other a placeholder, the literal wins (`counters/2` beats
 ///    `counters/{id}`; `ws/1/{id}/{id}` beats `ws/{id}/pages/{id}`). Discovery's
 ///    listing order never matters. Only that template's `kind` is returned; the
-///    concrete route itself is what a caller forwards to the host.
+///    concrete route itself is what a caller forwards to the host. Identically shaped
+///    top templates that disagree on `kind` leave the method unresolvable: refuse
+///    (`None`) rather than let listing order decide.
 ///
 /// A linear scan over the entries rather than a second route-keyed map: a catalog
 /// is rebuilt from scratch on every listing and holds at most a few hundred entries, so a
@@ -205,18 +207,27 @@ pub fn kind_for_route<'a>(
     route: &str,
 ) -> Option<VerbKind> {
     let mut best: Option<&CatalogEntry> = None;
+    // An identically shaped match for `best` that disagrees on kind.
+    let mut tied = false;
     for entry in entries.into_iter().filter(|entry| entry.host == host) {
         if entry.route == route {
             return Some(entry.kind);
         }
-        if route_matches_template(route, &entry.route) {
-            best = match best {
-                Some(cur) if !template_outranks(&entry.route, &cur.route) => Some(cur),
-                _ => Some(entry),
-            };
+        if !route_matches_template(route, &entry.route) {
+            continue;
+        }
+        match best {
+            Some(cur) if template_outranks(&cur.route, &entry.route) => {}
+            Some(cur) if !template_outranks(&entry.route, &cur.route) => {
+                tied |= entry.kind != cur.kind;
+            }
+            _ => {
+                best = Some(entry);
+                tied = false;
+            }
         }
     }
-    best.map(|entry| entry.kind)
+    if tied { None } else { best.map(|entry| entry.kind) }
 }
 
 /// Whether template `a` outranks template `b` (both already known to match one concrete

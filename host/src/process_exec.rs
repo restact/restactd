@@ -767,8 +767,9 @@ impl Executor for ProcessExecutor {
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_code(route, wasm, deployed_by, via)
+        self.inner.replace_code(route, wasm, deployed_by, via, hint)
     }
     fn replace_source(
         &self,
@@ -777,8 +778,21 @@ impl Executor for ProcessExecutor {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, media_type, deployed_by, via)
+        self.inner.replace_source(route, source, media_type, deployed_by, via, hint)
+    }
+    fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_replace(route, bytes, media_type)
+    }
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_rollback(route, target_sha256, target_source_sha256, target_source_media_type)
     }
     fn set_policy(
         &self,
@@ -820,6 +834,7 @@ impl Executor for ProcessExecutor {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.rollback(
             route,
@@ -828,6 +843,7 @@ impl Executor for ProcessExecutor {
             target_source_media_type,
             deployed_by,
             via,
+            hint,
         )
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
@@ -892,8 +908,8 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(object_path, principal, value, other, pre)
     }
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal, pre)
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(object_path, principal, pre, cascade)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -1612,9 +1628,9 @@ mod tests {
             Some(Ok(()))
         ));
         // replace_code on the existing verb succeeds; replace on a missing verb is None.
-        assert!(matches!(pe.replace_code("pe:op", &demo, None, None), Some(Ok(_))));
-        assert!(pe.replace_code("nope:nope", &demo, None, None).is_none());
-        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None).is_none());
+        assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));
+        assert!(pe.replace_code("nope:nope", &demo, None, None, None).is_none());
+        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None, None).is_none());
 
         // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
         // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
@@ -1622,16 +1638,16 @@ mod tests {
         let wc = wc_bytes();
         if let Some(wc) = wc {
             let demo_sha = crate::store::sha256_hex(&demo);
-            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None), Some(Ok(_))));
+            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None, None), Some(Ok(_))));
             let hist = pe.verb_history("pe:op").expect("history delegates");
             assert_eq!(hist.history.len(), 1);
             assert_eq!(hist.history[0].sha256, demo_sha);
             assert!(matches!(
-                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None),
+                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None, None),
                 Some(Ok(_))
             ));
             assert!(pe.verb_history("nope:nope").is_none());
-            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None).is_none());
+            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
         } else {
             crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
         }

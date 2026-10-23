@@ -20,8 +20,31 @@ use crate::store::{
     SecretRotation, Store,
 };
 
+/// A one-shot rendezvous for [`FaultStore::park_next_put_deployment`]: the parked
+/// `put_deployment` flags `reached` and waits for `release`.
+pub(crate) struct Park {
+    state: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Park {
+    /// Block until the parked write has arrived (true) or `timeout` passed (false).
+    pub(crate) fn wait_reached(&self, timeout: std::time::Duration) -> bool {
+        let g = self.state.lock().unwrap();
+        let (g, _) = self.cv.wait_timeout_while(g, timeout, |s| !s.0).unwrap();
+        g.0
+    }
+    /// Let the parked write proceed to the inner store.
+    pub(crate) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+}
+
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
+    park: Mutex<Option<Arc<Park>>>,
+    park_get: Mutex<Option<(String, Arc<Park>)>>,
     fail: Mutex<HashSet<String>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
@@ -31,7 +54,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), fail_put_deployment: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), fail_put_deployment: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -44,6 +67,22 @@ impl FaultStore {
     /// Arm: `put_deployment` now returns `Err`.
     pub(crate) fn fail_put_deployment(&self) {
         self.fail_put_deployment.store(true, Ordering::SeqCst);
+    }
+    /// Arm: the NEXT `put_deployment` parks before it reaches the inner store, until the
+    /// returned handle is released (a 30 s backstop stops a broken test hanging). Models a
+    /// verb-property write that has resolved its verb and not yet saved it.
+    pub(crate) fn park_next_put_deployment(&self) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park.lock().unwrap() = Some(p.clone());
+        p
+    }
+    /// Arm: the NEXT `get_attrs(path)` parks before it reads, until the returned handle is
+    /// released (30 s backstop). A verb that reads `path` mid-run is thereby held inside its
+    /// invocation, after its snapshot load and before its commit.
+    pub(crate) fn park_next_get_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
     }
     /// Disarm every path, `query` and `put_deployment`.
     pub(crate) fn heal(&self) {
@@ -64,6 +103,16 @@ impl FaultStore {
 
 impl Store for FaultStore {
     fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> {
+        let parked = {
+            let mut g = self.park_get.lock().unwrap();
+            if g.as_ref().is_some_and(|(path, _)| path == p) { g.take().map(|(_, k)| k) } else { None }
+        };
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         if self.fail.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected transient get_attrs failure"));
@@ -76,6 +125,13 @@ impl Store for FaultStore {
         self.inner.get_blob(a)
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        let parked = self.park.lock().unwrap().take();
+        if let Some(p) = parked {
+            let mut g = p.state.lock().unwrap();
+            g.0 = true;
+            p.cv.notify_all();
+            let _ = p.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         if self.fail_put_deployment.load(Ordering::SeqCst) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected put_deployment failure"));

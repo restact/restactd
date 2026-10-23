@@ -184,5 +184,41 @@ else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
 fi
 
+# A verb's `set-at` on an object its caller may not read is answered as on an absent target
+# (not-found, no sub-verb wording); a reader without write access gets `forbidden`. Both
+# consistency levels, both backends. Governed creation makes a non-reader's write to an absent
+# child of an unreadable anchor the not-found baseline.
+write_leg() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local JSON=(-X PUT -H 'Content-Type: application/json')
+  local SRC='function invoke(i){ try { obj.setAt(String(i),"x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }'
+  say "[$m] A verb's write to an unreadable object is answered as to an absent one"
+  code "[$m] alice marks the owner-only anchor" 204 "${A[@]}" "${JSON[@]}" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws"
+  code "[$m] alice stores ws/priv"   204 "${A[@]}" "${JSON[@]}" -d '{"k":"v"}' "$B/v1/ws/priv"
+  code "[$m] alice stores ws/shared (bob may read)" 204 "${A[@]}" "${JSON[@]}" -d '{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$B/v1/ws/shared"
+  code "[$m] alice deploys vt:w" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$SRC" "$B/v1/modules?verb=vt:w&kind=action&exec=public&lang=text/javascript&$WALL"
+  body "[$m] the owner may write ws/priv" "wrote" "${A[@]}" -X POST --data-binary 'ws/priv' "$B/v1/vt:w"
+  local absent unread shared
+  absent="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/ghost' "$B/v1/vt:w")"
+  unread="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/priv' "$B/v1/vt:w")"
+  shared="$(curl -gs "${BOB[@]}" -X POST --data-binary 'ws/shared' "$B/v1/vt:w")"
+  case "$absent" in *refused:*not-found*) ok "[$m] the absent target is refused not-found";; *) bad "[$m] absent target: $absent";; esac
+  [ "$unread" = "$absent" ] && ok "[$m] an unreadable target is answered as the absent one" \
+    || bad "[$m] unreadable target answered '$unread', absent target '$absent'"
+  case "$unread" in *sub-verb*|*deployed*) bad "[$m] an object write's not-found names sub-verbs: $unread";; *) ok "[$m] no sub-verb wording";; esac
+  case "$shared" in *forbidden*) ok "[$m] a reader without write access is forbidden";; *) bad "[$m] readable target: $shared";; esac
+}
+
+if command -v openssl >/dev/null 2>&1; then
+  for lvl in conditional atomic-invocation; do
+    say "Verb write on an unreadable object ($lvl), in-process"
+    start_host RESTACT_CONSISTENCY=$lvl RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 && write_leg "inproc+$lvl"
+    say "Verb write on an unreadable object ($lvl), process isolation"
+    start_host RESTACT_CONSISTENCY=$lvl RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 && write_leg "isolation+$lvl"
+  done
+fi
+
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
