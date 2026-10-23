@@ -552,7 +552,7 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
         if !first {
             let backoff = retry_ms
                 .saturating_mul(1u64 << barren.min(5))
-                .clamp(MIN_RETRY_MS, MAX_RETRY_MS);
+                .min(MAX_RETRY_MS);
             tokio::time::sleep(Duration::from_millis(backoff)).await;
         }
         first = false;
@@ -601,6 +601,7 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
                             cx.max_bytes
                         ))
                     })?;
+                    // Only a printed event counts; a frame that just moves the cursor does not.
                     delivered |= !events.is_empty();
                     for ev in events {
                         if !write_stdout(&event_line(
@@ -613,13 +614,10 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
                         }
                     }
                     if let Some(id) = parser.last_event_id() {
-                        if cursor.as_deref() != Some(id) {
-                            delivered = true;
-                        }
                         cursor = Some(id.to_string());
                     }
                     if let Some(r) = parser.retry_ms() {
-                        retry_ms = r;
+                        retry_ms = r.clamp(MIN_RETRY_MS, MAX_RETRY_MS);
                     }
                 }
             }

@@ -385,3 +385,29 @@ fn the_rollback_body_is_the_full_triple_and_nothing_else() {
         serde_json::json!({"sha256": E2})
     );
 }
+
+fn with_media_type(m: &str) -> Vec<u8> {
+    serde_json::json!({
+        "sha256": CUR,
+        "history": [{"sha256": E2, "sourceSha256": E1S, "sourceMediaType": m}]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn a_source_media_type_of_257_characters_is_malformed() {
+    let m = "a".repeat(257);
+    assert!(matches!(
+        History::parse(&with_media_type(&m)),
+        Err(HistoryError::Malformed(_))
+    ));
+}
+
+#[test]
+fn a_source_media_type_of_256_characters_comes_back_byte_exact() {
+    let m = "a".repeat(256);
+    let h = History::parse(&with_media_type(&m)).unwrap();
+    let body = h.resolve("1").unwrap().rollback_body();
+    assert_eq!(body["sourceMediaType"], m.as_str());
+}

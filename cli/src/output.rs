@@ -69,7 +69,7 @@ pub fn json_text(v: &Value, pretty: bool) -> String {
 }
 
 /// [`json_text`] with the terminal decision made by the caller.
-pub fn json_text_for(v: &Value, pretty: bool, tty: bool) -> String {
+pub(crate) fn json_text_for(v: &Value, pretty: bool, tty: bool) -> String {
     let raw = if pretty {
         serde_json::to_string_pretty(v)
     } else {

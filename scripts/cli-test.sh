@@ -429,6 +429,10 @@ class H(BaseHTTPRequestHandler):
                 # retry 0, a comment and an empty line, then the connection closes: bytes but no event.
                 self.sse_head()
                 self.sw(b"retry: 0\n: c\n\n\n")
+            elif script == "idstorm":
+                # retry 0 and a frame that only moves the cursor (an increasing id), then close.
+                self.sse_head()
+                self.sw(b"retry: 0\nid: %d\n\n" % (n + 1))
             elif script == "redir":
                 self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
             elif script == "redir-reconnect":
@@ -2139,12 +2143,23 @@ eq "M1: the requests go code, history, rollback (a change after the tag read is 
 
 say "T8 round 1 (M2): a stream of comments and empty lines is not a healthy connection"
 fmode sse-storm; : > "$RLOG"
-start=$SECONDS
+start=$SECONDS; start_ms=$(date +%s%3N)
 CLI_TMO=25 cli events tail docs/room
+took_ms=$(( $(date +%s%3N) - start_ms ))
 rc_is "M2: retry 0 plus a comment, closed again and again, ends in exit 5" 5
 [ $((SECONDS - start)) -le 20 ] && ok "M2: ...within seconds ($((SECONDS - start)) s)" || bad "M2: took $((SECONDS - start)) s"
+[ "$took_ms" -ge 1500 ] && ok "M2: ...with a growing delay between connects ($took_ms ms)" || bad "M2: retry 0 gave no backoff ($took_ms ms, wanted at least 1500)"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "M2: a bounded number of connects ($n)" || bad "M2: $n connects (wanted 2 to 12)"
+
+say "T8 round 2: a stream of bare id lines is not a healthy connection"
+fmode sse-idstorm; : > "$RLOG"
+start=$SECONDS
+CLI_TMO=25 cli events tail docs/room
+rc_is "R2: retry 0 plus an id-only frame, closed again and again, ends in exit 5" 5
+[ $((SECONDS - start)) -le 20 ] && ok "R2: ...within seconds ($((SECONDS - start)) s)" || bad "R2: took $((SECONDS - start)) s"
+n="$(rcount GET /v1/docs/room)"
+[ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "R2: a bounded number of connects ($n)" || bad "R2: $n connects (wanted 2 to 12)"
 fmode ok
 
 say "T8 round 1 (M3): long history fields are truncated, a malformed hash still fails"
@@ -2158,7 +2173,7 @@ cli rollback docs:rec --to 1 --yes
 rc_is "M3: a rollback by row works against that history" 0
 printf badhash > "$CTRL.hist"
 cli history docs:rec
-[ "$RC" != 0 ] && [ "$RC" != 124 ] && ok "M3: a malformed hash still fails the parse (exit $RC)" || bad "M3: malformed hash gave exit $RC"
+rc_is "M3: a malformed hash still fails the parse" 5
 rm -f "$CTRL.hist"
 
 say "T8 round 1 (M5): a missing code ETag is exit 3 and names the feature"
