@@ -402,6 +402,14 @@ class H(BaseHTTPRequestHandler):
                     self.sw(b"id: %d\nevent: d\ndata: drip-%d\n\n" % (i, i))
                     time.sleep(1)
                 time.sleep(40)
+            elif script == "keepalive":
+                # Only comment lines for longer than the client's idle timeout, then one event.
+                self.sse_head()
+                for _ in range(6):
+                    self.sw(b": keep-alive\n\n")
+                    time.sleep(1)
+                self.sw(b"id: 1\nevent: ping\ndata: after-keepalive\n\n")
+                time.sleep(40)
             elif script == "redir":
                 self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
             elif script == "redir-reconnect":
@@ -1674,7 +1682,7 @@ fmode ok; fdisc full
 # $CTRL.codetag; with $CTRL.race present the read bumps N, a concurrent --update), POST .../rollback (412
 # unless If-Match is the current tag), POST /admin/reset|checkpoint|reown. Mode `hist-evil` is the same
 # history with control bytes in a field. Mode `sse-<script>` serves discovery, then a scripted event stream
-# (basic, multi, evil, bigline, bigevent, manysmall, drip, redir, redir-reconnect, json, text, textframes);
+# (basic, multi, evil, bigline, bigevent, manysmall, drip, keepalive, redir, redir-reconnect, json, text, textframes);
 # the scripts key on the Last-Event-ID the client sent. Discovery variants nohist, noevents, noreset,
 # nocheckpoint and noreown drop one feature token each.
 rpt() { printf "$1%.0s" $(seq 1 "$2"); }
@@ -1887,6 +1895,27 @@ out_has "...and the object count" 12
 cli --json admin reown --from bob --to carol --path ws/acme --dry-run
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["objects"] == 12 and d["dryRun"] is True'; then ok "admin reown --json is the server's plan"; else bad "admin reown --json: $(printf '%s' "$OUT" | head -c 200)"; fi
 if rlast POST /admin/reown body | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d.get("subtree", False) is False and d["dryRun"] is True'; then ok "without --subtree the body does not ask for one"; else bad "reown body: $(rlast POST /admin/reown body)"; fi
+# Without --dry-run the move is real: it confirms like rm.
+: > "$RLOG"
+cli admin reown --from bob --to carol --path ws/acme --subtree
+own_usage "admin reown without --dry-run and without --yes (no terminal)"
+err_has "...says to pass --yes" "--yes"
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+ptycli $'n\n' admin reown --from bob --to carol --path ws/acme --subtree
+rc_is "admin reown on a terminal: n is exit 2" 2
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+ptymix pipe pty pty $'y\n' admin reown --from bob --to carol --path ws/acme
+rc_is "a piped y with stdout and stderr on a terminal is not consent (exit 2)" 2
+eq "...nothing was sent" 0 "$(rcount POST /admin/reown)"
+cli admin reown --from bob --to carol --path ws/acme --subtree --yes
+rc_is "admin reown --yes" 0
+eq "...one POST /admin/reown" 1 "$(rcount POST /admin/reown)"
+if rlast POST /admin/reown body | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d.get("dryRun", False) is False and d["from"] == "bob" and d["to"] == "carol" and d["subtree"] is True'; then ok "...the body is not a dry run"; else bad "reown --yes body: $(rlast POST /admin/reown body)"; fi
+ptycli $'y\n' admin reown --from bob --to carol --path ws/acme
+rc_is "admin reown on a terminal: y proceeds" 0
+eq "...a second POST was sent" 2 "$(rcount POST /admin/reown)"
+cli admin reown --from bob --to carol --path ws/acme --dry-run
+rc_is "GUARD: --dry-run needs no confirmation" 0
 cli admin reown --to carol --path ws/acme --dry-run
 own_usage "admin reown without --from"
 cli admin reown --from bob --path ws/acme --dry-run
@@ -1946,6 +1975,12 @@ fmode sse-drip
 CLI_TMO=60 cli --timeout 3 events tail docs/room
 rc_is "events keep a tail alive past --timeout while they flow; then idle ends it (exit 5)" 5
 out_has "...every drip event arrived (the last one is drip-8)" drip-8
+
+# Any received bytes reset the idle timer, comment lines included (the host sends a keep-alive comment every 15 s).
+fmode sse-keepalive
+sigtail_run "$SIG.k" after-keepalive 1 40 --timeout 3 events tail docs/room
+eq "a stream that sends only comments for longer than --timeout stays up: SIGINT is exit 130, not an idle exit 5" 130 "$RC"
+[ -z "$SIGNOHIT" ] && ok "...and the event after the comments was printed" || bad "keepalive: the event never came; stdout: $(printf '%s' "$OUT" | head -c 300)"
 
 say "T8 events tail: size caps"
 fmode sse-bigline; CLI_TMO=30 cli --max-bytes 100000 events tail docs/room
