@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::store::{
     page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Query,
-    QueryRow, RegistrationRecord, Store,
+    Probe, QueryRow, RegistrationRecord, Store,
 };
 
 use super::{to_io, PgBackend};
@@ -70,6 +70,14 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
         to_io(e)
     }
 }
+
+/// The foreign-descendant probe (one bounded statement). `$1` = X + "/", `$2` = X + "0" (the
+/// byte after `/`), `$3` = the writer's subject (NULL = every descendant is foreign), `$4` = the
+/// bound. The pattern operators and `ORDER BY ... USING ~<~` keep the range on
+/// `object_attrs_path_pattern` and the order bytewise. A row is foreign when it has no `$owner`,
+/// is owned by `anonymous`, or by anyone but `$3`; the first foreign row (by path) wins, else the
+/// `n = $4` row means the bound was reached.
+pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, attrs->>'$owner' AS owner, ($3::text IS NULL OR (attrs->>'$owner') IS NULL OR (attrs->>'$owner') = 'anonymous' OR (attrs->>'$owner') <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +425,41 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             Ok(rows)
+        })
+    }
+
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<Probe> {
+        if prefix.starts_with('@') {
+            return Ok(Probe::None);
+        }
+        if bound == 0 {
+            return Ok(Probe::BoundReached);
+        }
+        let pool = self.backend.pool();
+        let lo = format!("{prefix}/");
+        let hi = format!("{prefix}0");
+        let owner = owner.map(str::to_string);
+        let bound = i64::try_from(bound).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let row: Option<(i64, bool, String, Option<String>)> =
+                sqlx::query_as(PROBE_FOREIGN_DESCENDANT_SQL)
+                    .bind(&lo)
+                    .bind(&hi)
+                    .bind(owner.as_deref())
+                    .bind(bound)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(match row {
+                None => Probe::None,
+                Some((_, true, path, owner)) => Probe::Foreign { path, owner },
+                Some(_) => Probe::BoundReached,
+            })
         })
     }
 
@@ -1701,6 +1744,7 @@ mod tests {
 
     // ---- ADR-0118 D3: the foreign-descendant probe on PostgreSQL ----
 
+    use super::PROBE_FOREIGN_DESCENDANT_SQL;
     use crate::store::Probe;
     use std::collections::BTreeMap;
 
@@ -1831,6 +1875,38 @@ mod tests {
             pg.store.probe_foreign_descendant("@shared", Some("alice"), 10_000).unwrap()
         });
         assert!(matches!(got, Probe::None), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_exactly_the_bound_of_own_rows_reaches_it() {
+        let Some(url) = ancestry_url("pg_a_ancestry_exactly_the_bound_of_own_rows_reaches_it") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let own: Vec<(String, Option<&str>)> =
+            (0..5).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
+        let got = with_rows(&pg, &own, || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
+        });
+        assert!(matches!(got, Probe::BoundReached), "{got:?}");
+    }
+
+    /// Bench for the bound: one probe walking K own rows. `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn pg_a_ancestry_bench_ten_thousand_own_rows() {
+        let Some(url) = ancestry_url("pg_a_ancestry_bench") else { return };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anb"));
+        let own: Vec<(String, Option<&str>)> = (0..10_000)
+            .map(|i| (format!("{x}/a{i:05}"), Some("alice")))
+            .collect();
+        with_rows(&pg, &own, || {
+            let t = std::time::Instant::now();
+            let p = pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap();
+            eprintln!("BENCH pg probe K=10000: {:?} -> {p:?}", t.elapsed());
+        });
     }
 
     /// Plan shape: with ~20k of the writer's own rows under the prefix, the statement the

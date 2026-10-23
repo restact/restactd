@@ -946,6 +946,22 @@ fn query_over_index(
     }
 }
 
+/// The result of [`Store::probe_foreign_descendant`].
+#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
+#[derive(Debug)]
+pub enum Probe {
+    /// No foreign descendant within the bound.
+    None,
+    /// The first foreign descendant in path order, with its stored owner (`None` = ownerless).
+    Foreign { path: String, owner: Option<String> },
+    /// `bound` descendants were visited and none was foreign.
+    BoundReached,
+}
+
+/// The default `bound` of the foreign-descendant probe.
+#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
+pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
+
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
@@ -1090,6 +1106,54 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// The foreign-descendant probe: is any object strictly below `prefix` (no trailing slash) not
+    /// owned by `owner`? A row with no `$owner`, or owned by the anonymous identity, is foreign
+    /// even when `owner` is the literal `anonymous`; `owner: None` makes every descendant foreign.
+    /// Keys starting with `@` are internal and never match, and `prefix` itself is not a
+    /// descendant. Visiting `bound` descendants with none foreign answers `BoundReached`, so a
+    /// prefix holding exactly `bound` own rows does too. This default pages a path-ordered
+    /// `query(prefix/)` and stops at the first foreign row; PostgreSQL overrides it with one
+    /// bounded statement.
+    #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<Probe> {
+        if prefix.starts_with('@') || bound == 0 {
+            return Ok(if bound == 0 { Probe::BoundReached } else { Probe::None });
+        }
+        let mut q = Query {
+            prefix: format!("{prefix}/"),
+            order_by: None,
+            descending: false,
+            predicate: None,
+            limit: bound.min(256),
+            cursor: None,
+        };
+        let mut visited = 0usize;
+        loop {
+            let (rows, next) = self.query(&q)?;
+            for row in rows {
+                let row_owner = row.attrs.get("$owner");
+                if owner.is_none()
+                    || row_owner.is_none_or(|o| o == "anonymous" || Some(o.as_str()) != owner)
+                {
+                    return Ok(Probe::Foreign { path: row.path, owner: row_owner.cloned() });
+                }
+                visited += 1;
+                if visited >= bound {
+                    return Ok(Probe::BoundReached);
+                }
+            }
+            match next {
+                Some(c) => q.cursor = Some(c),
+                None => return Ok(Probe::None),
+            }
+        }
     }
 
     /// Record (or replace) a schedule/subscription registration (ADR-0045),

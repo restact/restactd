@@ -198,3 +198,28 @@ fn probe_a_foreign_row_past_the_bound_is_not_reached() {
         assert!(matches!(probe(s, "ws", Some("alice"), 5), Probe::BoundReached));
     });
 }
+
+#[test]
+fn probe_exactly_the_bound_of_own_rows_reaches_it() {
+    on_both(|s| {
+        for i in 0..5 {
+            put(s, &format!("ws/a{i}"), Some("alice"));
+        }
+        assert!(matches!(probe(s, "ws", Some("alice"), 5), Probe::BoundReached));
+    });
+}
+
+/// Bench for the bound (ADR-0118 D3): one probe walking K own rows. Run with
+/// `--ignored --nocapture`; it prints the time and asserts nothing about it.
+#[test]
+#[ignore]
+fn probe_bench_ten_thousand_own_rows() {
+    on_both(|s| {
+        for i in 0..crate::store::FOREIGN_DESCENDANT_BOUND {
+            put(s, &format!("ws/a{i:05}"), Some("alice"));
+        }
+        let t = std::time::Instant::now();
+        let p = probe(s, "ws", Some("alice"), crate::store::FOREIGN_DESCENDANT_BOUND);
+        eprintln!("BENCH probe K=10000: {:?} -> {p:?}", t.elapsed());
+    });
+}
