@@ -208,7 +208,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
   # unenriched fallback: build_catalog only ever sets outputSchema when SOME
   # document described a response for the route at all (see
-  # mcp/scripts/m6-advertised-openapi.sh for the same reasoning against a live
+  # cli/scripts/mcp/m6-advertised-openapi.sh for the same reasoning against a live
   # host).
   if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
     ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"

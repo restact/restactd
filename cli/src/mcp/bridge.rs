@@ -13,13 +13,13 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
-use crate::admin_tools;
-use crate::forge;
-use crate::guide;
-use crate::problem::ProblemExt;
-use crate::openapi::LoadedDoc;
-use crate::resources;
-use crate::tools::{self, Catalog, Gates, HostDiscovery};
+use crate::mcp::admin_tools;
+use crate::mcp::forge;
+use crate::mcp::guide;
+use crate::mcp::problem::ProblemExt;
+use crate::mcp::openapi::LoadedDoc;
+use crate::mcp::resources;
+use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
 use restact::discovery::VerbKind;
 use restact::host::{self, HostClient, Invocation, RequestOptions};
@@ -180,8 +180,8 @@ impl BridgeServer {
             allow_registrations: false,
             file_root: false,
             file_root_path: None,
-            max_blob_bytes: crate::blobs::DEFAULT_MAX_BLOB_BYTES,
-            max_source_bytes: crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            max_blob_bytes: crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
+            max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
         }
     }
 
@@ -403,7 +403,7 @@ impl BridgeServer {
     /// Re-fetch discovery from every host and rebuild the catalog. The host is
     /// authoritative and there is no staleness tolerance here by design (see
     /// `list_tools`): every `tools/list` call re-discovers from scratch. `bearer` is
-    /// the per-request HTTP override, if any (see `crate::bearer::bearer_override`) — the same
+    /// the per-request HTTP override, if any (see `crate::mcp::bearer::bearer_override`) — the same
     /// value every host call in the SAME MCP request should use.
     ///
     /// M3: also where OpenAPI lazy re-resolution happens (see the `docs` field's doc
@@ -430,7 +430,7 @@ impl BridgeServer {
             if already_resolved {
                 continue;
             }
-            if let Some(doc) = crate::openapi::resolve_from_discovery(
+            if let Some(doc) = crate::mcp::openapi::resolve_from_discovery(
                 self.host_names[*idx].as_str(),
                 self.hosts[*idx].base_url(),
                 discovery_doc,
@@ -501,7 +501,7 @@ impl BridgeServer {
     /// The logic behind `list_resources`, split out from the trait method itself so it
     /// can be unit-tested directly against a mock host without having to fabricate a
     /// full `RequestContext`/`Peer`. `bearer` is the per-request HTTP override (see
-    /// `crate::bearer::bearer_override`), threaded to every host call this makes.
+    /// `crate::mcp::bearer::bearer_override`), threaded to every host call this makes.
     ///
     /// Single-host: lists the one configured host's objects, `pageSize`/cursor
     /// forwarded exactly as M1 always has. Multi-host: fans out to EVERY host
@@ -796,7 +796,7 @@ impl BridgeServer {
     /// and emit `tools/list_changed` — kept separate so this whole dispatch, including
     /// the PUT-vs-POST decision inside `forge::deploy_impl`, is unit-testable against a
     /// mock host without fabricating a `Peer`. `bearer` is the per-request HTTP
-    /// override (see `crate::bearer::bearer_override`); `arguments`' optional `host` key (multi-
+    /// override (see `crate::mcp::bearer::bearer_override`); `arguments`' optional `host` key (multi-
     /// host only — see `resolve_host`) picks which configured host actually gets the
     /// PUT/POST/DELETE.
     async fn call_builtin_tool_impl(
@@ -959,7 +959,7 @@ impl BridgeServer {
             });
         }
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
-            return crate::blobs::call(self, name, arguments, host, bearer).await;
+            return crate::mcp::blobs::call(self, name, arguments, host, bearer).await;
         }
         if matches!(
             name,
@@ -969,7 +969,7 @@ impl BridgeServer {
                 | admin_tools::DELETE_REGISTRATION
                 | admin_tools::GET_OPERATION
         ) {
-            return crate::registrations::call(name, arguments, host, bearer).await;
+            return crate::mcp::registrations::call(name, arguments, host, bearer).await;
         }
         // ADR-0108 D9/D12: the verb-management writes honour `If-Match` under
         // `verb-conditional-requests`. The tools that cannot take one were refused above.
@@ -977,7 +977,7 @@ impl BridgeServer {
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
-        crate::verb_admin::call(self, name, arguments, host, bearer, options).await
+        crate::mcp::verb_admin::call(self, name, arguments, host, bearer, options).await
     }
 
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
@@ -1112,7 +1112,7 @@ impl BridgeServer {
             let (route, arguments) = tools::resolve_templated_route(&entry.route, arguments)?;
             // The substituted `__path` is caller text going into a URL: the same builder
             // refuses it (an exact route comes from discovery and is re-checked by host.rs).
-            crate::route::check_route(&route).map_err(|why| McpError::invalid_params(why, None))?;
+            crate::mcp::route::check_route(&route).map_err(|why| McpError::invalid_params(why, None))?;
             (route, arguments)
         } else {
             (entry.route.clone(), arguments)
@@ -1222,7 +1222,7 @@ impl ServerHandler for BridgeServer {
         // If ANY configured host's discovery fails, the whole call errors (unchanged
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
-        let bearer = crate::bearer::bearer_override(&context.extensions);
+        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
         self.refresh_catalog(bearer.as_deref()).await?;
         let guard = self.catalog.read().await;
         let tools = guard
@@ -1248,10 +1248,10 @@ impl ServerHandler for BridgeServer {
     ) -> Result<CallToolResponse, McpError> {
         let name = params.name.as_ref();
         // The caller's own `Authorization: Bearer ...`, if this request arrived over
-        // Streamable HTTP (see `crate::bearer::bearer_override`) — every host call this method
+        // Streamable HTTP (see `crate::mcp::bearer::bearer_override`) — every host call this method
         // makes uses the SAME resolved value, matching one MCP request to one runs-as-
         // caller identity end to end.
-        let bearer = crate::bearer::bearer_override(&context.extensions);
+        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
         let bearer = bearer.as_deref();
 
         // Reserved names, checked before the discovered-verb catalog lookup below (see
@@ -1351,7 +1351,7 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
-        let bearer = crate::bearer::bearer_override(&context.extensions);
+        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
         self.list_resources_impl(cursor, bearer.as_deref())
             .await
             .map(|result| {
@@ -1372,7 +1372,7 @@ impl ServerHandler for BridgeServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let bearer = crate::bearer::bearer_override(&context.extensions);
+        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
         let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
@@ -1390,7 +1390,7 @@ impl ServerHandler for BridgeServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let bearer = crate::bearer::bearer_override(&context.extensions);
+        let bearer = crate::mcp::bearer::bearer_override(&context.extensions);
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
             .map(|result| {
@@ -1405,7 +1405,7 @@ impl ServerHandler for BridgeServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openapi::{DocFormat, SchemaIndex};
+    use crate::mcp::openapi::{DocFormat, SchemaIndex};
     use rmcp::model::{ContentBlock, ErrorCode};
 
     use restact::testing::{mock_once, mock_sequence};
@@ -1537,7 +1537,7 @@ mod tests {
 
         let result = server.list_resources_impl(None, None).await.unwrap();
         assert_eq!(result.resources.len(), 1);
-        assert_eq!(result.resources[0].uri, crate::guide::GUIDE_URI);
+        assert_eq!(result.resources[0].uri, crate::mcp::guide::GUIDE_URI);
     }
 
     /// `data-plane` not advertised => `read_resource` is a hard error naming the
@@ -1603,7 +1603,7 @@ mod tests {
         // M5: the guide is prepended on the first page (cursor: None) — "docs/a" is
         // now the SECOND entry, not the only one.
         assert_eq!(first.resources.len(), 2);
-        assert_eq!(first.resources[0].uri, crate::guide::GUIDE_URI);
+        assert_eq!(first.resources[0].uri, crate::mcp::guide::GUIDE_URI);
         assert_eq!(first.resources[1].name, "docs/a");
 
         let second = server
@@ -1916,7 +1916,7 @@ mod tests {
     // discovered-verb catalog — the same "reserved name short-circuits the catalog
     // lookup" proof `m0-bridge.sh`'s black-box suite makes for `deploy_verb`/
     // `delete_verb`. Exercising THAT specific path needs a full `RequestContext`/`Peer`,
-    // so it's covered black-box instead (`mcp/scripts/m7-data-tools.sh`); the dispatch
+    // so it's covered black-box instead (`cli/scripts/mcp/m7-data-tools.sh`); the dispatch
     // tests above already prove `call_builtin_data_tool_impl` itself end-to-end.
 
     /// End-to-end through `BridgeServer::call_builtin_tool_impl` (not just
@@ -2034,7 +2034,7 @@ mod tests {
         let result = server.list_resources_impl(None, None).await.unwrap();
         // M5: the guide is always prepended in multi-host mode — 2 entries, not 1.
         assert_eq!(result.resources.len(), 2);
-        assert_eq!(result.resources[0].uri, crate::guide::GUIDE_URI);
+        assert_eq!(result.resources[0].uri, crate::mcp::guide::GUIDE_URI);
         assert_eq!(result.resources[1].name, "alpha:docs/a");
 
         handle_a.await.unwrap();
@@ -2105,7 +2105,7 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
         let instructions = server.get_info().instructions.unwrap();
-        assert!(instructions.contains(crate::guide::GUIDE_URI));
+        assert!(instructions.contains(crate::mcp::guide::GUIDE_URI));
         assert!(instructions.contains("tools/list_changed"));
         assert!(instructions.contains(SPEC_URI_BASE));
     }
@@ -2116,7 +2116,7 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
         let instructions = server.get_info().instructions.unwrap();
-        assert!(instructions.contains(crate::guide::GUIDE_URI));
+        assert!(instructions.contains(crate::mcp::guide::GUIDE_URI));
         assert!(!instructions.contains("tools/list_changed"));
         assert!(instructions.contains(SPEC_URI_BASE));
     }
@@ -2198,7 +2198,7 @@ mod tests {
         let guide = result
             .resources
             .iter()
-            .find(|r| r.uri == crate::guide::GUIDE_URI)
+            .find(|r| r.uri == crate::mcp::guide::GUIDE_URI)
             .expect("guide resource must be present on the first page");
         assert_eq!(guide.mime_type.as_deref(), Some("text/markdown"));
         assert!(guide.description.is_some());
@@ -2218,7 +2218,7 @@ mod tests {
         let server = single_host_server(host, true, None);
 
         let result = server
-            .read_resource_impl(crate::guide::GUIDE_URI, None)
+            .read_resource_impl(crate::mcp::guide::GUIDE_URI, None)
             .await
             .unwrap();
         match &result.contents[0] {
@@ -2228,7 +2228,7 @@ mod tests {
                 text,
                 ..
             } => {
-                assert_eq!(uri, crate::guide::GUIDE_URI);
+                assert_eq!(uri, crate::mcp::guide::GUIDE_URI);
                 assert_eq!(mime_type.as_deref(), Some("text/markdown"));
                 assert!(text.contains("invoke(input)"));
             }
@@ -2245,7 +2245,7 @@ mod tests {
         let server = single_host_server(host, true, None);
 
         let result = server
-            .read_resource_impl(crate::guide::GUIDE_URI, None)
+            .read_resource_impl(crate::mcp::guide::GUIDE_URI, None)
             .await
             .unwrap();
         match &result.contents[0] {

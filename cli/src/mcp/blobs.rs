@@ -23,8 +23,8 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bridge::BridgeServer;
-use crate::problem::ProblemExt;
+use crate::mcp::bridge::BridgeServer;
+use crate::mcp::problem::ProblemExt;
 
 use restact::host::{BlobFetch, BlobTooLarge, HostClient, Invocation};
 
@@ -317,15 +317,15 @@ pub(crate) async fn call(
         Err(timed_out) => return Ok(timed_out),
     };
     if !doc.service.has_feature(BINARY_VALUES) {
-        return Ok(crate::tools::option_refusal(&format!(
+        return Ok(crate::mcp::tools::option_refusal(&format!(
             "'{name}' needs the host's `{BINARY_VALUES}` feature, which this host does not \
              advertise; nothing was sent"
         )));
     }
     let call = host.with_bearer(bearer);
-    if name == crate::admin_tools::PUT_BLOB {
-        let args: PutBlobArgs = crate::forge::deserialize_args(arguments, name)?;
-        if let Err(refusal) = crate::route::check_blob_path(&args.path) {
+    if name == crate::mcp::admin_tools::PUT_BLOB {
+        let args: PutBlobArgs = crate::mcp::forge::deserialize_args(arguments, name)?;
+        if let Err(refusal) = crate::mcp::route::check_blob_path(&args.path) {
             return Ok(tool_error("route not addressable", &refusal.to_string()));
         }
         if let Err(why) = check_content_type(&args.content_type) {
@@ -375,12 +375,12 @@ pub(crate) async fn call(
                 Ok(result)
             }
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => crate::tools::host_failure(err),
+            Err(err) => crate::mcp::tools::host_failure(err),
         };
     }
 
-    let args: GetBlobArgs = crate::forge::deserialize_args(arguments, name)?;
-    if let Err(refusal) = crate::route::check_blob_path(&args.path) {
+    let args: GetBlobArgs = crate::mcp::forge::deserialize_args(arguments, name)?;
+    if let Err(refusal) = crate::mcp::route::check_blob_path(&args.path) {
         return Ok(tool_error("route not addressable", &refusal.to_string()));
     }
     let inline = args.inline == Some(true);
@@ -415,7 +415,7 @@ pub(crate) async fn call(
                 };
                 return Ok(tool_error("blob too large", &detail));
             }
-            return crate::tools::host_failure(err);
+            return crate::mcp::tools::host_failure(err);
         }
     };
     let mut out = serde_json::Map::new();

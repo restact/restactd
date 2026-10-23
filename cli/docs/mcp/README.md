@@ -105,7 +105,7 @@ the reference host
 | ✅ M0 — bridge core | stdio MCP server: discovery → `tools/list`, invoke → `tools/call`, RFC 9457 problems → MCP tool errors |
 | ✅ M1 — data plane | objects as MCP resources (list + read, `$`-fields intact) |
 | ✅ M2 — the forge | `deploy_verb` / `delete_verb` + `tools/list_changed`; deploy gated by `RESTACT_MCP_ALLOW_DEPLOY` |
-| ✅ M3 — the demo | scripted end-to-end forge loop (`scripts/m3-demo.sh`) against a local reference host (the human-runnable walkthrough, with real data, is the workspace root's [`DEMO.md`](../DEMO.md), M7) |
+| ✅ M3 — the demo | scripted end-to-end forge loop (`cli/scripts/mcp/m3-demo.sh`) against a local reference host (the human-runnable walkthrough, with real data, is the workspace root's [`DEMO.md`](../../../DEMO.md), M7) |
 | ✅ M4 — transport & multi-host | Streamable HTTP transport (`RESTACT_MCP_LISTEN`), per-request bearer passthrough, multi-host (`RESTACT_MCP_HOSTS`) |
 | ✅ M5 — cold-start affordances | operator-supplied OpenAPI schema enrichment (`RESTACT_MCP_OPENAPI`), MCP tool annotations, an embedded `restact-mcp:guide/authoring` resource, resource templates, richer `initialize` instructions; **M5-R2 field-run follow-up:** the same OpenAPI doc served back as a `restact-mcp:spec/openapi` resource, a numbered workflow in `initialize`'s instructions, and a corrected guide (`shapeAt` children are full object paths) |
 | ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `RESTACT_MCP_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
@@ -129,17 +129,17 @@ cargo run -p restact-mcp                # start the bridge on stdio against $RES
 
 The demo (M3) needs a running REST:ACT host — `cargo build -p restactd` from the workspace
 root (with its prebuilt JS runner, so agent-authored `text/javascript` verbs deploy without a
-toolchain), or the container image. Its scripted form is `scripts/m3-demo.sh` (from `mcp/`, or
+toolchain), or the container image. Its scripted form is `cli/scripts/mcp/m3-demo.sh` (or
 `make mcp-black-box` from the repo root), with its own small inlined seed, independent of any
-other corpus. The human-runnable walkthrough is the workspace root's [`DEMO.md`](../DEMO.md) (M7), seeded via `scripts/seed-demo.sh` against
+other corpus. The human-runnable walkthrough is the workspace root's [`DEMO.md`](../../../DEMO.md) (M7), seeded via `scripts/seed-demo.sh` against
 a real ~215-record book library.
 
 ### Local test prerequisites
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
-`mcp/scripts/m0-bridge.sh` … `m10-provenance.sh`) are shell scripts that assert over MCP, so
+`cli/scripts/mcp/m0-bridge.sh` … `m11-context.sh`) are shell scripts that assert over MCP, so
 they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST:ACT host and its
-JS runner, built once from the workspace root. (`cargo test -p restact-mcp` runs only the crate's
+JS runner, built once from the workspace root. (`cargo test -p restact` runs only the crate's
 unit tests and needs none of that.)
 
 ```sh
@@ -244,18 +244,18 @@ The host's own variables are separate; restact-mcp adds no server configuration.
 
 ## Repository layout
 
-This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibling checkout — see
-`CLAUDE.md`); the workspace root's `Makefile`/`Cargo.toml`/CI own the cross-crate commands.
+The bridge is the `mcp` module of the `restact` crate (`cli/` in the restact Cargo workspace; see
+`cli/CLAUDE.md`); the workspace root's `Makefile`/`Cargo.toml`/CI own the cross-crate commands.
 
 | Path | What |
 |---|---|
-| `mcp/src/` | the bridge (Rust; matches the REST:ACT family's pure-Rust, strict-lint posture) |
-| `cli/src/` | the `restact` client core the bridge builds on: `HostClient`, discovery, problems, the route builder |
-| `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
-| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m10-provenance.sh`) + `fixtures/` |
-| `mcp/DESIGN.md` | design rationale, per milestone |
-| `mcp/SPEC-GAPS.md` | tracked gaps in the REST:ACT standard the bridge surfaced |
-| `mcp/Cargo.toml` | crate manifest (workspace member; `restact-mcp` binary) |
+| `cli/src/mcp/` | the bridge (Rust; matches the REST:ACT family's pure-Rust, strict-lint posture) |
+| `cli/src/*.rs` | the `restact` client core the bridge builds on: `HostClient`, discovery, problems, the route builder |
+| `cli/tests/mcp_*.rs`, `cli/tests/fixtures/` | integration tests + suite-owned OpenAPI fixtures (unit tests sit beside the code) |
+| `cli/scripts/mcp/` | black-box milestone suites (`m0-bridge.sh` … `m11-context.sh`) + `fixtures/` |
+| `cli/docs/mcp/DESIGN.md` | design rationale, per milestone |
+| `cli/docs/mcp/SPEC-GAPS.md` | tracked gaps in the REST:ACT standard the bridge surfaced |
+| `cli/Cargo.toml` | crate manifest (the `mcp` cargo feature, on by default) |
 
 ## Contributing
 

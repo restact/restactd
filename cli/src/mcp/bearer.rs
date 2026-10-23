@@ -134,7 +134,7 @@ mod tests {
                 _ => None,
             }
         };
-        let config = crate::config::Config::from_vars(&get).unwrap();
+        let config = crate::mcp::config::Config::from_vars(&get).unwrap();
         assert_eq!(config.hosts.len(), 2, "test fixture assumes alpha + beta");
 
         let (alpha_url, alpha_handle) =
@@ -197,7 +197,7 @@ mod tests {
     #[tokio::test]
     async fn main_wiring_is_anonymous_when_no_bearer_is_configured_anywhere() {
         let get = |_key: &str| -> Option<String> { None };
-        let config = crate::config::Config::from_vars(&get).unwrap();
+        let config = crate::mcp::config::Config::from_vars(&get).unwrap();
         assert_eq!(
             config.hosts.len(),
             1,

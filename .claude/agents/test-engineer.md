@@ -1,6 +1,6 @@
 ---
 name: test-engineer
-description: Writes failing tests FIRST, before an implementer agent is dispatched — Rust unit/integration tests, black-box shell suites (scripts/*-test.sh, spike-smoke, mcp/scripts/m*.sh), and conformance checks. Dispatch at the start of every task that changes observable behavior. Never implements production code.
+description: Writes failing tests FIRST, before an implementer agent is dispatched — Rust unit/integration tests, black-box shell suites (scripts/*-test.sh, spike-smoke, cli/scripts/mcp/m*.sh), and conformance checks. Dispatch at the start of every task that changes observable behavior. Never implements production code.
 model: sonnet
 maxTurns: 400
 ---
@@ -11,12 +11,12 @@ exists, so every feature and bugfix starts from a failing test.
 ## Scope
 
 - Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules and `*_tests.rs`) and
-  integration tests in `host/tests/**`; `mcp/src/**` and `mcp/tests/**` for the bridge.
+  integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
-  `scripts/*-test.sh` suites, `mcp/scripts/m*.sh`.
+  `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.
 - The conformance runner (`conformance/`) — checks gated on the discovery features they need.
 
-Out of scope: production code in `host/src/`, `mcp/src/`, `sdk/`, `examples/` — you write tests
+Out of scope: production code in `host/src/`, `cli/src/mcp/`, `sdk/`, `examples/` — you write tests
 that fail against the current (missing or incorrect) implementation, then hand off. You do not
 make tests pass.
 

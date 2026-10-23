@@ -26,7 +26,7 @@
 # "full object paths" explicitly. The no-RESTACT_MCP_OPENAPI regression round additionally checks
 # the spec resource is NOT listed at all.
 #
-# M3 update (ADR-0054, mcp/scripts/m6-advertised-openapi.sh): "no RESTACT_MCP_OPENAPI" is no longer
+# M3 update (ADR-0054, cli/scripts/mcp/m6-advertised-openapi.sh): "no RESTACT_MCP_OPENAPI" is no longer
 # a full regression to the fully-permissive schema — the reference host unconditionally serves
 # its own generated /openapi.json, which `openapi::resolve`'s chain now finds even with no env
 # override. Round 2 below was updated accordingly (outputSchema present, spec resource listed);
@@ -418,7 +418,7 @@ run_suite() {
   rm -f "$garbage_file"
 
   ### Round 2 — no RESTACT_MCP_OPENAPI, same host, same route: NOT a regression to fully
-  ### permissive anymore (M3/ADR-0054 — see mcp/scripts/m6-advertised-openapi.sh for the
+  ### permissive anymore (M3/ADR-0054 — see cli/scripts/mcp/m6-advertised-openapi.sh for the
   ### suite dedicated to this): the reference host unconditionally advertises + serves its
   ### own generated /openapi.json, so `openapi::resolve`'s chain finds THAT even with no
   ### env override configured. demo__greet's inputSchema stays permissive-SHAPED (the

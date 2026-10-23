@@ -14,8 +14,8 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::problem::ProblemExt;
-use crate::tools;
+use crate::mcp::problem::ProblemExt;
+use crate::mcp::tools;
 
 use restact::discovery::VerbKind;
 use restact::host::{HostCall, Invocation};
@@ -198,7 +198,7 @@ pub async fn deploy_impl(
     // The one safe route builder (D24): refuses a route no URL can address faithfully, for a
     // create (whose route rides in the POST query) as much as a redeploy, before anything is
     // sent, and drops empty object segments.
-    let route = crate::route::verb_route(&args.object, &args.verb)?;
+    let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
 
     let doc = match host.discover().await {
         Ok(doc) => doc,
@@ -251,13 +251,13 @@ pub async fn deploy_impl(
     if host.if_match_set() {
         if !route_exists {
             return Ok((
-                crate::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
+                crate::mcp::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
                 false,
             ));
         }
         if options_redeploy {
             return Ok((
-                crate::admin_tools::if_match_unenforced(
+                crate::mcp::admin_tools::if_match_unenforced(
                     "deploy_verb redeploying an existing route with options (it goes through \
                      POST /v1/modules)",
                 ),
@@ -411,7 +411,7 @@ pub async fn deploy_impl(
 }
 
 /// The host's registry key for a route, so two spellings the host treats as one verb compare
-/// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `mcp/`
+/// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `cli/src/mcp/`
 /// does not depend on `restactd`): split on the LAST `:` (`split_route`), drop empty
 /// object-path segments (`split_segments`), and read every `{...}` segment as the one
 /// wildcard, rendered `{id}` (`parse_pattern`/`render_path`, which is how discovery
@@ -671,13 +671,13 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
 }
 
 /// Append a hint line naming the authoring guide to a tool error's text content — see
-/// `deploy_impl`'s 422/`invalid-source` branch above. `crate::guide::GUIDE_URI` is the
+/// `deploy_impl`'s 422/`invalid-source` branch above. `crate::mcp::guide::GUIDE_URI` is the
 /// pinned literal the black-box suite greps for verbatim.
 fn append_guide_hint(result: &mut CallToolResult) {
     result.content.push(ContentBlock::text(format!(
         "Hint: read the MCP resource {} for the verb-authoring contract (input/output \
          shapes, name grammar, worked examples) before retrying.",
-        crate::guide::GUIDE_URI
+        crate::mcp::guide::GUIDE_URI
     )));
 }
 
@@ -692,7 +692,7 @@ pub async fn delete_impl(
     multi_host: bool,
 ) -> Result<(CallToolResult, bool), McpError> {
     // Same builder as deploy: a route it refuses is never sent (D24).
-    let route = crate::route::verb_route(&args.object, &args.verb)?;
+    let route = crate::mcp::route::verb_route(&args.object, &args.verb)?;
 
     let invocation = match host.delete_code(&route).await {
         Ok(invocation) => invocation,
@@ -1127,7 +1127,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(hint_text(&result).contains(crate::guide::GUIDE_URI));
+        assert!(hint_text(&result).contains(crate::mcp::guide::GUIDE_URI));
     }
 
     #[tokio::test]
@@ -1158,7 +1158,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(hint_text(&result).contains(crate::guide::GUIDE_URI));
+        assert!(hint_text(&result).contains(crate::mcp::guide::GUIDE_URI));
     }
 
     #[tokio::test]
@@ -1187,7 +1187,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!hint_text(&result).contains(crate::guide::GUIDE_URI));
+        assert!(!hint_text(&result).contains(crate::mcp::guide::GUIDE_URI));
     }
 
     #[tokio::test]
@@ -1222,7 +1222,7 @@ mod tests {
         .unwrap();
         assert!(!changed, "a 503 stores nothing");
         let text = hint_text(&result);
-        assert!(!text.contains(crate::guide::GUIDE_URI), "503 must not point at the authoring guide: {text}");
+        assert!(!text.contains(crate::mcp::guide::GUIDE_URI), "503 must not point at the authoring guide: {text}");
         assert!(text.to_lowercase().contains("retry"), "503 text must tell the caller to retry: {text}");
     }
 

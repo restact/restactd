@@ -12,7 +12,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
-use crate::tools::Gates;
+use crate::mcp::tools::Gates;
 
 use restact::discovery::DiscoveryDoc;
 
@@ -64,13 +64,13 @@ pub(crate) const ALL: [&str; 15] = [
 pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
     use restact::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
     match name {
-        crate::tools::PUT_OBJECT_TOOL_NAME | crate::tools::DELETE_OBJECT_TOOL_NAME => {
+        crate::mcp::tools::PUT_OBJECT_TOOL_NAME | crate::mcp::tools::DELETE_OBJECT_TOOL_NAME => {
             Some(&[CONDITIONAL_REQUESTS])
         }
-        crate::tools::DEPLOY_VERB_TOOL_NAME => {
+        crate::mcp::tools::DEPLOY_VERB_TOOL_NAME => {
             Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS])
         }
-        crate::tools::DELETE_VERB_TOOL_NAME | ROLLBACK_VERB | SET_VERB_POLICY | SET_VERB_PROPS => {
+        crate::mcp::tools::DELETE_VERB_TOOL_NAME | ROLLBACK_VERB | SET_VERB_POLICY | SET_VERB_PROPS => {
             Some(&[VERB_CONDITIONAL_REQUESTS])
         }
         _ => None,
@@ -112,7 +112,7 @@ pub(crate) fn if_match_refusal(
     if given(arguments, "if_match") && if_match_tokens(name).is_none() {
         return Some(if_match_unenforced(&format!("'{name}'")));
     }
-    if given(arguments, "if_none_match") && name != crate::tools::DEPLOY_VERB_TOOL_NAME {
+    if given(arguments, "if_none_match") && name != crate::mcp::tools::DEPLOY_VERB_TOOL_NAME {
         return Some(option_unsupported(
             "if_none_match",
             "If-None-Match",
@@ -462,7 +462,7 @@ pub(crate) fn not_implemented(name: &str) -> CallToolResult {
 /// `host_features`'s body: `{features, serviceConfig}` from a discovery fetch.
 pub(crate) fn host_features_result(doc: &DiscoveryDoc) -> CallToolResult {
     let service_config = serde_json::to_value(&doc.service).unwrap_or(Value::Null);
-    crate::tools::json_success_result(json!({
+    crate::mcp::tools::json_success_result(json!({
         "features": doc.service.features,
         "serviceConfig": service_config,
     }))
@@ -481,7 +481,7 @@ impl WithIfMatch for Props {
         if enabled {
             self.insert(
                 "if_match".to_string(),
-                crate::tools::verb_if_match_property(what, facet, key),
+                crate::mcp::tools::verb_if_match_property(what, facet, key),
             );
         }
         self
@@ -523,9 +523,9 @@ fn tool(
     annotations: ToolAnnotations,
 ) -> Tool {
     if multi_host {
-        crate::tools::insert_host_property(&mut properties, host_names);
+        crate::mcp::tools::insert_host_property(&mut properties, host_names);
     }
-    let schema: Arc<JsonObject> = crate::tools::exact_schema(properties, required);
+    let schema: Arc<JsonObject> = crate::mcp::tools::exact_schema(properties, required);
     Tool::new(name, description.to_string(), schema).annotate(annotations)
 }
 

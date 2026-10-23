@@ -6,8 +6,8 @@
 # tools are absent. Written BEFORE the implementation (TDD): every round below is red until it lands.
 #
 # The "host does not advertise binary-values" gate cannot be reproduced black-box (the reference
-# host advertises the token unconditionally, ADR-0053); the unit tests in mcp/src/tools.rs and
-# mcp/src/bridge.rs (m9_blob_tests) pin that direction against a mock host.
+# host advertises the token unconditionally, ADR-0053); the unit tests in cli/src/mcp/tools.rs and
+# cli/src/mcp/bridge.rs (m9_blob_tests) pin that direction against a mock host.
 #
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
 # recorded (`stop_host`) — it deliberately has no by-pattern kill.

@@ -11,11 +11,11 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bridge::SPEC_URI_BASE;
-use crate::forge::{deserialize_args, require_non_empty};
-use crate::guide;
-use crate::problem::ProblemExt;
-use crate::openapi::SchemaIndex;
+use crate::mcp::bridge::SPEC_URI_BASE;
+use crate::mcp::forge::{deserialize_args, require_non_empty};
+use crate::mcp::guide;
+use crate::mcp::problem::ProblemExt;
+use crate::mcp::openapi::SchemaIndex;
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::{HostCall, Invocation};
@@ -432,7 +432,7 @@ pub fn build_catalog_with_gates(
 
     let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
         .iter()
-        .chain(crate::admin_tools::ALL.iter())
+        .chain(crate::mcp::admin_tools::ALL.iter())
         .map(|s| s.to_string())
         .collect();
     let mut tools = Vec::with_capacity(entries.len());
@@ -540,7 +540,7 @@ pub fn build_catalog_with_gates(
 
     // M9: the read tools and whichever opt-in tools their flags open.
     let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
-    tools.extend(crate::admin_tools::tools_for(
+    tools.extend(crate::mcp::admin_tools::tools_for(
         gates,
         &doc_refs,
         multi_host,
@@ -619,7 +619,7 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
     }
     // A route the safe builder refused is the caller's input, not a server fault: a tool
     // error the model can read.
-    if let Some(refusal) = err.downcast_ref::<crate::route::UnsafeRoute>() {
+    if let Some(refusal) = err.downcast_ref::<crate::mcp::route::UnsafeRoute>() {
         let detail = refusal.to_string();
         let mut result = CallToolResult::structured_error(json!({
             "title": "route not addressable",
@@ -1190,7 +1190,7 @@ pub struct InvokeVerbArgs {
 pub fn parse_list_objects_args(arguments: Option<JsonObject>) -> Result<ListObjectsArgs, McpError> {
     let args: ListObjectsArgs = deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)?;
     if let Some(prefix) = args.prefix.as_deref() {
-        crate::route::data_path("prefix", prefix)?;
+        crate::mcp::route::data_path("prefix", prefix)?;
     }
     Ok(args)
 }
@@ -1203,7 +1203,7 @@ pub fn parse_object_path_args(
 ) -> Result<ObjectPathArgs, McpError> {
     let args: ObjectPathArgs = deserialize_args(arguments, tool_name)?;
     require_non_empty("path", &args.path)?;
-    crate::route::data_path("path", &args.path)?;
+    crate::mcp::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1211,7 +1211,7 @@ pub fn parse_object_path_args(
 pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectArgs, McpError> {
     let args: PutObjectArgs = deserialize_args(arguments, PUT_OBJECT_TOOL_NAME)?;
     require_non_empty("path", &args.path)?;
-    crate::route::data_path("path", &args.path)?;
+    crate::mcp::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1224,7 +1224,7 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
     require_non_empty("route", &args.route)?;
     // The one safe route builder (D24): a facet suffix is refused naming the dedicated
     // tools, an unaddressable route is refused, and empty object segments are dropped.
-    args.route = crate::route::invoke_route(&args.route)?;
+    args.route = crate::mcp::route::invoke_route(&args.route)?;
     Ok(args)
 }
 

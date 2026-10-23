@@ -1,6 +1,16 @@
-//! Bridge configuration — env-only (see CLAUDE.md "Configuration surface"). No
-//! server-side config lives here: host knobs keep their `RESTACT_*` names and live in
-//! the host, not in restact-mcp.
+//! Bridge configuration — env, plus the selected `restact` context as the default target
+//! (see cli/CLAUDE.md "Configuration surface"). No server-side config lives here: host knobs
+//! keep their `RESTACT_*` names and live in the host, not in `restact mcp`.
+
+/// The host URL and bearer of the selected `restact` context (or `--url`), used only when
+/// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
+/// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
+/// when set, still wins over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextDefault {
+    pub url: String,
+    pub bearer: Option<String>,
+}
 
 /// One REST:ACT host the bridge talks to. Single-host (`RESTACT_MCP_HOST_URL`, one entry
 /// named `"default"`) is the M0–M3 shape; M4's `RESTACT_MCP_HOSTS` populates real
@@ -100,15 +110,25 @@ fn is_valid_host_name(name: &str) -> bool {
 }
 
 impl Config {
-    /// Read configuration from the real process environment.
-    pub fn from_env() -> anyhow::Result<Config> {
-        Self::from_vars(&|key| std::env::var(key).ok())
-    }
-
     /// Read configuration from an injectable lookup function, so unit tests can supply
     /// fake env vars without mutating (and racing on) real process env.
+    #[cfg(test)]
     pub fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
-        let bearer = get("RESTACT_MCP_BEARER");
+        Self::from_vars_with_default(get, None)
+    }
+
+    /// Like [`Config::from_vars`], with the selected context's URL and token as the fallback
+    /// for the single-host target. `RESTACT_MCP_HOSTS` and `RESTACT_MCP_HOST_URL` ignore it.
+    pub fn from_vars_with_default(
+        get: &dyn Fn(&str) -> Option<String>,
+        default: Option<ContextDefault>,
+    ) -> anyhow::Result<Config> {
+        // An explicit target variable keeps today's meaning: the context supplies nothing then.
+        let explicit_target = get("RESTACT_MCP_HOST_URL").is_some()
+            || get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty());
+        let default = if explicit_target { None } else { default };
+        let bearer = get("RESTACT_MCP_BEARER")
+            .or_else(|| default.as_ref().and_then(|d| d.bearer.clone()));
 
         let (hosts, multi_host) = match get("RESTACT_MCP_HOSTS") {
             // `RESTACT_MCP_HOSTS` REPLACES `RESTACT_MCP_HOST_URL` entirely when set to a
@@ -116,7 +136,9 @@ impl Config {
             // at this branch, so their behavior can't drift from M0–M3.
             Some(raw) if !raw.trim().is_empty() => (parse_hosts(&raw, get, &bearer)?, true),
             _ => {
-                let url = get("RESTACT_MCP_HOST_URL").unwrap_or_else(|| DEFAULT_HOST_URL.to_string());
+                let url = get("RESTACT_MCP_HOST_URL")
+                    .or_else(|| default.map(|d| d.url))
+                    .unwrap_or_else(|| DEFAULT_HOST_URL.to_string());
                 (
                     vec![HostConfig {
                         name: "default".to_string(),
@@ -163,8 +185,8 @@ impl Config {
             },
         };
         let max_source_bytes = match get("RESTACT_MCP_MAX_SOURCE_BYTES") {
-            None => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
-            Some(raw) if raw.is_empty() => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            None => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            Some(raw) if raw.is_empty() => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
                 _ => anyhow::bail!(
@@ -173,8 +195,8 @@ impl Config {
             },
         };
         let max_blob_bytes = match get("RESTACT_MCP_MAX_BLOB_BYTES") {
-            None => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
-            Some(raw) if raw.is_empty() => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
+            None => crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
+            Some(raw) if raw.is_empty() => crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
                 _ => anyhow::bail!(
@@ -310,6 +332,56 @@ mod tests {
     /// name) that can't be `'static` string literals.
     fn vars_owned(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
         move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn ctx(url: &str, bearer: Option<&str>) -> Option<ContextDefault> {
+        Some(ContextDefault {
+            url: url.to_string(),
+            bearer: bearer.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn context_default_supplies_url_and_bearer() {
+        let c = Config::from_vars_with_default(&vars(&[]), ctx("https://ctx.example", Some("tok")))
+            .unwrap();
+        assert_eq!(c.hosts[0].url, "https://ctx.example");
+        assert_eq!(c.hosts[0].bearer.as_deref(), Some("tok"));
+        assert_eq!(c.bearer.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn explicit_bearer_beats_the_context_token() {
+        let c = Config::from_vars_with_default(
+            &vars(&[("RESTACT_MCP_BEARER", "env")]),
+            ctx("https://ctx.example", Some("tok")),
+        )
+        .unwrap();
+        assert_eq!(c.hosts[0].url, "https://ctx.example");
+        assert_eq!(c.hosts[0].bearer.as_deref(), Some("env"));
+    }
+
+    #[test]
+    fn explicit_host_url_ignores_the_context_entirely() {
+        let c = Config::from_vars_with_default(
+            &vars(&[("RESTACT_MCP_HOST_URL", "http://env:1")]),
+            ctx("https://ctx.example", Some("tok")),
+        )
+        .unwrap();
+        assert_eq!(c.hosts[0].url, "http://env:1");
+        assert_eq!(c.hosts[0].bearer, None);
+        assert_eq!(c.bearer, None);
+    }
+
+    #[test]
+    fn explicit_hosts_ignore_the_context_entirely() {
+        let c = Config::from_vars_with_default(
+            &vars(&[("RESTACT_MCP_HOSTS", "a=http://a:1")]),
+            ctx("https://ctx.example", Some("tok")),
+        )
+        .unwrap();
+        assert_eq!(c.hosts[0].url, "http://a:1");
+        assert_eq!(c.hosts[0].bearer, None);
     }
 
     #[test]
@@ -593,7 +665,7 @@ mod tests {
     // PARSING the address (never a "localhost" string match). Everything else refuses
     // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
     // `STACKUMI_ALLOW_NONLOOPBACK`). The `warning:` line on boot is pinned at process
-    // level in `mcp/tests/listen_guard.rs`.
+    // level in `cli/tests/mcp_listen_guard.rs`.
 
     const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 

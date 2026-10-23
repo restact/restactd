@@ -17,10 +17,10 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::bridge::BridgeServer;
-use crate::forge::{canonical_route, deserialize_args};
-use crate::problem::ProblemExt;
-use crate::tools::{self, json_success_result};
+use crate::mcp::bridge::BridgeServer;
+use crate::mcp::forge::{canonical_route, deserialize_args};
+use crate::mcp::problem::ProblemExt;
+use crate::mcp::tools::{self, json_success_result};
 
 use restact::discovery::DiscoveryDoc;
 use restact::host::{CodeReply, HostClient, Invocation, RequestOptions};
@@ -99,7 +99,7 @@ async fn resolve_route(
     object: &str,
     verb: &str,
 ) -> Result<Result<String, CallToolResult>, McpError> {
-    let route = crate::route::verb_route(object, verb)?;
+    let route = crate::mcp::route::verb_route(object, verb)?;
     let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
@@ -115,7 +115,7 @@ async fn resolve_route_conditional(
     object: &str,
     verb: &str,
 ) -> Result<Result<(String, bool), CallToolResult>, McpError> {
-    let route = crate::route::verb_route(object, verb)?;
+    let route = crate::mcp::route::verb_route(object, verb)?;
     let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
         Ok(doc) => doc,
         Err(timed_out) => return Ok(Err(timed_out)),
@@ -145,7 +145,7 @@ fn resolve_in(doc: &DiscoveryDoc, route: &str) -> Result<String, McpError> {
         })?;
     // Defence in depth: discovery text is the host's, but the builder never trusts a string
     // it has not checked.
-    crate::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
+    crate::mcp::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
     Ok(entry.route.clone())
 }
 
@@ -166,7 +166,7 @@ pub(crate) async fn call(
 ) -> Result<CallToolResult, McpError> {
     let call = host.with_bearer(bearer).with_options(options);
     match name {
-        crate::admin_tools::GET_VERB => {
+        crate::mcp::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
             let (route, etags) =
                 match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
@@ -182,7 +182,7 @@ pub(crate) async fn call(
             )
             .await
         }
-        crate::admin_tools::VERB_HISTORY => {
+        crate::mcp::admin_tools::VERB_HISTORY => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
             let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
                 Ok(route) => route,
@@ -194,9 +194,9 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        crate::admin_tools::ROLLBACK_VERB => {
+        crate::mcp::admin_tools::ROLLBACK_VERB => {
             let args: RollbackArgs = deserialize_args(arguments, name)?;
-            crate::forge::require_non_empty("sha256", &args.sha256)?;
+            crate::mcp::forge::require_non_empty("sha256", &args.sha256)?;
             let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
                 Ok(route) => route,
                 Err(result) => return Ok(result),
@@ -222,7 +222,7 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        crate::admin_tools::SET_VERB_POLICY => {
+        crate::mcp::admin_tools::SET_VERB_POLICY => {
             let args: PolicyArgs = deserialize_args(arguments, name)?;
             let Value::Object(policy) = &args.policy else {
                 return Err(McpError::invalid_params(
@@ -286,7 +286,7 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        crate::admin_tools::SET_VERB_PROPS => {
+        crate::mcp::admin_tools::SET_VERB_PROPS => {
             let args: PropsArgs = deserialize_args(arguments, name)?;
             if !args.data_properties.is_array() {
                 return Err(McpError::invalid_params(
@@ -310,10 +310,10 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        crate::admin_tools::GET_POLICY => {
+        crate::mcp::admin_tools::GET_POLICY => {
             let args: GetPolicyArgs = deserialize_args(arguments, name)?;
-            crate::forge::require_non_empty("path", &args.path)?;
-            crate::route::data_path("path", &args.path)?;
+            crate::mcp::forge::require_non_empty("path", &args.path)?;
+            crate::mcp::route::data_path("path", &args.path)?;
             let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -338,10 +338,10 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        crate::admin_tools::GET_PROVENANCE => {
+        crate::mcp::admin_tools::GET_PROVENANCE => {
             let args: PathArgs = deserialize_args(arguments, name)?;
-            crate::forge::require_non_empty("path", &args.path)?;
-            crate::route::data_path("path", &args.path)?;
+            crate::mcp::forge::require_non_empty("path", &args.path)?;
+            crate::mcp::route::data_path("path", &args.path)?;
             let doc = match BridgeServer::discover_for_tool(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -365,7 +365,7 @@ pub(crate) async fn call(
                 Err(err) => tools::host_failure(err),
             }
         }
-        _ => Ok(crate::admin_tools::not_implemented(name)),
+        _ => Ok(crate::mcp::admin_tools::not_implemented(name)),
     }
 }
 

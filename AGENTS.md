@@ -3,13 +3,13 @@
 **`CLAUDE.md` is this repository's authority.** It carries the toolchain gotchas, the threat model,
 the frozen-contract and discovery-gating rules, the port and process cautions, and the
 orchestration model. Read it first, follow it over anything below, and do not treat this file as a
-summary of it — nothing in CLAUDE.md is restated here, deliberately. (`mcp/CLAUDE.md` adds the
-restact-mcp bridge's own rules.)
+summary of it — nothing in CLAUDE.md is restated here, deliberately. (`cli/CLAUDE.md` adds the
+`restact mcp` bridge's own rules.)
 
 This file exists only so non-Claude agents pick up the Graft section below.
 
 **What Graft can and cannot see in this repo:** the graph is built by tree-sitter from
-`.rs`/`.js`/`.ts`/`.py` sources only. Shell scripts (`scripts/*.sh`, `mcp/scripts/*.sh` — every
+`.rs`/`.js`/`.ts`/`.py` sources only. Shell scripts (`scripts/*.sh`, `cli/scripts/mcp/*.sh` — every
 black-box suite), Markdown (the ADRs in `spec/decisions/`, and `docs/`), the WIT
 contract (`wit/*.wit`), the OpenAPI/x-restact schema (`openapi/`), the `Makefile` and the CI
 workflows are **not parsed** — a "no hits" result over that material means *unindexed*, not

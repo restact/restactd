@@ -8,6 +8,8 @@
 mod client;
 mod commands;
 mod context;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod ops;
 
 use clap::{Parser, Subcommand};
@@ -41,10 +43,10 @@ struct Cli {
     #[arg(short = 'V', long, action = clap::ArgAction::Version)]
     version: (),
     /// Server URL for this command only (no stored token is sent)
-    #[arg(long, value_name = "URL")]
+    #[arg(long, global = true, value_name = "URL")]
     url: Option<String>,
     /// Use this named context
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, global = true, value_name = "NAME")]
     context: Option<String>,
     /// One JSON document on stdout per command; failures are {"error": {...}}
     #[arg(
@@ -113,6 +115,8 @@ enum Cmd {
         #[command(subcommand)]
         what: ops::AdminCmd,
     },
+    /// Serve the MCP bridge over stdio (RESTACT_MCP_LISTEN: Streamable HTTP)
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -260,6 +264,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             let reply = rt.block_on(client.get("/.well-known/restact"))?;
             discover(&cli, *raw, client.base(), &reply.body)
         }
+        Cmd::Mcp => run_mcp(&cli, &env),
         cmd => {
             let client = connect(&cli, &env)?;
             let cx = commands::Ctx {
@@ -282,12 +287,28 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     ops::EventsCmd::Tail(a) => rt.block_on(ops::events_tail(&cx, a)),
                 },
                 Cmd::Admin { what } => rt.block_on(ops::admin(&cx, what)),
-                Cmd::Context { .. } | Cmd::Discover { .. } => {
-                    unreachable!("context and discover are handled in the outer match")
+                Cmd::Context { .. } | Cmd::Discover { .. } | Cmd::Mcp => {
+                    unreachable!("context, discover and mcp are handled in the outer match")
                 }
             }
         }
     }
+}
+
+/// `restact mcp` on a build without the bridge.
+#[cfg(not(feature = "mcp"))]
+fn run_mcp(_cli: &Cli, _env: &Env) -> Result<(), CliError> {
+    Err(CliError::usage(
+        "this restact was built without the `mcp` feature; rebuild with `--features mcp` (a default build has it)",
+    ))
+}
+
+/// Start the bridge. Its own `RESTACT_MCP_*` variables win, unchanged; otherwise the host and
+/// bearer come from the selected context, by the same target precedence as every command.
+#[cfg(feature = "mcp")]
+fn run_mcp(cli: &Cli, env: &Env) -> Result<(), CliError> {
+    let default = mcp::resolve_default(env, cli.verbose)?;
+    mcp::run(default).map_err(|e| CliError::new(exit::FAILED, format!("{e:#}")))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {

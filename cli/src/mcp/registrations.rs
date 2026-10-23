@@ -12,10 +12,10 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::bridge::BridgeServer;
-use crate::forge::deserialize_args;
-use crate::problem::ProblemExt;
-use crate::tools;
+use crate::mcp::bridge::BridgeServer;
+use crate::mcp::forge::deserialize_args;
+use crate::mcp::problem::ProblemExt;
+use crate::mcp::tools;
 
 use restact::discovery::DiscoveryDoc;
 use restact::host::{HostClient, Invocation};
@@ -95,13 +95,13 @@ fn check_id(field: &str, id: &str) -> Result<(), McpError> {
 
 /// A schedule/subscription target: a plain action route (`<object>:<verb>`), no facet.
 fn check_target(target: &str) -> Result<String, McpError> {
-    crate::forge::require_non_empty("target", target)?;
+    crate::mcp::forge::require_non_empty("target", target)?;
     if !target.contains(':') {
         return Err(invalid(format!(
             "'target' ({target:?}) must be an action route like \"npc:tick\" (<object>:<verb>)"
         )));
     }
-    crate::route::invoke_route(target)
+    crate::mcp::route::invoke_route(target)
 }
 
 async fn discover(
@@ -145,7 +145,7 @@ pub(crate) async fn call(
 ) -> Result<CallToolResult, McpError> {
     let call = host.with_bearer(bearer);
     match name {
-        crate::admin_tools::CREATE_SCHEDULE => {
+        crate::mcp::admin_tools::CREATE_SCHEDULE => {
             let args: CreateScheduleArgs = deserialize_args(arguments, name)?;
             let target = check_target(&args.target)?;
             let interval = args
@@ -169,11 +169,11 @@ pub(crate) async fn call(
                 |b| created("schedule", b),
             )
         }
-        crate::admin_tools::CREATE_SUBSCRIPTION => {
+        crate::mcp::admin_tools::CREATE_SUBSCRIPTION => {
             let args: CreateSubscriptionArgs = deserialize_args(arguments, name)?;
             let target = check_target(&args.target)?;
-            crate::forge::require_non_empty("topic", &args.topic)?;
-            crate::route::data_path("topic", &args.topic)?;
+            crate::mcp::forge::require_non_empty("topic", &args.topic)?;
+            crate::mcp::route::data_path("topic", &args.topic)?;
             let mut body = Map::new();
             body.insert("topic".to_string(), json!(args.topic));
             body.insert("target".to_string(), json!(target));
@@ -212,7 +212,7 @@ pub(crate) async fn call(
                 |b| created("subscription", b),
             )
         }
-        crate::admin_tools::LIST_REGISTRATIONS => {
+        crate::mcp::admin_tools::LIST_REGISTRATIONS => {
             let doc = match discover(host, bearer).await? {
                 Ok(doc) => doc,
                 Err(timed_out) => return Ok(timed_out),
@@ -246,7 +246,7 @@ pub(crate) async fn call(
             }
             Ok(tools::json_success_result(Value::Object(out)))
         }
-        crate::admin_tools::DELETE_REGISTRATION => {
+        crate::mcp::admin_tools::DELETE_REGISTRATION => {
             let args: DeleteArgs = deserialize_args(arguments, name)?;
             check_id("id", &args.id)?;
             // The collection is NAMED, never inferred from the id's spelling: the spec does
@@ -288,7 +288,7 @@ pub(crate) async fn call(
                 },
             )
         }
-        crate::admin_tools::GET_OPERATION => {
+        crate::mcp::admin_tools::GET_OPERATION => {
             let args: IdArgs = deserialize_args(arguments, name)?;
             check_id("id", &args.id)?;
             let doc = match discover(host, bearer).await? {
@@ -308,6 +308,6 @@ pub(crate) async fn call(
                 tools::json_success_result,
             )
         }
-        _ => Ok(crate::admin_tools::not_implemented(name)),
+        _ => Ok(crate::mcp::admin_tools::not_implemented(name)),
     }
 }

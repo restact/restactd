@@ -48,13 +48,13 @@ one.
   kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
   to persist across steps. **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a
   local host on `RESTACT_BIND=127.0.0.1:9180` (the `run-host` skill). The black-box suites
-  (`scripts/*.sh`, `mcp/scripts/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
+  (`scripts/*.sh`, `cli/scripts/mcp/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` +
-  `cli` (the `restact` client core, the library the bridge builds on) + `mcp` (the vendored restact-mcp bridge, see
-  `mcp/CLAUDE.md`)).
+  `cli` (the `restact` client core, the command line, and the `restact mcp` bridge in `cli/src/mcp/`, see
+  `cli/CLAUDE.md`)).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -115,7 +115,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
-make mcp-black-box              # restact-mcp bridge's thirteen milestone black-box suites (mcp/scripts/m0..m10); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -127,7 +127,7 @@ the latest release). `workflow_dispatch` runs a build-only validation without pu
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's
-`RESTACT_MCP_*` variables are in [`mcp/README.md`](mcp/README.md). The postures
+`RESTACT_MCP_*` variables are in [`cli/docs/mcp/README.md`](cli/docs/mcp/README.md). The postures
 below are the ones a session can break by not knowing them:
 
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
@@ -279,8 +279,8 @@ features and runs against any compliant server.
 |---|---|---|
 | `architect` | Design, plans, ADR drafts, trade-offs; never code. | Before implementation of anything cross-cutting or ADR-worthy. |
 | `host-engineer` | `host/`, `conformance/`, `wit/` (additive), `sdk/`, `examples/` incl. the runner TCBs. | Any host, capability, store, auth or SDK change. |
-| `mcp-engineer` | `mcp/` (restact-mcp bridge). | Any bridge change. |
-| `test-engineer` | Failing tests first: cargo, `scripts/*-test.sh`, spike-smoke, conformance, `mcp/scripts/m*`. | Before every implementer dispatch. |
+| `mcp-engineer` | `cli/src/mcp/` (the `restact mcp` bridge). | Any bridge change. |
+| `test-engineer` | Failing tests first: cargo, `scripts/*-test.sh`, spike-smoke, conformance, `cli/scripts/mcp/m*`. | Before every implementer dispatch. |
 | `code-reviewer` | Diff vs invariants, the standard, the brief and test quality. | After every implementation, before done. |
 | `docs-keeper` | README, CLAUDE.md, `docs/`, ADRs, plugin cheat-sheets. | Every program close; after non-obvious decisions. |
 | `board-*` (6 experts + researcher) | The expert board. | Only via the `expert-board` skill. |

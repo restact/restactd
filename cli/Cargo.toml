@@ -1,6 +1,7 @@
-# The `restact` client (#486): the protocol-generic HTTP client core extracted from the MCP
-# bridge, plus the `restact` command line (the `cli` feature, on by default). The bridge depends
-# on the library with `default-features = false`, so clap, toml and rustix stay out of its graph.
+# The `restact` client (#486): the protocol-generic HTTP client core, the `restact` command line
+# (the `cli` feature, on by default) and the MCP bridge `restact mcp` (the `mcp` feature, on by
+# default). A library user takes `default-features = false`, so clap, toml, rustix and the MCP
+# stack stay out of its graph.
 #
 # Licence is provisional, inherited from the workspace (TODO(#471)); `publish = false` until
 # the release task decides the crates.io question (#476).
@@ -18,10 +19,40 @@ name = "restact"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "mcp_debug_log_leak"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_list_cache_fields"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_listen_guard"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_openapi_no_ambient_proxy"
+required-features = ["mcp"]
+
 [features]
-default = ["cli"]
+default = ["cli", "mcp"]
 # The command line: argument parsing, the config and credentials files, the binary itself.
 cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio", "tokio/macros", "tokio/signal"]
+# `restact mcp`: the MCP bridge (cli/src/mcp/). Its async stack (rmcp, axum, the multi-thread
+# tokio runtime) is built only with this feature, and the runtime starts only inside the
+# subcommand. Without it, `restact mcp` exits 2 naming the feature.
+mcp = [
+    "cli",
+    "dep:rmcp",
+    "dep:axum",
+    "dep:http",
+    "dep:serde-saphyr",
+    "dep:futures-util",
+    "dep:libc",
+    "reqwest/stream",
+    "tokio/rt-multi-thread",
+]
 # The request-capturing mock host (`restact::testing`). Off by default so the library carries
 # no test-server code; the bridge and this crate's own tests turn it on.
 testing = ["dep:tokio"]
@@ -37,6 +68,35 @@ tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional =
 # Argument parsing, trimmed the way restactd's is (no colour, no env feature, no cargo feature).
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"], optional = true }
 toml = { version = "1", optional = true }
+# ---- `mcp` feature ----
+# Official MCP Rust SDK. Pinned exact (not `3.1`) because the SDK is still churning; bump
+# deliberately, not via an unattended `cargo update`. This is the SAME version the host's own MCP
+# facet resolves (`host/Cargo.toml`, ADR-0093) — keep them equal, or the workspace carries two rmcp
+# majors and two copies of the protocol model. `default-features = false` because `ServerHandler`
+# is hand-rolled (no `#[tool]`/tool_router macros — the tool catalog is built dynamically from host
+# discovery, which the macros can't express); `server` for the server-side types, `transport-io`
+# for stdio, `transport-streamable-http-server` for the `RESTACT_MCP_LISTEN` HTTP transport: its
+# `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP request's
+# extensions, which is how `bearer::bearer_override` sees the caller's own `Authorization` header
+# per request with no extra middleware.
+rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"], optional = true }
+# Hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when `RESTACT_MCP_LISTEN` is set
+# (transport.rs). `default-features = false`: just `http1` and `tokio` to nest a tower service
+# behind a TCP listener; all request handling stays inside rmcp.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
+# Names `http::request::Parts`, the type rmcp injects into each MCP request's extensions. MUST stay
+# on the same major as rmcp's own `http`: `Extensions::get` is `TypeId`-keyed, so a mismatched major
+# would silently never match and bearer passthrough would compile but never fire.
+http = { version = "1", optional = true }
+# Parses operator-supplied and discovery-advertised OpenAPI documents (openapi.rs). NOT
+# `serde_yaml` (archived, RUSTSEC-2024-0320): `serde-saphyr` is pure Rust with no `unsafe-libyaml`.
+# A discovery-advertised document comes from a possibly hostile host, hence `fetch_and_parse`'s size
+# cap and client timeouts.
+serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"], optional = true }
+# `openapi::fetch_and_parse`'s capped streaming read of `reqwest::Response::bytes_stream()`.
+futures-util = { version = "0.3", optional = true }
+# `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid, for the credentials file's owner check. Already in the tree through wasmtime.

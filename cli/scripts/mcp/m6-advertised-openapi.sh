@@ -6,7 +6,7 @@
 # `RESTACT_MCP_HOST_URL="$BASE"` bridge with NO RESTACT_MCP_OPENAPI configured now gets real
 # per-verb schemas anyway, sourced from the reference host's own generated `GET /openapi.json`
 # (which it serves unconditionally; `host/src/openapi_doc.rs`). This suite asserts three things
-# the unit tests (`mcp/src/openapi.rs`, synthetic discovery docs + a mock HTTP server) can't:
+# the unit tests (`cli/src/mcp/openapi.rs`, synthetic discovery docs + a mock HTTP server) can't:
 # against a REAL reference host, (1) the no-RESTACT_MCP_OPENAPI case really does enrich from the
 # advertised doc, (2) an env override still wins when both are available, and (3) a bridge
 # started while the host is down degrades gracefully and then picks up the document on its own,

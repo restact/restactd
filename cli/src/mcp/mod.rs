@@ -1,12 +1,12 @@
-//! restact-mcp entry point: config → host clients → the bridge → stdio or Streamable
-//! HTTP MCP transport. On stdio, stdout is the MCP wire and every diagnostic goes to
-//! stderr instead (see `main` below) — on Streamable HTTP the wire is the `/mcp` HTTP
+//! `restact mcp`: config → host clients → the bridge → stdio or Streamable HTTP MCP
+//! transport. On stdio, stdout is the MCP wire and every diagnostic goes to
+//! stderr instead (see `serve` below) — on Streamable HTTP the wire is the `/mcp` HTTP
 //! endpoint itself, so stdout is free, but diagnostics stay on stderr regardless for
 //! one consistent operational story across both transports.
 //!
 //! Logging: the bridge installs no log subscriber; if one is added it must write to
 //! stderr (never stdout, which is the MCP wire on stdio) and cap dependency targets at
-//! INFO — `tests/debug_log_leak.rs` guards both.
+//! INFO — `cli/tests/mcp_debug_log_leak.rs` guards both.
 
 mod admin_tools;
 mod bearer;
@@ -20,6 +20,7 @@ mod problem;
 mod registrations;
 mod resources;
 mod route;
+mod target;
 mod tools;
 mod transport;
 mod verb_admin;
@@ -27,9 +28,21 @@ mod verb_admin;
 use anyhow::Context;
 use rmcp::ServiceExt;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let config = config::Config::from_env()?;
+pub use config::ContextDefault;
+pub use target::resolve_default;
+
+/// Run the bridge to completion. The multi-thread tokio runtime is built here, so no other
+/// `restact` command ever starts it.
+pub fn run(default: Option<ContextDefault>) -> anyhow::Result<()> {
+    let config = config::Config::from_vars_with_default(&|key| std::env::var(key).ok(), default)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(serve(config))
+}
+
+async fn serve(config: config::Config) -> anyhow::Result<()> {
 
     let mut hosts = Vec::with_capacity(config.hosts.len());
     let mut host_names = Vec::with_capacity(config.hosts.len());
@@ -86,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     eprintln!(
-        "restact-mcp: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
+        "restact mcp: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
          registrations {}, file root {}, multi-host {})",
         if config.allow_deploy {
             "allowed"
@@ -122,17 +135,17 @@ async fn main() -> anyhow::Result<()> {
         .map(|(name, _)| name.as_str())
         .collect();
     if hosts_with_docs.is_empty() {
-        eprintln!("restact-mcp: no OpenAPI-derived schemas configured");
+        eprintln!("restact mcp: no OpenAPI-derived schemas configured");
     } else {
         eprintln!(
-            "restact-mcp: OpenAPI-derived schemas loaded for host(s): {}",
+            "restact mcp: OpenAPI-derived schemas loaded for host(s): {}",
             hosts_with_docs.join(", ")
         );
     }
 
     match config.listen {
         None => {
-            eprintln!("restact-mcp: serving MCP over stdio");
+            eprintln!("restact mcp: serving MCP over stdio");
             let server = bridge::BridgeServer::new(
                 hosts,
                 host_names,
@@ -168,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
                     config::ALLOW_NONLOOPBACK_VAR
                 );
             }
-            eprintln!("restact-mcp: serving MCP over Streamable HTTP at http://{addr}/mcp");
+            eprintln!("restact mcp: serving MCP over Streamable HTTP at http://{addr}/mcp");
             transport::serve(
                 addr,
                 hosts,
