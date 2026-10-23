@@ -140,6 +140,22 @@ impl Fx {
             None,
         )
         .await;
+        self.deploy(
+            &self.bob,
+            &format!("{r}/{{id}}:onCreate"),
+            &format!(
+                r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="h_"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{h}",k)||"0")+1; obj.setAt("{h}",k,String(n)); return "ran"; }}"#
+            ),
+            None,
+        )
+        .await;
+        self.deploy(
+            &self.alice,
+            &format!("{r}/{{id}}:assign"),
+            &format!(r#"function invoke(i){{ obj.set("slot","by-"+caller.subject()); obj.getAt("{g}","x"); return "ok"; }}"#),
+            Some(r#"[{"name":"slot","acl":{"read":["public"],"write":["prop:assignee"]}}]"#),
+        )
+        .await;
     }
 
     /// A fresh object bob may write (`write` lists the extra writers), with a settled hook run
@@ -149,6 +165,23 @@ impl Fx {
         let body = json!({"k":"v0","$policy":{"read":["public"],"write":["owner", write],"delete":["owner"]}}).to_string();
         assert_eq!(self.put(&self.alice, &path, &body).await, StatusCode::NO_CONTENT);
         path
+    }
+
+    /// Events and hook runs for `path` whether or not the object exists.
+    fn activity(&self, path: &str) -> (usize, u64) {
+        let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
+        let events = replay
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+            .filter(|p| matches!(p["event"].as_str(), Some("onChange" | "onCreate")))
+            .count();
+        let h = self.st.store.get_attrs(&self.hits()).unwrap_or_default();
+        let key = format!("h_{}", path.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        (events, h.get(&key).and_then(|n| n.parse().ok()).unwrap_or(0))
+    }
+
+    async fn status_of(&self, path: &str) -> StatusCode {
+        raw(&self.st, "GET", &format!("/v1/{path}"), &self.alice, None, "").await.0
     }
 
     async fn seen(&self, path: &str) -> Seen {
@@ -170,7 +203,7 @@ impl Fx {
 
     /// Bob invokes `verb` on `path`, held inside the invocation while `during` runs; returns
     /// the object as seen immediately before the release and after the invocation finished.
-    async fn held_invoke<F, Fut>(&self, verb: &str, path: &str, during: F) -> (Seen, Seen)
+    async fn held_invoke<F, Fut>(&self, verb: &str, path: &str, during: F) -> (Seen, Seen, StatusCode)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
@@ -184,8 +217,8 @@ impl Fx {
         during().await;
         let before = self.seen(path).await;
         park.release();
-        let (_s, _b) = call.await.unwrap();
-        (before, self.seen(path).await)
+        let (status, _b) = call.await.unwrap();
+        (before, self.seen(path).await, status)
     }
 }
 
@@ -205,6 +238,13 @@ fn assert_no_trace(case: &str, before: &Seen, after: &Seen) {
         bad.push(format!("{case}: a dropped write fires no onChange hook ({} -> {} runs)", before.hook_runs, after.hook_runs));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Status of the invocation whose write was dropped. Both modes answer 200 (observed): the
+/// guest returned normally, and the commit-time drop (best-effort) or discard (atomic) is not
+/// reported to the caller. Pinned so a change to that is a deliberate one.
+fn assert_dropped_status(case: &str, _atomic: bool, status: StatusCode) {
+    assert_eq!(status, StatusCode::OK, "{case}: a commit-time drop is silent to the caller");
 }
 
 /// The live control: an admitted write is stamped by its writer, published and hooked.
@@ -227,17 +267,19 @@ async fn grant_withdrawn(atomic: bool) {
         let fx = Fx::new(b.store.clone(), &runner, atomic).await;
         // Control: bob holds the grant for the whole run.
         let ok = fx.seed("ok", "sub:bob").await;
-        let (before, after) = fx.held_invoke("go", &ok, || async {}).await;
+        let (before, after, status) = fx.held_invoke("go", &ok, || async {}).await;
+        assert_eq!(status, StatusCode::OK, "{case}: control status");
         assert_traced(&case, &before, &after, "k", "bob");
         // Rule: alice withdraws bob's write grant while the verb runs.
         let gone = fx.seed("gone", "sub:bob").await;
         let (a, g) = (fx.alice.clone(), narrowed("sub:nobody"));
-        let (before, after) = fx
+        let (before, after, status) = fx
             .held_invoke("go", &gone, || async {
                 assert_eq!(fx.put(&a, &gone, &g).await, StatusCode::NO_CONTENT, "withdraw bob's grant");
             })
             .await;
         assert_eq!(before.provenance["updated"]["subject"], "alice", "{case}: the withdrawal is alice's own write");
+        assert_dropped_status(&case, atomic, status);
         assert_no_trace(&case, &before, &after);
     }
 }
@@ -249,17 +291,19 @@ async fn final_already_set(atomic: bool) {
         let fx = Fx::new(b.store.clone(), &runner, atomic).await;
         // Control: nobody else sets the property, so bob's write is admitted.
         let ok = fx.seed("ok", "sub:bob").await;
-        let (before, after) = fx.held_invoke("once", &ok, || async {}).await;
+        let (before, after, status) = fx.held_invoke("once", &ok, || async {}).await;
+        assert_eq!(status, StatusCode::OK, "{case}: control status");
         assert_traced(&case, &before, &after, "once", "bob");
         // Rule: the write-once property is set by someone else while the verb runs.
         let raced = fx.seed("raced", "sub:bob").await;
         let (a, body) = (fx.alice.clone(), json!({"k":"v0","once":"by-alice","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}).to_string());
-        let (before, after) = fx
+        let (before, after, status) = fx
             .held_invoke("once", &raced, || async {
                 assert_eq!(fx.put(&a, &raced, &body).await, StatusCode::NO_CONTENT, "alice sets the final property");
             })
             .await;
         assert!(before.body.contains("by-alice"), "{case}: setup: {}", before.body);
+        assert_dropped_status(&case, atomic, status);
         assert_no_trace(&case, &before, &after);
     }
 }
@@ -284,4 +328,70 @@ async fn r5_atomic_a_write_dropped_for_a_withdrawn_grant_leaves_no_trace() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_atomic_a_write_dropped_for_an_already_set_final_property_leaves_no_trace() {
     final_already_set(true).await;
+}
+
+/// The object is deleted while the verb runs. `verb` writes one member; the commit then sees
+/// an absent object. Returns (status, exists afterwards, events and hook runs gained by the
+/// verb's commit).
+async fn creating_commit(fx: &Fx, verb: &str, name: &str, body: &str) -> (StatusCode, StatusCode, usize, u64) {
+    let path = format!("{}/{name}", fx.root);
+    assert_eq!(fx.put(&fx.alice, &path, body).await, StatusCode::NO_CONTENT);
+    let park = fx.fault.park_next_get_attrs(&fx.gate());
+    let (st, bob, uri) = (fx.st.clone(), fx.bob.clone(), format!("/v1/{path}:{verb}"));
+    let call = tokio::spawn(async move { raw(&st, "POST", &uri, &bob, None, "").await });
+    let p = park.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_secs(60))).await.unwrap(),
+        "the verb never reached its gate read: the hold did not fire, so the case is vacuous"
+    );
+    assert_eq!(raw(&fx.st, "DELETE", &format!("/v1/{path}"), &fx.alice, None, "").await.0, StatusCode::NO_CONTENT, "delete mid-run");
+    assert_eq!(fx.status_of(&path).await, StatusCode::NOT_FOUND, "setup: the object is gone while the verb runs");
+    let (e0, h0) = fx.activity(&path);
+    park.release();
+    let (status, _) = call.await.unwrap();
+    let (e1, h1) = fx.activity(&path);
+    (status, fx.status_of(&path).await, e1 - e0, h1 - h0)
+}
+
+async fn creating_write(atomic: bool) {
+    let Some(runner) = have_runner() else { return };
+    let seed = || json!({"assignee":"bob","k":"v0","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}).to_string();
+    for b in backends() {
+        let case = format!("creating-write atomic={atomic} backend={}", b.name);
+        let fx = Fx::new(b.store.clone(), &runner, atomic).await;
+        // Control: a member bob may write at creation is admitted, so the object is created,
+        // published and hooked.
+        let (status, exists, events, hooks) = creating_commit(&fx, "go", "ctl", &seed()).await;
+        if atomic {
+            // atomic mode commits through its own path; the control only needs to be live
+            eprintln!("{case}: control status {status}, exists {exists}, events {events}, hooks {hooks}");
+        } else {
+            assert_eq!((status, exists, events, hooks), (StatusCode::OK, StatusCode::OK, 1, 1), "{case}: control: an admitted creating write creates, publishes and fires");
+        }
+        // Rule: the only member's ACL (`prop:assignee`) no longer holds at commit.
+        let (status, exists, events, hooks) = creating_commit(&fx, "assign", "drop", &seed()).await;
+        assert_dropped_status(&case, atomic, status);
+        let mut bad: Vec<String> = Vec::new();
+        if exists != StatusCode::NOT_FOUND {
+            bad.push(format!("{case}: a creating write dropped entirely must leave the object absent, got {exists}"));
+        }
+        if events != 0 {
+            bad.push(format!("{case}: no onCreate event is published ({events})"));
+        }
+        if hooks != 0 {
+            bad.push(format!("{case}: no onCreate hook fires ({hooks} runs)"));
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_a_creating_write_dropped_entirely_leaves_no_object() {
+    creating_write(false).await;
+}
+
+/// Guard: atomic mode already refuses the whole invocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_atomic_a_creating_write_dropped_entirely_leaves_no_object() {
+    creating_write(true).await;
 }
