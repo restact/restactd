@@ -781,9 +781,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming, if_match)
+        self.inner.object_put(object_path, principal, incoming, pre)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -794,11 +794,12 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
+        pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(object_path, principal, value, other)
+        self.inner.secret_mount_put(object_path, principal, value, other, pre)
     }
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal)
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(object_path, principal, pre)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -822,10 +823,11 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         // Data plane runs in the parent (shared store), so delegate to the in-process
         // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes)
+        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
     }
     fn object_get_blob(
         &self,
@@ -888,9 +890,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, cascade, if_match)
+        self.inner.object_delete(object_path, principal, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -1637,7 +1639,9 @@ mod tests {
             features.push("otel");
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.args(["build", "--bin", "restactd"]);
+        // restact#411: cargo test's per-package env would flip ring's fingerprint.
+        crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
         }

@@ -17,11 +17,12 @@ The architecture diagrams are derived from the repository, not drawn by hand, so
 | Which arrows show | `--min-calls` (default 8) | An arrow whose ordered pair of modules has fewer call edges than that is minor. The `HostComponents` overview hides minor arrows. A group view shows its members and the neighbours joined to a member by a non-minor arrow. |
 | Split views | Member count | A group of more than 12 members becomes numbered views (`HostSupport1`, `HostSupport2`, …) over the module names in sorted order. |
 | restact-mcp components | `mcp/src` | The same module rule as the host, without groups. |
+| Client core components | `cli/src` | The same module rule as the host, without groups, when `cli/Cargo.toml` exists. The crate root `lib` and the `testing` support module are left out. The bridge builds on the core (a library) and reaches its `host` module; the core has no edge to the host, because the bridge process makes the HTTP calls. |
 | Deployment | `Dockerfile`, `docker-compose.postgres.yml`, `docker-compose.openbao.yml` | One node per service in the compose files and one for the image. |
 
 ## Colours
 
-The diagram colours are not set in the generator. It reads the `--c4-*` colour tokens from the site's stylesheet, `docs-site/src/styles/theme.css`, and exits with an error naming any token that is missing. Only the element in scope carries the accent outline: the restactd system in the context view, and the host container in the container, deployment and host component views. The restact-mcp view has none. The site build removes the accent from the enclosing restactd boundary so that each view has one lit element. Other elements use the neutral element, person and external colours. Relationship lines use the edge colour; the plate, soft ink and edge-label tokens are carried by the page styles and the Mermaid theme, which the DSL cannot set.
+The diagram colours are not set in the generator. It reads the `--c4-*` colour tokens from the site's stylesheet, `docs-site/src/styles/theme.css`, and exits with an error naming any token that is missing. Only the element in scope carries the accent outline: the restactd system in the context view, and the host container in the container, deployment and host component views. The restact-mcp and client core component views have none. The site build removes the accent from the enclosing restactd boundary so that each view has one lit element. Other elements use the neutral element, person and external colours. Relationship lines use the edge colour; the plate, soft ink and edge-label tokens are carried by the page styles and the Mermaid theme, which the DSL cannot set.
 
 ## From DSL to page
 

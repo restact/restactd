@@ -105,6 +105,49 @@ yet published to crates.io (the examples use a `path` dependency); that is a not
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature).
 
+## Editor types for JavaScript and Python verbs
+
+The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
+undefined. Two type files declare them. They list exactly what the two runners install, and
+`make check-verb-types` fails when a runner, the WIT or a type file drifts from
+[`bindings.json`](bindings.json).
+
+**JavaScript.** [`js/restact.d.ts`](js/restact.d.ts) is a global script file. Copy it next to your
+verb and reference it from the verb file:
+
+```js
+/// <reference path="restact.d.ts" />
+```
+
+or list it in `jsconfig.json` or `tsconfig.json`. The runner is QuickJS with no DOM, so leave the
+browser and Node typings out; the `Console` declaration merges with them if you keep them:
+
+```json
+{ "compilerOptions": { "checkJs": true, "lib": ["ES2023"], "types": [] },
+  "files": ["restact.d.ts", "my-verb.js"] }
+```
+
+**Python.** [`python/restact.pyi`](python/restact.pyi) holds the types and
+[`python/__builtins__.pyi`](python/__builtins__.pyi) makes the names visible without an import.
+For Pyright and Pylance, put both files in a stub directory and name it in `pyrightconfig.json`:
+
+```json
+{ "stubPath": "typings" }
+```
+
+with the files at `typings/restact.pyi` and `typings/__builtins__.pyi`. mypy has no builtins hook, so a verb file that uses the names bare is reported as undefined. Put
+the stub where mypy can find it (`mypy_path = typings` in `mypy.ini`, or `MYPYPATH=typings`) and
+import the names under a guard, because the runner has no module called `restact`:
+
+```python
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from restact import obj, caller, log, compose, publish, llm
+```
+
+The Python runner provides no `obj.path`, `obj.set_at_if`, `obj.query`, `caller.invoker` or
+`caller.actor`, and neither file declares them. Python arguments are positional only.
+
 ## Status
 
 - **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper

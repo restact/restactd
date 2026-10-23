@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-const DISCOVERY: &str = include_str!("fixtures/discovery-real.json");
+const DISCOVERY: &str = include_str!("../../cli/tests/fixtures/discovery-real.json");
 
 /// A minimal stub host: discovery at `/.well-known/restact`, an empty object listing under
 /// `/v1`, 404 for anything else. Returns its base URL.

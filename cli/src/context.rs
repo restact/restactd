@@ -1,0 +1,265 @@
+//! `restact context add|use|ls|rm|show`: the local config commands. None of them talks to a
+//! server.
+
+use crate::client::CliError;
+use crate::Env;
+use restact::config::{
+    credentials_path, load_config, load_credentials, origin_of, parse_server_url, save_config,
+    save_credentials, ConfigFile, ContextEntry, Credentials,
+};
+use restact::output::{json_text, sanitize, sanitize_line};
+use serde_json::{json, Value};
+use std::io::{BufRead as _, Read as _};
+use std::path::PathBuf;
+
+/// What a context command prints: human text, or one JSON document under `--json`.
+pub struct Printed {
+    pub human: String,
+    pub json: Value,
+}
+
+fn config_location(env: &Env) -> Result<PathBuf, CliError> {
+    env.config_path().ok_or_else(|| {
+        CliError::usage(
+            "cannot find a config location: set RESTACT_CONFIG, XDG_CONFIG_HOME or HOME",
+        )
+    })
+}
+
+fn valid_name(name: &str) -> Result<(), CliError> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::usage(format!(
+            "invalid context name {:?}: use 1 to 64 letters, digits, '-', '_' or '.'",
+            sanitize(name)
+        )))
+    }
+}
+
+/// The most a token line may hold, in bytes, line ending excluded.
+const MAX_TOKEN_LINE: u64 = 8192;
+
+/// One line from stdin, without its line ending. A line longer than the limit is refused rather
+/// than truncated.
+fn read_token_line() -> Result<String, CliError> {
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_TOKEN_LINE + 2)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| CliError::usage(format!("cannot read the token from stdin: {e}")))?;
+    let body = buf
+        .strip_suffix(b"\n")
+        .map(|b| b.strip_suffix(b"\r").unwrap_or(b))
+        .unwrap_or(&buf);
+    if body.len() as u64 > MAX_TOKEN_LINE {
+        return Err(CliError::usage(
+            "the token read from stdin is longer than 8192 bytes",
+        ));
+    }
+    // Never echo what was read: a failed parse names the problem, not the bytes.
+    String::from_utf8(body.to_vec())
+        .map_err(|_| CliError::usage("the token read from stdin is not text"))
+}
+
+/// A token is one non-empty run of visible ASCII (0x21 to 0x7e): anything else could not be a
+/// header value. The token itself is never repeated in the error.
+pub fn check_token(token: &str, what: &str) -> Result<(), CliError> {
+    if token.is_empty() {
+        return Err(CliError::usage(format!("{what} is empty")));
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(CliError::usage(format!(
+            "{what} must be visible ASCII characters with no spaces or control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub fn add(
+    env: &Env,
+    name: &str,
+    url: &str,
+    token_stdin: bool,
+    use_it: bool,
+    allow_plaintext: bool,
+) -> Result<Printed, CliError> {
+    valid_name(name)?;
+    // Store the canonical spelling, never the text as typed.
+    let url = parse_server_url(url)?.to_string();
+    let url = url.as_str();
+    let cfg_path = config_location(env)?;
+    let mut cfg = load_config(&cfg_path)?;
+    let mut creds = None;
+    if token_stdin {
+        let token = read_token_line()?;
+        check_token(&token, "the token read from stdin")?;
+        let mut c = load_credentials(&credentials_path(&cfg_path))?;
+        c.set(name, &token);
+        creds = Some(c);
+    } else if let Some(old) = cfg.contexts.get(name) {
+        // A token belongs to the origin it was stored for: a new origin gets none.
+        if origin_of(&old.url) != origin_of(url) {
+            let mut c = load_credentials(&credentials_path(&cfg_path))?;
+            if c.token(name).is_some() {
+                c.remove(name);
+                eprintln!(
+                    "restact: the URL of context {} changed origin, so its stored token was removed; add one with --token-stdin",
+                    sanitize_line(name)
+                );
+                creds = Some(c);
+            }
+        }
+    }
+    cfg.contexts.insert(
+        name.to_string(),
+        ContextEntry {
+            url: url.to_string(),
+            allow_plaintext,
+        },
+    );
+    if use_it {
+        cfg.current_context = Some(name.to_string());
+    }
+    if let Some(c) = &creds {
+        save_credentials(&credentials_path(&cfg_path), c)?;
+    }
+    save_config(&cfg_path, &cfg)?;
+    Ok(Printed {
+        human: String::new(),
+        json: json!({ "context": { "name": name, "url": url, "current": cfg.current_context.as_deref() == Some(name) } }),
+    })
+}
+
+pub fn use_context(env: &Env, name: &str) -> Result<Printed, CliError> {
+    let cfg_path = config_location(env)?;
+    let mut cfg = load_config(&cfg_path)?;
+    if !cfg.contexts.contains_key(name) {
+        return Err(CliError::usage(format!(
+            "no context named {:?}; see `restact context ls`",
+            sanitize(name)
+        )));
+    }
+    cfg.current_context = Some(name.to_string());
+    save_config(&cfg_path, &cfg)?;
+    Ok(Printed {
+        human: String::new(),
+        json: json!({ "currentContext": name }),
+    })
+}
+
+pub fn ls(env: &Env) -> Result<Printed, CliError> {
+    let cfg = match env.config_path() {
+        Some(p) => load_config(&p)?,
+        None => ConfigFile::default(),
+    };
+    let cur = cfg.current_context.as_deref();
+    let mut human = String::new();
+    if !cfg.contexts.is_empty() {
+        let width = cfg
+            .contexts
+            .keys()
+            .map(|k| k.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(4);
+        human.push_str(&format!("  {:width$}  URL\n", "NAME"));
+        for (name, c) in &cfg.contexts {
+            let mark = if cur == Some(name.as_str()) { '*' } else { ' ' };
+            human.push_str(&sanitize(&format!("{mark} {name:width$}  {}\n", c.url)));
+        }
+    }
+    let list: Vec<Value> = cfg
+        .contexts
+        .iter()
+        .map(|(n, c)| json!({ "name": n, "url": c.url, "allowPlaintext": c.allow_plaintext, "current": cur == Some(n.as_str()) }))
+        .collect();
+    Ok(Printed {
+        human,
+        json: json!({ "currentContext": cur, "contexts": list }),
+    })
+}
+
+pub fn rm(env: &Env, name: &str) -> Result<Printed, CliError> {
+    let cfg_path = config_location(env)?;
+    let mut cfg = load_config(&cfg_path)?;
+    if cfg.contexts.remove(name).is_none() {
+        return Err(CliError::usage(format!(
+            "no context named {:?}; see `restact context ls`",
+            sanitize(name)
+        )));
+    }
+    if cfg.current_context.as_deref() == Some(name) {
+        cfg.current_context = None;
+    }
+    let cred_path = credentials_path(&cfg_path);
+    let creds = if cred_path.exists() {
+        let mut c: Credentials = load_credentials(&cred_path)?;
+        c.remove(name);
+        Some(c)
+    } else {
+        None
+    };
+    if let Some(c) = &creds {
+        save_credentials(&cred_path, c)?;
+    }
+    save_config(&cfg_path, &cfg)?;
+    Ok(Printed {
+        human: String::new(),
+        json: json!({ "removed": name }),
+    })
+}
+
+pub fn show(env: &Env, name: Option<&str>) -> Result<Printed, CliError> {
+    let cfg_path = config_location(env)?;
+    let cfg = load_config(&cfg_path)?;
+    let name = name
+        .or(env.context_flag.as_deref().filter(|s| !s.is_empty()))
+        .or(env.env_context.as_deref().filter(|s| !s.is_empty()))
+        .or(cfg.current_context.as_deref())
+        .ok_or_else(|| {
+            CliError::usage("no current context; name one: `restact context show NAME`")
+        })?
+        .to_string();
+    let entry = cfg.contexts.get(&name).ok_or_else(|| {
+        CliError::usage(format!(
+            "no context named {:?}; see `restact context ls`",
+            sanitize(&name)
+        ))
+    })?;
+    let (token_human, token_json) = if env.token.as_deref().is_some_and(|t| !t.is_empty()) {
+        ("from RESTACT_TOKEN", "env")
+    } else if load_credentials(&credentials_path(&cfg_path))?
+        .token(&name)
+        .is_some()
+    {
+        ("stored", "stored")
+    } else {
+        ("none", "none")
+    };
+    let mut human = format!("name:  {name}\nurl:   {}\n", entry.url);
+    if entry.allow_plaintext {
+        human.push_str("allow-plaintext: true\n");
+    }
+    human.push_str(&format!("token: {token_human}\n"));
+    Ok(Printed {
+        human: sanitize(&human),
+        json: json!({ "name": name, "url": entry.url, "allowPlaintext": entry.allow_plaintext,
+                      "token": token_json, "current": cfg.current_context.as_deref() == Some(name.as_str()) }),
+    })
+}
+
+/// Print a context command's result.
+pub fn emit(p: &Printed, json: bool) {
+    if json {
+        crate::out(&format!("{}\n", json_text(&p.json, true)));
+    } else {
+        crate::out(&p.human);
+    }
+}

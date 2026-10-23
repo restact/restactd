@@ -39,8 +39,8 @@ use std::sync::Arc;
 use rmcp::model::JsonObject;
 use serde_json::{Map, Value};
 
-use crate::discovery::{DiscoveryDoc, VerbKind};
-use crate::host::HostClient;
+use restact::discovery::{DiscoveryDoc, VerbKind};
+use restact::host::HostClient;
 
 /// The two schemas (if any) an OpenAPI document contributes for one REST:ACT route.
 /// Either half may be `None` on its own — e.g. a function with a documented output but
@@ -183,7 +183,7 @@ impl SchemaIndex {
 /// strip a leading `/` (covers an unbound verb like `/:bulkImport`, which has no `/v1`
 /// segment at all). Discovery routes and OpenAPI paths share the `{id}` template
 /// syntax verbatim (verified against a real host's discovery document, e.g.
-/// `counters/{id}:increment` in `tests/fixtures/discovery-real.json`), so this is an
+/// `counters/{id}:increment` in `cli/tests/fixtures/discovery-real.json`), so this is an
 /// exact string match, never a template-aware comparison.
 fn route_key(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("/v1/") {
@@ -464,12 +464,12 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// whole M6 resolution chain (module doc), reachable with an attacker-influenceable URL
 /// (`resolve_advertised`'s discovery-advertised `service.openapi` passes a compromised
 /// host's own claim through verbatim) at startup AND, while unresolved, on every
-/// `tools/list`. Hardened accordingly: `crate::host::http_client` bounds connect/total
-/// time and redirect count (shared with `HostClient` so this can't regress by hand-
-/// rolling a bare client), and `read_capped_body` bounds the body actually buffered in
+/// `tools/list`. Hardened accordingly: `restact::host::http_client_for` bounds connect/total
+/// time and redirect count and skips an ambient proxy for an http URL (shared with
+/// `HostClient` so this can't regress by hand-rolling a bare client), and `read_capped_body` bounds the body actually buffered in
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = crate::host::http_client()?;
+    let client = restact::host::http_client_for(Some(url), restact::host::REQUEST_TIMEOUT)?;
     let response = client.get(url).send().await?;
     let status = response.status();
     if !status.is_success() {
@@ -1020,7 +1020,7 @@ mod tests {
         // JSON_FIXTURE's first non-whitespace byte is `{` regardless of the response's
         // own content-type header — sniffing is on the BODY, not the header (see
         // `sniff_format`'s doc comment).
-        let (url, _handle) = crate::host::mock::mock_once(
+        let (url, _handle) = restact::testing::mock_once(
             200,
             "content-type: application/yaml\r\n",
             JSON_FIXTURE.as_bytes(),
@@ -1036,7 +1036,7 @@ mod tests {
         // The warn-degrade path (`load`'s `Ok(None)` branch on a fetch/parse failure) —
         // there is no successfully-loaded document to retain raw text or a format for.
         let (url, _handle) =
-            crate::host::mock::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
         assert!(load(&url).await.unwrap().is_none());
     }
 
@@ -1053,7 +1053,7 @@ mod tests {
         let oversized: &'static [u8] =
             Box::leak(vec![b'a'; MAX_OPENAPI_DOC_BYTES + 1].into_boxed_slice());
         let (url, _handle) =
-            crate::host::mock::mock_once(200, "content-type: application/yaml\r\n", oversized)
+            restact::testing::mock_once(200, "content-type: application/yaml\r\n", oversized)
                 .await;
         assert!(load(&url).await.unwrap().is_none());
     }
@@ -1079,7 +1079,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_from_a_url_fetches_and_indexes_it() {
-        let (url, _handle) = crate::host::mock::mock_once(
+        let (url, _handle) = restact::testing::mock_once(
             200,
             "content-type: application/yaml\r\n",
             JSON_FIXTURE.as_bytes(),
@@ -1095,14 +1095,14 @@ mod tests {
     #[tokio::test]
     async fn load_from_a_url_that_fails_warns_and_returns_none_not_an_error() {
         let (url, _handle) =
-            crate::host::mock::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
         let result = load(&url).await.unwrap();
         assert!(result.is_none());
     }
 
     #[tokio::test]
     async fn load_from_a_url_with_unparseable_body_warns_and_returns_none_not_an_error() {
-        let (url, _handle) = crate::host::mock::mock_once(
+        let (url, _handle) = restact::testing::mock_once(
             200,
             "content-type: application/json\r\n",
             b"not json and not yaml: [",
@@ -1162,7 +1162,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_from_discovery_uses_the_advertised_document_and_never_probes() {
-        let (url, handle) = crate::host::mock::mock_once(
+        let (url, handle) = restact::testing::mock_once(
             200,
             "content-type: application/json\r\n",
             br#"{"paths": {}}"#,
@@ -1182,7 +1182,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_from_discovery_falls_through_to_probe_when_the_advertised_fetch_fails() {
-        let (url, handle) = crate::host::mock::mock_sequence(vec![
+        let (url, handle) = restact::testing::mock_sequence(vec![
             (500, "content-type: text/plain\r\n".to_string(), b"boom" as &[u8]),
             (
                 200,
@@ -1202,7 +1202,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_from_discovery_probes_json_then_yaml_when_nothing_is_advertised() {
-        let (url, handle) = crate::host::mock::mock_sequence(vec![
+        let (url, handle) = restact::testing::mock_sequence(vec![
             (404, String::new(), b"" as &[u8]),
             (
                 200,
@@ -1223,7 +1223,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_from_discovery_returns_none_when_nothing_resolves() {
-        let (url, _handle) = crate::host::mock::mock_sequence(vec![
+        let (url, _handle) = restact::testing::mock_sequence(vec![
             (404, String::new(), b"" as &[u8]),
             (404, String::new(), b"" as &[u8]),
         ])
@@ -1266,7 +1266,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_env_bad_url_degrades_to_none_and_does_not_fall_through() {
         let (env_url, _handle) =
-            crate::host::mock::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
+            restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let result = resolve("test-host", Some(&env_url), &host).await.unwrap();
         assert!(result.is_none());
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_no_env_uses_the_discovery_advertised_document() {
-        let (url, handle) = crate::host::mock::mock_sequence(vec![
+        let (url, handle) = restact::testing::mock_sequence(vec![
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_no_env_falls_back_to_conventional_probe_when_not_advertised() {
-        let (url, handle) = crate::host::mock::mock_sequence(vec![
+        let (url, handle) = restact::testing::mock_sequence(vec![
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_no_env_returns_none_when_nothing_resolves() {
-        let (url, _handle) = crate::host::mock::mock_sequence(vec![
+        let (url, _handle) = restact::testing::mock_sequence(vec![
             (
                 200,
                 "content-type: application/json\r\n".to_string(),

@@ -55,6 +55,9 @@ t "false false true false" restact-mcp-pins.env scripts/plugins-e2e.sh
 t "false false true false" plugins/restact-client/mcp/restact-mcp-bootstrap.sh
 t "false false true true"  mcp/src/x.rs
 t "false false true true"  mcp/scripts/m1.sh
+t "false false true true"  cli/src/host.rs
+t "false false true true"  cli/src/main.rs
+t "false false true true"  cli/build.rs
 # Added triggers (review I2).
 for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tests/support/c8_support.rs host/tests/support/c9_d5.rs host/tests/support/c9_host.rs; do t "true false false false" "$p"; done
 t "false true false false" host/src/shared_state.rs

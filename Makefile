@@ -34,8 +34,8 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 
 ##@ Build
 .PHONY: build
-build: ## Build the host binary (debug)
-	cargo build -p restactd
+build: ## Build the host binary and the restact client (debug)
+	cargo build -p restactd -p restact
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
@@ -151,10 +151,20 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-version
+check-version: ## Guard: bump-version.sh's own tests, then the lockstep version is consistent across manifests, locks and changelogs (restact#523)
+	./scripts/release/bump-version-test.sh
+	./scripts/release/bump-version.sh --check
+
 .PHONY: check-unsafe
 check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
 	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
+
+.PHONY: check-verb-types
+check-verb-types: ## Guard: sdk/bindings.json == wit/ == the JS/Python runners == sdk/js/restact.d.ts + sdk/python/*.pyi (restactd#483)
+	./scripts/check-verb-types-test.sh
+	python3 -I scripts/check-verb-types.py
 
 .PHONY: check-cargo-manifests
 check-cargo-manifests: ## Guard: every Cargo.toml is a workspace member, excluded or its own workspace, and no name collides (cargo install --git, restactd#520)
@@ -206,7 +216,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-cargo-manifests check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -229,6 +239,14 @@ smoke: ## spike-smoke: ~290-assertion security spine (set RESTACT_REQUIRE_JS=1 R
 .PHONY: conformance
 conformance: ## Full conformance suite, both executor backends (in-process + process-isolation)
 	./scripts/conformance-test.sh
+
+.PHONY: cli-test
+cli-test: ## The `restact` CLI skeleton: context/discover/exit codes/--version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
+	./scripts/cli-test.sh
+
+.PHONY: check-cli-buildinfo
+check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
+	./scripts/check-cli-buildinfo.sh
 
 .PHONY: auth-test
 auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, runs-as-caller)
@@ -315,7 +333,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress/cli + mcp black-box suites
 	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
@@ -341,6 +359,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
 	./scripts/egress-test.sh
+	./scripts/cli-test.sh
 	$(MAKE) mcp-black-box
 
 .PHONY: egress-test

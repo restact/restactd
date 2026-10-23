@@ -164,8 +164,9 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 - The blob is size-capped by `RESTACT_MAX_BLOB_BYTES` (default 8 MiB → `413`), and a blob `PUT` is
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
-  (wasm/native) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) and
-  binary in the JS/Python tiers are not available.
+  (wasm/native, and `obj.getBytes()` / `obj.get_bytes()` in the JS and Python tiers, up to a quarter of
+  the script heap) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) is
+  not available.
 
 ### Object collection (`GET /v1`) and queries
 
@@ -473,7 +474,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), or a concurrent management write |
-| `412` | precondition (`If-Match` ETag) failed |
+| `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
@@ -500,9 +501,51 @@ authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients 
 curl -i -X GET -H 'If-None-Match: *' localhost:8080/v1/docs:summarize/code   # -> 304
 ```
 
-A failed `If-Match` precondition returns `412`. On the verb plane, `If-Match` beyond `PUT …/code`
-and create-only `If-None-Match: *` on `POST /v1/modules` need the `verb-conditional-requests`
-feature (see [Verb properties](#verb-properties) and [Deploy a verb](#deploy-a-verb)).
+A failed `If-Match` precondition returns `412`. On the object data plane (`GET` and `PUT /v1/<obj>`) both
+headers go through one parser: repeated header lines combine as one comma list, `*` cannot be mixed with
+entity-tags, and a value that is not a quoted entity-tag or contains bytes outside visible ASCII is
+`400 invalid-input`. `If-Match` compares strongly (a `W/` validator never matches) and `If-None-Match`
+compares weakly.
+
+Preconditions apply only where the response without them would be a success or a `412` (RFC 9110 section
+13.2.1). On a `GET`, a well-formed `If-Match` that does not match the current `ETag` of a readable object
+is `412`, and a matching `If-None-Match` (including `*` on an existing object) is `304`. An object that is
+absent or not readable by the caller is the plain `404` whatever the headers say, and a malformed header
+is `400` only for a caller who may read the object. `If-Match` is evaluated first.
+
+On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
+write lock after the write-authority check (RFC 9110 section 13.2.1): a caller who may not write the object
+gets `403`, never a `412` that shows it exists, and never a `400` for a malformed header or for a
+precondition the secrets mount does not support. `If-None-Match: *` makes the write create-only: it creates
+the object when none exists and returns `412` when one does, and the check and the write are one atomic
+step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
+`412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
+matches. For a binary value the `ETag` is the content hash that `GET` serves. With both headers, `If-Match`
+is evaluated first. A secrets-mount value is never readable and has no `ETag`, so there only
+`If-None-Match: *` is accepted (`412` when the slot exists, with the backend untouched); a malformed header,
+`If-Match` or any other `If-None-Match` is `400 invalid-input`, answered after the authority check.
+
+`If-Match: *` asks whether a current representation exists, the same test `If-None-Match: *` uses, so a
+caller who may write an object but not read it can pass it. A list of validators needs a representation
+the caller can read.
+
+`DELETE /v1/<obj>` follows the same rule, evaluated in the delete's critical section after the existence
+and delete-authority checks: `If-Match` with a stale validator is `412` and the object stays, a binary
+value compares against the content hash `GET` serves, repeated `If-Match` lines combine, and
+`If-None-Match: *` on an existing object is `412`. An absent object is `404`, and a caller who may not
+delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
+the bound verbs is checked before the precondition, so a caller who may delete the object but not a
+verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's rule: the precondition
+is checked after the authority gates and before the backend is purged, so a refused request leaves the
+secret in place.
+
+Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
+the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
+that is not deployed is `404`, the same answer `OPTIONS` gives.
+
+On the verb plane, `If-Match` beyond `PUT …/code` and create-only `If-None-Match: *` on `POST /v1/modules`
+need the `verb-conditional-requests` feature (see [Verb properties](#verb-properties) and
+[Deploy a verb](#deploy-a-verb)).
 
 ### Idempotency
 

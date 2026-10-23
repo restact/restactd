@@ -41,6 +41,11 @@ needs a namespace guests can hear but never speak in.
    consistency LambdaMOO's fork-and-dump gave (the child's COW image was equally a moment chosen
    mid-flight). Closing the window would need the global write lock the host deliberately does not
    have (the ADR-0047 precedent); the leftover is tracked as #223.
+   [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) (proposed) amends the copy order:
+   index files first, then `state/`, then `blobs/`, so a live snapshot never names a blob it lacks.
+   It also adds an offline path, `restactd checkpoint` on a stopped host under the data-directory
+   lock, whose snapshot is consistent rather than a crash-stop image, and `restactd restore`
+   (ADR-0125 D2 and D3).
 3. **`POST /admin/checkpoint`** (top-level, beside `/admin/reset`; operator surface, not `/v1`):
    gated by **`RESTACT_ADMIN_CHECKPOINT`** with the same fail-closed matcher parsing as reset
    (now shared: `policy::parse_admin_matchers`), 404 (OPTIONS included) when unconfigured, M3
@@ -49,6 +54,14 @@ needs a namespace guests can hear but never speak in.
    **`RESTACT_CHECKPOINT_DIR`** (default `<data-dir>/snapshots`), each stamped with a
    `CHECKPOINT.json` (`restact-checkpoint/1`, createdAt, reason), retention pruned to the newest
    **`RESTACT_CHECKPOINT_KEEP`** (default 8; 0 = keep all).
+   [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) (proposed) amends how the copy runs.
+   Each copy is written as `.partial-<name>` and renamed once stamped, so a `checkpoint-*`
+   directory is always whole and prune never counts a cut-off one (ADR-0125 D2). The copy runs in a
+   detached task that holds one admin-operation lock and always finishes (stamp, rename, prune,
+   `checkpoint-finished`), whether or not its caller still waits. The route is exempt from
+   `RESTACT_REQUEST_TIMEOUT_MS`, so the caller gets the real result. A checkpoint that finds a reset
+   or another checkpoint running is refused 409 (`conflict`, naming the operation in progress),
+   never queued, and an interval tick that finds the lock held is skipped (ADR-0125 D5).
 4. **Interval checkpoints**: **`RESTACT_CHECKPOINT_INTERVAL_SECS`** spawns a loop over the same
    `run_checkpoint` (reason `interval`), floored at 30 s — the `$dump_interval` "less than 60 →
    3600" rule, scaled down. The loop runs even when the HTTP endpoint is unconfigured: the

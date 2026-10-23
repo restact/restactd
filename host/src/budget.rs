@@ -2082,7 +2082,7 @@ mod tests {
                         set_dec(&mut env, "spentUsdMicros", spent + 1);
                         let mut incoming = BTreeMap::new();
                         incoming.insert("totals".to_string(), serialize_totals(&env).expect("totals serializes"));
-                        match e2.object_put("ws/b/state", &p, incoming, Some(&etag)) {
+                        match e2.object_put("ws/b/state", &p, incoming, Some(crate::Preconditions::if_match_value(&etag))) {
                             Ok(_) => {}
                             Err(InvokeError::PreconditionFailed(_)) => {
                                 c2.fetch_add(1, Ordering::Relaxed);
@@ -2611,7 +2611,7 @@ mod tests {
         // A real embedder's round trip (JS engine, network) is never this
         // fast, so this also better models what it stands in for.
         std::thread::sleep(Duration::from_millis(2));
-        exec.object_put("ws/b/state", p, incoming, Some(&etag)).map(|_| ())
+        exec.object_put("ws/b/state", p, incoming, Some(crate::Preconditions::if_match_value(&etag))).map(|_| ())
     }
 
     /// a2: the consumer's exact shape — a verb-tier `set-at-if` retry loop over
