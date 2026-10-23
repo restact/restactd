@@ -288,8 +288,9 @@ fn read_token() -> Result<String, Failure> {
 }
 
 /// The problem document's `detail`, when the server sent one.
-fn detail(resp: ureq::Response) -> String {
-    resp.into_string()
+fn detail(mut resp: ureq::http::Response<ureq::Body>) -> String {
+    resp.body_mut()
+        .read_to_string()
         .ok()
         .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
         .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
@@ -322,18 +323,33 @@ fn live_target(bind: &str) -> Result<std::net::SocketAddr, Failure> {
     Ok(std::net::SocketAddr::new(ip, addr.port()))
 }
 
-/// Whether a transport error is the `--timeout` passing (or the socket's own timeout).
-fn timed_out(t: &ureq::Transport) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(t);
-    while let Some(e) = cur {
-        if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
-                return true;
-            }
-        }
-        cur = e.source();
+/// True when no connection was made. ureq 3 reports a refused connect and a later read or write
+/// failure as the same `Io` error, so an I/O error counts unless its kind can only arise on a
+/// connection that was already made (reset, aborted, broken pipe, unexpected end of stream),
+/// which is a dropped connection and exit 1.
+fn no_connection(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
     }
-    false
+}
+
+/// Whether an error is the `--timeout` passing (or the socket's own timeout).
+fn timed_out(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(io) => matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+        _ => false,
+    }
 }
 
 /// A server holds the directory: ask it to checkpoint, then verify its snapshot.
@@ -346,39 +362,29 @@ fn live(
     let token = if args.token_stdin { Some(read_token()?) } else { None };
     let bind = crate::bind_setting();
     let addr = live_target(&bind)?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(timeout)
-        .timeout_connect(timeout.min(Duration::from_secs(10)))
-        .redirects(0)
-        .build();
+    // A 3xx or 4xx/5xx is an answer to map, not an error; no redirect is followed and no proxy
+    // variable is read (ureq 3 reads them unless told not to).
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into();
     // The address may be an IP that ADR-0117's allowlist does not name, so the request says it is
     // for `localhost`; it sends no `Origin`.
     let mut req = agent
         .post(&format!("http://{addr}/admin/checkpoint"))
-        .set("Host", &format!("localhost:{}", addr.port()));
+        .header("Host", &format!("localhost:{}", addr.port()));
     if let Some(t) = &token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
+        req = req.header("Authorization", &format!("Bearer {t}"));
     }
     // The clock covers the request, not the lock or the stdin read before it.
     let started = Instant::now();
-    let resp = match req.send_bytes(b"") {
+    let mut resp = match req.send(&b""[..]) {
         Ok(r) => r,
-        Err(ureq::Error::Status(code @ (401 | 403), r)) => {
-            return Err(fail(4, format!("the server refused the credential (HTTP {code}){}", detail(r))))
-        }
-        Err(ureq::Error::Status(404, _)) => {
-            return Err(fail(
-                3,
-                "the server has no checkpoint endpoint: set RESTACT_ADMIN_CHECKPOINT on it, or stop it and run the command again for an offline snapshot",
-            ))
-        }
-        Err(ureq::Error::Status(409, r)) => {
-            return Err(fail(6, format!("the server is busy with a reset or another checkpoint (HTTP 409){}", detail(r))))
-        }
-        Err(ureq::Error::Status(code, r)) => {
-            return Err(fail(1, format!("the server answered HTTP {code}{}", detail(r))))
-        }
-        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
+        Err(e) if no_connection(&e) => {
             return Err(fail(
                 5,
                 format!(
@@ -387,7 +393,7 @@ fn live(
                 ),
             ))
         }
-        Err(ureq::Error::Transport(t)) if timed_out(&t) || started.elapsed() >= timeout => {
+        Err(e) if timed_out(&e) || started.elapsed() >= timeout => {
             return Err(fail(
                 5,
                 "--timeout passed before the server replied; the server will still finish the snapshot and announce it on @host/checkpoint",
@@ -400,8 +406,25 @@ fn live(
             ))
         }
     };
+    match resp.status().as_u16() {
+        200..=299 => {}
+        code @ (401 | 403) => {
+            return Err(fail(4, format!("the server refused the credential (HTTP {code}){}", detail(resp))))
+        }
+        404 => {
+            return Err(fail(
+                3,
+                "the server has no checkpoint endpoint: set RESTACT_ADMIN_CHECKPOINT on it, or stop it and run the command again for an offline snapshot",
+            ))
+        }
+        409 => {
+            return Err(fail(6, format!("the server is busy with a reset or another checkpoint (HTTP 409){}", detail(resp))))
+        }
+        code => return Err(fail(1, format!("the server answered HTTP {code}{}", detail(resp)))),
+    }
     let body: serde_json::Value = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .ok()
         .and_then(|b| serde_json::from_str(&b).ok())
         .ok_or_else(|| fail(1, "the server's answer was not JSON"))?;

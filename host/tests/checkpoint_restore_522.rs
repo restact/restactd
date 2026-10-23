@@ -195,10 +195,17 @@ struct Host {
     token: Option<String>,
 }
 
-fn status_body(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
     match r {
-        Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
-        Err(ureq::Error::Status(c, resp)) => (c, resp.into_string().unwrap_or_default()),
+        Ok(mut resp) => (resp.status().as_u16(), resp.body_mut().read_to_string().unwrap_or_default()),
         Err(e) => panic!("request failed to get a status: {e}"),
     }
 }
@@ -213,25 +220,26 @@ impl Host {
     fn bind(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
-    fn auth(&self, r: ureq::Request) -> ureq::Request {
+    fn auth(&self, r: ureq::http::request::Builder) -> ureq::http::request::Builder {
         match &self.token {
-            Some(t) => r.set("Authorization", &format!("Bearer {t}")),
+            Some(t) => r.header("Authorization", format!("Bearer {t}")),
             None => r,
         }
     }
     fn call(&self, method: &str, path: &str, ctype: &str, body: &[u8]) -> (u16, String) {
         let r = self
-            .auth(ureq::request(method, &format!("{}{path}", self.base)))
-            .set("Content-Type", ctype)
-            .timeout(Duration::from_secs(60));
-        status_body(r.send_bytes(body))
+            .auth(ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base)))
+            .header("Content-Type", ctype)
+            .body(body)
+            .unwrap();
+        status_body(agent(Duration::from_secs(60)).run(r))
     }
     fn get(&self, path: &str) -> (u16, String) {
-        status_body(
-            self.auth(ureq::get(&format!("{}{path}", self.base)))
-                .timeout(Duration::from_secs(30))
-                .call(),
-        )
+        let r = self
+            .auth(ureq::http::Request::builder().uri(format!("{}{path}", self.base)))
+            .body(())
+            .unwrap();
+        status_body(agent(Duration::from_secs(30)).run(r))
     }
     fn put_json(&self, path: &str, body: &str) -> u16 {
         self.call("PUT", path, "application/json", body.as_bytes()).0
@@ -558,15 +566,15 @@ fn case9_offline_round_trip_process_isolation() {
 /// Watch `@host/checkpoint` over SSE as `token`; the receiver gets one message per `data:` or
 /// `event:` line that names `checkpoint-finished`.
 fn watch_checkpoint_events(h: &Host, token: &str) -> mpsc::Receiver<String> {
-    let resp = ureq::get(&format!("{}/v1/@host/checkpoint", h.base))
-        .set("Accept", "text/event-stream")
-        .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(120))
+    let resp = agent(Duration::from_secs(120))
+        .get(&format!("{}/v1/@host/checkpoint", h.base))
+        .header("Accept", "text/event-stream")
+        .header("Authorization", &format!("Bearer {token}"))
         .call()
         .unwrap_or_else(|e| panic!("subscribe to @host/checkpoint: {e}"));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in BufReader::new(resp.into_reader()).lines() {
+        for line in BufReader::new(resp.into_body().into_reader()).lines() {
             let Ok(line) = line else { break };
             if line.contains("checkpoint-finished") {
                 let _ = tx.send(line);
