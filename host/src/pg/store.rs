@@ -1957,12 +1957,12 @@ mod tests {
         let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
-            // ~20k rows outside the prefix and a few dozen inside it: the range is selective,
-            // so an index scan is the planner's real choice on any database, however many rows
-            // earlier runs left (this test also deletes what it seeds).
+            // 2,000 rows inside the prefix and ~20k outside, with `$4 = 100`: the walk that stops
+            // at the bound is a plain Index Scan on the pattern index only when `ORDER BY ...
+            // USING ~<~` is present. Everything rolls back, so nothing is left behind.
             let seed = format!(
                 "INSERT INTO object_attrs (object_path, attrs) \
-                   SELECT '{x}/' || n, '{{\"$owner\":\"alice\"}}'::jsonb FROM generate_series(1, 40) n; \
+                   SELECT '{x}/' || n, '{{\"$owner\":\"alice\"}}'::jsonb FROM generate_series(1, 2000) n; \
                  INSERT INTO object_attrs (object_path, attrs) \
                    SELECT '{tag}/o/' || n, '{{\"$owner\":\"bob\"}}'::jsonb FROM generate_series(1, 20000) n"
             );
@@ -1980,7 +1980,7 @@ mod tests {
                 );
                 sqlx::raw_sql(sqlx::AssertSqlSafe(prepare)).execute(&mut conn).await?;
                 let explain = format!(
-                    "EXPLAIN (FORMAT JSON) EXECUTE {name}('{x}/', '{x}0', 'alice', 10000)"
+                    "EXPLAIN (FORMAT JSON) EXECUTE {name}('{x}/', '{x}0', 'alice', 100)"
                 );
                 let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
                 let plan: serde_json::Value = rows[0].try_get(0)?;
@@ -1998,16 +1998,12 @@ mod tests {
                 !nodes.iter().any(|n| n["Node Type"] == "Seq Scan"),
                 "({mode}) seq scan: {plan}"
             );
-            // The selective range is served by the pattern index, as a plain or a bitmap index
-            // scan (a PK walk would carry another index name).
             let scan = nodes
                 .iter()
-                .find(|n| n.get("Index Name").and_then(|r| r.as_str()) == Some("object_attrs_path_pattern"))
-                .unwrap_or_else(|| panic!("({mode}) no scan of object_attrs_path_pattern: {plan}"));
-            assert!(
-                scan["Node Type"] == "Index Scan" || scan["Node Type"] == "Bitmap Index Scan",
-                "({mode}) {plan}"
-            );
+                .find(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+                .unwrap_or_else(|| panic!("({mode}) no object_attrs node: {plan}"));
+            assert_eq!(scan["Node Type"], "Index Scan", "({mode}) {plan}");
+            assert_eq!(scan["Index Name"], "object_attrs_path_pattern", "({mode}) {plan}");
             let cond = scan["Index Cond"].as_str().unwrap_or("");
             assert!(cond.contains("~>=~") && cond.contains("~<~"), "({mode}) cond {cond:?}");
         }

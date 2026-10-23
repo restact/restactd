@@ -291,17 +291,23 @@ fn probe_fs_a_corrupt_index_is_an_error_not_empty() {
 #[test]
 fn probe_fs_an_unreadable_index_is_an_error_not_empty() {
     use std::os::unix::fs::PermissionsExt;
-    if rustix::process::geteuid().is_root() {
-        return;
-    }
+    // A directory in place of the file is unreadable even for root.
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
     put(&s, "ws/a", Some("bob"));
     let idx = dir.path().join("objects.json");
-    std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let r = s.probe_foreign_descendant("ws", Some("alice"), 100);
-    std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(r.is_err());
+    std::fs::remove_file(&idx).unwrap();
+    std::fs::create_dir(&idx).unwrap();
+    assert!(s.probe_foreign_descendant("ws", Some("alice"), 100).is_err());
+    std::fs::remove_dir(&idx).unwrap();
+    std::fs::write(&idx, b"[\"ws/a\"]").unwrap();
+    // Mode 000 (not enforced against root).
+    if !rustix::process::geteuid().is_root() {
+        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = s.probe_foreign_descendant("ws", Some("alice"), 100);
+        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(r.is_err());
+    }
 }
 
 #[test]

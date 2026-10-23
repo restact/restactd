@@ -1161,48 +1161,21 @@ pub trait Store: Send + Sync {
     /// even when `owner` is the literal `anonymous`; `owner: None` makes every descendant foreign.
     /// `prefix` itself is not a descendant, and an `@`-prefixed prefix (an internal key, never
     /// addressable) is refused `InvalidInput`. Visiting `bound` descendants with none foreign
-    /// answers `BoundReached`, so a prefix holding exactly `bound` own rows does too. This default
-    /// pages a path-ordered `query(prefix/)`, asking for no more than the remaining budget, and
-    /// stops at the first foreign row; `MemStore`, `FsStore` and PostgreSQL override it.
+    /// answers `BoundReached`, so a prefix holding exactly `bound` own rows does too.
+    ///
+    /// Every store must override this: there is no default walk, so a new store cannot inherit
+    /// one silently and the guard fails closed on it.
     #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
     fn probe_foreign_descendant(
         &self,
-        prefix: &str,
-        owner: Option<&str>,
-        bound: usize,
+        _prefix: &str,
+        _owner: Option<&str>,
+        _bound: usize,
     ) -> io::Result<Probe> {
-        check_probe_prefix(prefix)?;
-        if bound == 0 {
-            return Ok(Probe::BoundReached);
-        }
-        let mut q = Query {
-            prefix: format!("{prefix}/"),
-            order_by: None,
-            descending: false,
-            predicate: None,
-            limit: bound.min(256),
-            cursor: None,
-        };
-        let mut visited = 0usize;
-        loop {
-            let (rows, next) = self.query(&q)?;
-            for row in rows {
-                if probe_row_is_foreign(row.attrs.get("$owner"), owner) {
-                    return Ok(Probe::Foreign { path: row.path, owner: row.attrs.get("$owner").cloned() });
-                }
-                visited += 1;
-                if visited >= bound {
-                    return Ok(Probe::BoundReached);
-                }
-            }
-            match next {
-                Some(c) => {
-                    q.cursor = Some(c);
-                    q.limit = (bound - visited).min(256);
-                }
-                None => return Ok(Probe::None),
-            }
-        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the foreign-descendant probe",
+        ))
     }
 
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
@@ -1845,8 +1818,17 @@ impl Store for MemStore {
         owner: Option<&str>,
         bound: usize,
     ) -> io::Result<Probe> {
-        let index = self.index.lock_safe().clone();
-        probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
+        check_probe_prefix(prefix)?;
+        let lo = format!("{prefix}/");
+        let window: BTreeSet<String> = self
+            .index
+            .lock_safe()
+            .range(lo.clone()..)
+            .take_while(|p| p.starts_with(&lo))
+            .take(bound)
+            .cloned()
+            .collect();
+        probe_over_index(&window, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         self.blobs.lock_safe().clear();
