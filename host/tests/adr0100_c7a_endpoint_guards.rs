@@ -352,7 +352,8 @@ fn followup_https_endpoint_boots_on_every_variable() {
         "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
         "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
     ] {
-        let ep = format!("https://127.0.0.1:{}", c7a_host::free_port());
+        let closed = c7a_host::closed_port();
+        let ep = format!("https://127.0.0.1:{closed}");
         let (stderr, status) = spawn_expect_exit(&[(var, &ep)], Duration::from_secs(6));
         if let Some(status) = status {
             failures.push(format!("{var}: an https endpoint must boot; it exited ({status}). stderr:\n{stderr}"));
@@ -447,7 +448,8 @@ fn followup_leading_space_http_endpoint_boots_and_exports() {
 /// too, so it boots like the plain one.
 #[test]
 fn followup_leading_space_https_endpoint_boots() {
-    let ep = format!(" https://127.0.0.1:{}", c7a_host::free_port());
+    let closed = c7a_host::closed_port();
+    let ep = format!(" https://127.0.0.1:{closed}");
     let (stderr, status) = spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &ep)], Duration::from_secs(6));
     assert!(status.is_none(), "a leading-space https endpoint must boot; it exited. stderr:\n{stderr}");
     assert!(fatal_lines(&stderr).is_empty(), "{:?}", fatal_lines(&stderr));

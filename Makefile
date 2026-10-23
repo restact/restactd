@@ -241,7 +241,7 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 	./scripts/conformance-test.sh
 
 .PHONY: cli-test
-cli-test: ## The `restact` CLI skeleton: context/discover/exit codes/--version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
+cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
 	./scripts/cli-test.sh
 
 .PHONY: check-cli-buildinfo

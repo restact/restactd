@@ -24,15 +24,17 @@ mod c7a_host;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use c7a_host::{status_of, HostProc};
+use c7a_host::{http, status_of, HostProc};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 fn discovery(host: &HostProc) -> serde_json::Value {
-    let body = ureq::get(&format!("{}/.well-known/restact", host.base))
+    let body = http()
+        .get(&format!("{}/.well-known/restact", host.base))
         .call()
         .expect("discovery")
-        .into_string()
+        .into_body()
+        .read_to_string()
         .expect("discovery body");
     serde_json::from_str(&body).expect("discovery json")
 }
@@ -163,13 +165,12 @@ fn deploy_source(host: &HostProc, route: &str, kind: &str, media: &str, extra: &
         host.base,
         route.replace('{', "%7B").replace('}', "%7D"),
     );
-    status_of(ureq::post(&url).set("Content-Type", media).send_string(src))
+    status_of(http().post(&url).header("Content-Type", media).send(src))
 }
 
 fn invoke_post(host: &HostProc, route_path: &str, body: &str) -> (u16, String) {
-    match ureq::post(&format!("{}/v1/{route_path}", host.base)).send_string(body) {
-        Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
-        Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+    match http().post(&format!("{}/v1/{route_path}", host.base)).send(body) {
+        Ok(r) => (r.status().as_u16(), r.into_body().read_to_string().unwrap_or_default()),
         Err(e) => panic!("transport: {e}"),
     }
 }
@@ -196,15 +197,13 @@ fn targeted_invalidation_is_truthful(isolation: Option<&str>) {
         deploy_source(&host, "rs/{id}:view", "function", "text/javascript", &format!("&produces={produces}"), VIEW_SRC),
         201
     );
-    let resp = ureq::get(&format!("{}/v1/rs/a:view", host.base)).call().expect("invoke the view");
-    assert_eq!(resp.status(), 200);
-    assert!(
-        resp.content_type().starts_with(UI_JSON),
-        "sanity: the view answers {UI_JSON}, got {}",
-        resp.content_type()
-    );
-    let exact = resp.header("restact-read-set").map(str::to_string);
-    let coarse = resp.header("restact-read-set-coarse").map(str::to_string);
+    let resp = http().get(&format!("{}/v1/rs/a:view", host.base)).call().expect("invoke the view");
+    assert_eq!(resp.status().as_u16(), 200);
+    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let content_type = header("content-type").unwrap_or_default();
+    assert!(content_type.starts_with(UI_JSON), "sanity: the view answers {UI_JSON}, got {content_type}");
+    let exact = header("restact-read-set");
+    let coarse = header("restact-read-set-coarse");
     if advertised {
         assert!(
             exact.as_deref().is_some_and(|s| s.contains("rs/a")) || coarse.is_some(),

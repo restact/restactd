@@ -169,27 +169,42 @@ struct JwksCache {
     last_attempt: u64,
 }
 
+/// The operator-facing text of a failed JWKS request: the URL (the caller redacts
+/// its userinfo), then the reason. ureq 3's own messages omit the URL, which
+/// operators rely on to see which endpoint failed; the shapes below keep the
+/// text ureq 2 produced for a refused connection and a 4xx/5xx status.
+fn fetch_error_text(url: &str, e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(c) => format!("{url}: status code {c}"),
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            format!("{url}: Connection Failed: Connect error: {io}")
+        }
+        other => format!("{url}: {other}"),
+    }
+}
+
 impl HttpJwksProvider {
     pub(crate) fn new(url: String, ttl: u64) -> Self {
         // Tight timeouts bound how long a hung/slow JWKS endpoint can occupy a
         // blocking-pool thread (the refetch throttle already caps it to one fetch
-        // per MIN_REFETCH_SECS). `.timeout` is an overall deadline so a slow-drip
-        // response can't evade the per-op read/write timeouts.
+        // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
+        // every read, so a slow-drip response cannot outlast it.
         //
-        // F1 item 6: never follow a redirect. `jwks_url_is_secure` (`lib.rs`)
+        // F1 item 6: never follow a redirect. `secure_jwks_url` (`lib.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
         // redirect; a 3xx is refused outright by the explicit status check
         // in `fetch()` below (fail-closed), never silently followed or
         // accidentally accepted as success.
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(5))
-            .timeout_write(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
-            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build()
+            .into();
         Self { url, ttl, agent, cache: Mutex::new(JwksCache::default()) }
     }
 
@@ -205,27 +220,29 @@ impl HttpJwksProvider {
         // ADR-0100 ruling 9 (2026-09-24, P-3): `ureq`'s `Error` `Display`
         // reproduces the exact request URL, verbatim -- userinfo included
         // when `self.url` carries one (a loopback `http://user:pass@…` is
-        // permitted by `jwks_url_is_secure`). Scrub every occurrence of
+        // permitted by `secure_jwks_url`). Scrub every occurrence of
         // `self.url`'s own userinfo from the resulting text before it can
         // reach `OidcError::Jwks`'s `Display` (stderr, JSON mode alike).
-        let resp = self.agent.get(&self.url).call().map_err(|e| {
+        let mut resp = self.agent.get(&self.url).call().map_err(|e| {
             JwksError(
-                crate::telemetry::redact_url_in(&format!("fetch: {e}"), &self.url).into_owned(),
+                crate::telemetry::redact_url_in(&format!("fetch: {}", fetch_error_text(&self.url, &e)), &self.url)
+                    .into_owned(),
             )
         })?;
-        // R2-m1: with `.redirects(0)` above, ureq returns a 3xx as `Ok`, not
+        // R2-m1: with `.max_redirects(0)` above, ureq returns a 3xx as `Ok`, not
         // `Err` -- only status >= 400 is ever an `Err`. Without this
         // explicit check a 3xx whose body happens to parse as a valid (even
         // empty) key set would be silently accepted as success.
-        if resp.status() != 200 {
+        if resp.status().as_u16() != 200 {
             return Err(JwksError(format!(
                 "fetch: unexpected status {} (expected 200; redirects are not followed, so a \
                  3xx here means the configured RESTACT_OIDC_JWKS_URL is not the final address)",
-                resp.status()
+                resp.status().as_u16()
             )));
         }
         let mut body = String::new();
-        resp.into_reader()
+        resp.body_mut()
+            .as_reader()
             .take(MAX_JWKS_BYTES)
             .read_to_string(&mut body)
             .map_err(|e| {
@@ -1029,7 +1046,7 @@ mod tests {
 
     // --- F1 round 3 item 2 (R2-m1): a non-200 status must never be accepted ---
     //
-    // With `.redirects(0)` in place, ureq 2 returns a 3xx as `Ok`, not `Err`
+    // With `.max_redirects(0)` in place, ureq returns a 3xx as `Ok`, not `Err`
     // (only status >= 400 is ever an `Err`) -- so without an EXPLICIT status
     // check, a JWKS endpoint that answers 302 with a body shaped like a
     // real (even empty) key set would be silently accepted as the real

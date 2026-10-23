@@ -61,7 +61,16 @@ impl From<anyhow::Error> for CliError {
 
 /// A 2xx reply with its body read in full (within the cap).
 pub struct Reply {
+    pub status: u16,
+    pub content_type: Option<String>,
     pub body: Vec<u8>,
+}
+
+/// What a request carries besides its method and path.
+#[derive(Default)]
+pub struct Opts {
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Option<Vec<u8>>,
 }
 
 pub struct Client {
@@ -106,11 +115,25 @@ impl Client {
 
     /// `GET {base}{path}`. A 2xx comes back as a [`Reply`]; every other outcome is a [`CliError`].
     pub async fn get(&self, path: &str) -> Result<Reply, CliError> {
+        self.request("GET", path, Opts::default()).await
+    }
+
+    /// `{method} {base}{path}` with the given headers and body. A 2xx comes back as a [`Reply`];
+    /// every other outcome is a [`CliError`].
+    pub async fn request(&self, method: &str, path: &str, opts: Opts) -> Result<Reply, CliError> {
         let url = format!("{}{path}", self.base);
         if self.verbose {
-            eprintln!("> GET {}", restact::output::sanitize(&url));
+            eprintln!("> {method} {}", restact::output::sanitize(&url));
         }
-        let mut req = self.http.get(&url);
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| CliError::usage("invalid HTTP method"))?;
+        let mut req = self.http.request(method, &url);
+        for (k, v) in &opts.headers {
+            req = req.header(*k, v);
+        }
+        if let Some(b) = opts.body {
+            req = req.body(b);
+        }
         if let Some(t) = &self.bearer {
             req = req.bearer_auth(t);
         }
@@ -140,7 +163,11 @@ impl Client {
             body.extend_from_slice(&chunk);
         }
         if (200..300).contains(&status) {
-            return Ok(Reply { body });
+            return Ok(Reply {
+                status,
+                content_type,
+                body,
+            });
         }
         if (300..400).contains(&status) {
             let to = location

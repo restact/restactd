@@ -54,7 +54,7 @@ curl http://localhost:8080/v1/heartbeat
 {"count":"3"}
 ```
 
-`lastFiredAt` on the schedule record advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`.
+`lastFiredAt` on the schedule record advances each time it runs. List schedules with `GET /v1/schedules` and remove one with `DELETE /v1/schedules/<id>`, which answers `204`. Once that answers `204` (or an operator reset returns), the schedule never fires again and a restart does not bring it back; a run already under way may finish.
 
 Registration is validated up front:
 

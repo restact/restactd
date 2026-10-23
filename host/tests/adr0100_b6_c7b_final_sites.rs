@@ -183,6 +183,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -307,7 +313,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -385,21 +391,21 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", "action")
             .query("lang", "text/javascript")
             .query("wall_ms", "20000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route_body(&self, route: &str) -> (u16, String) {
-        body_of(ureq::post(&format!("{}/v1/{route}", self.base)).send_string(""))
+        body_of(http().post(&format!("{}/v1/{route}", self.base)).send(""))
     }
 
     fn get_body(&self, path_and_query: &str) -> (u16, String) {
-        body_of(ureq::get(&format!("{}{path_and_query}", self.base)).call())
+        body_of(http().get(&format!("{}{path_and_query}", self.base)).call())
     }
 }
 
@@ -410,21 +416,19 @@ impl Drop for HostProc {
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
 
-fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
     match r {
         Ok(resp) => {
-            let status = resp.status();
-            (status, resp.into_string().unwrap_or_default())
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
         }
-        Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }

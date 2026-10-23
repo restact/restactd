@@ -73,7 +73,7 @@ fn c9_reviewb2_client_abort_releases_active_and_records_no_duration() {
         "{}/v1/modules?verb=c9b2%2F%7Bid%7D%3Atouch&kind=action&lang=text%2Fjavascript&fuel=8000000000&wall_ms=15000",
         host.base
     );
-    let resp = ureq::post(&deploy).set("Content-Type", "text/javascript").send_string(BUSY_JS);
+    let resp = ureq::post(&deploy).header("Content-Type", "text/javascript").send(BUSY_JS);
     assert_eq!(c7a_host::status_of(resp), 201, "deploy the busy verb");
 
     // A raw TCP client: send a COMPLETE, valid request, then abort by
@@ -267,9 +267,9 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
     assert_eq!(deploy_js(&a, who, "c9b5target:kick", "action", noop), 201, "deploy subscription target");
     assert!((200..300).contains(&call(&a, "PUT", "/v1/c9b5topic", who, Some("application/json"), r#"{"k":"v"}"#)));
     let sub_resp = ureq::post(&format!("{}/v1/subscriptions", a.base))
-        .set(HEADER, "c9-b5-user")
-        .set("Content-Type", "application/json")
-        .send_string(r#"{"target":"c9b5target:kick","topic":"c9b5topic"}"#);
+        .header(HEADER, "c9-b5-user")
+        .header("Content-Type", "application/json")
+        .send(r#"{"target":"c9b5target:kick","topic":"c9b5topic"}"#);
     assert_eq!(c7a_host::status_of(sub_resp), 201, "register subscription");
     let publish_js = r#"function invoke(i){ publish("c9b5topic", "onChange", "{}"); return "ok"; }"#;
     assert_eq!(deploy_js(&a, who, "c9b5pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
@@ -291,9 +291,9 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
     ]);
     assert_eq!(deploy_js(&b, who, "c9b5target:kick", "action", noop), 201, "deploy schedule target");
     let sched_resp = ureq::post(&format!("{}/v1/schedules", b.base))
-        .set(HEADER, "c9-b5-user")
-        .set("Content-Type", "application/json")
-        .send_string(r#"{"target":"c9b5target:kick","intervalSeconds":1}"#);
+        .header(HEADER, "c9-b5-user")
+        .header("Content-Type", "application/json")
+        .send(r#"{"target":"c9b5target:kick","intervalSeconds":1}"#);
     assert_eq!(c7a_host::status_of(sched_resp), 201, "register schedule");
     std::thread::sleep(Duration::from_secs(3));
     let (_, points_b) = stop_and_collect(&mut b, &stub_b);
