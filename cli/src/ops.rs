@@ -125,8 +125,20 @@ fn short(h: &str) -> String {
     sanitize_line(&h.chars().take(16).collect::<String>())
 }
 
+/// The longest free-text cell shown; a longer one is cut and ends in an ellipsis.
+const CELL_MAX: usize = 24;
+
 fn history_table(h: &History) -> String {
-    let cell = |s: Option<&str>| sanitize_line(s.unwrap_or("-"));
+    let cell = |s: Option<&str>| {
+        let t = sanitize_line(s.unwrap_or("-"));
+        if t.chars().count() > CELL_MAX {
+            let mut c: String = t.chars().take(CELL_MAX - 1).collect();
+            c.push('…');
+            c
+        } else {
+            t
+        }
+    };
     let mut t = String::from("#  HASH              KIND      BY        WHEN (UTC)\n");
     t.push_str(&format!(
         "0  {:<16}  {:<8}  {:<8}  current{}\n",
@@ -187,6 +199,23 @@ pub async fn history(cx: &Ctx<'_>, a: &HistoryArgs) -> Result<(), CliError> {
 
 // ---- rollback ----------------------------------------------------------------------------
 
+/// `--to` is a row number (1-3 digits) or a hash prefix (4 or more hex digits); anything else
+/// is refused before a request is made.
+fn check_to_form(to: &str) -> Result<(), CliError> {
+    let digits = to.bytes().all(|b| b.is_ascii_digit());
+    let ok = !to.is_empty()
+        && ((to.len() <= 3 && digits)
+            || (to.len() >= 4 && to.bytes().all(|b| b.is_ascii_hexdigit())));
+    if ok {
+        Ok(())
+    } else {
+        Err(CliError::usage(format!(
+            "--to {}: that is not a row number (1 to 3 digits) or a hash prefix (4 or more hex digits) from `restact history`",
+            sanitize_line(to)
+        )))
+    }
+}
+
 pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
     let base = route_url_path(&a.route).map_err(CliError::usage)?;
     if !a.yes {
@@ -195,19 +224,9 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
             sanitize_line(&a.route)
         ))?;
     }
+    check_to_form(&a.to)?;
     gate(cx, "verb-history").await?;
-    let (h, _) = read_history(cx, &base).await?;
-    let entry = h.resolve(&a.to).map_err(|e| {
-        let why = match e {
-            TargetError::OutOfRange => "there is no such row; `restact history` lists the versions",
-            TargetError::Ambiguous => "that hash prefix fits more than one version; type more of it",
-            TargetError::Unknown => {
-                "that is not a row number or a hash prefix of 4 or more digits from `restact history`"
-            }
-            TargetError::Current => "that is the current version, which is already live",
-        };
-        CliError::usage(format!("--to {}: {why}", sanitize_line(&a.to)))
-    })?;
+    // The code tag is read first, so any change after it makes the rollback a 412.
     let code = cx.client.get(&format!("{base}/code")).await.map_err(|e| {
         unsupported_on_absent(
             e,
@@ -215,10 +234,22 @@ pub async fn rollback(cx: &Ctx<'_>, a: &RollbackArgs) -> Result<(), CliError> {
         )
     })?;
     let etag = code.etag.filter(|t| !t.is_empty()).ok_or_else(|| {
-        unsupported("the server sent no ETag for the verb's code, so the rollback cannot be made conditional")
+        unsupported("the server sent no ETag for the verb's code (it should advertise verb-conditional-requests), and rollback needs the code ETag for its race check")
     })?;
     header_ok("ETag", &etag)
         .map_err(|_| CliError::transport("the server sent an ETag restact cannot send back"))?;
+    let (h, _) = read_history(cx, &base).await?;
+    let entry = h.resolve(&a.to).map_err(|e| {
+        let why = match e {
+            TargetError::OutOfRange => "there is no such row; `restact history` lists the versions",
+            TargetError::Ambiguous => "that hash prefix fits more than one version; type more of it, or use the row number from `restact history`",
+            TargetError::Unknown => {
+                "that is not a row number or a hash prefix of 4 or more digits from `restact history`"
+            }
+            TargetError::Current => "that is the current version, which is already live",
+        };
+        CliError::usage(format!("--to {}: {why}", sanitize_line(&a.to)))
+    })?;
     if !a.yes {
         ask(
             &format!(
@@ -432,7 +463,15 @@ fn reown_plan(v: &Value, dry_run: bool) -> String {
     }
     if let Some(sk) = v.get("skipped").and_then(Value::as_object) {
         for (k, n) in sk {
-            t.push_str(&format!("skipped {}: {}\n", sanitize_line(k), n));
+            let n = match n {
+                Value::String(x) => x.clone(),
+                other => other.to_string(),
+            };
+            t.push_str(&format!(
+                "skipped {}: {}\n",
+                sanitize_line(k),
+                sanitize_line(&n)
+            ));
         }
     }
     t
@@ -446,7 +485,7 @@ const MAX_AFTER: usize = 40;
 const DEFAULT_RETRY_MS: u64 = 1000;
 const MIN_RETRY_MS: u64 = 100;
 const MAX_RETRY_MS: u64 = 30_000;
-/// Connections in a row that fail, or close at once and empty, before the tail gives up.
+/// Connections in a row that fail, or close at once, before the tail gives up.
 const MAX_BARREN: u32 = 5;
 /// A connection that lasts this long without a byte still counts as healthy.
 const QUIET_OK: Duration = Duration::from_millis(500);
@@ -488,6 +527,12 @@ pub async fn events_tail(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
 }
 
 async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
+    if a.path.contains(':') {
+        return Err(CliError::usage(format!(
+            "{}: events tail follows an object path; a verb route (with a `:`) has no event topic",
+            sanitize_line(&a.path)
+        )));
+    }
     let path = data_url_path(&a.path).map_err(CliError::usage)?;
     if let Some(after) = &a.after {
         if after.is_empty() || after.len() > MAX_AFTER || !after.bytes().all(|b| b.is_ascii_digit())
@@ -538,7 +583,7 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
         };
         opened = true;
         let mut parser = SseParser::new(cap);
-        let mut got_bytes = false;
+        let mut delivered = false;
         let started = std::time::Instant::now();
         loop {
             match tokio::time::timeout(idle, resp.chunk()).await {
@@ -550,13 +595,13 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
                 }
                 Ok(Err(_)) | Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => {
-                    got_bytes = true;
                     let events = parser.feed(&chunk).map_err(|SseError::EventTooLarge| {
                         CliError::transport(format!(
                             "an event is larger than --max-bytes ({} bytes)",
                             cx.max_bytes
                         ))
                     })?;
+                    delivered |= !events.is_empty();
                     for ev in events {
                         if !write_stdout(&event_line(
                             cx.json,
@@ -568,6 +613,9 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
                         }
                     }
                     if let Some(id) = parser.last_event_id() {
+                        if cursor.as_deref() != Some(id) {
+                            delivered = true;
+                        }
                         cursor = Some(id.to_string());
                     }
                     if let Some(r) = parser.retry_ms() {
@@ -577,8 +625,8 @@ async fn tail_inner(cx: &Ctx<'_>, a: &TailArgs) -> Result<(), CliError> {
             }
         }
         // A stream that stayed open (the server ends each one after its maximum lifetime) is
-        // healthy even when it was quiet; one that closes at once, empty, is not.
-        if got_bytes || started.elapsed() >= QUIET_OK {
+        // healthy even when it was quiet. Comment bytes alone do not count.
+        if delivered || started.elapsed() >= QUIET_OK {
             barren = 0;
         } else {
             barren += 1;

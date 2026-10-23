@@ -8,7 +8,7 @@
 mod client;
 mod commands;
 mod context;
-mod t8;
+mod ops;
 
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
@@ -61,7 +61,7 @@ struct Cli {
     /// Log each request line and response status on stderr (never a token)
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
-    /// Whole-request timeout in seconds
+    /// Whole-request timeout in seconds (the idle timeout for events tail)
     #[arg(long, global = true, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
     /// Largest body in bytes; caps request and response bodies, and the total of a listing
@@ -100,18 +100,18 @@ enum Cmd {
     /// Remove an object, or a verb (ROUTE:VERB)
     Rm(commands::RmArgs),
     /// List a verb's superseded versions
-    History(t8::HistoryArgs),
+    History(ops::HistoryArgs),
     /// Restore a verb's earlier code
-    Rollback(t8::RollbackArgs),
+    Rollback(ops::RollbackArgs),
     /// Follow object events
     Events {
         #[command(subcommand)]
-        what: t8::EventsCmd,
+        what: ops::EventsCmd,
     },
     /// Operator commands: reset, checkpoint, reown
     Admin {
         #[command(subcommand)]
-        what: t8::AdminCmd,
+        what: ops::AdminCmd,
     },
 }
 
@@ -276,12 +276,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Cmd::Get(a) => rt.block_on(commands::get(&cx, a)),
                 Cmd::Put(a) => rt.block_on(commands::put(&cx, a)),
                 Cmd::Rm(a) => rt.block_on(commands::rm(&cx, a)),
-                Cmd::History(a) => rt.block_on(t8::history(&cx, a)),
-                Cmd::Rollback(a) => rt.block_on(t8::rollback(&cx, a)),
+                Cmd::History(a) => rt.block_on(ops::history(&cx, a)),
+                Cmd::Rollback(a) => rt.block_on(ops::rollback(&cx, a)),
                 Cmd::Events { what } => match what {
-                    t8::EventsCmd::Tail(a) => rt.block_on(t8::events_tail(&cx, a)),
+                    ops::EventsCmd::Tail(a) => rt.block_on(ops::events_tail(&cx, a)),
                 },
-                Cmd::Admin { what } => rt.block_on(t8::admin(&cx, what)),
+                Cmd::Admin { what } => rt.block_on(ops::admin(&cx, what)),
                 Cmd::Context { .. } | Cmd::Discover { .. } => {
                     unreachable!("context and discover are handled in the outer match")
                 }

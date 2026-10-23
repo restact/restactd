@@ -95,11 +95,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 history = component "history" "A verb's deployment history (GET ROUTE:VERB/history, feature verb-history) and the rollback --to target resolver." "Rust module" "Component"
                 host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
                 main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module" "Component"
+                ops = component "ops" "The history, rollback, events tail and admin commands." "Rust module" "Component"
                 output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module" "Component"
                 problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
                 route = component "route" "The one safe route and URL builder." "Rust module" "Component"
                 sse = component "sse" "An incremental parser for a text/event-stream body (the SSE wire format), used by restact events tail." "Rust module" "Component"
-                t8 = component "t8" "The history, rollback, events tail and admin commands." "Rust module" "Component"
             }
         }
 
@@ -271,9 +271,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         cli.core.context -> cli.core.client "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
+        cli.core.ops -> cli.core.client "uses"
+        cli.core.ops -> cli.core.commands "uses"
         cli.core.route -> cli.core.discovery "uses"
-        cli.core.t8 -> cli.core.client "uses"
-        cli.core.t8 -> cli.core.commands "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.problem "uses" "" "Minor"

@@ -79,11 +79,19 @@ fn hash(v: &Value, key: &str, required: bool) -> Result<Option<String>, HistoryE
     }
 }
 
+/// Free-text fields longer than this are cut with an ellipsis; only hashes are checked strictly.
+const MAX_TEXT: usize = 256;
+
 fn text(v: &Value, key: &str) -> Result<Option<String>, HistoryError> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.chars().count() <= 256 => Ok(Some(s.clone())),
-        _ => Err(malformed(format!("{key} is not a short string"))),
+        Some(Value::String(s)) if s.chars().count() <= MAX_TEXT => Ok(Some(s.clone())),
+        Some(Value::String(s)) => {
+            let mut t: String = s.chars().take(MAX_TEXT - 1).collect();
+            t.push('\u{2026}');
+            Ok(Some(t))
+        }
+        _ => Err(malformed(format!("{key} is not a string"))),
     }
 }
 
@@ -107,6 +115,13 @@ impl History {
         for e in list {
             if !e.is_object() {
                 return Err(malformed("a history entry is not an object"));
+            }
+            // Sent back in the rollback body, so never truncated.
+            if e.get("sourceMediaType")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.chars().count() > MAX_TEXT)
+            {
+                return Err(malformed("sourceMediaType is not a short string"));
             }
             let source_media_type = match text(e, "sourceMediaType")? {
                 Some(m) if m.chars().any(char::is_control) => {
