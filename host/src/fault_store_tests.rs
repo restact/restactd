@@ -44,6 +44,7 @@ impl Park {
 pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     park: Mutex<Option<Arc<Park>>>,
+    park_get: Mutex<Option<(String, Arc<Park>)>>,
     fail: Mutex<HashSet<String>>,
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
@@ -53,7 +54,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), fail_put_deployment: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), fail_put_deployment: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -75,6 +76,14 @@ impl FaultStore {
         *self.park.lock().unwrap() = Some(p.clone());
         p
     }
+    /// Arm: the NEXT `get_attrs(path)` parks before it reads, until the returned handle is
+    /// released (30 s backstop). A verb that reads `path` mid-run is thereby held inside its
+    /// invocation, after its snapshot load and before its commit.
+    pub(crate) fn park_next_get_attrs(&self, path: &str) -> Arc<Park> {
+        let p = Arc::new(Park { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() });
+        *self.park_get.lock().unwrap() = Some((path.to_string(), p.clone()));
+        p
+    }
     /// Disarm every path, `query` and `put_deployment`.
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
@@ -94,6 +103,16 @@ impl FaultStore {
 
 impl Store for FaultStore {
     fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> {
+        let parked = {
+            let mut g = self.park_get.lock().unwrap();
+            if g.as_ref().is_some_and(|(path, _)| path == p) { g.take().map(|(_, k)| k) } else { None }
+        };
+        if let Some(k) = parked {
+            let mut g = k.state.lock().unwrap();
+            g.0 = true;
+            k.cv.notify_all();
+            let _ = k.cv.wait_timeout_while(g, std::time::Duration::from_secs(30), |s| !s.1).unwrap();
+        }
         if self.fail.lock().unwrap().contains(p) {
             self.injected.fetch_add(1, Ordering::SeqCst);
             return Err(io::Error::other("injected transient get_attrs failure"));
