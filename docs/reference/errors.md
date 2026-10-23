@@ -49,7 +49,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, or a store write error. | `trap`, `script-runtime`, `store-error` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
 | `502` | An outbound call or model completion reached an upstream that failed or redirected. | `egress-upstream-error`, `egress-redirect-refused`, `llm-upstream-error` |
-| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, or a feature needs configuration that is missing, such as a token issuer. | `unavailable` |
+| `503` | The host cannot serve the request now: the store is unreachable, too many asynchronous operations or event subscriptions are open, an uploaded source's syntax check ran past its window (`Retry-After`; nothing was stored), or a feature needs configuration that is missing, such as a token issuer. | `unavailable` |
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
