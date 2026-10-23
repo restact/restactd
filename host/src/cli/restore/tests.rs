@@ -311,23 +311,37 @@ fn a_swap_stopped_at_any_rename_recovers_to_the_originals_or_installs_the_snapsh
 }
 
 /// A recovery that is itself stopped at any of its renames, run again from the same marker, ends
-/// at the originals. Phase B is cut off at rename 12 (format.json and four more installed).
+/// at the originals. Phase A is 8 renames, so a
+/// swap cut off at rename 12 has format.json and two more installed. `None` is a swap that
+/// completed with the marker not yet removed.
 #[test]
 fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
-    for swap_stop in [3, 9, 12, 15] {
+    for swap_stop in [Some(3), Some(9), Some(12), Some(15), None] {
         for m in 1..60 {
             let w = world();
-            let mut s = dying_at(swap_stop, std::rc::Rc::new(std::cell::Cell::new(0)));
-            assert!(
-                swap(&w.data, &w.staging, &w.previous, &mut s).is_err(),
-                "setup: the swap is stopped at rename {swap_stop}"
-            );
+            match swap_stop {
+                Some(n) => {
+                    let mut s = dying_at(n, std::rc::Rc::new(std::cell::Cell::new(0)));
+                    assert!(
+                        swap(&w.data, &w.staging, &w.previous, &mut s).is_err(),
+                        "setup: the swap is stopped at rename {n}"
+                    );
+                }
+                None => {
+                    let mut real = |a: &Path, b: &Path| fs::rename(a, b);
+                    swap(&w.data, &w.staging, &w.previous, &mut real).unwrap();
+                    assert!(
+                        w.data.join(RESTORE_MARKER).exists(),
+                        "setup: the marker is still there"
+                    );
+                }
+            }
             let mut rn = dying_at(m, std::rc::Rc::new(std::cell::Cell::new(0)));
             if recover(&w.data, &mut rn).is_ok() {
                 assert_eq!(
                     live(&w.data),
                     originals(),
-                    "an unstopped recovery restores the originals (swap {swap_stop})"
+                    "an unstopped recovery restores the originals (swap {swap_stop:?})"
                 );
                 break;
             }
@@ -335,13 +349,13 @@ fn a_recovery_stopped_at_any_rename_runs_again_to_the_originals() {
             let r = recover(&w.data, &mut real);
             assert!(
                 r.is_ok(),
-                "the second recovery (swap {swap_stop}, stopped at {m}): {:?}",
+                "the second recovery (swap {swap_stop:?}, stopped at {m}): {:?}",
                 r.err().map(|f| f.msg)
             );
             assert_eq!(
                 live(&w.data),
                 originals(),
-                "originals intact (swap {swap_stop}, recovery stopped at {m})"
+                "originals intact (swap {swap_stop:?}, recovery stopped at {m})"
             );
             assert!(!w.data.join(RESTORE_MARKER).exists() && !w.staging.exists());
         }

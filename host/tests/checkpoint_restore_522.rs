@@ -1728,6 +1728,15 @@ fn c2_the_live_path_takes_an_ip_literal_bind_only() {
     }
 }
 
+/// Holds `addr` bound but never listening: a connection there is refused (not queued in a
+/// backlog), and nothing else can take the port.
+fn reserve(addr: &str) -> Option<socket2::Socket> {
+    let a: std::net::SocketAddr = addr.parse().ok()?;
+    let s = socket2::Socket::new(socket2::Domain::for_address(a), socket2::Type::STREAM, None).ok()?;
+    s.bind(&a.into()).ok()?;
+    Some(s)
+}
+
 #[test]
 fn c2_a_squatter_on_the_other_loopback_family_receives_nothing() {
     let d = fresh_store();
@@ -1735,15 +1744,15 @@ fn c2_a_squatter_on_the_other_loopback_family_receives_nothing() {
     // bind 127.0.0.1:P, nothing there, a squatter on [::1]:P.
     let Some(v6) = Listener::on("[::1]:0", not_found()) else { return };
     let p = v6.port;
-    // The probe stays bound for the whole run: nothing else can take 127.0.0.1:P, and nothing
-    // accepts there, so the request times out (exit 5) without ever reaching the squatter.
-    let Ok(_probe) = TcpListener::bind(format!("127.0.0.1:{p}")) else { return };
+    // The probe stays bound for the whole run: nothing else can take 127.0.0.1:P, and it does not
+    // listen, so a connection there is refused (exit 5) without ever reaching the squatter.
+    let Some(_probe) = reserve(&format!("127.0.0.1:{p}")) else { return };
     let o = live(d.path(), &format!("127.0.0.1:{p}"), &["checkpoint", "--timeout", "2s"]);
     assert_eq!(o.code, 5, "nothing answers at the address: {}", o.dump());
     assert!(v6.heads().is_empty(), "the [::1] squatter received a connection");
     // bind [::]:P maps to [::1]; a squatter on 127.0.0.1:P receives nothing.
     let v4 = Listener::local(not_found());
-    if let Ok(_probe6) = TcpListener::bind(format!("[::1]:{}", v4.port)) {
+    if let Some(_probe6) = reserve(&format!("[::1]:{}", v4.port)) {
         let o = live(d.path(), &format!("[::]:{}", v4.port), &["checkpoint", "--timeout", "2s"]);
         assert_eq!(o.code, 5, "{}", o.dump());
         assert!(v4.heads().is_empty(), "the 127.0.0.1 squatter received a connection");
@@ -2208,8 +2217,7 @@ fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
     let stop = Arc::new(AtomicBool::new(false));
     let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_partial = Arc::new(AtomicBool::new(false));
-    let seen_final = Arc::new(AtomicBool::new(false));
-    let (s2, b2, p2, f2, w2) = (stop.clone(), bad.clone(), seen_partial.clone(), seen_final.clone(), snaps.clone());
+    let (s2, b2, p2, w2) = (stop.clone(), bad.clone(), seen_partial.clone(), snaps.clone());
     let poller = std::thread::spawn(move || {
         while !s2.load(Ordering::SeqCst) {
             if let Ok(rd) = std::fs::read_dir(&w2) {
@@ -2217,11 +2225,8 @@ fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
                     let n = e.file_name().to_string_lossy().into_owned();
                     if n.starts_with(".partial") {
                         p2.store(true, Ordering::SeqCst);
-                    } else if n.starts_with("checkpoint-") {
-                        f2.store(true, Ordering::SeqCst);
-                        if !e.path().join("CHECKPOINT.json").is_file() {
-                            b2.lock().unwrap().push(format!("{n} was visible without CHECKPOINT.json"));
-                        }
+                    } else if n.starts_with("checkpoint-") && !e.path().join("CHECKPOINT.json").is_file() {
+                        b2.lock().unwrap().push(format!("{n} was visible without CHECKPOINT.json"));
                     }
                 }
             }
@@ -2234,7 +2239,12 @@ fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
     let bad = bad.lock().unwrap();
     assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(3)]);
     assert!(seen_partial.load(Ordering::SeqCst), "the copy was never seen under a .partial name (the intercept did not fire)");
-    assert!(seen_final.load(Ordering::SeqCst), "the finished checkpoint-* was never seen");
+    let whole = std::fs::read_dir(&snaps)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("checkpoint-"))
+        .any(|e| e.path().join("CHECKPOINT.json").is_file());
+    assert!(whole, "after the 200 the snapshots directory holds no whole checkpoint-*");
     h.stop();
 }
 

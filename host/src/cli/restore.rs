@@ -164,6 +164,7 @@ fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String>
     }
     sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
     remove_any(&data.join(RESTORE_MARKER)).map_err(|e| format!("cannot remove the restore marker: {e}"))?;
+    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
     remove_any(&staging).map_err(|e| format!("cannot remove the staging directory: {e}"))?;
     // Empty now; a pre-restore directory that holds anything else is left for the operator.
     let _ = std::fs::remove_dir(&previous);
