@@ -57,7 +57,7 @@ internally inconsistent: §Object data said a declared member "additionally" fol
   (`check_object_write`, `buffered_prop_write_check`), so the two cannot drift.
 - **D8 — Enforcement inventory.** Data-plane `PUT`, verb `set-at`/`set-at-if`, the atomic foreign
   buffer and commit, and the bound `set` all go through those two cores; `get-at`, bound `get` and
-  `GET` share the read helpers. The `query` ordering path is not changed here (the scan-cap cursor residual is restact#291); the guest-visible cursor still names the last examined row (residual risk below).
+  `GET` share the read helpers. The `query` ordering path is not changed here; the cursor is sealed (ADR-0071 A4, restact#291), so it no longer names a row.
 - **D9 — Declaration authority.** ADR-0031's root-scope `:props` gate stays: a root declaration can still
   narrow, hide, wedge (`final`) and inject on every object, so who may declare is an authority. On an
   authenticated host ADR-0113 limits a non-root declaration to the owner of the route's deepest
@@ -92,9 +92,6 @@ gains or loses a path to a feature's outcome except where the above makes a wide
 
 - Hosts that explicitly choose `implicit` binding (ADR-0113, warned).
 - `strict` protects only ancestors that already exist (ADR-0113 D7).
-- A verb `query` ordered by a read-denied property (restact#291): the raw order value no longer
-  reaches the guest, but the scan-cap cursor can still name an unreadable row's path and order value
-  until the WIT `query-cursor` record is changed (a standard change).
 - A declaration on a wildcard route reaches every instance's subtree.
 
 ## Amendment (2026-10-19, restact#407)
@@ -160,7 +157,8 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 - Under A4, one invocation that sets `editor` and then a member whose ACL is `prop:editor`
   commits only the first. Two sequential `PUT`s would commit both, because the second is decided
   after the first lands. A single `PUT` carrying both members already behaves like A4. The
-  call-time check still admits the second `set` (restact#448).
+  call-time check decides against the same stored state, so the second `set` is refused at the
+  call (restact#448); only `final` also sees the invocation's own earlier writes.
 - A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
 - The change is host-side and channel-neutral. The HTTP API, the restact-mcp bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
@@ -183,13 +181,7 @@ as the read of the member where it is stored, and reads `prop:`'s "concrete obje
 targets" as `H`. That is the only reading under which the final clause holds. No draft change
 is needed. restact-specs#14 proposes a clarifying sentence.
 
-**Residual.**
-- The call-time `prop:` check sees the invocation's own earlier writes, but the commit does not
-  (restact#448). This fails closed and deterministically.
-- A member that only another verb declares `inherit` is not seeded into a verb's snapshot
-  (restact#451). The result is narrower, never wider.
-- The ADR-0083 read set does not name the holder (restact#449).
-- A shared-scope `set` has no size cap (restact#450).
+**Residual.** None open. restact#448, #449, #450 and #451 are fixed.
 
 ## References
 

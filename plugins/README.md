@@ -142,7 +142,8 @@ against a locally built host (`make plugins-e2e`):
   budget), shellcheck, vendored-copy drift, and the `tools/sources.lock`
   sentinel: when a canonical doc (e.g. `docs/http-api.md`) changes, the check
   fails until the derived cheat-sheets are reviewed and re-blessed with
-  `./plugins/tools/sync-vendored.sh --update-lock`.
+  `./plugins/tools/sync-vendored.sh --update-lock`. The lock keeps one stanza per
+  source, so re-blessing different docs on two branches merges cleanly.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
   client plugin's scripts through discover → verify → mint → deploy → invoke,
   including the negative paths, plus (M5) builds `restact-mcp` and drives the

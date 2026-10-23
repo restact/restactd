@@ -23,24 +23,17 @@ pub(super) struct Minted {
     pub(super) expires_at: u64,
 }
 
-/// Unicode format characters (category Cf) plus the line and paragraph separators. `char` has no
-/// category query in std; these are the assigned Cf ranges.
-fn is_format_char(c: char) -> bool {
-    matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
-        | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
-        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-}
-
 fn check_subject(sub: &str) -> Result<(), String> {
     if sub.trim() != sub || sub.is_empty() {
         return Err("--sub must not be blank or start or end with whitespace".into());
     }
-    if crate::subject_is_reserved(sub, true) {
+    // The host's own rule for a bearer credential, with the `client:` reservation on (a host
+    // with delegation live refuses it): `anonymous`, `client:` and control characters.
+    let rules = crate::auth::SubjectRules::default();
+    if rules.classify(sub, "hs256", true).is_some() {
         return Err(format!("--sub {sub:?} is reserved: the host refuses a credential naming it"));
     }
-    if sub.chars().any(|c| c.is_control() || is_format_char(c)) {
+    if sub.chars().any(crate::auth::is_format_char) {
         return Err("--sub must not contain control or format characters".into());
     }
     Ok(())

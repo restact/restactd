@@ -114,6 +114,7 @@ pub(crate) fn mk_state_bound(
         exec,
         jwt_secret: jwt,
         trusted_headers,
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -135,6 +136,7 @@ pub(crate) fn mk_state_bound(
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         // Schedules/subscriptions (ADR-0045): an isolated in-memory store for the
         // registration records; tests drive sweeps/delivery via the test seams
         // (`fire_due_schedules`/`deliver_event`) — no loops are spawned here.
@@ -566,6 +568,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: None,
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: None,
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -585,6 +588,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
             true,
@@ -11065,6 +11069,7 @@ fn oidc_state() -> Arc<AppState> {
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),
+        subject_rules: Default::default(),
         oidc: Some(verifier),
         shared: Arc::new(InProcessSharedState::new()),
         // Single-node coordinator. Its store is unused by these tests (production
@@ -11084,6 +11089,7 @@ fn oidc_state() -> Arc<AppState> {
         governed_creation: false,
         secrets_mount: None,
         events_enabled: true,
+        process_isolation: false,
         regs: Arc::new(crate::registrations::RegState::new(
             Arc::new(crate::store::MemStore::new()),
             true,
@@ -12526,7 +12532,8 @@ async fn py_caller_identity() {
 
 #[tokio::test]
 async fn object_binding_advertised_in_discovery() {
-    // Default is implicit; the mode + feature token are advertised.
+    // Default is implicit: the mode is reported, but the `object-binding` token names a
+    // COUPLED mode, so an implicit host does not advertise it (restact#388).
     let st = fresh_state();
     let (s, body) = get(&st, "/.well-known/restact").await;
     assert_eq!(s, StatusCode::OK);
@@ -12534,15 +12541,22 @@ async fn object_binding_advertised_in_discovery() {
     assert_eq!(v["service"]["objectBinding"], "implicit");
     let feats = v["service"]["features"].as_array().unwrap();
     assert!(
-        feats.iter().any(|f| f == "object-binding"),
-        "feature token missing: {body}"
+        !feats.iter().any(|f| f == "object-binding"),
+        "an implicit host must not advertise object-binding: {body}"
     );
 
-    // A coupled server advertises its mode.
-    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
-    let (_, body) = get(&st, "/.well-known/restact").await;
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["service"]["objectBinding"], "strict");
+    // A coupled server advertises its mode and the token.
+    for (mode, name) in [
+        (crate::policy::ObjectBinding::Strict, "strict"),
+        (crate::policy::ObjectBinding::AutoCreate, "auto-create"),
+    ] {
+        let st = fresh_state_bound(mode);
+        let (_, body) = get(&st, "/.well-known/restact").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["service"]["objectBinding"], name);
+        let feats = v["service"]["features"].as_array().unwrap();
+        assert!(feats.iter().any(|f| f == "object-binding"), "{name} must advertise object-binding: {body}");
+    }
 }
 
 #[tokio::test]
@@ -15092,8 +15106,8 @@ async fn mediated_call_refuses_an_anonymous_caller() {
 async fn mediated_call_refuses_an_unverifiable_bearer() {
     let app = egress_probe_app(egress_state(true));
     let (s, body) = egress_probe(app, Some("not.a.token"), b"").await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body, "egress-denied");
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(!body.contains("egress-denied"), "the handler must not run: {body}");
 }
 
 /// The whole chain over the real route surface, as the connector's owner: the
@@ -22280,6 +22294,460 @@ async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
     assert!(d.contains("orig") && !d.contains("\"x\""), "the value is untouched: {d}");
 }
 
+// ======================================================================
+// Object-data parity (restact#448, #418, #451, #449): a verb's `object`
+// capability sees the same data and enforces the same rules as the data plane
+// and as its own commit. JS verbs over HTTP, both consistency modes.
+// ======================================================================
+
+/// GET with a bearer token, headers returned (the read-set header is the point).
+async fn n2_get_headers_as(st: &Arc<AppState>, uri: &str, token: &str) -> (StatusCode, HeaderMap, String) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, b) = send(st, req).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+// ---- #448: the call-time `prop:` check agrees with the commit ----------------
+
+/// `editor` is publicly writable; `doc` is writable only by the subject its `editor`
+/// member names, as stored before the write. `dd/1` is open for write at the object
+/// level and `editor` is alice's, so bob may set `editor` but not `doc`.
+const N2_448_PROPS: &str = r#"[{"name":"editor","acl":{"read":["public"],"write":["public"]}},{"name":"doc","acl":{"read":["public"],"write":["prop:editor"]}}]"#;
+
+async fn n2_448_setup(st: &Arc<AppState>, alice: &str, obj: &str) {
+    // Two PUTs: `doc` is gated by the STORED `editor`, so it cannot ride the creating write.
+    assert_eq!(
+        put_json_as(
+            st,
+            &format!("/v1/{obj}"),
+            alice,
+            br#"{"editor":"alice","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(st, &format!("/v1/{obj}"), alice, br#"{"doc":"orig"}"#).await, StatusCode::NO_CONTENT);
+}
+
+/// Bound `set` of `editor` then `doc`: the guest must be refused on `doc` at the call
+/// (the data plane refuses the same two members in one PUT), and `doc` must not land.
+async fn n2_448_bound(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_c1_deploy(&st, &alice, "dd:decl", r#"function invoke(i){ return "d"; }"#, N2_448_PROPS).await;
+    n2_448_setup(&st, &alice, "dd/1").await;
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "dd/{id}:two",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.set("editor","bob"); out.push("editor:ok"); } catch(e){ out.push("editor:refused"); }
+             try { obj.set("doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
+             return out.join(",");
+           }"#,
+        N2_448_PROPS,
+    )
+    .await;
+    // The data plane's verdict for the same two members in one PUT (the rule to match).
+    assert_eq!(
+        put_json_as(&st, "/v1/dd/2", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/dd/2", &bob, br#"{"editor":"bob","doc":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "vacuity: the data plane refuses editor+doc in one PUT"
+    );
+
+    let (s, b) = post_as(&st, "/v1/dd/1:two", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "atomic={atomic}: {b}");
+    assert!(b.contains("editor:ok"), "atomic={atomic}: bob may set editor: {b}");
+    assert!(
+        b.contains("doc:refused"),
+        "atomic={atomic}: the guest was told a write succeeded that the commit drops: {b}"
+    );
+    let (_, d) = get_as(&st, "/v1/dd/1", &alice).await;
+    assert!(d.contains("\"doc\":\"orig\""), "atomic={atomic}: doc must not have landed: {d}");
+
+    // Reverse case: alice is the stored editor, so setting editor=bob then doc is admitted
+    // at the call and at the commit, and both land.
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "dd/{id}:rev",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.set("editor","bob"); out.push("editor:ok"); } catch(e){ out.push("editor:refused"); }
+             try { obj.set("doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
+             return out.join(",");
+           }"#,
+        "[]",
+    )
+    .await;
+    n2_448_setup(&st, &alice, "dd/4").await;
+    let (s, b) = post_as(&st, "/v1/dd/4:rev", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("editor:ok") && b.contains("doc:ok"), "atomic={atomic}: the stored editor writes both: {b}");
+    let (_, d) = get_as(&st, "/v1/dd/4", &alice).await;
+    assert!(d.contains("\"editor\":\"bob\"") && d.contains("\"doc\":\"x\""), "atomic={atomic}: both landed: {d}");
+
+    // Control: alice, the stored editor, may set doc, and it lands.
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "dd/{id}:solo",
+        r#"function invoke(i){ try { obj.set("doc","by-alice"); return "doc:ok"; } catch(e){ return "doc:refused"; } }"#,
+        "[]",
+    )
+    .await;
+    assert_eq!(
+        put_json_as(&st, "/v1/dd/3", &alice, br#"{"editor":"alice","$policy":{"write":["public"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/dd/3", &alice, br#"{"doc":"orig"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = post_as(&st, "/v1/dd/3:solo", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("doc:ok"), "control: the stored editor writes doc: {b}");
+    let (_, d) = get_as(&st, "/v1/dd/3", &alice).await;
+    assert!(d.contains("by-alice"), "control: the write landed: {d}");
+}
+
+#[tokio::test]
+async fn n2_448_bound_set_call_time_prop_check_ignores_the_invocations_own_writes_conditional() {
+    n2_448_bound(false).await;
+}
+
+#[tokio::test]
+async fn n2_448_bound_set_call_time_prop_check_ignores_the_invocations_own_writes_atomic() {
+    n2_448_bound(true).await;
+}
+
+/// The atomic foreign `set-at` buffer has the same two views: `editor` then `doc` on
+/// a FOREIGN object. (Conditional mode commits each `set-at` at once, so the second
+/// legitimately sees the first, like two separate requests; only atomic buffers.)
+#[tokio::test]
+async fn n2_448_atomic_foreign_set_at_call_time_prop_check_ignores_the_invocations_own_writes() {
+    let Some(st) = hb_c1_state(true) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_c1_deploy(&st, &alice, "dd:decl", r#"function invoke(i){ return "d"; }"#, N2_448_PROPS).await;
+    n2_448_setup(&st, &alice, "dd/5").await;
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "ddx:go",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.setAt("dd/5","editor","bob"); out.push("editor:ok"); } catch(e){ out.push("editor:refused"); }
+             try { obj.setAt("dd/5","doc","x"); out.push("doc:ok"); } catch(e){ out.push("doc:refused"); }
+             return out.join(",");
+           }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/ddx:go", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("editor:ok"), "{b}");
+    assert!(b.contains("doc:refused"), "the buffered foreign set-at told the guest a dropped write succeeded: {b}");
+    let (_, d) = get_as(&st, "/v1/dd/5", &alice).await;
+    assert!(d.contains("\"doc\":\"orig\""), "doc must not have landed: {d}");
+}
+
+// ---- #418: an existing ownerless object is never a creation ------------------
+
+fn n2_birth_state(atomic: bool, store: Arc<MemStore>) -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable");
+        return None;
+    }
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_atomic_invocation(atomic);
+    exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
+async fn n2_418(atomic: bool) {
+    let store = Arc::new(MemStore::new());
+    // An EXISTING object under the connector prefix with data but no `$owner`.
+    let mut legacy = std::collections::BTreeMap::new();
+    legacy.insert("note".to_string(), "legacy".to_string());
+    crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/old", &legacy).expect("seed");
+    let Some(st) = n2_birth_state(atomic, store) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "ws/{w}/connectors/{id}:go",
+        r#"function invoke(i){ try { obj.set("k","v"); return "ok"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
+        r#"[{"name":"k","acl":{"read":["public"],"write":["public"]}}]"#,
+    )
+    .await;
+    // The rule: a birth is an ABSENT object. The data plane admits this write ...
+    let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/old", &alice, br#"{"note":"legacy","k":"v0"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "atomic={atomic}: the data plane admits the write: {b}");
+    assert!(
+        !b.contains("connector-birth-ungoverned"),
+        "atomic={atomic}: the data plane must not treat an existing object as a birth: {s} {b}"
+    );
+    // ... so the verb's bound set must reach the same verdict.
+    let (s, b) = post_as(&st, "/v1/ws/1/connectors/old:go", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "atomic={atomic}: {b}");
+    assert!(
+        !b.contains("connector-birth-ungoverned") && !b.contains("refused"),
+        "atomic={atomic}: a verb's bound set on an existing ownerless object is not a birth: {b}"
+    );
+    let (_, d) = get_as(&st, "/v1/ws/1/connectors/old", &alice).await;
+    assert!(d.contains("\"k\":\"v\""), "atomic={atomic}: the verb's write landed: {d}");
+    // The birth rule itself still fires for a truly absent object (the intercept is live).
+    let (s, b) = post_as(&st, "/v1/ws/1/connectors/fresh:go", &alice, b"").await;
+    assert!(
+        !s.is_success() || b.contains("refused"),
+        "atomic={atomic}: a genuine creation under the prefix stays refused: {s} {b}"
+    );
+    assert!(b.contains("connector-birth-ungoverned"), "atomic={atomic}: {b}");
+}
+
+#[tokio::test]
+async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_conditional() {
+    n2_418(false).await;
+}
+
+#[tokio::test]
+async fn n2_418_existing_ownerless_object_is_not_a_connector_birth_atomic() {
+    n2_418(true).await;
+}
+
+// ---- #451: a bound get inherits a member only ANOTHER verb declares ----------
+
+const N2_451_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+
+async fn n2_451(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    // Alice owns the holder `ih` and the verb that declares both members `inherit`.
+    hb_c1_deploy(&st, &alice, "ih:decl", r#"function invoke(i){ return "d"; }"#, N2_451_PROPS).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/ih", &alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // The reader declares neither member; they are declared only by `ih:decl`.
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "ih/{id}:rd",
+        r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+        r#"[{"name":"unrelated"}]"#,
+    )
+    .await;
+    // An existing child with data of its own.
+    assert_eq!(put_json_as(&st, "/v1/ih/7", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    // The data plane resolves inheritance registry-wide (the rule to match).
+    let (_, d) = get_as(&st, "/v1/ih/7", &bob).await;
+    assert!(d.contains("OPEN"), "vacuity: GET /v1/ih/7 shows the inherited public value: {d}");
+
+    for child in ["ih/7"] {
+        let (s, b) = post_as(&st, &format!("/v1/{child}:rd"), &bob, b"").await;
+        assert_eq!(s, StatusCode::OK, "atomic={atomic} {child}: {b}");
+        assert!(
+            b.contains("OPEN"),
+            "atomic={atomic} {child}: the capability must inherit what the data plane inherits: {b}"
+        );
+        assert!(
+            !b.contains("S3CRET"),
+            "atomic={atomic} {child}: the holder gate still applies to the owner-only member: {b}"
+        );
+    }
+    let (s, b) = post_as(&st, "/v1/ih/7:rd", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("S3CRET") && b.contains("OPEN"), "atomic={atomic}: alice reads both: {b}");
+}
+
+#[tokio::test]
+async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_conditional() {
+    n2_451(false).await;
+}
+
+#[tokio::test]
+async fn n2_451_bound_get_inherits_a_member_only_another_verb_declares_atomic() {
+    n2_451(true).await;
+}
+
+// ---- #449: the read set names the holder that supplied an inherited value ----
+
+async fn n2_449(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    hb_c1_deploy(&st, &alice, "rs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
+    // `rs` holds FAR; the nearer `rs/m` holds NEAR; `rs/m/c` stores no `pub`.
+    assert_eq!(put_json_as(&st, "/v1/rs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/rs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = upload_src_as(
+        &st,
+        &format!(
+            "verb=rs/m/c:view&kind=function&exec=public&lang=text/javascript&produces={}",
+            crate::discovery::PRESENTATION_MEDIA_TYPE.replace('+', "%2B")
+        ),
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return JSON.stringify({v: obj.get("pub")}); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(&st, "/v1/rs/m/c:view/props", &alice, props.as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, h, b) = n2_get_headers_as(&st, "/v1/rs/m/c:view", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("NEAR"), "vacuity: the verb read the nearest holder's value: {b}");
+    let rs = h
+        .get("restact-read-set")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_else(|| panic!("atomic={atomic}: the ui+json response carries a read set: {h:?}"));
+    let paths: Vec<&str> = rs.split(", ").collect();
+    assert!(paths.contains(&"rs/m/c"), "atomic={atomic}: the bound object is recorded: {rs}");
+    assert!(
+        paths.contains(&"rs/m"),
+        "atomic={atomic}: the holder that supplied the inherited value is recorded: {rs}"
+    );
+    assert!(
+        !paths.contains(&"rs"),
+        "atomic={atomic}: only the holder that supplied the value, not a farther ancestor: {rs}"
+    );
+}
+
+#[tokio::test]
+async fn n2_449_read_set_records_the_holder_of_an_inherited_value_conditional() {
+    n2_449(false).await;
+}
+
+#[tokio::test]
+async fn n2_449_read_set_records_the_holder_of_an_inherited_value_atomic() {
+    n2_449(true).await;
+}
+
+// ---- `final` stays write-once within one invocation --------------------------
+
+const N2_FINAL_PROPS: &str = r#"[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]"#;
+
+async fn n2_final(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(&st, &alice, "fz:decl", r#"function invoke(i){ return "d"; }"#, N2_FINAL_PROPS).await;
+    assert_eq!(put_json_as(&st, "/v1/fz/1", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/fz/9", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fz/{id}:twice",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.set("once","a"); out.push("1:ok"); } catch(e){ out.push("1:"+e.message); }
+             try { obj.set("once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
+             return out.join("|");
+           }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fz/1:twice", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: bound: {b}");
+    let (_, d) = get_as(&st, "/v1/fz/1", &alice).await;
+    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first write stands: {d}");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fzx:go",
+        r#"function invoke(i){
+             var out = [];
+             try { obj.setAt("fz/9","once","a"); out.push("1:ok"); } catch(e){ out.push("1:"+e.message); }
+             try { obj.setAt("fz/9","once","b"); out.push("2:ok"); } catch(e){ out.push("2:"+e.message); }
+             return out.join("|");
+           }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fzx:go", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1:ok") && !b.contains("2:ok") && b.contains("final"), "atomic={atomic}: foreign: {b}");
+    let (_, d) = get_as(&st, "/v1/fz/9", &alice).await;
+    assert!(d.contains("\"once\":\"a\""), "atomic={atomic}: the first foreign write stands: {d}");
+}
+
+#[tokio::test]
+async fn n2_final_member_is_write_once_within_an_invocation_conditional() {
+    n2_final(false).await;
+}
+
+#[tokio::test]
+async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
+    n2_final(true).await;
+}
+
+// ---- #449: query rows and shape name the holder of an inherited value --------
+
+async fn n2_449_surfaces(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    let props = r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+    hb_c1_deploy(&st, &alice, "qs:decl", r#"function invoke(i){ return "d"; }"#, props).await;
+    // `qs` holds FAR; the nearer `qs/m` holds NEAR; `qs/m/c` stores no `pub`.
+    assert_eq!(put_json_as(&st, "/v1/qs", &alice, br#"{"pub":"FAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/qs/m", &alice, br#"{"pub":"NEAR"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/qs/m/c", &alice, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    for (name, src, shows) in [
+        ("query", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"qs/m/", limit:10}).objects); }"#, "NEAR"),
+        ("shape", r#"function invoke(i){ return JSON.stringify(obj.shapeAt("qs/m/c")); }"#, "\"pub\""),
+    ] {
+        let (s, b) = upload_src_as(
+            &st,
+            &format!(
+                "verb=vw{name}/1:view&kind=function&exec=public&lang=text/javascript&produces={}",
+                crate::discovery::PRESENTATION_MEDIA_TYPE.replace('+', "%2B")
+            ),
+            &alice,
+            "text/javascript",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(
+            put_json_as(&st, &format!("/v1/vw{name}/1:view/props"), &alice, b"[]").await,
+            StatusCode::NO_CONTENT
+        );
+        let (s, h, b) = n2_get_headers_as(&st, &format!("/v1/vw{name}/1:view"), &alice).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert!(b.contains(shows), "vacuity: {name} shows the inherited member: {b}");
+        let rs = h
+            .get("restact-read-set")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_else(|| panic!("atomic={atomic} {name}: read set missing: {h:?}"));
+        let paths: Vec<&str> = rs.split(", ").collect();
+        assert!(paths.contains(&"qs/m/c"), "atomic={atomic} {name}: the object read is recorded: {rs}");
+        assert!(paths.contains(&"qs/m"), "atomic={atomic} {name}: the holder is recorded: {rs}");
+        assert!(!paths.contains(&"qs"), "atomic={atomic} {name}: only the nearest holder: {rs}");
+    }
+}
+
+#[tokio::test]
+async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_conditional() {
+    n2_449_surfaces(false).await;
+}
+
+#[tokio::test]
+async fn n2_449_query_and_shape_record_the_holder_of_an_inherited_value_atomic() {
+    n2_449_surfaces(true).await;
+}
+
 // ---- presentation verbs (ADR-0056): discovery token, `role: "view"`, wire headers ----
 
 #[tokio::test]
@@ -22359,6 +22827,48 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
         Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
     );
+}
+
+/// ureq 3 dials `http::Uri`'s host, not `url::Url`'s. The boot gate therefore
+/// hands the client the `url::Url` canonical serialization, so the checked host
+/// and the dialed host agree by construction (restact#502). Each raw form here
+/// is loopback under `url` but a different string to `http::Uri`.
+#[test]
+fn oidc_jwks_url_is_canonicalized_for_the_client() {
+    use crate::secure_jwks_url as canon;
+    assert_eq!(canon("http://127.1:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("http://0x7f.1:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("http://LOCALHOST:9/jwks").as_deref(), Some("http://localhost:9/jwks"));
+    assert_eq!(canon("http://%6cocalhost:9/jwks").as_deref(), Some("http://localhost:9/jwks"));
+    assert_eq!(canon("http://127.0.0.1.:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
+    assert_eq!(canon("HTTPS://Issuer.Example.com/jwks").as_deref(), Some("https://issuer.example.com/jwks"));
+    // A refused URL yields nothing to dial.
+    assert!(canon("http://evil.test/jwks").is_none());
+    // The smuggled host stays in the fragment, where no client dials it.
+    assert_eq!(canon("http://127.0.0.1#@evil.test/").as_deref(), Some("http://127.0.0.1/#@evil.test/"));
+}
+
+/// End to end: the string the gate returns is the one the provider dials, so a
+/// non-canonical loopback spelling reaches the real loopback listener.
+#[test]
+fn oidc_jwks_canonical_url_is_what_the_provider_dials() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let t = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = r#"{"keys":[]}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    let url = crate::secure_jwks_url(&format!("http://127.1:{port}/jwks")).expect("loopback");
+    assert_eq!(url, format!("http://127.0.0.1:{port}/jwks"));
+    let p = crate::oidc::HttpJwksProvider::new(url, crate::oidc::DEFAULT_JWKS_TTL_SECS);
+    use crate::oidc::JwksProvider;
+    assert!(p.jwk_for_kid("none", 1_000_000).is_ok());
+    let _ = t.join();
 }
 
 // =========================================================================

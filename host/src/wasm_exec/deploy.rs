@@ -218,6 +218,16 @@ fn apply_stamp(
     );
 }
 
+/// The outcome of the lock-free half of a deploy (see
+/// [`WasmtimeExecutor::prepare_deploy`]): the validated, compiled code, held until
+/// the commit half persists it. Opaque to callers.
+pub struct PreparedDeploy(Prepared);
+
+enum Prepared {
+    Wasm { component: Component, imports: Vec<String> },
+    Source { runtime: ScriptRuntime, validate_fuel: u64 },
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -228,28 +238,59 @@ impl WasmtimeExecutor {
         wasm: &[u8],
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        let DeployOptions {
-            kind,
-            limits,
-            allowed_calls,
-            source_media_type,
-            policy,
-            grant_compose,
-            grant_data,
-            grant_event,
-            grant_llm,
-            produces,
-            description,
-            runs_as_owner,
-            invoker_grant,
-            paused,
-            deployed_by,
-            stamp: stamp_ctx,
-        } = opts;
+        let prepared = self.prepare_deploy(route, wasm, true, &opts)?;
+        self.commit_deploy(route, wasm, prepared, opts)
+    }
+
+    /// The slow, lock-free half of a deploy: every refusal that depends only on the
+    /// uploaded bytes and the declared options (name, kind, call edges, compile,
+    /// import allow-list, runtime parse), with no store write and no registry
+    /// change. [`Self::commit_deploy`] finishes it; a caller that serializes the
+    /// commit against other writers does the slow work here, outside its locks.
+    pub fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        if want_wasm {
+            self.prepare_wasm(route, bytes, opts)
+        } else {
+            self.prepare_source(route, bytes, opts, None)
+        }
+    }
+
+    /// The short half of a deploy: persist the content-addressed code and the
+    /// deployment record, then index the route. Re-checks the cheap registry-dependent
+    /// validations, since the registry may have changed since [`Self::prepare_deploy`].
+    pub fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        match prepared {
+            PreparedDeploy(Prepared::Wasm { component, imports }) => self.commit_wasm(route, bytes, component, imports, opts),
+            PreparedDeploy(Prepared::Source { runtime, validate_fuel }) => {
+                self.commit_source(route, bytes, runtime, validate_fuel, opts)
+            }
+        }
+    }
+
+    fn prepare_wasm(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        let kind = opts.kind;
+        let allowed_calls = &opts.allowed_calls;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
-        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
-        validate_call_patterns(kind, &allowed_calls)?;
+        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
+        validate_call_patterns(kind, allowed_calls)?;
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -288,6 +329,39 @@ impl WasmtimeExecutor {
         // `validate_function_call_edges` above (same purity-contradiction shape,
         // caught fast at deploy rather than left to the runtime refusal alone).
         validate_function_llm_purity(kind, &imports)?;
+        Ok(PreparedDeploy(Prepared::Wasm { component, imports }))
+    }
+
+    fn commit_wasm(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        component: Component,
+        imports: Vec<String>,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let DeployOptions {
+            kind,
+            limits,
+            allowed_calls,
+            source_media_type,
+            policy,
+            grant_compose,
+            grant_data,
+            grant_event,
+            grant_llm,
+            produces,
+            description,
+            runs_as_owner,
+            invoker_grant,
+            paused,
+            deployed_by,
+            stamp: stamp_ctx,
+        } = opts;
+        validate_verb_name(route)?;
+        validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
+        validate_call_patterns(kind, &allowed_calls)?;
         let sha256 = sha256_hex(wasm);
         // A grant can only WITHHOLD a declared capability, never add one.
         let granted_compose = declares_compose(&imports) && grant_compose;
@@ -405,7 +479,7 @@ impl WasmtimeExecutor {
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
-        Ok(DeployInfo { sha256, imports })
+        Ok(DeployInfo { sha256, imports, validate_fuel: 0 })
     }
 
     /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
@@ -423,8 +497,11 @@ impl WasmtimeExecutor {
         runner_sha: &str,
         payload: Vec<u8>,
         limits: Limits,
-    ) -> std::result::Result<Vec<u8>, InvokeError> {
-        let pre = self.ctx.pre_for_sha(runner_sha)?;
+    ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
+        let pre = match self.ctx.pre_for_sha(runner_sha) {
+            Ok(p) => p,
+            Err(e) => return (Err(e), 0),
+        };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
             wasi: super::clocks::verb_wasi_ctx(),
@@ -454,13 +531,111 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload).0
+        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, limits.fuel, payload);
+        // Fuel actually burned (a trap that left none reports the whole budget).
+        let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+        (r, consumed)
     }
 
     pub fn deploy_source(
         &self,
         route: &str,
         source: &[u8],
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        self.deploy_source_bound(route, source, opts, None)
+    }
+
+    /// `deploy_source`, optionally bound to the runner a verb's own record already names
+    /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
+    /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;
+    /// its source is still re-validated, against that runner.
+    pub(super) fn deploy_source_bound(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: DeployOptions,
+        bound: Option<ScriptRuntime>,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let prepared = self.prepare_source(route, source, &opts, bound)?;
+        self.commit_deploy(route, source, prepared, opts)
+    }
+
+    fn prepare_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+        bound: Option<ScriptRuntime>,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        let kind = opts.kind;
+        let allowed_calls = &opts.allowed_calls;
+        let source_media_type = opts.source_media_type.clone();
+        validate_verb_name(route)?;
+        validate_accessor_kind(route, kind)?;
+        validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
+        validate_call_patterns(kind, allowed_calls)?;
+        // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
+        // here — see `validate_function_llm_purity`'s doc comment (T24b.70
+        // scope note, resolved T24b.73/fix round 1): the shared runner's
+        // imports are the world SUPERSET, not this verb's own, so applying
+        // the same declared-import CHECK here would refuse every
+        // function-kind script verb outright rather than only ones that
+        // actually import it. No longer hypothetical: the rebuilt js-runner
+        // (`examples/js-runner`) DOES import `llm` as of T24b.73. What IS
+        // enforced here, instead of a deploy-time refusal, is the EFFECTIVE
+        // grant itself (below): a `function` never receives
+        // `granted_llm = true`, full stop, regardless of what the runner
+        // declares. The genuine D4.1 producer for a source `function`/`view`
+        // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
+        // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
+        // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
+        // verb class, and belt-and-braces for a wasm-component verb (already
+        // refused at deploy by `validate_function_llm_purity`).
+        let runtime = match bound {
+            Some(r) => r,
+            None => self
+                .ctx
+                .script_runtime(&source_media_type)
+                .ok_or_else(|| DeployError::UnsupportedLanguage(source_media_type.clone()))?,
+        };
+
+        // Bound the source a runtime ever parses (sec-F1): far below the 10 MiB
+        // wasm cap, since a single verb script is small.
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(DeployError::InvalidSource(format!(
+                "source is {} bytes; the limit for {source_media_type} is {MAX_SOURCE_BYTES}",
+                source.len()
+            )));
+        }
+
+        // Compile-only syntax check at upload (ADR-0024): reject a source that
+        // won't parse — with the engine's message — rather than accepting it and
+        // failing only at first invoke. Runs under a TIGHT budget so a pathological
+        // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
+        // Runtime errors still surface at invoke.
+        let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
+        let (validated, validate_fuel) =
+            self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits);
+        match validated {
+            Ok(_) => {}
+            // The operator's window elapsed: not a verdict on the source (restact#491).
+            Err(InvokeError::Timeout) => return Err(DeployError::ValidationTimeout),
+            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
+            // A trap / limit hit while *parsing* means the source is rejected, not
+            // a clean syntax diagnostic — still 422, with the engine's detail.
+            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
+        }
+
+        Ok(PreparedDeploy(Prepared::Source { runtime, validate_fuel }))
+    }
+
+    fn commit_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        runtime: ScriptRuntime,
+        validate_fuel: u64,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
@@ -485,50 +660,6 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
-        // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
-        // here — see `validate_function_llm_purity`'s doc comment (T24b.70
-        // scope note, resolved T24b.73/fix round 1): the shared runner's
-        // imports are the world SUPERSET, not this verb's own, so applying
-        // the same declared-import CHECK here would refuse every
-        // function-kind script verb outright rather than only ones that
-        // actually import it. No longer hypothetical: the rebuilt js-runner
-        // (`examples/js-runner`) DOES import `llm` as of T24b.73. What IS
-        // enforced here, instead of a deploy-time refusal, is the EFFECTIVE
-        // grant itself (below): a `function` never receives
-        // `granted_llm = true`, full stop, regardless of what the runner
-        // declares. The genuine D4.1 producer for a source `function`/`view`
-        // is `llm::Host::complete`'s runtime `forbidden-side-effect` check
-        // (`llm_refusal`'s purity arm, ordered ahead of the grant check as of
-        // fix round 1/I-1, ADR-0095 amendment item 9) — load-bearing for that
-        // verb class, and belt-and-braces for a wasm-component verb (already
-        // refused at deploy by `validate_function_llm_purity`).
-        let runtime = self
-            .ctx
-            .script_runtime(&source_media_type)
-            .ok_or_else(|| DeployError::UnsupportedLanguage(source_media_type.clone()))?;
-
-        // Bound the source a runtime ever parses (sec-F1): far below the 10 MiB
-        // wasm cap, since a single verb script is small.
-        if source.len() > MAX_SOURCE_BYTES {
-            return Err(DeployError::InvalidSource(format!(
-                "source is {} bytes; the limit for {source_media_type} is {MAX_SOURCE_BYTES}",
-                source.len()
-            )));
-        }
-
-        // Compile-only syntax check at upload (ADR-0024): reject a source that
-        // won't parse — with the engine's message — rather than accepting it and
-        // failing only at first invoke. Runs under a TIGHT budget so a pathological
-        // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
-        // Runtime errors still surface at invoke.
-        match self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), VALIDATE_LIMITS) {
-            Ok(_) => {}
-            Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message)),
-            // A trap / limit hit while *parsing* means the source is rejected, not
-            // a clean syntax diagnostic — still 422, with the engine's detail.
-            Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
-        }
-
         // Store the source (content-addressed); the executable is the shared
         // runner, already in the blob store + pre-cache.
         let source_sha = sha256_hex(source);
@@ -642,7 +773,14 @@ impl WasmtimeExecutor {
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
-        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
+        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports, validate_fuel })
+    }
+
+    /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
+    /// already deployed keep the runner component their record names.
+    pub fn withdraw_script_runtime(&self, media_type: &str) {
+        self.ctx.withdrawn_runtimes.lock_safe().insert(media_type.to_string());
+        self.ctx.script_runners.lock_safe().remove(media_type);
     }
 
     /// Register the shared interpreter runtime for a source media type

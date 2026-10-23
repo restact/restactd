@@ -187,8 +187,8 @@ pub struct Catalog {
 
 impl Catalog {
     /// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
-    /// lookup (M8). The rules (exact match first, then wildcard templates that agree
-    /// on a kind) live in [`restact::route::kind_for_route`].
+    /// lookup (M8). The rules (exact match first, then the wildcard template the host's
+    /// leftmost-literal precedence picks) live in [`restact::route::kind_for_route`].
     pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
         restact::route::kind_for_route(self.by_name.values(), host, route)
     }
@@ -1639,18 +1639,52 @@ mod tests {
         assert_eq!(catalog.kind_for_route(0, "x/y:go"), Some(VerbKind::Action));
     }
 
-    /// The genuine ambiguity case: two different templates both match the same concrete
-    /// route but disagree on kind (function vs. action) — refuse rather than guess
-    /// the HTTP method.
+    /// Two templates that both match one concrete route and disagree on kind are not
+    /// ambiguous: the host resolves them by comparing segment by segment from the left, and at
+    /// the first segment where one has a literal and the other a placeholder the literal wins.
+    /// `x/{b}:go` wins over `{a}/y:go` for `x/y:go`, whichever order discovery lists them in.
     #[test]
-    fn kind_for_route_is_none_when_matching_templates_disagree_on_kind() {
-        let doc = doc_with_routes(&[
-            ("{a}/y:go", VerbKind::Function),
-            ("x/{b}:go", VerbKind::Action),
-        ]);
-        let docs = vec![hd(0, "default", &doc)];
-        let catalog = build_catalog(&docs, false, true, true);
-        assert_eq!(catalog.kind_for_route(0, "x/y:go"), None);
+    fn kind_for_route_follows_the_leftmost_literal_when_templates_disagree_on_kind() {
+        for flip in [false, true] {
+            let mut routes = [
+                ("{a}/y:go", VerbKind::Function),
+                ("x/{b}:go", VerbKind::Action),
+            ];
+            if flip {
+                routes.reverse();
+            }
+            let doc = doc_with_routes(&routes);
+            let docs = vec![hd(0, "default", &doc)];
+            let catalog = build_catalog(&docs, false, true, true);
+            assert_eq!(
+                catalog.kind_for_route(0, "x/y:go"),
+                Some(VerbKind::Action),
+                "the template with the earlier literal decides (listed flipped: {flip})"
+            );
+        }
+    }
+
+    /// A literal further right never outranks an earlier one, however many literals the
+    /// other template has: `a/b/{p}/{q}:go` beats `a/{p}/c/d:go` for `a/b/c/d:go`.
+    #[test]
+    fn kind_for_route_an_earlier_literal_beats_more_literals_further_right() {
+        for flip in [false, true] {
+            let mut routes = [
+                ("a/b/{p}/{q}:go", VerbKind::Function),
+                ("a/{p}/c/d:go", VerbKind::Action),
+            ];
+            if flip {
+                routes.reverse();
+            }
+            let doc = doc_with_routes(&routes);
+            let docs = vec![hd(0, "default", &doc)];
+            let catalog = build_catalog(&docs, false, true, true);
+            assert_eq!(
+                catalog.kind_for_route(0, "a/b/c/d:go"),
+                Some(VerbKind::Function),
+                "listed flipped: {flip}"
+            );
+        }
     }
 
     #[test]

@@ -30,11 +30,12 @@ pub(crate) struct FaultStore {
     snapshots_hooked: AtomicUsize,
     after_blob: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    fail_put_deployment: std::sync::atomic::AtomicBool,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None) })
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -44,10 +45,15 @@ impl FaultStore {
     pub(crate) fn fail_query(&self) {
         self.fail_query.store(true, Ordering::SeqCst);
     }
-    /// Disarm every path and `query`.
+    /// Arm: `put_deployment` now returns `Err`.
+    pub(crate) fn fail_put_deployment(&self) {
+        self.fail_put_deployment.store(true, Ordering::SeqCst);
+    }
+    /// Disarm every path, `query` and `put_deployment`.
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
         self.fail_query.store(false, Ordering::SeqCst);
+        self.fail_put_deployment.store(false, Ordering::SeqCst);
     }
     /// How many `get_blob` calls reached this store (ADR-0126: a refused script-frame read
     /// must make none).
@@ -89,7 +95,13 @@ impl Store for FaultStore {
         if let Some(f) = hook { f(); }
         r
     }
-    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        if self.fail_put_deployment.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected put_deployment failure"));
+        }
+        self.inner.put_deployment(r)
+    }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         let snap = self.inner.deployments()?;
         let hook = self.after_snapshot.lock().unwrap().take();

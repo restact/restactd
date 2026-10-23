@@ -313,7 +313,8 @@ component, and a script sent that way is refused `400` (`invalid-component`). Wi
 server-side by the shared QuickJS runner (no client compile, no per-upload compilation). The upload
 is syntax-checked at deploy by a compile-only parse; a script that does not parse is rejected
 **`422` (`restact_code: invalid-source`)**, carrying the engine's message — instead of a `201` that
-only fails at first invoke. Runtime faults still surface at invoke (`script-error`). A `?lang=` value with
+only fails at first invoke. A check that outruns the operator's window (`RESTACT_SOURCE_VALIDATE_WALL_MS`) is
+not a verdict on the script: it is **`503` `unavailable`** with `Retry-After`, and nothing is stored. Runtime faults still surface at invoke (`script-error`). A `?lang=` value with
 no registered runtime returns `415` (`unsupported-language`).
 
 ```sh
@@ -482,7 +483,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), or the store failed (`store-error`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
-| `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz` |
+| `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
 | `507` | memory limit exceeded |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -668,8 +669,9 @@ boolean. `from: "anonymous"` is allowed. The request body is limited to about 64
 What moves, and what does not:
 
 - Selection is literal and owner-filtered: an object whose path equals `path` (or, with `subtree`,
-  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route's
-  object part matches the same way **and** whose owner is `from`. Native verbs are never selected.
+  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route is
+  anchored at `path` (or, with `subtree`, under it) **and** whose owner is `from`. A route's anchor
+  is its leading run of literal segments, so `ws/acme/{id}:onCreate` is anchored at `ws/acme`. Native verbs are never selected.
 - A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.

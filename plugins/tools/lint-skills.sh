@@ -14,7 +14,9 @@
 # vendored sources.lock is current, (if shellcheck is installed) every
 # plugins/**/*.sh passes shellcheck, and the mcp/restact-mcp-pins.env updater's
 # fixture test (tools/test-update-mcp-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-restact-mcp-bootstrap.sh) pass.
+# decision-logic fixture test (tools/test-restact-mcp-bootstrap.sh) pass, and
+# sources.lock's merge behaviour (tools/test-lock-merge.sh): different docs
+# merge cleanly, the same doc conflicts, a malformed lock fails --check-lock.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -184,6 +186,9 @@ fi
 
 # --- mcp/restact-mcp-pins.env updater fixture test (M4) -------------------------
 "$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
+
+# --- sources.lock merge behaviour (restact#590) --------------------------------
+"$REPO_ROOT/plugins/tools/test-lock-merge.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
 "$REPO_ROOT/plugins/tools/test-restact-mcp-bootstrap.sh" || FAILURES=$((FAILURES + 1))

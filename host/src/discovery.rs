@@ -98,7 +98,6 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
-        "object-binding",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
@@ -170,6 +169,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if !langs.is_empty() {
         features.push("source-languages");
     }
+    // A coupled binding mode (`auto-create` / `strict`) is in effect: deploying a verb
+    // relates to its object's existence and `DELETE` cascades. Not under `implicit`.
+    if state.object_binding != crate::policy::ObjectBinding::Implicit {
+        features.push("object-binding");
+    }
     // Accessor verbs + bare-path CRUD dispatch (ADR-0031), advertised only when the
     // server actually dispatches (RESTACT_ACCESSOR_DISPATCH); the reserved accessor
     // names are always validated at deploy regardless.
@@ -191,8 +195,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // Event subscriptions / SSE (ADR-0039): a guest publishes via the gated `event`
     // capability and clients tail a topic over Server-Sent Events. Independently
     // suppressible so the optional-feature contract is provable.
-    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
-    if !disabled("RESTACT_DISABLE_EVENTS") {
+    if state.events_enabled {
         features.push("event-subscriptions");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
@@ -210,7 +213,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // rides the event bus, so without eventing there is nothing to scope.
         // Withheld entirely until BOTH halves are implemented, per the ADR's own
         // "one token" text; this host now implements both.
-        features.push("targeted-invalidation");
+        // Withheld under process isolation: the worker's reads never reach the
+        // parent, so the read-set would always be empty.
+        if !state.process_isolation {
+            features.push("targeted-invalidation");
+        }
     }
     // Server schedules (ADR-0045): a registered resource binding an interval to a
     // target action. Its own kill switch.

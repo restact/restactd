@@ -1,7 +1,21 @@
-2ec55952c4fa13ff14b54cee9eb47d9a2f725022e338cfae5caf3a1beedb6252  docs/http-api.md
-bfb92f8a2d0227e3f774e8f95b4cca9d30c15a002c62e1fdbc62f9d62f5638da  docs/authoring-verbs.md
-5c7aee5c6086fea38b031f8e49fad24603ffb34a0b1308924d29a3b1eaa1987c  docs/configuration.md
-8e4f058e9bc0f5f8b323d1e926cc40d15881565b4b4edce85782ce1ab0ffc415  docs/building-applications.md
-a1f86076ee7ca19a8996836f8c4f4ad7a75b6ef6e7d5f0b396e040b599d8bff8  conformance/README.md
-166e25103ce4c80d34305729dddc84118e8eac700a4e78de06267b1571624cae  sdk/README.md
-72af07a7ad383b6f2488553ad5966821c82c99191658a6632b2cb8815d452de6  docker-compose.postgres.yml
+# docs/http-api.md
+1e2ce44e1ba638f2e45a81217c50dc13d69c2e76e9e877fb09a84c79847ec35f
+
+# docs/authoring-verbs.md
+1790d664bb720160f02790beb7265aa8098eb9ea205730fd29929b551b12a8a2
+
+# docs/configuration.md
+10e46ef1a68e713236af614e0a897c20eb814e48d4478e5f647825c876d707d4
+
+# docs/building-applications.md
+4aa2f1301557c07ca52fdf8b3f5d4072cecbb485d09db16fc6d6ad1edb6d02f2
+
+# conformance/README.md
+27c79c6a48f826236c2c877dbc31ddaa25bd4620acae11a92399a34fa8d6464c
+
+# sdk/README.md
+f389776a6e279c912b6f7ce256c9e77aec7baafb0acf362152faec7ee11c2152
+
+# docker-compose.postgres.yml
+72af07a7ad383b6f2488553ad5966821c82c99191658a6632b2cb8815d452de6
+

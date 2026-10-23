@@ -186,7 +186,9 @@ impl WasmtimeExecutor {
             // PostgreSQL backend swaps in a clustered impl).
             coordinator,
             tick_ms,
+            validate_wall_ms: super::frame::DEFAULT_SOURCE_VALIDATE_WALL_MS,
             script_runners: Arc::new(Mutex::new(HashMap::new())),
+            withdrawn_runtimes: Arc::new(Mutex::new(HashSet::new())),
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             quotas,
             // ADR-0100 D6: `RESTACT_GUEST_LOG_CEILING_PER_SEC` /
@@ -231,9 +233,7 @@ impl WasmtimeExecutor {
                 })
                 .unwrap_or(true),
             // Event auto-publish (ADR-0039), on unless RESTACT_DISABLE_EVENTS is set.
-            events_enabled: !std::env::var("RESTACT_DISABLE_EVENTS")
-                .map(|v| v == "1" || v == "true")
-                .unwrap_or(false),
+            events_enabled: crate::events_enabled(),
             // Atomic-invocation consistency (ADR-0046): opt-in via
             // RESTACT_CONSISTENCY. The same env reaches the isolation worker (it
             // is not stripped at spawn), so both backends commit identically.
@@ -283,7 +283,8 @@ impl WasmtimeExecutor {
             }
         };
         let recs = self.canonicalise_records(recs, role)?;
-        let loaded = recs.iter().filter(|rec| self.index_one(rec)).count();
+        let mut blobs = BlobMemo::new();
+        let loaded = recs.iter().filter(|rec| self.index_one(rec, &mut blobs)).count();
         if loaded > 0 {
             // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
             // stdout: a `--worker` process writes only its response to stdout.
@@ -401,7 +402,7 @@ impl WasmtimeExecutor {
         };
         match rec {
             Some(rec) => {
-                self.ctx.registry.with_floor(floor, || self.index_one(&rec));
+                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut BlobMemo::new()));
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
@@ -464,8 +465,9 @@ impl WasmtimeExecutor {
                 }
             }
         }
+        let mut blobs = BlobMemo::new();
         for rec in &recs {
-            self.ctx.registry.with_floor(floor, || self.index_one(rec));
+            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs));
         }
     }
 
@@ -474,7 +476,7 @@ impl WasmtimeExecutor {
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
     /// verb was indexed (for the startup count).
-    fn index_one(&self, rec: &DeploymentRecord) -> bool {
+    fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo) -> bool {
         // ADR-0100 ruling 9 (2026-09-24, P-1/F-1): `rec.route` is the
         // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
         // 201) -- escaped once for all three rehydration warnings below.
@@ -484,13 +486,12 @@ impl WasmtimeExecutor {
         // was read and checked when that entry was indexed, and only the record's other fields
         // (policy, limits, properties) can differ.
         let (object_path, verb) = split_route(&rec.route);
-        let same_code = !rec.imports.is_empty()
-            && self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
+        let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
         let indexed = if same_code {
-            self.index_record_with(rec, None).is_ok()
+            self.index_record_checked(rec, true).is_ok()
         } else {
-            match self.store.get_blob(&rec.sha256) {
-                Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
+            match blobs.get(self.store.as_ref(), &rec.sha256) {
+                Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
                     Ok(()) => true,
                     Err(e) => {
                         if self.ctx.registry.warn_first(warn_key.clone()) {
@@ -529,7 +530,9 @@ impl WasmtimeExecutor {
         // from the record (idempotent) so a reload is self-contained (a process-isolation
         // worker never runs bootstrap; a restart whose runner file is gone still has the
         // runner blob in the store).
-        if rec.source_sha256.is_some() {
+        if rec.source_sha256.is_some()
+            && !self.ctx.withdrawn_runtimes.lock_safe().contains(&rec.source_media_type)
+        {
             self.ctx
                 .script_runners
                 .lock_safe()
@@ -543,43 +546,35 @@ impl WasmtimeExecutor {
     }
 
     /// Index stored bytes WITHOUT compiling (lazy; PERF-C2). Imports come from
-    /// the record; only a record that predates persisted imports falls back to a
-    /// one-time compile to recover them. The runnable component is compiled on
+    /// the record, which is authoritative. The runnable component is compiled on
     /// first invocation.
     pub(crate) fn index_record(
         &self,
         rec: &DeploymentRecord,
         bytes: &[u8],
     ) -> std::result::Result<(), DeployError> {
-        self.index_record_with(rec, Some(bytes))
+        self.index_record_checked(rec, looks_like_component(bytes))
     }
 
-    /// [`index_record`](Self::index_record) with the code bytes optional: `None` is for a
-    /// record whose code is already registered and whose imports are persisted.
-    fn index_record_with(
+    /// [`index_record`](Self::index_record) with the per-blob component verdict supplied by
+    /// the caller, so a load that indexes many records sharing one blob checks it once.
+    fn index_record_checked(
         &self,
         rec: &DeploymentRecord,
-        bytes: Option<&[u8]>,
+        is_component: bool,
     ) -> std::result::Result<(), DeployError> {
         // A record from before ADR-0024 retired the core-module path points at
         // core-module bytes (no source binding, not a component) — it would
         // 500-trap at invoke. Skip it at load with a clear message rather than
         // indexing a landmine that masquerades as healthy in discovery.
-        if let Some(bytes) = bytes {
-            if rec.source_sha256.is_none() && !looks_like_component(bytes) {
-                return Err(DeployError::InvalidComponent(
-                    "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
-                ));
-            }
+        if rec.source_sha256.is_none() && !is_component {
+            return Err(DeployError::InvalidComponent(
+                "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
+            ));
         }
-        let imports = if !rec.imports.is_empty() {
-            rec.imports.clone()
-        } else {
-            // Backward compatibility: older manifests didn't persist imports.
-            let bytes = bytes.ok_or_else(|| DeployError::Io("code bytes missing".into()))?;
-            let (_code, imports) = self.compile_code(bytes)?;
-            imports
-        };
+        // The persisted manifest is authoritative: an empty list means the verb imports
+        // nothing, so indexing never compiles.
+        let imports = rec.imports.clone();
         let limits = Limits {
             fuel: rec.fuel,
             memory_bytes: rec.memory_bytes,
@@ -698,5 +693,36 @@ impl WasmtimeExecutor {
             .imports(&self.ctx.engine)
             .map(|(name, _item)| name.to_string())
             .collect()
+    }
+}
+
+/// Per-load memo of stored blobs: each distinct `sha256` is read from the store at most
+/// once per load (startup, `reload_all`, a single-route reload) and its component verdict
+/// computed once, so every route sharing a blob gets the same result and a load's cost
+/// follows the number of distinct blobs rather than the number of verbs. Only the verdict
+/// is kept, not the bytes. It lives for one load only, so a replaced blob is never served
+/// stale.
+struct BlobMemo(std::collections::HashMap<String, BlobRead>);
+
+/// A blob read's outcome: whether it is a component, absent, or the read error text.
+type BlobRead = std::result::Result<Option<bool>, String>;
+
+impl BlobMemo {
+    fn new() -> Self {
+        Self(std::collections::HashMap::new())
+    }
+
+    /// Whether the blob is a component; `Ok(None)` when absent.
+    fn get(&mut self, store: &dyn crate::store::Store, sha: &str) -> BlobRead {
+        if let Some(hit) = self.0.get(sha) {
+            return hit.clone();
+        }
+        let fresh = match store.get_blob(sha) {
+            Ok(Some(b)) => Ok(Some(looks_like_component(&b))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        self.0.insert(sha.to_string(), fresh.clone());
+        fresh
     }
 }
