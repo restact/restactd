@@ -11,7 +11,12 @@
 #       verb invokes;
 #   (2) a validation TIMEOUT (operator window RESTACT_SOURCE_VALIDATE_WALL_MS, here the
 #       floor, 100 ms) is 503 `unavailable` + Retry-After and stores NOTHING -- it is
-#       not a verdict on the source, so it is not 422;
+#       not a verdict on the source, so it is not 422. Whether a real 250 KiB parse
+#       outlasts 100 ms depends on the CPU, so every such case here accepts EITHER outcome
+#       (success, or a well-formed 503 that changed nothing), judges it from ONE response,
+#       and the summary says which branch each case took. The deterministic timeout
+#       assertions (all four paths, both tiers, both backends) are the host tests in
+#       host/src/source_validate_budget_tests.rs, which shrink the window instead of racing it;
 #   (3) a genuine syntax error stays 422 `invalid-source`, also under the tiny window;
 #   (4) the window is operator-only: a bad / out-of-range value refuses to boot (below
 #       100, non-numeric, above the effective RESTACT_MAX_VERB_WALL_MS).
@@ -37,8 +42,38 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '${g:0:200}'";; esac; }
-nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '${g:0:200}'";; *) ok "$d";; esac; }
-hdr() { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@" | tr -d '\r')"; case "$(printf '%s' "$h" | tr 'A-Z' 'a-z')" in *"$w"*) ok "$d";; *) bad "$d — headers lacked '$w'";; esac; }
+
+# ---- single-response judging (restact#491) ------------------------------------------------
+# req <curl args...>: ONE request; sets R_CODE, R_HDR (lowercased headers) and R_BODY from it.
+req() {
+  local out; out="$(mktemp "$SCRATCH/resp.XXXXXX")"
+  R_CODE="$(curl -gs -o "$out" -D "$out.h" -w '%{http_code}' "$@")"
+  R_HDR="$(tr -d '\r' <"$out.h" 2>/dev/null | tr 'A-Z' 'a-z')"; R_BODY="$(cat "$out")"
+  rm -f "$out" "$out.h"
+}
+BRANCHES=()
+# snap <route>: everything stored for a verb (policy, history, code), for a before/after compare.
+snap() { local r="$1"; { curl -gs "$B/v1/$r/policy"; echo; curl -gs "$B/v1/$r/history"; echo; curl -gs "$B/v1/$r/code" | sha256sum; } 2>&1; }
+# judge <desc> <success-code> <snap-route|-> <before-snap> : judge the response held in R_*.
+# Success passes. A 503 passes only with Retry-After, type `unavailable` in a non-empty body,
+# and (when a route is given) an unchanged store. Anything else, 422 and 500 included, fails.
+judge() {
+  local d="$1" okc="$2" route="$3" before="$4"
+  if [ "$R_CODE" = "$okc" ]; then
+    ok "$d: succeeded in time ($R_CODE)"; BRANCHES+=("$d=success"); return
+  fi
+  if [ "$R_CODE" != 503 ]; then
+    bad "$d — wanted $okc or 503, got $R_CODE: ${R_BODY:0:160}"; return
+  fi
+  local problems=""
+  case "$R_HDR" in *"retry-after:"*) ;; *) problems="$problems no-Retry-After";; esac
+  [ -n "$R_BODY" ] || problems="$problems empty-body"
+  case "$R_BODY" in *unavailable*) ;; *) problems="$problems type-not-unavailable";; esac
+  case "$R_BODY" in *invalid-source*) problems="$problems invalid-source-verdict";; esac
+  if [ "$route" != "-" ] && [ "$(snap "$route")" != "$before" ]; then problems="$problems store-changed"; fi
+  if [ -z "$problems" ]; then ok "$d: timed out (503, Retry-After, unavailable, nothing changed)"; BRANCHES+=("$d=timeout")
+  else bad "$d — a 503 must carry Retry-After, type unavailable, a body, and change nothing; got:$problems: ${R_BODY:0:160}"; fi
+}
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; rm -rf "$SCRATCH"; test_host_kill_port; }
@@ -124,27 +159,18 @@ suite() {
   body "[$m] Python syntax error is invalid-source" "invalid-source" -X POST -H "$PY" --data-binary 'def invoke(i:' "$M?verb=sv:badpy2&kind=function&lang=text/x-python&$WALL"
 }
 
-# tiny_window_suite <label>: RESTACT_SOURCE_VALIDATE_WALL_MS=100 -- a timeout is 503, not 422.
+# tiny_window_suite <label>: RESTACT_SOURCE_VALIDATE_WALL_MS=100. Whether a ~250 KiB parse
+# outlasts 100 ms depends on the CPU (JS about 100 ms, Python 170-300 ms on pathfinder), so each
+# case takes ONE response and accepts success or a well-formed 503 that stored nothing.
 tiny_window_suite() {
-  local m="$1"
-  say "[$m] a validation timeout (window 100 ms) is 503 unavailable + Retry-After, stores nothing"
-  # A 250 KiB JS parse takes about 100 ms, so the 100 ms window may or may not elapse: the
-  # outcome is 201 or 503, never a 422 verdict, and a 503 stores nothing. (The Python cases
-  # below are the deterministic timeout assertions; both tiers share the validation path.)
-  local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs&kind=function&lang=text/javascript&$WALL")"
-  case "$c" in
-    201) ok "[$m] ~250 KiB JS at 100 ms validated in time (201)" ;;
-    503) ok "[$m] ~250 KiB JS at 100 ms timed out (503)"
-         hdr  "[$m] the JS 503 carries Retry-After" "retry-after:" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs3&kind=function&lang=text/javascript&$WALL"
-         code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/v1/sv:tjs/code" ;;
-    *)   bad "[$m] ~250 KiB JS at 100 ms must be 201 or 503, got $c" ;;
-  esac
-  nbody "[$m] a JS timeout is never an invalid-source verdict" "invalid-source" -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs4&kind=function&lang=text/javascript&$WALL"
-  code "[$m] ~250 KiB Python at 100 ms -> 503 (not 422)" 503 -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy&kind=function&lang=text/x-python&$WALL"
-  hdr  "[$m] the Python 503 carries Retry-After" "retry-after:" -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy2&kind=function&lang=text/x-python&$WALL"
-  body "[$m] the Python 503 is problem type unavailable" "unavailable" -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy3&kind=function&lang=text/x-python&$WALL"
-  code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/v1/sv:tpy/code"
-
+  local m="$1" r
+  say "[$m] a validation timeout (window 100 ms) is 201, or 503 unavailable + Retry-After storing nothing"
+  req -X POST -H "$JS" --data-binary @"$SCRATCH/big.js" "$M?verb=sv:tjs&kind=function&lang=text/javascript&$WALL"
+  judge "[$m] ~250 KiB JS at 100 ms" 201 - ""
+  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out JS verb -> 404" 404 "$B/v1/sv:tjs/code"
+  req -X POST -H "$PY" --data-binary @"$SCRATCH/big.py" "$M?verb=sv:tpy&kind=function&lang=text/x-python&$WALL"
+  judge "[$m] ~250 KiB Python at 100 ms" 201 - ""
+  [ "$R_CODE" = 503 ] && code "[$m] nothing stored: GET :code of the timed-out Python verb -> 404" 404 "$B/v1/sv:tpy/code"
 }
 
 # A small source can't plausibly exceed even a 100 ms window, but a loaded CI box can, so the
@@ -166,9 +192,9 @@ restart_keep() {
 }
 
 # write_timeouts <label> <env...>: every write that re-validates a stored/uploaded source
-# (PUT :policy, PUT :code, POST :rollback) is 503 + Retry-After when validation times out,
-# never a 500, and changes nothing. The big verbs are deployed at the default window, then the
-# host restarts on the same data dir with a 100 ms window.
+# (PUT :policy, PUT :code, POST :rollback) either succeeds or, when validation times out, is a
+# well-formed 503 that changes nothing (never a 422 or 500). The big verbs are deployed at the
+# default window, then the host restarts on the same data dir with a 100 ms window.
 write_timeouts() {
   local m="$1"; shift
   start_host "$@" || return
@@ -180,13 +206,16 @@ write_timeouts() {
   big_sha="$(sha256sum "$SCRATCH/big.py" | cut -d' ' -f1)"
   rb="{\"sha256\":\"$runner_sha\",\"sourceSha256\":\"$big_sha\",\"sourceMediaType\":\"text/x-python\"}"
   restart_keep RESTACT_SOURCE_VALIDATE_WALL_MS=100 "$@" || return
-  code "[$m] PUT policy of a big source verb -> 503 (not 500)" 503 -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
-  hdr  "[$m] the policy 503 carries Retry-After" "retry-after:" -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
-  code "[$m] PUT :code with a big source -> 503" 503 -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
-  hdr  "[$m] the :code 503 carries Retry-After" "retry-after:" -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
-  code "[$m] POST rollback to the big source -> 503" 503 -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
-  hdr  "[$m] the rollback 503 carries Retry-After" "retry-after:" -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
-  body "[$m] nothing changed: the verb still serves v2" "v2" "$B/v1/sv:rb?input=x"
+  local before
+  before="$(snap sv:pol)"
+  req -X PUT -H 'Content-Type: application/json' --data '{"execute":"public"}' "$B/v1/sv:pol/policy"
+  judge "[$m] PUT policy of a big source verb" 204 sv:pol "$before"
+  before="$(snap sv:rb)"
+  req -X PUT -H "$PY" --data-binary @"$SCRATCH/big.py" "$B/v1/sv:rb/code"
+  judge "[$m] PUT :code with a big source" 204 sv:rb "$before"
+  before="$(snap sv:rb)"
+  req -X POST -H 'Content-Type: application/json' --data "$rb" "$B/v1/sv:rb/rollback"
+  judge "[$m] POST rollback to the big source" 204 sv:rb "$before"
 }
 
 say "Build host"
@@ -215,6 +244,7 @@ boot_refused "explicit 5000 above a lowered RESTACT_MAX_VERB_WALL_MS (1000)" RES
 boot_refused "process backend: out-of-range" RESTACT_ISOLATION=process RESTACT_SOURCE_VALIDATE_WALL_MS=50
 
 echo
+echo "branches taken (timing-dependent cases): ${BRANCHES[*]:-none}"
 if [ "$FAIL" -eq 0 ]; then
   printf '\033[32mALL %d PASSED\033[0m\n' "$PASS"; exit 0
 else

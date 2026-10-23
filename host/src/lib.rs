@@ -161,6 +161,8 @@ mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
 #[cfg(test)]
+mod source_validate_budget_tests;
+#[cfg(test)]
 mod sec_principal_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
