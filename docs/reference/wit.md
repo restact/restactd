@@ -110,10 +110,10 @@ A completion request names the connector path, an optional system prompt, a list
 
 ## Stability
 
-The package is frozen at `0.1.0`. The declarations in `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) do not change, so components compiled today keep linking.
+The package is `0.1.0` and is not frozen yet. It freezes at the first public release. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the release the declarations in `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) do not change, so components compiled then keep linking. A breaking change after release means a new package version.
 
-New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an interface added after the freeze. Adding an import never breaks an existing component, because the host binds the superset world.
+New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface. Adding an import never breaks an existing component, because the host binds the superset world.
 
-A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method.
+A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host does not check linking at deploy: it accepts such a component, and every call to the verb then fails with a `500` whose text is "guest trapped", although no guest code ran.
 
-Choose the smallest world that covers what your verb does. The deploy step rejects a component whose imports are not granted to it.
+Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports a capability it is not granted.

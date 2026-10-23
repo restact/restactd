@@ -184,8 +184,11 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 
 ## Conventions & constraints
 
-- The WIT world `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) is frozen, so don't break it. New
-  capabilities arrive as new, individually gated worlds and interfaces.
+- The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen once outsiders build
+  against it, at the first public release. Until then a change needs the maintainer's approval, and a
+  breaking one lands as a single change set across every component built against the package. New
+  capabilities arrive as new, individually gated worlds and interfaces. See
+  [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend
   it through new `$defs`, then run the validator.
 - Design decisions are recorded in `spec/decisions/`, indexed in its README. When you make a

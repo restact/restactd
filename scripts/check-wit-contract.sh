@@ -32,6 +32,6 @@ if diff -u "$base" <(digest); then
   echo "WIT contract unchanged ($(wc -l < "$base" | tr -d ' ') files; comments and blank lines ignored)"
 else
   echo "ERROR: the WIT declarations changed (see the diff above). Only comment edits are allowed (ADR-0116)."
-  echo "       After an approved additive change, re-bless with: scripts/check-wit-contract.sh --update"
+  echo "       After a change Chris approved, re-bless with: scripts/check-wit-contract.sh --update"
   exit 1
 fi

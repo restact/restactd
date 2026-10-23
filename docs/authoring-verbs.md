@@ -1,7 +1,7 @@
 # Authoring verbs
 
 A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
-`wasm32-wasip2` WebAssembly component implementing the frozen
+`wasm32-wasip2` WebAssembly component implementing the
 [`rest-act:plugin@0.1.0`](../wit/world.wit) contract. You write it directly in Rust, or as a
 JavaScript or Python file that the host interprets through a shared runner component, with no
 toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).

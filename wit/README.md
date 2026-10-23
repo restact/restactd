@@ -2,8 +2,8 @@
 
 [`world.wit`](world.wit) defines `rest-act:plugin@0.1.0` — the contract every ACT verb
 implements. It is the single source of truth shared by the host (which generates host-side
-bindings) and the guest SDK (which generates guest-side bindings). As of Phase 3 the package is
-**frozen at `0.1.0`** (see [Versioning](#versioning)).
+bindings) and the guest SDK (which generates guest-side bindings). The package is `0.1.0` and
+freezes at outside adoption (see [Versioning](#versioning)).
 
 ## The worlds
 
@@ -81,7 +81,7 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is **frozen at `0.1.0`** (Phase 3; scope in [ADR-0116](../spec/decisions/0116-wit-freeze-scope.md)). The freeze split the earlier combined world — which
+The package is `0.1.0` and is **not frozen until outside adoption** (the first public release, or earlier if the maintainer declares it; rule in [ADR-0116](../spec/decisions/0116-wit-freeze-scope.md)). Until then a change to any file here needs the maintainer's approval, and a breaking change lands as one change set with every component built against the package. After adoption additions stay in `0.1.0` behind feature tokens, a breaking change needs a new package version, and `world.wit` is not edited. Phase 3 split the earlier combined world — which
 imported `compose` unconditionally, contradicting the "composition is optional and gated" design
 (ADR-0009) — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
 reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
@@ -90,5 +90,5 @@ instantiate verbs built against any world, since Wasmtime wires only the imports
 actually declares.
 
 Imports are designed so the WASI 0.3 async upgrade (`stream<T>` / `future<T>`) is a refactor, not a
-rewrite. Publishing the frozen package to an OCI registry via `wkg` is tracked as a release/tooling
-task (it needs registry credentials, so it is deferred to deployment rather than the freeze itself).
+rewrite. Publishing the package to an OCI registry via `wkg` is tracked as a release/tooling
+task (it needs registry credentials, so it is deferred to deployment).

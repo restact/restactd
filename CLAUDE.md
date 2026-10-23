@@ -181,11 +181,15 @@ features and runs against any compliant server.
 
 ## Conventions & constraints
 
-- **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` (`wit/world.wit`) is frozen — don't
-  break it. New capabilities are added **additively** in the same package (e.g. `wit/object.wit`'s
-  `object` interface + `plugin-object`/`plugin-object-compose` worlds, ADR-0023) so existing
-  components keep linking. No declaration in `world.wit` changes; comment-only edits are allowed until outside
-  adopters exist, then it is byte-unchanged (ADR-0116). The host binds the superset world.
+- **WIT package (ADR-0116).** `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first
+  public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
+  comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
+  (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
+  SDK and its vendored copy, both runners, the examples, conformance, docs and cheat-sheets, plus a
+  restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
+  interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
+  breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
+  binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
 - **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you

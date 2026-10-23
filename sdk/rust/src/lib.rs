@@ -58,7 +58,7 @@
 /// imports EXACTLY the capabilities it declares; each arm emits the same `invoke`
 /// export, so exactly one is ever compiled.
 ///
-/// The WIT is **vendored** under `sdk/rust/wit/` (a verbatim copy of the frozen
+/// The WIT is **vendored** under `sdk/rust/wit/` (a verbatim copy of the
 /// `rest-act:plugin@0.1.0` contract) and referenced by the crate-relative `path:
 /// "wit"`, so the crate builds standalone — independent of the repo layout, and
 /// publishable. `make check-sdk-wit` guards it against drift from the canonical

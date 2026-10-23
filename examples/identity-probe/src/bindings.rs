@@ -106,7 +106,7 @@ pub mod rest_act {
         /// audit logging, per-user data keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
-        /// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
+        /// like `object` (ADR-0023): the existing `host`/`compose`/`types` interfaces and
         /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///

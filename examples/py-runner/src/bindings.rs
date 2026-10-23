@@ -186,7 +186,7 @@ pub mod rest_act {
         /// (host-spliced, ADR-0094 D7).
         ///
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
-        /// package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the frozen
+        /// package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the existing
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
         /// world.wit keep their contract, so already-compiled components keep linking.
         /// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
@@ -616,7 +616,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` (ADR-0023) and `identity` (ADR-0027): the
-        /// frozen `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
+        /// existing `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
         /// worlds in world.wit keep their contract, so already-compiled components keep
         /// linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
         /// `event` can reach it, exactly as for `compose`/`object`.
@@ -753,7 +753,7 @@ pub mod rest_act {
         /// previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
         /// specified.
         ///
-        /// Added as a NEW, separately-gated interface in the SAME package: the frozen
+        /// Added as a NEW, separately-gated interface in the SAME package: the existing
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
         /// in world.wit keep their contract, so already-compiled components keep linking (their
         /// imports are untouched). Deny-by-default falls out for free: only a verb whose
@@ -1720,7 +1720,7 @@ pub mod rest_act {
             /// object has no binary value or the caller may not read it (object-level read
             /// policy, same gate as `get`). Lets a verb transform stored media at read time
             /// (e.g. an `avatar:get` accessor) — the verb's OUTPUT is already binary, so no
-            /// write capability is needed. An ADDITIVE method on the frozen interface (the
+            /// write capability is needed. An ADDITIVE method on the existing interface (the
             /// `identity.groups` precedent); advertised as the `object-binary` feature.
             pub fn get_bytes() -> Option<(_rt::String, _rt::Vec<u8>)> {
                 unsafe {
@@ -2154,7 +2154,7 @@ pub mod rest_act {
         /// audit logging, per-user data keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
-        /// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
+        /// like `object` (ADR-0023): the existing `host`/`compose`/`types` interfaces and
         /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///

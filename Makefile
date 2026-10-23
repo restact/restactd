@@ -192,7 +192,7 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
 .PHONY: check-wit-contract
-check-wit-contract: ## Fail on any wit/ declaration change (comments and blank lines are free); re-bless an approved additive change with scripts/check-wit-contract.sh --update (restact#374)
+check-wit-contract: ## Fail on any wit/ declaration change (comments and blank lines are free); re-bless a change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
 	./scripts/check-wit-contract-selftest.sh
 	./scripts/check-wit-contract.sh
 

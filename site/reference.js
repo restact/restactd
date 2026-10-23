@@ -1,5 +1,5 @@
 // REST:ACT reference page — the "live" parts: the running host's discovery
-// document, a conformance self-check derived from it, and the frozen WIT
+// document, a conformance self-check derived from it, and the WIT
 // contract rendered inline. Same-origin fetches only (the site is served by the
 // host), so no base-URL field is needed.
 "use strict";
@@ -115,7 +115,7 @@ function renderSelfCheck(features) {
     .map((f) => `<span class="pill">${esc(f)}</span>`).join("");
 }
 
-// ---- WIT contract, rendered inline from the frozen source --------------------
+// ---- WIT contract, rendered inline from the source --------------------
 
 const WIT_KEYWORDS = /\b(package|world|interface|import|export|use|type|record|variant|enum|flags|resource|func|static|constructor|include|as)\b/g;
 const WIT_TYPES = /\b(result|option|list|tuple|stream|future|string|bool|char|u8|u16|u32|u64|s8|s16|s32|s64|f32|f64)\b/g;
@@ -137,7 +137,7 @@ function highlightWit(src) {
 
 async function loadWit() {
   const el = $("wit-src");
-  // The frozen core (world.wit) plus the additive object-data capability
+  // The core (world.wit) plus the additive object-data capability
   // (object.wit; ADR-0023), shown as the one package the host actually binds.
   const parts = await Promise.all(
     ["/wit/world.wit", "/wit/object.wit"].map((u) =>
