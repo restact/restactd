@@ -290,6 +290,7 @@ mod tests {
     /// host-name bind meets in practice (IPv6 disabled, a sandbox that refuses a family, a down
     /// interface) are connect failures, not answers.
     #[test]
+    #[cfg(target_os = "linux")] // the errno numbers are Linux's
     fn every_connect_errno_moves_on_to_the_next_address() {
         for (name, errno) in [("EPERM", 1), ("EACCES", 13), ("EAFNOSUPPORT", 97), ("ENETDOWN", 100)] {
             let e = ureq::Error::Io(std::io::Error::from_raw_os_error(errno));
@@ -299,6 +300,7 @@ mod tests {
 
     /// The same, through the walk: a connect failure on [::1] reaches 127.0.0.1.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_connect_errno_on_the_first_address_reaches_the_second() {
         for errno in [1, 13, 97, 100] {
             let mut seen = 0;
@@ -318,5 +320,18 @@ mod tests {
             assert!(r.is_ok(), "os error {errno}: {:?}", r.err().map(|f| f.msg));
             assert_eq!(seen, 2, "os error {errno}");
         }
+    }
+
+    /// A failure on a connection that was already made, or a spent budget, decides the address:
+    /// the walk does not move on.
+    #[test]
+    fn a_failure_after_connecting_or_a_timeout_does_not_move_on() {
+        use std::io::ErrorKind::*;
+        for kind in [ConnectionReset, ConnectionAborted, BrokenPipe, UnexpectedEof] {
+            let e = ureq::Error::Io(std::io::Error::from(kind));
+            assert!(!super::no_connection(&e), "{kind:?} must decide the address");
+        }
+        let e = ureq::Error::Timeout(ureq::Timeout::Global);
+        assert!(!super::no_connection(&e), "a global timeout must decide the address");
     }
 }
