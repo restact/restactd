@@ -8,9 +8,16 @@
 //! The API is not yet a promise to outside users.
 
 pub mod discovery;
+pub mod exit;
 pub mod host;
+pub mod output;
 pub mod problem;
 pub mod route;
+
+/// The `restact` command line's config, credentials and target resolution.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod config;
 
 /// A request-capturing mock host for tests, behind the `testing` feature.
 #[cfg(feature = "testing")]

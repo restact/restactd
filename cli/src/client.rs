@@ -1,0 +1,198 @@
+//! The CLI's HTTP layer: one client that never follows a redirect, caps every body while it is
+//! being read, and maps every failure to a [`CliError`] with the documented exit code.
+//!
+//! This is separate from `restact::host::HostClient`, which follows up to five redirects and
+//! reads whole bodies; the MCP bridge keeps that behaviour. Redirects stay off here so a bearer
+//! can never reach a second origin (cli.md 3.3).
+
+use restact::exit;
+use restact::output::{sanitize_line, sanitize_text};
+use restact::problem::Problem;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// A failed command: the exit code, what to tell the user, and the server's answer when there was one.
+#[derive(Debug)]
+pub struct CliError {
+    pub exit: u8,
+    pub status: Option<u16>,
+    pub problem: Option<Value>,
+    pub message: String,
+}
+
+impl CliError {
+    pub fn new(exit: u8, message: impl Into<String>) -> CliError {
+        CliError {
+            exit,
+            status: None,
+            problem: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn usage(message: impl Into<String>) -> CliError {
+        CliError::new(exit::USAGE, message)
+    }
+
+    pub fn transport(message: impl Into<String>) -> CliError {
+        CliError::new(exit::TRANSPORT, message)
+    }
+
+    /// The `{"error": {...}}` document `--json` prints.
+    pub fn envelope(&self) -> Value {
+        let mut e = serde_json::Map::new();
+        e.insert("exit".into(), json!(self.exit));
+        if let Some(s) = self.status {
+            e.insert("status".into(), json!(s));
+        }
+        if let Some(p) = &self.problem {
+            e.insert("problem".into(), p.clone());
+        }
+        e.insert("message".into(), json!(self.message));
+        json!({ "error": Value::Object(e) })
+    }
+}
+
+impl From<anyhow::Error> for CliError {
+    fn from(e: anyhow::Error) -> CliError {
+        CliError::usage(format!("{e:#}"))
+    }
+}
+
+/// A 2xx reply with its body read in full (within the cap).
+pub struct Reply {
+    pub body: Vec<u8>,
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    bearer: Option<String>,
+    max_bytes: u64,
+    verbose: bool,
+}
+
+impl Client {
+    pub fn new(
+        base: &str,
+        bearer: Option<String>,
+        timeout: Duration,
+        max_bytes: u64,
+        verbose: bool,
+    ) -> Result<Client, CliError> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10).min(timeout))
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        // A plain-http target never goes through an ambient proxy, which would see the bearer.
+        if restact::host::bypasses_ambient_proxy(base) {
+            builder = builder.no_proxy();
+        }
+        let http = builder
+            .build()
+            .map_err(|e| CliError::usage(format!("cannot build the HTTP client: {e}")))?;
+        Ok(Client {
+            http,
+            base: base.trim_end_matches('/').to_string(),
+            bearer,
+            max_bytes,
+            verbose,
+        })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// `GET {base}{path}`. A 2xx comes back as a [`Reply`]; every other outcome is a [`CliError`].
+    pub async fn get(&self, path: &str) -> Result<Reply, CliError> {
+        let url = format!("{}{path}", self.base);
+        if self.verbose {
+            eprintln!("> GET {}", restact::output::sanitize(&url));
+        }
+        let mut req = self.http.get(&url);
+        if let Some(t) = &self.bearer {
+            req = req.bearer_auth(t);
+        }
+        let mut resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let status = resp.status().as_u16();
+        if self.verbose {
+            eprintln!("< {status}");
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if resp.content_length().is_some_and(|n| n > self.max_bytes) {
+            return Err(self.too_large());
+        }
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| self.transport_error(&e))? {
+            if (body.len() + chunk.len()) as u64 > self.max_bytes {
+                return Err(self.too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if (200..300).contains(&status) {
+            return Ok(Reply { body });
+        }
+        if (300..400).contains(&status) {
+            let to = location
+                .map(|l| format!(" to {}", sanitize_line(&l)))
+                .unwrap_or_default();
+            let mut e = CliError::new(
+                exit::for_http_status(status),
+                format!("the server answered {status} and redirects{to}; restact does not follow redirects"),
+            );
+            e.status = Some(status);
+            return Err(e);
+        }
+        let problem = Problem::from_http(status, content_type.as_deref(), &body);
+        // The title is one line; the detail may span lines but is cleaned of bidi and format characters.
+        let head = problem
+            .restact_code
+            .as_deref()
+            .or(problem.title.as_deref())
+            .unwrap_or("unknown");
+        let message = format!(
+            "{} (HTTP {}): {}",
+            sanitize_line(head),
+            problem.status.unwrap_or(0),
+            sanitize_text(problem.detail.as_deref().unwrap_or(""))
+        );
+        let mut e = CliError::new(exit::for_http_status(status), message);
+        e.status = Some(status);
+        e.problem = Some(problem.raw);
+        Err(e)
+    }
+
+    fn too_large(&self) -> CliError {
+        CliError::transport(format!(
+            "the response is larger than --max-bytes ({} bytes)",
+            self.max_bytes
+        ))
+    }
+
+    fn transport_error(&self, e: &reqwest::Error) -> CliError {
+        let why = if e.is_timeout() {
+            "the request timed out"
+        } else if e.is_connect() {
+            "connection failed"
+        } else if e.is_body() || e.is_decode() {
+            "the response could not be read"
+        } else {
+            "the request failed"
+        };
+        let mut msg = format!("cannot reach {}: {why}", self.base);
+        if e.is_connect() && self.base == restact::config::DEFAULT_URL {
+            msg.push_str("; no server is named, so the default was used. Name one with --url, or run `restact context add NAME --url URL --use`");
+        }
+        CliError::transport(msg)
+    }
+}

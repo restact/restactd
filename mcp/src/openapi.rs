@@ -464,12 +464,12 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// whole M6 resolution chain (module doc), reachable with an attacker-influenceable URL
 /// (`resolve_advertised`'s discovery-advertised `service.openapi` passes a compromised
 /// host's own claim through verbatim) at startup AND, while unresolved, on every
-/// `tools/list`. Hardened accordingly: `restact::host::http_client` bounds connect/total
-/// time and redirect count (shared with `HostClient` so this can't regress by hand-
-/// rolling a bare client), and `read_capped_body` bounds the body actually buffered in
+/// `tools/list`. Hardened accordingly: `restact::host::http_client_for` bounds connect/total
+/// time and redirect count and skips an ambient proxy for an http URL (shared with
+/// `HostClient` so this can't regress by hand-rolling a bare client), and `read_capped_body` bounds the body actually buffered in
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
-    let client = restact::host::http_client()?;
+    let client = restact::host::http_client_for(Some(url), restact::host::REQUEST_TIMEOUT)?;
     let response = client.get(url).send().await?;
     let status = response.status();
     if !status.is_success() {
