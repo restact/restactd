@@ -46,6 +46,11 @@ makes it. An agent that needs one stops and escalates. Doc comments are part of 
 and flow into generated bindings, so even a comment edit moves the vendored copy and the committed
 bindings.
 
+`scripts/check-wit-contract.sh` enforces the declaration part of this rule. It compares every
+`wit/*.wit` file, with comments and blank lines stripped, against `wit/.contract-baseline`, and it
+fails `make ci-static` and CI's `static` job on any difference (restactd #374). Re-blessing the
+baseline is part of the change and needs the same approval.
+
 A change is one of two kinds:
 
 - **Additive.** A new function on an existing interface, or a new interface, world, or type in the
@@ -75,7 +80,12 @@ against the new. The set covers:
    with this change and merged in step;
 8. the plugin cheat-sheets (`make plugins-sync`, `make plugins-check`) and `docs/`.
 
-Verbs already stored on a host must be redeployed after such a change; D4 says why.
+After such a change, a stored component verb must be rebuilt and redeployed if it imports a
+declaration the change touched; one that imports none of them keeps linking. A stored script verb
+keeps the runner blob it was deployed with (`host/src/wasm_exec/deploy.rs:707`), and both runners
+are built against the superset world `plugin-object-compose-event-llm`, so in practice every stored
+script verb must be redeployed to pick up the rebuilt runner. D4 says what happens to one that is
+not.
 
 ### D4. What happens to a stored verb after a breaking change
 
@@ -90,7 +100,11 @@ This is the reference host's behaviour today, read from the code. It is poor, an
   (`host/src/http_util.rs:89`), although no guest code ran.
 - **Every later call.** Only a success is cached (`host/src/wasm_exec.rs:411`), so each call loads
   the component again, and compiles it again when the compile cache is off or cold, while holding the
-  pre-instantiation cache's lock.
+  pre-instantiation cache's lock (`:398`). With the in-process backend there is one such lock per
+  host and every component or script verb call takes it, so all of them wait behind the reload, not
+  only calls to the broken verb. Under process isolation each call runs in a fresh worker that
+  loads its component anyway, so the cost there is the repeated failed load. #625 keeps such a
+  component from being stored, and #626 caches the link failure for one already stored.
 - **Script verbs.** A script verb's record names the runner blob it was deployed with
   (`host/src/wasm_exec/deploy.rs:707`), so a stored JavaScript or Python verb keeps its old runner.
   After a breaking change that runner fails to link the same way until the verb's source is
@@ -100,9 +114,9 @@ This is the reference host's behaviour today, read from the code. It is poor, an
   (`host/src/wasm_exec/deploy.rs:445`, and `:813` for a runner). A component built against a WIT this
   host does not bind is accepted with `201` and fails only when first called. That contradicts the
   draft's rule that an unsupported import is refused at upload and never left as a silent link
-  failure, and the claim in `docs/reference/wit.md` that such a component cannot link.
-- Both executor backends behave the same, because the process-isolation worker runs the same
-  `invoke_core`.
+  failure.
+- Both executor backends give the same answers, because the process-isolation worker runs the same
+  `invoke_core`. They differ only in what the repeated load costs, as above.
 
 Restactd [#625](https://github.com/stackumi/restactd/issues/625) (refuse a component that does not link against the host world at deploy and runner registration) and [#626](https://github.com/stackumi/restactd/issues/626) (report a stored verb that no longer links, and stop recompiling it on every call) fix this before adoption.
 
@@ -141,20 +155,23 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
   restact-specs PR merged in step.
 - Text that calls the WIT frozen today (`CLAUDE.md`, `host/CLAUDE.md`, the agent files,
   `docs/reference/wit.md`, the plugin cheat-sheets) is rewritten to this rule.
-- The release checklist gains one item: record the adoption date here.
+- The freeze itself is [#627](https://github.com/stackumi/restactd/issues/627), a sub-issue of the
+  first-release checklist [#628](https://github.com/stackumi/restactd/issues/628). It records the
+  adoption date here, adds a byte gate on `world.wit` and its `sdk/rust/wit/` copy, switches the
+  docs to the post-adoption rule, and confirms that restact-specs' same-version rule binds.
 - The host's handling of a verb that no longer links (D4) needs the follow-ups below before
   adoption, because after it a host upgrade is how outside verbs would meet a changed WIT.
 
-Follow-ups, filed as issues:
+Follow-ups:
 
 1. [#625](https://github.com/stackumi/restactd/issues/625): refuse a component that does not link
    against the host world at deploy and runner registration.
 2. [#626](https://github.com/stackumi/restactd/issues/626): report a stored verb that no longer
    links, and stop recompiling it on every call.
-3. `docs/reference/wit.md` describes today's behaviour and is updated when #625 and #626 land.
+3. `docs/reference/wit.md` describes today's behaviour. The PRs that close #625 and #626 update it.
 4. A restact-specs clarification, which needs Chris's approval: the draft's "MUST NOT make a
    breaking change under the same package version" binds from adoption, so that D3 does not
-   contradict it.
+   contradict it. #627 carries it.
 
 ## Channel reach
 
@@ -165,12 +182,14 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
 
 ## Residual risk
 
-1. No gate checks the contract. A declaration change is caught only in review; the drift checks
-   compare copies, not the contract. A check that compares the WIT with comments stripped against a
-   pinned baseline would close this.
+1. The contract gate (D2) catches a declaration change, but a re-bless of `wit/.contract-baseline`
+   is one command, and the gate cannot tell whether Chris approved it; review has to. The gate
+   ignores comments, so before adoption a comment edit under `wit/` is also caught only in review.
+   `world.wit` has no byte gate until #627 adds one at the freeze.
 2. Until #625 and #626 land, a verb that no longer links is accepted, listed and answered with a
-   misleading `500`, and each call repeats the load.
-3. The draft's same-version rule and D3 disagree until follow-up 4 lands.
+   misleading `500`, and each call repeats the load, which on the in-process backend stalls every
+   other component and script verb call on the host.
+3. The draft's same-version rule and D3 disagree until #627 confirms the rule binds from adoption.
 4. How a host serves two package versions after adoption is not designed.
 
 ## References
@@ -179,5 +198,5 @@ call the WIT frozen. A breaking change made under D3 reaches every channel and s
   [ADR-0025](0025-python-scripting-tier-monty.md), [ADR-0061](0061-atomic-conditional-writes-and-cas.md),
   [ADR-0071](0071-verb-object-query.md), [ADR-0080](0080-verb-self-path.md),
   [ADR-0115](0115-restact-naming-restactd-spec-split-extensions.md)
-- restactd #351, #621
+- restactd #351, #374, #621, #625, #626, #627, #628
 - restact-specs draft, §WIT contract

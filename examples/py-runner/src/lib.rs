@@ -7,7 +7,7 @@
 //! interpreter — never compiled on the host), inside the same wasmtime sandbox
 //! and fuel/epoch/memory limits as any verb.
 //!
-//! Frame (host → runner) — identical to the JS runner (ADR-0024), so the frozen
+//! Frame (host → runner) — identical to the JS runner (ADR-0024), so the 0.1.0
 //! `invoke(payload)` carries both the script and the request input without a new
 //! WIT import:
 //!

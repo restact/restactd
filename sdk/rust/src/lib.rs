@@ -1,6 +1,6 @@
 //! `restact-sdk` — ergonomic Rust authoring for REST:ACT verbs.
 //!
-//! A verb is a `wasm32-wasip2` component targeting the frozen
+//! A verb is a `wasm32-wasip2` component targeting the
 //! `rest-act:plugin@0.1.0` contract. Writing one by hand means a per-crate
 //! `bindings` module (cargo-component) and the raw generated `Guest` trait. This
 //! crate generates the `wit-bindgen` bindings ONCE, exposes the host capabilities

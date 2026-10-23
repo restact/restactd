@@ -46,10 +46,12 @@ Two functions join the existing `object` interface. Proposed text for `wit/objec
     /// Afterwards it reads as a property that was never set: none, or, for an
     /// `inherit` property, the inherited value or its default. Authorized
     /// exactly as `set` of the same name. Returns an error on a write-ACL denial
-    /// (`forbidden`), a `final` property that is set (`property-final`), or a
-    /// `this` that holds no data (`not-found`). Removing a property that is not
-    /// set succeeds and changes nothing. The host persists the removal only if
-    /// the whole invocation succeeds.
+    /// (`forbidden`), a `final` property that is set (`property-final`), or an
+    /// instance-scoped name on a `this` that holds no data (`not-found`). A
+    /// `shared`-scoped name is removed from the verb's shared state, where
+    /// `set` writes it. Removing a property that is not set succeeds and
+    /// changes nothing. The host persists the removal only if the whole
+    /// invocation succeeds.
     remove: func(name: string) -> result<_, invocation-error>;
 
     /// Remove a data property of ANOTHER object by path (ADR-0127, feature
@@ -76,15 +78,22 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    neither of the mount-reserved names `value` and `version`
    ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
-   `remove-at` also refuses a `shared`-scoped property, as `set-at` does. A bound `remove` of a
-   `shared`-scoped property removes it from the verb's shared state, where a bound `set` writes it.
-4. An object is stored at the path in the invocation's view (committed state plus this invocation's
-   buffered writes), else `not-found`.
+   A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
+4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
+   view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
+   instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
+   `remove` of a `shared`-scoped name skips this step. Its target is the verb's shared state, which
+   the host keeps under the storage key `@shared/<def>`, keyed on the definition path the verb is
+   deployed at, not on `this` (`ObjData::def_path`, `host/src/wasm_exec.rs`). That state is not an
+   object, so neither `this` nor the shared state has to exist; a shared state that does not hold
+   the name is left alone at step 7.
 5. Authority, exactly as for `set` of that name: the object's `write` grant, the property's declared
    write ACL ([ADR-0112](0112-property-acl-only-narrows.md)), and the credential's own bounds
-   ([ADR-0092](0092-path-scoped-sub-tokens.md), [ADR-0109](0109-delegated-tokens.md)). A refused
-   caller who may read the object gets `forbidden`. One who may not gets `not-found`, the answer at
-   a path with no object (the draft's non-reader rule).
+   ([ADR-0092](0092-path-scoped-sub-tokens.md), [ADR-0109](0109-delegated-tokens.md)). For a
+   `shared`-scoped name no object grant applies, as for `set`: the declared write ACL decides, with
+   `owner` meaning the declaration's owner, and a verb cannot remove another verb's shared state. A
+   refused caller who may read the object gets `forbidden`. One who may not gets `not-found`, the
+   answer at a path with no object (the draft's non-reader rule).
 6. A `final` property that is set gives `property-final`.
 7. The removal is recorded: buffered for a bound `remove` (and for any removal at
    `atomic-invocation`), committed at once for a foreign `remove-at`. Whether it removes anything is
@@ -96,9 +105,14 @@ on what is stored for a caller who lacks authority.
 
 **Not included: `remove-at-if`.** No consumer asked for a conditional removal, and both #197 cases
 are one-time migrations. It would be refused at `atomic-invocation` as `set-at-if` is, for the same
-reason. Existing compare-and-swap loops already see a removal correctly: after it, `set-at-if` with
-`expected = none` succeeds and one holding the old value gets `precondition-failed`. A conditional
-removal can be added later as one more function with its own token.
+reason. Existing compare-and-swap loops already see a removal correctly, because `set-at-if`
+compares `expected` with what `get-at` returns for that caller (`check_precondition`,
+`host/src/wasm_exec/data.rs`). After a removal that is none for an ordinary property, so
+`expected = none` succeeds. For an `inherit` property it is the inherited value or the default, so
+`expected = none` succeeds only when neither exists, and `expected` must otherwise name that value.
+An `expected` holding the removed value gets `precondition-failed`, unless that value is also what
+`get-at` now returns. A conditional removal can be added later as one more function with its own
+token.
 
 ### D2. The data plane: `null` in a `PUT` removes
 
@@ -153,10 +167,18 @@ cannot remove at all. A malicious request removes only within its own write auth
 `$policy` case is gated as a rewrite (D4). An `inherit` property that falls back after a removal
 shows its ancestor's value only to a caller who may read that ancestor, as today.
 
-A host without `object-remove` refuses to deploy a component that imports `remove` or `remove-at`
-(the draft's `501` `unsupported-feature`). The reference host does not yet check this at deploy
-([ADR-0116](0116-wit-freeze-scope.md) D4, restactd #625): on a host that predates this ADR, such a component is
-accepted and fails at its first call. Clients and the SDK gate on the token.
+A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
+with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
+and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host checks
+imports by interface name only and does not yet refuse an unbound function
+([ADR-0116](0116-wit-freeze-scope.md) D4). restactd
+[#625](https://github.com/stackumi/restactd/issues/625) adds that refusal; until it lands, a
+reference host without the token accepts such a component, which fails at its first call.
+
+A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
+Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse
+to deploy or invoke the verb, and it SHOULD answer `501` `unsupported-feature`. That rule is unchanged here; the reference host
+does not read `requiresFeatures` today. Clients and the SDK gate on the token.
 
 A host without `put-null-removes` answers a `null` member with `400`, as today. The draft should
 also forbid storing a `null` member as a value on any server, since coercing `null` to a string is
@@ -188,9 +210,27 @@ removal would make an object the host would not have let anyone create:
 - on a host with governed creation, a path no governing anchor reaches: the governed-creation `403`
   of ADR-0085.
 
-These refusals come after the authority decision, so a caller without authority sees only that
-refusal, and each matches what the same request gets at a free path. A deliberate widening stays
-possible with an explicit `$policy` rewrite.
+These refusals come after the authority decision, so a caller without authority gets only the
+authority answer, or the non-reader answer if it may not read. Each is decided on the path and on
+the policy the write would leave the object with, whatever is stored there: on these paths the host
+refuses any write that would leave an object without a policy of its own.
+
+At a free path there is no policy to remove. A `PUT` whose only member is `"$policy": null` is
+`PUT {}` (D2), and it gets `PUT {}`'s answer there:
+
+- On the connector prefix, and on a path no governing anchor reaches on a host with governed
+  creation, that answer is the same refusal, because the creating write carries no `$policy` of its
+  own.
+- On a secrets-mount path, the host stamps the owner-only birth policy into the creating write
+  before its gates run (`write_object_props_held`, `host/src/wasm_exec/data.rs`). The creation gate
+  (`check_creation_gate`) and the manage gates then judge the request as carrying that policy, as
+  they judge `PUT {}` there. If they admit it, it creates an empty slot owned by the caller, with
+  the birth policy and no value. So on the mount the answer depends on what is stored: `422` at an
+  existing slot, a create at a free one. Neither leaves a policy-less slot.
+- Elsewhere it runs the creation gate with no `$policy` of its own and no manage gate, and it
+  creates an empty object owned by the caller, with no policy of its own.
+
+A deliberate widening stays possible with an explicit `$policy` rewrite.
 
 ### D5. Consistency
 
@@ -220,7 +260,9 @@ A removal joins the invocation's write set like a `set` of the same name.
   or one removal of a property that is present in the fresh state. A removal of a property that is
   absent at commit has no effect. If every name in a commit was dropped or had no effect, nothing is
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
-  not exist creates no object.
+  not exist creates no object. This depends on the #612 fix landing first: the `admitted.is_empty()`
+  early return that restactd PR #615 adds to `persist_object_data` (`host/src/wasm_exec.rs`).
+  Without it, a bound commit whose every name was dropped is still stored and stamped.
 - **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
   sets and removals is checked on its result.
 
@@ -244,6 +286,10 @@ An effective removal is a change.
 - It never deletes the object, even when it removes the last data member. `$owner` and provenance
   remain, so a `GET` still answers `200` with whatever members the caller may read. `DELETE` is the
   way to delete an object.
+- An object left with no member a caller may read is listed only to its owner. The `GET /v1`
+  listing, `query` pages and `shape` children already apply that rule to an object with no readable
+  property (`query_objects_capped` and `shape` in `host/src/wasm_exec/data.rs`), so a removal that
+  empties an object drops it from every other caller's listing.
 
 ### D7. Runners, SDK and native verbs
 
@@ -268,14 +314,18 @@ A separate restact-specs PR, after Chris approves this ADR:
 2. `registries/capability-interfaces.md`: the `rest-act:plugin/object` row adds `remove` and
    `remove-at`.
 3. §Object Data Access: bullets for `remove` and `remove-at` (D1's order of checks, `not-found` on a
-   missing object, the `object-remove` token).
-4. §Refusing a caller who may not read: add `remove` and `remove-at` to the covered writes, and give
+   missing object, the `object-remove` token, and the `403` `disallowed-import` refusal of D3 by a
+   server with `object-data-access` but without `object-remove`).
+4. §Declared Data Properties: the definition of `final` covers "a write to a value that is already
+   set". Extend it to a removal of a value that is already set, so the `property-final` `409` for a
+   removal has a normative source.
+5. §Refusing a caller who may not read: add `remove` and `remove-at` to the covered writes, and give
    their free-path answer as `not-found`, since a removal never creates.
-5. §Object data (the noun) and §Native representation: D2's `null` rule under `put-null-removes`,
+6. §Object data (the noun) and §Native representation: D2's `null` rule under `put-null-removes`,
    including the `$policy` and `$owner` cases, and a rule that no server stores a `null` member as a
    value.
-6. The WIT appendix: the `object` function list adds `remove` and `remove-at`.
-7. §Consistency and §Publishing events: a removal is part of the write set, and an effective one is
+7. The WIT appendix: the `object` function list adds `remove` and `remove-at`.
+8. §Consistency and §Publishing events: a removal is part of the write set, and an effective one is
    a change (`onChange`).
 
 In this repository, the `featureToken` enum in `openapi/x-restact-extension.schema.json` gains both
@@ -345,7 +395,8 @@ the store and cross-node cases.
   nothing changes. Reserved and mount-reserved names are refused at the verb tier.
 - **`$policy`.** An owner removes an ungoverned object's policy and an anonymous read then succeeds
   under the default. A governed descendant's removal needs the anchor owner; a marked anchor's needs
-  its own owner and ungoverns its policy-less descendants. D4's three refusals hold.
+  its own owner and ungoverns its policy-less descendants. D4's three refusals hold, and an
+  all-`null` `PUT` at a free secrets-mount path creates a birth-stamped slot.
 - **Non-reader.** `remove-at` on an existing object the caller may neither read nor write gives the
   status, code and message of a free path (`not-found`); a `null` `PUT` gets the creation answer.
 - **Consistency.** Default level: a buffered `remove` is discarded on a trap and a foreign
@@ -383,10 +434,17 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 1. **Accidental widening on the data plane.** A client that builds merge patches by habit can send
    `"$policy": null` and widen access, within its own authority. D4's gates bound it to callers who
    could rewrite the policy anyway; nothing stops an authorized caller from doing it by mistake.
-2. **Deploy-time gap.** Until restactd [#625](https://github.com/stackumi/restactd/issues/625) lands, a component importing `remove` deploys
-   on an older reference host and fails at its first call with a misleading `500`.
-3. **Old script verbs.** A script verb deployed before the runner gained `remove` fails with a
-   script error if its source starts calling it without a redeploy. The fix is the redeploy.
+2. **Deploy-time gap.** Until restactd [#625](https://github.com/stackumi/restactd/issues/625)
+   lands, a component importing `remove` deploys on a reference host without `object-remove`,
+   instead of getting D3's `403`, and fails at its first call with a misleading `500`.
+3. **Script verbs and runner builds.** A script verb is not import-checked: its runner is. A
+   JavaScript or Python verb that calls `obj.remove` deploys on any host with that tier, and if its
+   runner lacks the method the call fails with a script error, not at deploy. That happens on a host
+   without `object-remove`, and on a host with the token whose runner file is an older build, since
+   the host advertises the token without checking the runner it loaded. Clients gate on the token,
+   and operators rebuild both runners with the host. A verb deployed before the runner gained the
+   method never calls it, because changing its source is a redeploy, which picks up the current
+   runner.
 4. **Change events name no property.** A subscriber that cares which property went must re-read and
    compare, as it already must for a set.
 5. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
@@ -394,7 +452,8 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 
 ## References
 
-- restactd #197, #612; the restact-specs non-reader rule (§Refusing a caller who may not read)
-- ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0099, 0111,
-  0112, 0116 and 0120, linked where the text cites them
+- restactd #197, #612 (fixed by PR #615), #625; the restact-specs non-reader rule (§Refusing a
+  caller who may not read), §WIT contract and §Declared Data Properties
+- ADR-0023, 0031, 0033, 0037, 0039, 0046, 0061, 0062, 0064, 0072, 0085, 0087, 0094, 0095, 0099,
+  0111, 0112, 0116 and 0120, linked where the text cites them
 - RFC 7396, JSON Merge Patch

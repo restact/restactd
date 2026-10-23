@@ -116,4 +116,4 @@ New capabilities arrive as additions in the same package: a new interface in its
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method. The host does not check linking at deploy: it accepts such a component, and every call to the verb then fails with a `500` whose text is "guest trapped", although no guest code ran.
 
-Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports a capability it is not granted.
+Choose the smallest world that covers what your verb does. The deploy step rejects a component that imports something outside the host's allow-list, and `llm` when `llm-connector` is not enabled. A grant withheld from a verb, such as `?object=deny`, is not checked at deploy; it is enforced at call time.

@@ -1796,7 +1796,7 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's group memberships (the `groups` claim or the trusted
             /// forwarded-groups header; ADR-0032 `group:` matcher), or empty. Added
-            /// additively post-freeze (ADR-0033 precedent); advertised as the
+            /// additively, after the interface's first five functions (ADR-0033 precedent); advertised as the
             /// `caller-groups` feature so clients can probe before depending on it.
             pub fn groups() -> _rt::Vec<_rt::String> {
                 unsafe {
