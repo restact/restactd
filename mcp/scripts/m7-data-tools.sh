@@ -256,7 +256,45 @@ run_instructions_round() {
   stop_host
 }
 
+run_ancestor_claim_round() {
+  say "M7 — put_object above another principal's object: a tool error carrying the 409 ancestor-claim refusal"
+  local ALICE_AG BOB_AG
+  ALICE_AG=$(mint '{"sub":"alice","exp":9999999999}')
+  BOB_AG=$(mint '{"sub":"bob","exp":9999999999}')
+
+  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE_AG"
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"claim/inner", value:{k:"v"}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "alice put_object claim/inner: success"
+  else
+    bad "alice put_object claim/inner ($BODY)"
+  fi
+  mcp_stop
+
+  mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB_AG"
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"claim", value:{k:"v"}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError == true and (.result.structuredContent.status? == 409)
+      and ((.result | tojson | contains("ancestor-claim")))
+    ' >/dev/null 2>&1; then
+    ok "bob put_object claim above alice's claim/inner: 409 ancestor-claim tool error"
+  else
+    bad "bob put_object above alice's object should be a 409 ancestor-claim tool error ($BODY)"
+  fi
+  mcp_req tools/call "$(jq -nc '{name:"get_object", arguments:{path:"claim"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true and (.result.structuredContent.status? == 404)' >/dev/null 2>&1; then
+    ok "the refused put_object created nothing"
+  else
+    bad "the refused put_object should leave no object ($BODY)"
+  fi
+  mcp_stop
+  stop_host
+}
+
 run_data_tools_round
+run_ancestor_claim_round
 run_write_gate_round
 run_instructions_round
 

@@ -127,6 +127,14 @@ suite() {
   say "[$m] un-marking the anchor reverts the subtree to defaults"
   code "[$m] alice rewrites the anchor WITHOUT the marker" 204 -X PUT "${AH[@]}" -H "$JA" -d "$ANCHOR_UNMARKED" "$B/v1/ws"
   code "[$m] the subtree is public again — anonymous reads p1" 200 "$B/v1/ws/pages/p1"
+
+  say "[$m] a create of an anchor above another principal's object is refused 409 ancestor-claim"
+  code "[$m] alice creates sq-anc/inner" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"body":"mine"}' "$B/v1/sq-anc/inner"
+  code "[$m] bob PUT sq-anc as a marked anchor above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
+  body "[$m] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
+  code "[$m] the refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-anc"
+  code "[$m] alice's object is untouched" 200 "${AH[@]}" "$B/v1/sq-anc/inner"
+  code "[$m] alice (the descendant's owner) may create the anchor" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-anc"
 }
 
 # off_leg — the flag OFF: the same seed leaves a policy-less child world-readable
