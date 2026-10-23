@@ -245,7 +245,7 @@ impl HostProc {
         let disc = ureq::get(&format!("{}/.well-known/restact", self.base))
             .call()
             .unwrap_or_else(|e| panic!("GET /.well-known/restact: {e}"))
-            .into_string()
+            .into_body().read_to_string()
             .expect("discovery body as utf8");
         assert!(
             disc.contains("mediated-egress"),

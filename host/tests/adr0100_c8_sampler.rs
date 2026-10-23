@@ -57,6 +57,12 @@
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
 #[path = "support/c8_support.rs"]
@@ -87,20 +93,19 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
     env.push(("OTEL_TRACES_SAMPLER_ARG".into(), "0.01".into()));
     let mut host = start_host(&env);
     let tok = bearer();
-    let agent = ureq::AgentBuilder::new().build();
+    let agent = http();
     let mut remote_ids = std::collections::HashSet::new();
     for i in 0..N {
         let tp = Tp::new(1, i);
         remote_ids.insert(tp.trace.clone());
         let mut req = agent
             .get(&format!("{}/v1/c8pinone/o{i}", host.base))
-            .set("traceparent", &tp.header());
+            .header("traceparent", &tp.header());
         if i % 2 == 0 {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
+            req = req.header("Authorization", &format!("Bearer {tok}"));
         }
         let status = match req.call() {
-            Ok(r) => r.status(),
-            Err(ureq::Error::Status(c, _)) => c,
+            Ok(r) => r.status().as_u16(),
             Err(e) => panic!("request {i} failed to get a status: {e}"),
         };
         assert!(

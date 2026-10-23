@@ -41,6 +41,11 @@
 //! never dials a port the child has bound but not yet started serving.
 #![allow(dead_code)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+pub fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
 
 #[path = "bound_port.rs"]
 mod bound_port;
@@ -205,8 +210,8 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if let Ok(resp) = ureq::get(&format!("{base}/healthz")).call() {
-                if resp.into_string().ok().as_deref() == Some("ok\n") {
+            if let Ok(resp) = http().get(&format!("{base}/healthz")).call() {
+                if resp.into_body().read_to_string().ok().as_deref() == Some("ok\n") {
                     break;
                 }
             }
@@ -261,29 +266,29 @@ impl HostProc {
 
     pub fn put(&self, path: &str, body: &str) -> u16 {
         status_of(
-            ureq::put(&format!("{}{path}", self.base))
-                .set("Content-Type", "application/json")
-                .send_string(body),
+            http().put(&format!("{}{path}", self.base))
+                .header("Content-Type", "application/json")
+                .send(body),
         )
     }
 
     pub fn get(&self, path: &str) -> u16 {
-        status_of(ureq::get(&format!("{}{path}", self.base)).call())
+        status_of(http().get(&format!("{}{path}", self.base)).call())
     }
 
     pub fn post(&self, path: &str, body: &str) -> u16 {
-        status_of(ureq::post(&format!("{}{path}", self.base)).send_string(body))
+        status_of(http().post(&format!("{}{path}", self.base)).send(body))
     }
 
     pub fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let req = ureq::post(&format!("{}/v1/modules", self.base))
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&format!("{}/v1/modules", self.base))
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     /// A few data-plane requests, each of which mints an `http.server` root
@@ -300,10 +305,10 @@ impl HostProc {
     }
 }
 
-pub fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+pub fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
+        Err(ureq::Error::StatusCode(c)) => c,
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }

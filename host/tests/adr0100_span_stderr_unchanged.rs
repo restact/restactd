@@ -33,6 +33,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
 const COMPOSED_OUTER: &str = r#"function invoke(i){ return "outer:" + compose("stderr:inner", i); }"#;
 const COMPOSED_INNER: &str = r#"function invoke(i){ return "inner:" + i; }"#;
@@ -148,7 +154,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -186,8 +192,8 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, calls: Option<&str>, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let mut req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let mut req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
@@ -196,19 +202,18 @@ impl HostProc {
         if let Some(c) = calls {
             req = req.query("calls", c);
         }
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        status_of(ureq::post(&url).send_string(body))
+        status_of(http().post(&url).send(body))
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -367,9 +372,8 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
     // The OTHER access_log call site (`list_objects_handler`'s `GET /v1`),
     // in the same run, so the formatter sees both an access line and a
     // guest-log line interleaved.
-    let status = match ureq::get(&format!("{}/v1", host.base)).call() {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+    let status = match http().get(&format!("{}/v1", host.base)).call() {
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("GET /v1 failed to even get a status: {e}"),
     };
     assert_eq!(status, 200);
@@ -419,7 +423,7 @@ fn adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line() {
     // anonymous caller on this auth-unconfigured host (`RESTACT_JWT_SECRET`
     // is stripped by `strip_telemetry_env`).
     let url = format!("{}/v1/@host/checkpoint", host.base);
-    let resp = ureq::get(&url).set("Accept", "text/event-stream").call();
+    let resp = http().get(&url).header("Accept", "text/event-stream").call();
     assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
     drop(resp);
 

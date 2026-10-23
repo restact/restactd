@@ -57,17 +57,44 @@ enum Probe {
 /// One GET; healthy only on a 200.
 fn probe(addr: SocketAddr, path: &str, timeout: Duration) -> Probe {
     let url = format!("http://{addr}{path}");
-    // `timeout` does not cover the connect (ureq's `timeout_connect` defaults to 30 s), so set both.
-    let agent = ureq::AgentBuilder::new().timeout(timeout).timeout_connect(timeout).redirects(0).build();
+    // ureq 3's global timeout covers the whole call, the connect included, so it alone bounds the
+    // probe. A 3xx or 4xx/5xx is a response to report, not an error, and the probe never follows
+    // a redirect or reads a proxy variable.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into();
     let unhealthy = |msg: String| Probe::Decided(Err(Failure { code: 1, msg }));
     match agent.get(&url).call() {
-        Ok(resp) if resp.status() == 200 => Probe::Decided(Ok(())),
-        Ok(resp) => unhealthy(format!("GET {path} answered {}", resp.status())),
-        Err(ureq::Error::Status(code, _)) => unhealthy(format!("GET {path} answered {code}")),
-        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => {
-            Probe::NoConnection(Failure { code: 1, msg: format!("GET failed: {t}") })
-        }
-        Err(e) => unhealthy(format!("GET failed: {e}")),
+        Ok(resp) if resp.status().as_u16() == 200 => Probe::Decided(Ok(())),
+        Ok(resp) => unhealthy(format!("GET {path} answered {}", resp.status().as_u16())),
+        Err(ureq::Error::StatusCode(code)) => unhealthy(format!("GET {path} answered {code}")),
+        Err(e) if no_connection(&e) => Probe::NoConnection(Failure { code: 1, msg: format!("GET failed: {url}: {e}") }),
+        Err(e) => unhealthy(format!("GET failed: {url}: {e}")),
+    }
+}
+
+/// True when the error means no connection was made (so the next address may be tried).
+///
+/// ureq 3 reports a connect failure and a later read or write failure as the same `Io` error, so
+/// the rule is by kind: an I/O error moves on unless its kind can only arise on a connection that
+/// was already made (reset, aborted, broken pipe, unexpected end of stream), which decides the
+/// address. That covers every errno a connect can return, including EPERM, EACCES, EAFNOSUPPORT
+/// and ENETDOWN. A global timeout is not a connect failure: it spends the whole budget.
+fn no_connection(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
     }
 }
 
@@ -257,5 +284,54 @@ mod tests {
             |_, _| Probe::Decided(Ok(())),
         );
         assert_eq!(r.err().unwrap().code, 2);
+    }
+
+    /// Any failure to connect to one resolved address moves on to the next; the kernel errors a
+    /// host-name bind meets in practice (IPv6 disabled, a sandbox that refuses a family, a down
+    /// interface) are connect failures, not answers.
+    #[test]
+    #[cfg(target_os = "linux")] // the errno numbers are Linux's
+    fn every_connect_errno_moves_on_to_the_next_address() {
+        for (name, errno) in [("EPERM", 1), ("EACCES", 13), ("EAFNOSUPPORT", 97), ("ENETDOWN", 100)] {
+            let e = ureq::Error::Io(std::io::Error::from_raw_os_error(errno));
+            assert!(super::no_connection(&e), "{name} (os error {errno}) on the first address must move on: {e}");
+        }
+    }
+
+    /// The same, through the walk: a connect failure on [::1] reaches 127.0.0.1.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_connect_errno_on_the_first_address_reaches_the_second() {
+        for errno in [1, 13, 97, 100] {
+            let mut seen = 0;
+            let r = first_connection(two(), T, |a, _| {
+                seen += 1;
+                if a.is_ipv6() {
+                    let e = ureq::Error::Io(std::io::Error::from_raw_os_error(errno));
+                    if super::no_connection(&e) {
+                        Probe::NoConnection(Failure { code: 1, msg: e.to_string() })
+                    } else {
+                        Probe::Decided(Err(Failure { code: 1, msg: e.to_string() }))
+                    }
+                } else {
+                    Probe::Decided(Ok(()))
+                }
+            });
+            assert!(r.is_ok(), "os error {errno}: {:?}", r.err().map(|f| f.msg));
+            assert_eq!(seen, 2, "os error {errno}");
+        }
+    }
+
+    /// A failure on a connection that was already made, or a spent budget, decides the address:
+    /// the walk does not move on.
+    #[test]
+    fn a_failure_after_connecting_or_a_timeout_does_not_move_on() {
+        use std::io::ErrorKind::*;
+        for kind in [ConnectionReset, ConnectionAborted, BrokenPipe, UnexpectedEof] {
+            let e = ureq::Error::Io(std::io::Error::from(kind));
+            assert!(!super::no_connection(&e), "{kind:?} must decide the address");
+        }
+        let e = ureq::Error::Timeout(ureq::Timeout::Global);
+        assert!(!super::no_connection(&e), "a global timeout must decide the address");
     }
 }

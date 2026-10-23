@@ -478,17 +478,17 @@ fn host() -> (BoundHost, String) {
 }
 
 fn call(method: &str, url: &str, bearer: Option<&str>, body: Option<&str>) -> (u16, String) {
-    let mut r = ureq::request(method, url).set("Content-Type", "application/json");
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
+    let mut r = ureq::http::Request::builder().method(method).uri(url).header("Content-Type", "application/json");
     if let Some(b) = bearer {
-        r = r.set("Authorization", &format!("Bearer {b}"));
+        r = r.header("Authorization", format!("Bearer {b}"));
     }
-    let res = match body {
-        Some(b) => r.send_string(b),
-        None => r.call(),
-    };
-    match res {
-        Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
-        Err(ureq::Error::Status(c, resp)) => (c, resp.into_string().unwrap_or_default()),
+    let req = r.body(body.unwrap_or("").to_string()).expect("request");
+    match agent.run(req) {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
+        }
         Err(e) => panic!("transport error on {method} {url}: {e}"),
     }
 }
