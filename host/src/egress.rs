@@ -3096,18 +3096,25 @@ pub(crate) fn send(
         )
     })?;
     let timeout = std::time::Duration::from_millis(prepared.limits.timeout_ms.max(1));
-    let agent = ureq::AgentBuilder::new()
-        // D5.4: never follow a redirect. A `3xx` breaks out as the response and
-        // is turned into a refusal below.
-        .redirects(0)
-        .timeout_connect(connect_timeout(timeout))
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        // The overall deadline: connect + TLS + full body (D6), so a slow-drip
-        // response cannot evade the per-operation timeouts.
-        .timeout(timeout)
-        .resolver(move |_netloc: &str| Ok(vec![pinned]))
-        .build();
+    let agent: ureq::Agent = ureq::Agent::with_parts(
+        ureq::Agent::config_builder()
+            // D5.4: never follow a redirect. A `3xx` breaks out as the response and
+            // is turned into a refusal below.
+            .max_redirects(0)
+            // An upstream 4xx/5xx is a RESPONSE, not an error (D9): ureq 3 would
+            // otherwise turn it into `Error::StatusCode`.
+            .http_status_as_error(false)
+            // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default (ureq 2
+            // never did). A proxy would also bypass the pinned address below.
+            .proxy(None)
+            .timeout_connect(Some(connect_timeout(timeout)))
+            // The overall deadline: connect + TLS + full body (D6). It bounds every
+            // read, so a slow-drip response cannot outlast it.
+            .timeout_global(Some(timeout))
+            .build(),
+        ureq::unversioned::transport::DefaultConnector::new(),
+        PinnedResolver(pinned),
+    );
     // The URL carries the DECLARED name, so TLS SNI and certificate verification
     // (on by default; no option disables it) are both against that name, while
     // the resolver above sends the bytes to the pinned address. `Host` follows
@@ -3121,17 +3128,48 @@ pub(crate) fn send(
     #[cfg(not(test))]
     let plain_transport = loopback_ok;
     let scheme = if plain_transport { "http" } else { "https" };
-    let url = format!(
+    let target = format!(
         "{scheme}://{}:{}{}",
         dest.host, dest.port, spliced.path_and_query
     );
-    let mut request = agent.request(&spliced.method, &url);
+    let upstream_bad_request = |what: &str| {
+        EgressError::new(
+            EGRESS_UPSTREAM_ERROR,
+            format!(
+                "the call to {} failed: {what}; rule upstream",
+                dest.authority()
+            ),
+        )
+    };
+    // Dial the `url::Url` serialization: ureq 3 sends `http::Uri` bytes verbatim,
+    // and the two parsers differ on which path/query bytes they percent-encode
+    // (restact#502). The destination is not at stake (the resolver is pinned).
+    let url = url::Url::parse(&target).map_err(|_| upstream_bad_request("InvalidUrl"))?;
+    let mut request = ureq::http::Request::builder()
+        .method(spliced.method.as_str())
+        .uri(url.as_str());
     for (name, value) in &spliced.headers {
         // D6: the host owns the framing headers; a caller may not set them.
         if is_host_owned_header(name) {
             continue;
         }
-        request = request.set(name, value);
+        match (
+            ureq::http::HeaderName::from_bytes(name.as_bytes()),
+            ureq::http::HeaderValue::from_str(value),
+        ) {
+            // ureq 2 accepted visible ASCII (plus tab) only.
+            (Ok(n), Ok(v)) if value.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b)) => {
+                if let Some(h) = request.headers_mut() {
+                    // ureq 2 appended repeated `x-*` headers and replaced any other name.
+                    if name.starts_with("x-") {
+                        h.append(n, v);
+                    } else {
+                        h.insert(n, v);
+                    }
+                }
+            }
+            _ => return Err(upstream_bad_request("BadHeader")),
+        }
     }
     let started = std::time::Instant::now();
     // From here on the call has spent something, so every return carries what it
@@ -3142,20 +3180,24 @@ pub(crate) fn send(
         bytes_in: 0,
         wall_ms: started.elapsed().as_millis() as u64,
     };
+    // An empty body runs as `()`: ureq 3 would add `content-length: 0` to a
+    // `&[]` body, which a GET/HEAD/DELETE must not carry (RFC 9110 8.6).
     let outcome = if spliced.body.is_empty() {
-        request.call()
+        match request.body(()) {
+            Ok(r) => agent.run(r),
+            Err(_) => return Err(upstream_bad_request("BadHeader")),
+        }
     } else {
-        request.send_bytes(&spliced.body)
+        match request.body(spliced.body.as_slice()) {
+            Ok(r) => agent.run(r),
+            Err(_) => return Err(upstream_bad_request("BadHeader")),
+        }
     };
-    // An upstream 4xx/5xx is a RESPONSE, not an error (D9) — ureq reports it as
-    // `Error::Status`, so it is unwrapped back into one here. A 3xx is the one
-    // status that is a refusal.
-    let response = match outcome {
-        // An upstream 4xx/5xx arrives here as `Error::Status`; a 3xx arrives as
-        // `Ok` (with redirects disabled, ureq only treats >= 400 as an error
-        // status). Both are unwrapped to one response and judged below, so the
-        // redirect refusal cannot depend on which arm the client library chose.
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+    // An upstream 4xx/5xx is a RESPONSE, not an error (D9): `http_status_as_error`
+    // is off on the agent, so 4xx/5xx and 3xx alike arrive as `Ok` and are judged
+    // below. A 3xx is the one status that is a refusal.
+    let mut response = match outcome {
+        Ok(r) => r,
         Err(e) => {
             // Connect / TLS / timeout. The message is ureq's own and names the
             // destination, never a header or a body byte.
@@ -3170,7 +3212,7 @@ pub(crate) fn send(
             .with_metering(spent(started)));
         }
     };
-    let status = response.status();
+    let status = response.status().as_u16();
     // D5.4: a redirect is a destination the owner never declared. Returned as a
     // REFUSAL, never as a response and never followed — following one would
     // re-open every rule above against a target the owner never chose.
@@ -3179,7 +3221,9 @@ pub(crate) fn send(
         // carry a credential in its query (D4.4's reasoning, from the response
         // side).
         let location_host = response
-            .header("location")
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
             .and_then(url_host)
             .unwrap_or_else(|| "<none>".to_string());
         return Err(EgressError::new(
@@ -3196,19 +3240,22 @@ pub(crate) fn send(
     // auth echoes. (ADR-0094's amendment item 4 withdrew the "provider-usage
     // headers ADR-0095 names" clause: there are none.)
     let headers: Vec<(String, String)> = response
-        .headers_names()
-        .into_iter()
-        .filter(|n| RESPONSE_HEADER_ALLOWLIST.contains(&n.to_ascii_lowercase().as_str()))
+        .headers()
+        .keys()
+        .map(|n| n.as_str().to_ascii_lowercase())
+        .filter(|n| RESPONSE_HEADER_ALLOWLIST.contains(&n.as_str()))
         .filter_map(|n| {
             response
-                .header(&n)
-                .map(|v| (n.to_ascii_lowercase(), v.to_string()))
+                .headers()
+                .get(n.as_str())
+                .and_then(|v| v.to_str().ok())
+                .map(|v| (n.clone(), v.to_string()))
         })
         .collect();
     // D6: read up to the cap and then CUT, with `truncated: true` — never
     // silently complete. One extra byte is read to detect the overflow.
     let cap = prepared.limits.max_response_bytes;
-    let (body, truncated) = read_bounded(response.into_reader(), cap).map_err(|e| {
+    let (body, truncated) = read_bounded(response.body_mut().as_reader(), cap).map_err(|e| {
         EgressError::new(
             EGRESS_UPSTREAM_ERROR,
             format!(
@@ -3292,11 +3339,45 @@ fn is_host_owned_header(name: &str) -> bool {
 /// caller-supplied query). Never the response body.
 fn upstream_reason(e: &ureq::Error) -> String {
     match e {
-        ureq::Error::Status(s, _) => format!("status {s}"),
-        ureq::Error::Transport(t) => match t.kind() {
-            ureq::ErrorKind::Io => "connection or timeout".to_string(),
-            k => format!("{k:?}"),
-        },
+        ureq::Error::StatusCode(s) => format!("status {s}"),
+        // A refused connect and a failed TLS handshake keep ureq 2's label (the TLS
+        // cause is deliberately not distinguished).
+        ureq::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            "ConnectionFailed".to_string()
+        }
+        ureq::Error::Timeout(ureq::Timeout::Connect) | ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+            "ConnectionFailed".to_string()
+        }
+        ureq::Error::Io(_) | ureq::Error::Timeout(_) => "connection or timeout".to_string(),
+        ureq::Error::ConnectionFailed => "ConnectionFailed".to_string(),
+        ureq::Error::HostNotFound => "Dns".to_string(),
+        ureq::Error::Protocol(_) => "BadStatus".to_string(),
+        ureq::Error::Http(_) => "BadHeader".to_string(),
+        // Everything else is a fixed label: a variant's own text (`BadUri`) can carry the URL.
+        _ => "HTTP".to_string(),
+    }
+}
+
+/// The agent's resolver: it returns the ONE verified address, whatever the name,
+/// so there is no second lookup at connect time (D5.2) and no rebinding window.
+#[derive(Debug)]
+struct PinnedResolver(std::net::SocketAddr);
+
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut out = self.empty();
+        out.push(self.0);
+        Ok(out)
     }
 }
 
@@ -5446,6 +5527,95 @@ mod tests {
     }
 
     #[test]
+    fn a_bodyless_request_carries_no_framing_headers() {
+        // RFC 9110 8.6: a GET/DELETE with no content sends no `content-length: 0`.
+        for method in ["GET", "DELETE"] {
+            let listener = Listener::start(ok_reply("{}"), 1);
+            let (st, cfg) = loopback_call(listener.port);
+            let r = MediatedRequest::new(CONN, method, "/v1/things");
+            dispatch(&st, &cfg, &alice(), &r).expect("performed");
+            let head = listener.requests()[0].to_ascii_lowercase();
+            assert!(!head.contains("content-length"), "{method} sent framing: {head}");
+            assert!(!head.contains("transfer-encoding"), "{method} sent framing: {head}");
+        }
+    }
+
+    #[test]
+    fn caller_headers_keep_ureq2_value_and_append_semantics() {
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r.headers.push(("x-dup".to_string(), "one".to_string()));
+        r.headers.push(("x-dup".to_string(), "two".to_string()));
+        dispatch(&st, &cfg, &alice(), &r).expect("performed");
+        let head = listener.requests()[0].to_ascii_lowercase();
+        assert!(head.contains("x-dup: one") && head.contains("x-dup: two"), "appended: {head}");
+        // ureq 2 appended only `x-*` repeats; any other name keeps the LAST value.
+        let listener2 = Listener::start(ok_reply("{}"), 1);
+        let (st2, cfg2) = loopback_call(listener2.port);
+        let mut r2 = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r2.headers.push(("dup-h".to_string(), "first".to_string()));
+        r2.headers.push(("dup-h".to_string(), "last".to_string()));
+        dispatch(&st2, &cfg2, &alice(), &r2).expect("performed");
+        let head2 = listener2.requests()[0].to_ascii_lowercase();
+        assert_eq!(head2.matches("dup-h:").count(), 1, "replaced, not appended: {head2}");
+        assert!(head2.contains("dup-h: last"), "{head2}");
+        // A non-ASCII header value is refused, as ureq 2 did.
+        let listener = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(listener.port);
+        let mut r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        r.headers.push(("x-a".to_string(), "caf\u{e9}".to_string()));
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert!(e.to_string().contains("BadHeader"), "{e}");
+        assert!(listener.requests().is_empty(), "nothing was sent");
+    }
+
+    #[test]
+    fn a_refused_connection_is_labelled_connection_failed() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let (st, cfg) = loopback_call(port);
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        let e = dispatch(&st, &cfg, &alice(), &r).expect_err("refused");
+        assert!(e.to_string().contains("ConnectionFailed"), "{e}");
+    }
+
+    #[test]
+    fn proxy_environment_variables_are_ignored() {
+        // ureq 3 reads *_PROXY by default; the pinned, mediated call must go direct.
+        // The "proxy" is a live listener, so a proxied call is seen (as a CONNECT or an
+        // absolute-form request) rather than failing by accident against a dead port.
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Restore(Vec<(&'static str, Option<String>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..) {
+                    match v {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let origin = Listener::start(ok_reply("{}"), 1);
+        let proxy = Listener::start(ok_reply("{}"), 1);
+        let (st, cfg) = loopback_call(origin.port);
+        let keys = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
+        let _restore = Restore(keys.iter().map(|k| (*k, std::env::var(k).ok())).collect());
+        for k in keys {
+            std::env::set_var(k, format!("http://127.0.0.1:{}", proxy.port));
+        }
+        let r = MediatedRequest::new(CONN, "GET", "/v1/things");
+        dispatch(&st, &cfg, &alice(), &r).expect("performed directly, not via the proxy");
+        let seen = origin.requests();
+        assert!(seen[0].starts_with("GET /v1/things"), "origin saw a direct request: {}", seen[0]);
+        assert!(proxy.requests().is_empty(), "the proxy was never contacted");
+    }
+
+    #[test]
     fn in_flight_exhaustion_is_real_under_concurrency() {
         // M5: the earlier test held the only permit by hand. This one runs two
         // real calls at once against an origin that holds each request open, so
@@ -6728,6 +6898,7 @@ mod tests {
         let (st, cfg) = tls_call(origin.port, true);
         let e = dispatch(&st, &cfg, &alice(), &req()).expect_err("untrusted root");
         assert_eq!(e.code, EGRESS_UPSTREAM_ERROR, "{e}");
+        assert!(e.to_string().contains("ConnectionFailed"), "a certificate failure keeps ureq 2's label: {e}");
     }
 
     #[test]

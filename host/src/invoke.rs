@@ -35,7 +35,7 @@ pub(crate) fn random_op_suffix() -> String {
 /// `restact.invoke.inflight` (D5, §6-5): wraps the owned permit so the gauge
 /// decrements on EVERY exit path — normal return, or a panic unwinding
 /// through the blocking closure — never only the happy path.
-struct InflightPermit(Option<tokio::sync::OwnedSemaphorePermit>);
+pub(crate) struct InflightPermit(Option<tokio::sync::OwnedSemaphorePermit>);
 
 impl Drop for InflightPermit {
     fn drop(&mut self) {
@@ -43,6 +43,24 @@ impl Drop for InflightPermit {
             crate::telemetry::facade::record_invoke_inflight(-1);
         }
     }
+}
+
+/// Take an in-flight wasm permit (waiting at most `wait`, if given). `None` means the
+/// wait elapsed with the host still saturated. The gauge counts the permit from here.
+pub(crate) async fn acquire_wasm_permit(
+    limiter: &Arc<tokio::sync::Semaphore>,
+    wait: Option<std::time::Duration>,
+) -> Option<InflightPermit> {
+    // `acquire_owned` only errors if the semaphore is closed, which we never do.
+    let acquire = limiter.clone().acquire_owned();
+    let permit = match wait {
+        None => acquire.await.ok(),
+        Some(d) => tokio::time::timeout(d, acquire).await.ok()?.ok(),
+    };
+    if permit.is_some() {
+        crate::telemetry::facade::record_invoke_inflight(1);
+    }
+    Some(InflightPermit(permit))
 }
 
 pub(crate) async fn run_wasm_blocking<F, R>(
@@ -53,12 +71,19 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // `acquire_owned` only errors if the semaphore is closed, which we never do.
-    let permit = limiter.clone().acquire_owned().await.ok();
-    if permit.is_some() {
-        crate::telemetry::facade::record_invoke_inflight(1);
-    }
-    let permit = InflightPermit(permit);
+    let permit = acquire_wasm_permit(limiter, None).await.unwrap_or(InflightPermit(None));
+    run_with_permit(permit, f).await
+}
+
+/// Run `f` on the blocking pool holding an already-acquired permit (released when it ends).
+pub(crate) async fn run_with_permit<F, R>(
+    permit: InflightPermit,
+    f: F,
+) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
     // ADR-0100 D4 "the one non-obvious wiring step": `spawn_blocking` does
     // NOT propagate the current `tracing` span implicitly across the thread
     // hop. Two things must cross, not one: the SPAN (so a new span/event

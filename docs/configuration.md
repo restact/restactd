@@ -168,6 +168,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Server **ceiling** an uploader-requested per-verb `?fuel=` is clamped to, so a malicious upload can't self-grant unbounded compute. High by default — the wall-clock ceiling is the real CPU-time bound. |
 | `RESTACT_MAX_VERB_MEMORY_MB` | `512` | Server ceiling each uploader-requested per-verb `?mem_mb=` is clamped to; an overflowing `mem_mb` is rejected `400`. Also sizes the pooling allocator's per-slot memory reservation (virtual address space, not resident memory), so every grant the clamp approves is one the pool can back; a ceiling too large for the pool to reserve falls back to the on-demand allocator with a startup warning. |
 | `RESTACT_MAX_VERB_WALL_MS` | `30000` | Server ceiling each uploader-requested per-verb `?wall_ms=` is clamped to — the real per-frame CPU-time bound. |
+| `RESTACT_SOURCE_VALIDATE_WALL_MS` | `5000` | Operator-only wall window for the compile-only syntax check of an uploaded JS/Python source (never uploader-set). Valid range `100` to the effective `RESTACT_MAX_VERB_WALL_MS`; the unset default is clamped to that max. A bad value refuses boot. A check that hits the window is `503` `unavailable` with `Retry-After` and stores nothing, not `422`. The check's fuel is fixed at 5500 per byte of the 256 KiB source cap. Validation (upload, `PUT :verb/code`, `PUT :verb/policy` on a source verb, rollback) also holds a `RESTACT_MAX_WASM_INFLIGHT` permit. |
 
 ### Eventing, lifecycle & object features
 

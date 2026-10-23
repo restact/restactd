@@ -27,9 +27,17 @@ pub struct Resp {
 
 impl Client {
     pub fn new(base: String, token: Option<String>) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .build();
+        // 4xx/5xx are returned as a normal response, not an error. ureq 3 reads proxy
+        // variables by default; ureq 2 never did.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            // Follow up to 5 redirects, then hand back the last response rather than erroring.
+            .max_redirects(5)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
         Self { agent, base, token }
     }
 
@@ -56,31 +64,37 @@ impl Client {
         } else {
             format!("{}{}", self.base, path)
         };
-        let mut req = self.agent.request(method, &url);
+        let mut req = ureq::http::Request::builder().method(method).uri(url.as_str());
         if let Some(t) = &self.token {
-            req = req.set("authorization", &format!("Bearer {t}"));
+            req = req.header("authorization", format!("Bearer {t}"));
         }
         for (k, v) in headers {
-            req = req.set(k, v);
+            // `set` semantics: a repeated name replaces the earlier value.
+            if let Some(h) = req.headers_mut() {
+                h.remove(*k);
+            }
+            req = req.header(*k, *v);
         }
-        let result = match body {
-            Some(b) => req.send_bytes(b),
-            None => req.call(),
+        // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
+        let sent = match body {
+            Some(b) => req.body(b).map(|r| self.agent.run(r)),
+            None => req.body(()).map(|r| self.agent.run(r)),
         };
-        let resp = match result {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
+        let mut resp = match sent {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(format!("transport: {e}")),
             Err(e) => return Err(format!("transport: {e}")),
         };
-        let status = resp.status();
-        let etag = resp.header("etag").map(String::from);
-        let allow = resp.header("allow").map(String::from);
-        let location = resp.header("location").map(String::from);
-        let ctype = resp.header("content-type").map(String::from);
-        let nosniff = resp.header("x-content-type-options").map(String::from);
-        let csp = resp.header("content-security-policy").map(String::from);
-        let cache_control = resp.header("cache-control").map(String::from);
-        let body = resp.into_string().unwrap_or_default();
+        let status = resp.status().as_u16();
+        let hdr = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
+        let etag = hdr("etag");
+        let allow = hdr("allow");
+        let location = hdr("location");
+        let ctype = hdr("content-type");
+        let nosniff = hdr("x-content-type-options");
+        let csp = hdr("content-security-policy");
+        let cache_control = hdr("cache-control");
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
         Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, body })
     }
 }

@@ -91,16 +91,22 @@ impl Host {
     }
     fn get(&self, path: &str) -> (u16, String) {
         status_body(
-            ureq::get(&format!("{}{path}", self.base))
-                .timeout(Duration::from_secs(30))
+            http()
+                .get(&format!("{}{path}", self.base))
+                .config()
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
                 .call(),
         )
     }
     fn post(&self, path: &str, body: &str) -> (u16, String) {
         status_body(
-            ureq::post(&format!("{}{path}", self.base))
-                .timeout(Duration::from_secs(60))
-                .send_string(body),
+            http()
+                .post(&format!("{}{path}", self.base))
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send(body),
         )
     }
     fn deploy_js(&self, verb: &str, wall_ms: u32, src: &str) -> u16 {
@@ -109,10 +115,13 @@ impl Host {
             self.base
         );
         status_body(
-            ureq::post(&url)
-                .set("Content-Type", "text/javascript")
-                .timeout(Duration::from_secs(60))
-                .send_string(src),
+            http()
+                .post(&url)
+                .header("Content-Type", "text/javascript")
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send(src),
         )
         .0
     }
@@ -123,10 +132,13 @@ impl Host {
             self.base
         );
         status_body(
-            ureq::post(&url)
-                .set("Content-Type", "text/javascript")
-                .timeout(Duration::from_secs(60))
-                .send_string(src),
+            http()
+                .post(&url)
+                .header("Content-Type", "text/javascript")
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send(src),
         )
         .0
     }
@@ -178,10 +190,18 @@ impl Drop for Host {
     }
 }
 
-fn status_body(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into errors), and no proxy variable is read.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
+fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
     match r {
-        Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
-        Err(ureq::Error::Status(c, resp)) => (c, resp.into_string().unwrap_or_default()),
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
+        }
         Err(e) => panic!("request failed to get a status: {e}"),
     }
 }
@@ -223,7 +243,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while ureq::get(&format!("{base}/healthz")).call().is_err() {
+            while http().get(&format!("{base}/healthz")).call().is_err() {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -549,9 +569,12 @@ fn case4_worker_keeps_the_lock_past_a_killed_parent() {
 
     let url = format!("{}/v1/spin/1:burn", a.base);
     std::thread::spawn(move || {
-        let _ = ureq::post(&url)
-            .timeout(Duration::from_secs(60))
-            .send_string("x");
+        let _ = http()
+            .post(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .send("x");
     });
 
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -698,9 +721,10 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
     let a = boot(d.path(), &[("RESTACT_ADMIN_CHECKPOINT", "public")]);
     assert_server_holder(d.path(), a.pid());
     let put = status_body(
-        ureq::put(&format!("{}/v1/lk/1", a.base))
-            .set("Content-Type", "application/json")
-            .send_string("{\"a\":\"1\"}"),
+        http()
+            .put(&format!("{}/v1/lk/1", a.base))
+            .header("Content-Type", "application/json")
+            .send("{\"a\":\"1\"}"),
     );
     assert_eq!(put.0, 204);
     let (code, body) = a.post("/admin/checkpoint", "");
@@ -880,7 +904,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     }
     let mut a = Host { child, base, stdout: Arc::new(Mutex::new(Vec::new())), stderr };
     let h = Instant::now() + Duration::from_secs(30);
-    while ureq::get(&format!("{}/healthz", a.base)).call().is_err() {
+    while http().get(&format!("{}/healthz", a.base)).call().is_err() {
         assert!(Instant::now() < h, "booted host never became healthy");
         std::thread::sleep(Duration::from_millis(30));
     }

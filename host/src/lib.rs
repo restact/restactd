@@ -163,6 +163,8 @@ mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
 #[cfg(test)]
+mod source_validate_budget_tests;
+#[cfg(test)]
 mod sec_principal_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
@@ -252,8 +254,10 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
-/// against the per-tenant quota (security-F1 / MOD-D1). Matches the compile-only
-/// validation budget; the actual work is bounded well under it.
+/// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
+/// source deploy debits the larger of this and the fuel its validation actually consumed
+/// (up to 1.44G for a 256 KiB source, ADR-0123). A refused deploy debits nothing
+/// (restact#541).
 const DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
@@ -1251,6 +1255,18 @@ async fn serve(
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
     }
+    // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
+    // refuses boot, with the other env checks, before the store opens.
+    let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
+        std::env::var("RESTACT_SOURCE_VALIDATE_WALL_MS").ok().as_deref(),
+        env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    ) {
+        Ok(ms) => ms,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
     // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
     // unreachable/unusable backend, or an OpenBao URL this binary can't yet
@@ -1360,6 +1376,7 @@ async fn serve(
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
+    wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
@@ -2699,13 +2716,13 @@ fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     // The JWKS is the crypto trust root: a plaintext fetch is MITM-able (an
     // on-path attacker substitutes signing keys and forges any token). Require
     // HTTPS, except explicit loopback for the dev/test harness.
-    if !jwks_url_is_secure(&jwks_url) {
+    let Some(jwks_url) = secure_jwks_url(&jwks_url) else {
         // ADR-0100 ruling 9 (2026-09-24, P-3): redact the URL (it may carry userinfo).
         let shown = crate::telemetry::redact_url(&jwks_url);
         return Err(format!(
             "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
         ));
-    }
+    };
     // The token header must be a syntactically valid HTTP header name, or it
     // would silently never match and leave OIDC inert.
     let header = nonblank("RESTACT_OIDC_JWT_HEADER")?.unwrap_or_else(oidc::OidcConfig::default_header);
@@ -2804,40 +2821,35 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
 /// separate guard (`oidc.rs`'s agent pins `.redirects(0)` so no such second
 /// hop exists to worry about — see its own doc comment).
 ///
-/// Decided entirely by `url::Url::parse` — the SAME parser **ureq 2** (the
-/// crate version that actually fetches the JWKS today) uses internally;
-/// `cargo tree -i url` resolves both `restactd` and `ureq` to one `url`
-/// version in the dependency graph. A hand-written string scan previously
-/// did this job and disagreed with `url::Url::parse` on what a URL's
-/// *authority* is whenever the input carried a `#` fragment, a `?` query, or
-/// a literal `\` before an `@`-delimited tail — each of those ends the
-/// authority under RFC 3986 / the WHATWG URL spec (which `url`/ureq follow),
-/// but the hand scan's `/`-only split read past them and found the smuggled
-/// loopback literal placed after the delimiter. That let e.g.
-/// `http://evil.invalid#@127.0.0.1/` pass as loopback-secure while ureq
-/// actually dialed `evil.invalid` in the clear — a JWKS MITM. Parsing with
-/// the real parser closes that class by construction, for the first hop:
-/// there is no second, independent notion of "the host" left to disagree
-/// with the one ureq 2 dials.
+/// Decided entirely by `url::Url::parse`. A hand-written string scan once did
+/// this job and disagreed with `url::Url::parse` on what a URL's *authority* is
+/// whenever the input carried a `#` fragment, a `?` query, or a literal `\`
+/// before an `@`-delimited tail, so `http://evil.invalid#@127.0.0.1/` passed as
+/// loopback-secure while the client dialed `evil.invalid` in the clear (a JWKS
+/// MITM). Using the real parser closes that class for the first hop.
 ///
-/// **ureq-3 caveat.** This premise is ureq-2-specific: ureq 2 always parses
-/// the target with the `url` crate and dials `url::Url::host()`
-/// (`ureq-2.12.1/src/unit.rs:248-250`, `stream.rs:361`). ureq 3 makes `url`
-/// optional and dials `http::Uri`'s host instead
-/// (`ureq-3.4.2/src/unversioned/transport/connect.rs:92`) — a DIFFERENT
-/// parser with its own authority-splitting rules, which this function does
-/// not consult. `docs/dependency-majors-2026-09.md` O3 plans a ureq 3 bump;
-/// this function MUST be re-derived (a fresh differential re-check against
-/// whatever `http::Uri` accepts) at that bump, not assumed to still agree.
-fn jwks_url_is_secure(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false; // unparseable → refused (fail-closed)
-    };
-    match parsed.scheme() {
+/// **Why the client dials a canonical string.** ureq 3 dials `http::Uri`'s
+/// host, a different parser from `url::Url` with its own authority-splitting and
+/// host-normalisation rules (`http://127.1/` and `http://0x7f.1/` are loopback
+/// to `url` but unresolved names to `Uri`). So [`secure_jwks_url`] parses the
+/// configured value ONCE with `url::Url` at boot, runs this check on that
+/// value, and returns its `as_str()` serialization; that string is what the
+/// provider dials and what error text is redacted against. The checked host and
+/// the dialed host are then the same by construction, and anything `url` and
+/// `Uri` would disagree on is already normalised away.
+fn secure_jwks_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?; // unparseable → refused (fail-closed)
+    let secure = match parsed.scheme() {
         "https" => true,
         "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
         _ => false, // any other scheme (or none) → refused
-    }
+    };
+    secure.then(|| parsed.as_str().to_string())
+}
+
+#[cfg(test)]
+fn jwks_url_is_secure(url: &str) -> bool {
+    secure_jwks_url(url).is_some()
 }
 
 /// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
@@ -4306,13 +4318,33 @@ async fn handle_v1_inner(
             // are silently dropped by a thread-local-only subscriber.
             let carry_span = tracing::Span::current();
             let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-            tokio::task::spawn_blocking(move || {
+            // restact#491 / ADR-0123: the three writes that re-validate a source verb hold an
+            // in-flight wasm permit like an invocation. It is taken HERE, before the blocking
+            // task takes the per-verb lock, so the order (permit, then lock) matches
+            // `POST /v1/modules`; a bounded wait, then 503 + Retry-After.
+            let validates = matches!(
+                (prop.as_str(), &method),
+                ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
+            );
+            let permit = if validates {
+                match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
+                    Some(p) => Some(p),
+                    None => return http_util::wasm_saturated_problem(&route),
+                }
+            } else {
+                None
+            };
+            let run = move || {
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
                 })
-            })
-                .await
+            };
+            let joined = match permit {
+                Some(p) => invoke::run_with_permit(p, run).await,
+                None => tokio::task::spawn_blocking(run).await,
+            };
+            joined
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
