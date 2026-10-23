@@ -10,7 +10,7 @@ same set.
 |---|---|---|
 | `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). |
 | `RESTACT_ALLOWED_HOSTS` | *(unset)* | `Host` names served beyond the always-allowed `localhost`/`127.0.0.1`/`[::1]` (comma list of names or IP literals, IPv6 bracketed, any port). Any other `Host` → `403 forbidden` on every route and `/mcp` (not `/healthz`/`/readyz`); the DNS-rebinding defense. Entries with a port/scheme/path/wildcard are a boot error; `*` alone disables the check (boot warning). **Required** when `RESTACT_BIND` is non-loopback. The image sets `localhost`. Behind a proxy that forwards the public `Host`, list that name. |
-| `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, a corrupt manifest, or a `page-token.key` that is not a 32-byte owner-only regular file owned by the server user) → **fatal boot refusal, exit 1** — never a silent fallback. The key file is hard-linked into place, so a data dir on a filesystem without hard links also refuses boot. |
+| `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, a corrupt manifest, or a `page-token.key` that is not a 32-byte owner-only regular file owned by the server user) → **fatal boot refusal, exit 1** — never a silent fallback. The key file is hard-linked into place, so a data dir on a filesystem without hard links also refuses boot. One server per directory: an exclusive lock on `<data-dir>/locks/data-dir.lock`; a second host on it is a fatal boot refusal (exit 1), and a filesystem that cannot lock only warns (under `RESTACT_ISOLATION=process` it refuses boot). A `RESTORE-IN-PROGRESS.json` in the directory also refuses boot. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (a binary without it refuses to start). Bad URL is fatal. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 base document (ADR-0055) that `GET /openapi.json` merges with the live generated parts — `x-restact` + each verb's descriptor always stay live, the base is the only source of data-plane documentation. `.yaml`/`.yml` parses as YAML, else JSON. Bad file is fatal. |
 | `RESTACT_SITE_DIR` | `site` | Directory the static site + playground read from when on; the example-verb bootstrap also reads `RESTACT_SITE_DIR/examples` in every mode. |
@@ -24,6 +24,8 @@ same set.
 | `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open); set but empty, non-Unicode or shorter than 32 bytes refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that sets it and strips client copies.** |
 | `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. Need `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |
+| `RESTACT_RESERVED_SUBJECT_PREFIXES` | *(unset)* | Comma-separated subject prefixes (e.g. `agent:`) that OIDC and the trusted header may never produce (`401`); HS256 bearers may use them. End each with its separator. A bad entry refuses boot. |
+| `RESTACT_EXTERNAL_SUBJECT_ALLOW` | *(unset)* | `colon` and/or `whitespace`: relax the default refusal of `:` and whitespace in OIDC / trusted-header subjects (set `colon` for workload issuers such as GitHub Actions, Kubernetes, SPIFFE). Control and format characters are always refused; reserved prefixes still apply. Unknown token refuses boot. |
 | `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together** (any `RESTACT_OIDC_*` set, even empty, without all three non-blank refuses boot). JWKS must be HTTPS (plaintext `http://` only to loopback; otherwise boot is refused) and must be the **final address** — redirects are never followed and any non-200 fails closed; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Header carrying the JWT (`Bearer ` stripped). |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Claim → `Principal.subject`. |
@@ -63,7 +65,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_DISABLE_EVENTS` | off | `1`/`true` = complete eventing kill-switch (SSE + `event.publish` + subscriptions inert). |
+| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + `event.publish` + subscriptions inert); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
@@ -129,7 +131,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
-| `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register (tier off). |
+| `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. |
 | `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data at startup. |
 | `RESTACT_RENDER_WASM` | *(built path)* | Markdown renderer for `docs:renderHTML`; absent → docs bootstrap skipped. |
 

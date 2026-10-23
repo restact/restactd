@@ -697,7 +697,8 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
 /// Red today: the custom-route error arm refuses a delegated-`aud` bearer `403`
 /// on every router. Covers a stock off router, a stock no-signing router and a
 /// dark `build_router_assembled(.., false)` router. CONTROLS (green today): an
-/// ordinary bearer reaches the handler; on a RECOGNISING router a revoked
+/// ordinary bearer reaches the handler (a no-credential GET does on the no-signing
+/// router, so three handler runs in all); on a RECOGNISING router a revoked
 /// delegated token is still refused 403 (D7, M2) and the handler never runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() {
@@ -761,14 +762,20 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
                 StatusCode::UNAUTHORIZED,
                 "[{n}/{label}] a forged delegated token too: {body}"
             );
-            let (s, body) = get(router, token(&alice)).await;
-            assert_eq!(
-                s,
-                StatusCode::OK,
-                "[{n}/{label}] control: an ordinary bearer reaches the handler: {body}"
-            );
+            let (s, body) = get(router.clone(), token(&alice)).await;
+            // A router with no signing key cannot verify any bearer, so a presented
+            // one is a 401 there; elsewhere the ordinary bearer reaches the handler.
+            let want = if label == "stock no signing" { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+            assert_eq!(s, want, "[{n}/{label}] control: an ordinary bearer: {body}");
+            if label == "stock no signing" {
+                // Positive control: with no credential the handler still runs.
+                let req = Request::builder().method("GET").uri("/probe/custom").body(Body::empty()).unwrap();
+                let resp = router.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "[{n}/{label}] control: no credential reaches the handler");
+            }
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 3, "[{n}] the handler ran for the three ordinary-bearer controls only, never for a delegated token");
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "[{n}] the handler ran for the verifiable ordinary-bearer controls only, never for a delegated token");
+        // Three runs so far: two ordinary-bearer controls plus the no-credential control.
         // CONTROL (green today): a recognising router keeps M2's 403 for a revoked token.
         let live = crate::build_router_assembled(on_st.clone(), routes, false, true);
         assert_eq!(

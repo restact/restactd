@@ -22,16 +22,11 @@
 //! **RULED EDIT (C.9 implementer, orchestrator rulings):** `restact.connector`
 //! is struck from `restact.egress.calls`/`.duration`/`.bytes` and
 //! `restact.llm.calls`/`.tokens` — D4's never-list (a connector id is
-//! caller-mintable, unbounded cardinality) never permitted it on a metric;
-//! the pre-edit rows here predated that ruling. `restact.llm.provider` is
-//! ALSO struck (not merely left optional) — a residual named in the
-//! implementer's report: `llm.rs`'s `REGISTERED_PROVIDERS` IS a closed
-//! code-defined enum (so the ruling would have permitted keeping it as a
-//! label), but threading the validated provider value out through
-//! `dispatch`'s many early-return arms back to `complete()`'s metering call
-//! site is a nontrivial refactor this task did not do, so C.9 emits no
-//! `restact.llm.provider` key on any point; reinstating it (both the label
-//! and this row's key) is a follow-up, not a gap this pin hides.
+//! caller-mintable, unbounded cardinality) never permitted it on a metric.
+//! `restact.llm.provider` is kept on `restact.llm.calls`/`.tokens`: `llm.rs`'s
+//! `REGISTERED_PROVIDERS` is a closed code-defined enum, and the label is
+//! absent (never invented) on a call that did not reach a registered provider.
+//! The verb-supplied `model` is on no label.
 #![allow(dead_code)]
 
 /// One D5 row: instrument name, D5 type (`histogram`, `counter`, `updown`,
@@ -149,13 +144,13 @@ pub const D5: &[Row] = &[
     Row {
         name: "restact.llm.calls",
         d5_type: "counter",
-        keys: &["restact.llm.outcome"],
+        keys: &["restact.llm.outcome", "restact.llm.provider"],
         required: &["restact.llm.outcome"],
     },
     Row {
         name: "restact.llm.tokens",
         d5_type: "counter",
-        keys: &["restact.llm.outcome", "restact.llm.direction"],
+        keys: &["restact.llm.outcome", "restact.llm.direction", "restact.llm.provider"],
         required: &["restact.llm.direction"],
     },
     Row {

@@ -185,8 +185,10 @@ Normative obligations on the surface, independent of its exact Rust shape:
    `RouteContext.headers`, which is `pub` on a context the handler owns. A `&Principal` parameter
    would let any embedder-registered native route spend any principal's credential, and
    re-derivation from the headers let an anonymous request reach the send seam as the connector's
-   owner by appending one header. A request with no credential the chain accepts resolves
-   anonymous and so yields `egress-denied`, structurally rather than by a separate check. An **anonymous** principal is refused unconditionally
+   owner by appending one header. A request with no credential resolves
+   anonymous and so yields `egress-denied`, structurally rather than by a separate check. A request
+   that presents a credential which fails verification never reaches the handler: it is answered
+   `401` with the `/v1` body (amended 2026-10-21, restact#419). An **anonymous** principal is refused unconditionally
    (`egress-denied`, rule `anonymous`) — a credentialed outbound call on behalf of nobody is
    unattributable. A path-scoped sub-token ([ADR-0092]) is refused centrally, the [ADR-0093] D3
    precedent: its v1 authority is one read operation and nothing this surface does is that.

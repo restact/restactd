@@ -304,6 +304,13 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: object-parity-test
+object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
+	./scripts/object-parity-test.sh
+.PHONY: py-parity-test
+py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends (restact#321, #264)
+	./scripts/py-parity-test.sh
+
 .PHONY: body-deadline-test
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
 	./scripts/body-deadline-test.sh
@@ -325,7 +332,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/object-parity/persistence/quota/isolation/egress + mcp black-box suites
 	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
@@ -343,6 +350,8 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
+	./scripts/object-parity-test.sh
+	./scripts/py-parity-test.sh
 	./scripts/transport-test.sh
 	./scripts/body-deadline-test.sh
 	./scripts/reset-test.sh
@@ -376,7 +385,7 @@ plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.mani
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test
+plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test + sources.lock merge test
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh

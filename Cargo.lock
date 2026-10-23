@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "restact"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
@@ -2744,6 +2744,7 @@ name = "restact-conformance"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 

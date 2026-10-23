@@ -40,17 +40,26 @@ test_host_port_in_use() {
 # $RESTACT_TEST_PORT) whose command name matches COMM_GLOB (default restactd*; an embedding
 # binary passes its own name); anything else is reported and left alone.
 test_host_kill_port() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed=''
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restactd*}" sig="${3:-TERM}" pid comm killed='' signalled='' i
   for pid in $(test_host_listeners "$port"); do
     comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
     comm="${comm##*/}"; comm="${comm// /}"                     # macOS prints the full path
     # shellcheck disable=SC2254  # COMM_GLOB is an intentional glob
     case "$comm" in
-      $glob) kill -"$sig" "$pid" 2>/dev/null && killed=1 ;;
+      $glob) kill -"$sig" "$pid" 2>/dev/null && { killed=1; signalled="$signalled $pid"; } ;;
       *) echo "note: pid $pid ($comm) holds :$port and is not a restactd; leaving it alone" >&2 ;;
     esac
   done
-  if [ -n "$killed" ]; then sleep 0.3; fi
+  if [ -n "$killed" ]; then
+    # Wait for the processes themselves, not only the port: a host holds its data-directory
+    # lock until it exits (bounded, 10 s).
+    for i in $(seq 1 100); do
+      killed=''
+      for pid in $signalled; do kill -0 "$pid" 2>/dev/null && killed=1; done
+      [ -z "$killed" ] && break
+      sleep 0.1
+    done
+  fi
   return 0
 }
 

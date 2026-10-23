@@ -138,7 +138,7 @@ Bob's listing leaves out Alice's schedules. A `GET` or `DELETE` by id on one of 
 | `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
-| `RESTACT_DISABLE_EVENTS` | off | `1` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. |
+| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. |
 
 `RESTACT_DISABLE_SCHEDULES` does not affect subscriptions, and `RESTACT_DISABLE_EVENTS` does not affect schedules. The full list is in [Configuration](../configuration.md#eventing-lifecycle--object-features).
 

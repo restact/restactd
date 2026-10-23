@@ -55,25 +55,17 @@ HTTP/1.1 401 Unauthorized
 
 ## Mint a test token
 
-An HS256 token is a signed JWT. This script signs one for any subject. Extra claims are passed as a JSON fragment. Save it as `mint.sh`:
+An HS256 token is a signed JWT. `restactd token mint` signs one for a subject you name. It reads the secret from `RESTACT_JWT_SECRET` in its own environment, never from an argument, so run it where the secret is set (your shell, or `docker exec` into the container):
 
 ```sh
-#!/usr/bin/env bash
-# usage: mint.sh SUBJECT ['"roles":["editor"],"scope":"a b"']
-b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-exp=$(( $(date +%s) + 3600 ))
-extra=${2:+,$2}
-h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
-p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp$extra}" | b64url)
-s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$RESTACT_JWT_SECRET" -binary | b64url)
-printf '%s.%s.%s\n' "$h" "$p" "$s"
+export RESTACT_JWT_SECRET=...   # the secret the server runs with
+ALICE=$(cargo run -q -p restactd -- token mint --sub alice --role editor --scope notes:read --scope notes:write --group eng --claim dept=platform)
+BOB=$(cargo run -q -p restactd -- token mint --sub bob --role viewer)
 ```
 
-```sh
-chmod +x mint.sh
-ALICE=$(./mint.sh alice '"roles":["editor"],"scope":"notes:read notes:write","groups":["eng"],"dept":"platform"')
-BOB=$(./mint.sh bob '"roles":["viewer"]')
-```
+Inside the container image, `restactd` is on the path: `docker exec <container> restactd token mint --sub alice`. The container needs `RESTACT_JWT_SECRET` in its environment, which it has when you passed it to the host.
+
+`--role`, `--group`, `--scope` and `--claim K=V` repeat. The token lasts one hour unless you pass `--ttl` (`90s`, `5m`, `12h`, `7d`; the longest is `30d`). `--json` prints `{"token": ..., "expiresAt": ...}`, with `expiresAt` in Unix seconds. The command refuses a blank subject, one with leading or trailing whitespace, one with control or format characters (zero-width and bidirectional marks included), `anonymous`, a subject starting `client:`, and claim names the token already uses (`sub`, `exp`, `aud` and the like).
 
 The claims restactd reads:
 
@@ -258,6 +250,16 @@ curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
 > restactd does not check a signature on these headers. Any client that can reach restactd directly can claim any identity by sending the header. Use this mode only when the proxy is the sole route to restactd, and the proxy removes any copy of the header the client sends. Keep restactd bound to a private address or network so nothing bypasses the proxy. Prefer OIDC when your provider supports it.
 
 At startup the host logs which header it trusts, so the mode is never silent.
+
+## Keep a subject namespace for your own services
+
+If you mint HS256 tokens for your own services under a naming scheme such as `agent:<workspace>:<name>`, reserve the prefix so an identity provider or proxy can never produce it:
+
+```sh
+RESTACT_RESERVED_SUBJECT_PREFIXES='agent:' restactd
+```
+
+A subject from OIDC or the trusted identity header that starts with a reserved prefix gets `401`; your HS256 tokens are unaffected. The same two sources also refuse subjects containing `:`, whitespace or an invisible format character. If your provider issues colon subjects on purpose (GitHub Actions, Kubernetes service accounts, SPIFFE), set `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`; the reserved prefixes still hold. Control characters in a subject are refused on every path.
 
 ## Check your setup
 

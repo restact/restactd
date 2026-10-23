@@ -59,7 +59,7 @@ owner-only, `403` for others).
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
-| `object-binding` | coupled verb↔object modes (see `objectBinding`) |
+| `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |

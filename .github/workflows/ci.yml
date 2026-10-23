@@ -426,6 +426,16 @@ jobs:
       # build-runners step). Mirror of `make suites`.
       - name: verb self-path (ADR-0080)
         run: bash scripts/self-path-test.sh
+      # Object-capability parity: the bound get/set see the same data and enforce the same
+      # rules as the data plane and as the verb's own commit, on BOTH backends and both
+      # consistency levels. Needs the JS runner. Mirror of `make suites`.
+      - name: object-capability parity
+        run: bash scripts/object-parity-test.sh
+      # Python-tier parity with the JS tier: obj.path/query/set_at_if and
+      # caller.invoker/actor from a Python verb, on BOTH backends. Needs the Python
+      # runner (built by the suites job's build-runners step).
+      - name: Python-tier parity
+        run: bash scripts/py-parity-test.sh
       # Host allowlist and cross-origin checks (ADR-0117): a forged Host and a
       # cross-site unsafe request are refused (403) on the data plane and /mcp, the
       # trusted-identity-header CSRF exploit is pinned, and a non-loopback bind

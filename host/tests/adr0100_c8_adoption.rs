@@ -7,10 +7,11 @@
 //!   exported under the inbound trace id, the root's parent is the inbound
 //!   span id, the parent is flagged remote, and
 //!   `restact.trace.parent_source="remote"`;
-//! - from an anonymous caller (including an authentication ERROR swallowed to
-//!   anonymous on the custom-route site) it is a LINK only: the root keeps
-//!   its own local trace, has no parent, carries a link to the inbound
-//!   context, and `parent_source="local"`;
+//! - from an anonymous caller it is a LINK only: the root keeps its own local
+//!   trace, has no parent, carries a link to the inbound context, and
+//!   `parent_source="local"`; a request whose credential FAILS verification is
+//!   refused `401` first (on the custom-route site as on `/v1`) and neither
+//!   parents nor links;
 //! - a malformed header is ignored entirely (neither), never an error;
 //! - nothing inbound is echoed in any response, and `tracestate`/`baggage`
 //!   are never read (so never exported).
@@ -26,7 +27,7 @@
 //! vacuously).
 //!
 //! Mutations → RED (plan §1 C.8): graft an anonymous caller → pin 2; treat
-//! the custom route's swallowed auth error as authenticated → pin 4; echo
+//! a custom route's refused credential as authenticated → pin 4; echo
 //! the context → pin 5; read `tracestate` → pin 8.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -304,12 +305,12 @@ fn c8_pin3_bearer_inbound_context_becomes_the_remote_parent() {
 }
 
 /// Pin 4 — D8 (iv): the custom-route site (`custom_route_handler`,
-/// `lib.rs:1810`) resolves with `.unwrap_or_else(|_| anonymous)`. A VALID
-/// bearer grafts a parent; a FORGED bearer (authentication error, swallowed
-/// to anonymous) and no bearer at all yield a link. The route is the stock
+/// `lib.rs`) authenticates first. A VALID bearer grafts a parent; no bearer
+/// yields a link; a FORGED bearer is refused `401` (as on `/v1`) and neither
+/// parents nor links. The route is the stock
 /// binary's `GET /.well-known/demo-webfinger` (`RESTACT_DEMO_NATIVE=1`).
 #[test]
-fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_links() {
+fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused() {
     let stub = OtlpStub::start();
     let mut env = base_env(&stub);
     env.push(("RESTACT_DEMO_NATIVE".into(), "1".into()));
@@ -320,19 +321,24 @@ fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_links() {
     let path = "/.well-known/demo-webfinger?resource=acct:c8@example.test";
     let tok = bearer();
     let bad = forged_bearer();
-    for (b, tp, label) in [(Some(tok.as_str()), &valid, "valid"), (Some(bad.as_str()), &forged, "forged"), (None, &anon, "anonymous")] {
+    for (b, tp, label, want) in [
+        (Some(tok.as_str()), &valid, "valid", 200),
+        (Some(bad.as_str()), &forged, "forged", 401),
+        (None, &anon, "anonymous", 200),
+    ] {
         let r = req(&host.base, "GET", path, b, Some(tp), None);
         assert_eq!(
-            r.status, 200,
-            "custom route with a {label} bearer must still be served (an auth error is swallowed to \
-             anonymous there); got {} {}",
+            r.status, want,
+            "custom route with a {label} bearer must answer {want}; got {} {}",
             r.status, r.body
         );
     }
     let reqs = collect(&stub, &mut host);
     let mut failures = Vec::new();
     assert_grafted(&reqs, &valid, "custom route, valid bearer", &mut failures);
-    assert_linked(&reqs, &forged, "custom route, forged bearer", &mut failures);
+    if !spans_in(&reqs, &forged.trace).is_empty() || !spans_linking_to(&reqs, &forged.trace).is_empty() {
+        failures.push("custom route, forged bearer: the refused credential's traceparent must neither parent nor link".to_string());
+    }
     assert_linked(&reqs, &anon, "custom route, anonymous", &mut failures);
     assert!(failures.is_empty(), "pin 4 failures:\n{}", failures.join("\n"));
 }

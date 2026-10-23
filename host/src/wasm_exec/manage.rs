@@ -161,8 +161,11 @@ impl WasmtimeExecutor {
                 Ok(Some(b)) => b,
                 _ => return Some(Err(DeployError::Io("source blob missing".into()))),
             };
+            // Bound to the runner this verb's record already names, so a verb on a
+            // withdrawn tier stays manageable.
+            let bound = ScriptRuntime { sha256: dv.sha256.clone(), imports: dv.imports.clone() };
             return Some(
-                self.deploy_source(
+                self.deploy_source_bound(
                     route,
                     &source,
                     DeployOptions {
@@ -183,6 +186,7 @@ impl WasmtimeExecutor {
                         deployed_by,
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
+                    Some(bound),
                 )
                 .map(|_| ()),
             );
@@ -546,6 +550,22 @@ impl WasmtimeExecutor {
     pub fn resolve_produces(&self, route: &str) -> Option<String> {
         let (object_path, verb) = split_route(route);
         self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
+    }
+
+    /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
+    /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
+    pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
+        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+    }
+
+    /// Every registrant of a deployed lifecycle hook.
+    pub fn hook_owners(&self) -> std::collections::HashSet<String> {
+        self.ctx.registry.hook_owners()
+    }
+
+    /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).
+    pub fn take_hook_usage(&self) -> Vec<(String, u64)> {
+        self.ctx.quotas.take_hook_usage()
     }
 
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,

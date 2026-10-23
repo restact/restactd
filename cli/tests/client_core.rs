@@ -398,7 +398,7 @@ fn kind_for_route_prefers_an_exact_entry_over_a_template() {
 }
 
 #[test]
-fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_refuse() {
+fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_follow_the_leftmost_literal() {
     let agree = [
         entry(0, "{a}/y:go", VerbKind::Action),
         entry(0, "x/{b}:go", VerbKind::Action),
@@ -410,8 +410,8 @@ fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_refuse() {
     ];
     assert_eq!(
         kind_for_route(&disagree, 0, "x/y:go"),
-        None,
-        "the HTTP method is unresolvable: refuse, do not guess"
+        Some(VerbKind::Action),
+        "the template with the earlier literal decides, as the host's precedence does"
     );
 }
 

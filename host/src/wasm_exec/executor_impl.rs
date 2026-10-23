@@ -27,6 +27,36 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
     }
+    fn withdraw_script_runtime(&self, media_type: &str) {
+        WasmtimeExecutor::withdraw_script_runtime(self, media_type)
+    }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_deploy(self, route, bytes, want_wasm, opts)
+    }
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::commit_deploy(self, route, bytes, prepared, opts)
+    }
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_create_held(self, object_path, principal)
+    }
+    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_fire_created(self, object_path, principal)
+    }
+    fn object_discard_created(&self, object_path: &str) {
+        WasmtimeExecutor::object_discard_created(self, object_path)
+    }
     fn register_script_runtime(
         &self,
         media_type: &str,

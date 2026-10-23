@@ -212,6 +212,43 @@ impl WasmtimeExecutor {
             .write_object_props_pre(object_path, principal, incoming, pre.map(WritePrecondition::Http))
     }
 
+    /// Create bare object `object_path` for `principal` while the CALLER holds the
+    /// object's write lock (the lock is not reentrant, so [`Self::object_put`] cannot
+    /// be used there). The same write core as `object_put`, with the gates, ownership
+    /// and provenance it applies; no lifecycle hook fires. Returns whether the object
+    /// was newly created. The caller fires [`Self::object_fire_created`] after it
+    /// releases the lock, and may undo a creation with [`Self::object_discard_created`].
+    pub fn object_create_held(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(object_path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        let actor = crate::delegation::request_actor();
+        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref())
+    }
+
+    /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
+    /// once the object's lock is released.
+    pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
+        on_object_write(&self.ctx, object_path, true, principal.subject.as_deref());
+    }
+
+    /// Remove an object that [`Self::object_create_held`] just created, when the work
+    /// it was created for failed. The caller still holds the object's lock.
+    pub fn object_discard_created(&self, object_path: &str) {
+        if let Err(e) = self.ctx.store.delete_attrs(object_path) {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "could not remove the object created for a failed deploy: {e}"
+            );
+        }
+    }
+
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
@@ -356,20 +393,42 @@ impl WasmtimeExecutor {
         Some((owner, record, source))
     }
 
+    /// Remove the shared state stored against definition path `def_path`. The
+    /// definitions are already gone when this runs, so a failure cannot be retried
+    /// through the cascade: it is logged once (the route is the deployer's own
+    /// choice, so it is quoted with `{:?}`) rather than failing a delete that has
+    /// otherwise succeeded.
+    fn prune_shared(&self, def_path: &str) {
+        if let Err(e) = self.ctx.store.delete_attrs(&format!("@shared/{def_path}")) {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "object-delete cascade: store refused to remove shared state of {def_path:?}: {e}"
+            );
+        }
+    }
+
     /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
     /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
-    /// entity that owns its verbs, so also remove every verb bound EXACTLY to this
-    /// concrete path (never an inherited `{id}`/ancestor verb — that would orphan
-    /// sibling instances) and the shared state those verbs declared.
+    /// entity that owns its verbs, so also remove every uploaded definition ANCHORED
+    /// at this concrete path (`Registry::verbs_anchored_at`: the verbs bound to it
+    /// and the `{id}` patterns beneath it, never a native default and never an
+    /// ancestor's pattern, which would orphan sibling instances) and the shared state
+    /// those definitions declared.
     ///
     /// **Fail-closed (SEC-2):** the cascade is NOT an authority escalation. Before
-    /// removing anything it verifies `principal` may delete EVERY exactly-bound verb
+    /// removing anything it verifies `principal` may delete EVERY anchored definition
     /// — the same `write` authority a direct `DELETE :verb/code` requires — and
     /// refuses the whole delete (`Forbidden`) if any verb is not the caller's to
     /// remove. So an object owner cannot cascade away a foreign-owned verb that the
     /// per-verb policy would otherwise protect. The check + the cascade + the data
     /// delete all run under the object's per-key lock, so the decision can't race a
-    /// concurrent deploy/mutation (SEC-6 / TOCTOU).
+    /// concurrent mutation (SEC-6 / TOCTOU). A deploy of a definition anchored at this
+    /// object, under a coupled object-binding mode, takes the same object lock
+    /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
+    /// definition is either listed here, or the deploy sees the object gone and is
+    /// refused (strict) or creates the object afresh in the same critical section
+    /// (auto-create). Under `implicit` binding a deploy takes no object lock, since it
+    /// needs no object.
     pub fn object_delete(
         &self,
         object_path: &str,
@@ -478,7 +537,7 @@ impl WasmtimeExecutor {
             // it is removed — the same instant a `GET` would have read.
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
-                let routes = self.ctx.registry.verbs_on_exact_path(object_path);
+                let routes = self.ctx.registry.verbs_anchored_at(object_path);
                 // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
                 // the deleted object actually binds a verb here (a coupled-mode
                 // cascade) — the same `routes` check that drives the cascade itself,
@@ -490,11 +549,12 @@ impl WasmtimeExecutor {
                     None
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
-                // Fail-closed precheck: every bound verb must be the caller's to delete.
+                // Fail-closed precheck: every definition anchored at the object (bound
+                // to it, or a pattern beneath it) must be the caller's to delete.
                 let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for route in &routes {
                     let (op, v) = split_route(route);
-                    if let Some(dv) = self.ctx.registry.resolve(op, v) {
+                    if let Some(dv) = self.ctx.registry.resolve_exact(op, v) {
                         if !dv
                             .policy
                             .allows(crate::policy::Action::Write, principal, readers_resolver)
@@ -515,8 +575,8 @@ impl WasmtimeExecutor {
                     self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
                 }
                 pre_step(&attrs)?;
-                // Authorized: a verb bound to a concrete object has that object AS its
-                // definition path, so the only shared-state key to prune is `@shared/<object>`.
+                // Authorized: the shared-state keys to prune are `@shared/<definition path>`
+                // of each removed definition (the object itself, and each pattern beneath it).
                 // I-1 (review-F2.md): the store write happens FIRST and its error
                 // propagates (500 `store-error`, matching the deploy-management
                 // plane's own `DeployError::Io` handling) — the registry entry
@@ -548,9 +608,11 @@ impl WasmtimeExecutor {
                         self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                         self.ctx.coordinator.notify_registry_change(&store_route);
+                        let def_path = split_route(&store_route).0.to_string();
+                        self.prune_shared(&def_path);
                     }
                 }
-                let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));
+                self.prune_shared(object_path);
             }
             if let Some(pre) = pending_pre {
                 self.ctx.check_http_preconditions(object_path, principal, &attrs, pre)?;
@@ -1092,7 +1154,8 @@ impl ExecCtx {
                 if !is_addressable_object_path(&row.path) {
                     continue;
                 }
-                let Some(readable) = self.read_object_from_attrs(&row.path, &row.attrs, principal)
+                let Some((readable, holders)) =
+                    self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
                 else {
                     continue;
                 };
@@ -1115,6 +1178,8 @@ impl ExecCtx {
                 // fast path, ADR-0071; a no-op for the shared `GET /v1` listing use,
                 // which never runs inside a request context — see `observe_read`).
                 observe_read(&row.path);
+                // restact#449: an inherited value in the row depends on its holder.
+                holders.iter().for_each(|h| observe_read(h));
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -1227,7 +1292,7 @@ impl ExecCtx {
         object_path: &str,
         decl: &PropertyDef,
         principal: &Principal,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
@@ -1256,7 +1321,7 @@ impl ExecCtx {
                     if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
-                    return Some(v.clone());
+                    return Some((ancestor, v.clone()));
                 }
                 // restact#205: an unreadable ancestor contributes no value (it never
                 // discloses one); logged content-free.
@@ -1281,6 +1346,18 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         principal: &Principal,
     ) -> Option<BTreeMap<String, String>> {
+        self.read_object_from_attrs_held(object_path, attrs, principal).map(|(readable, _)| readable)
+    }
+
+    /// [`read_object_from_attrs`](Self::read_object_from_attrs) that also returns the
+    /// path of each holder that supplied an inherited value, so a capability read
+    /// surface can record exactly those in the read set (restact#449).
+    pub(crate) fn read_object_from_attrs_held(
+        &self,
+        object_path: &str,
+        attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+    ) -> Option<(BTreeMap<String, String>, Vec<String>)> {
         // Existence is "has its own stored data" (ADR-0031). An object with NO local
         // attrs has never been created, so it is absent — `None` → 404, consistent
         // with the `GET /v1` listing (`list_objects`, which only enumerates objects
@@ -1307,6 +1384,7 @@ impl ExecCtx {
         // because a concrete object's stored keys may be declared by DIFFERENT
         // verbs, each with its own owner for the `owner` matcher.
         let mut readable: BTreeMap<String, String> = BTreeMap::new();
+        let mut holders: Vec<String> = Vec::new();
         // F1 (ruling 130): the `owner` matcher in a property ACL is the OBJECT's
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
@@ -1342,7 +1420,10 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if let Some(v) = self.inherited_holder_value(object_path, &p, principal) {
+            if let Some((holder, v)) = self.inherited_holder_value(object_path, &p, principal) {
+                if !holders.contains(&holder) {
+                    holders.push(holder);
+                }
                 readable.insert(p.name.clone(), v);
             } else if let Some(d) = &p.default {
                 if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
@@ -1356,7 +1437,7 @@ impl ExecCtx {
         // matches the listing convention: an object you own but can read no property
         // of still exists (a `{}` representation), it is just omitted from `GET /v1`
         // (which requires a non-empty readable map).
-        Some(readable)
+        Some((readable, holders))
     }
 
     /// Every client-addressable object path that has stored data, sorted. The
@@ -1393,6 +1474,170 @@ impl ExecCtx {
         self.write_object_props_pre(object_path, principal, incoming, None)
     }
 
+    /// The reload, validate, merge and persist of one object write. The CALLER holds
+    /// `object_path`'s write lock for the whole call (it is not reentrant, so this never
+    /// takes it) and fires the lifecycle hooks after releasing it. Returns whether the
+    /// write created the object (no stored data before it).
+    pub(crate) fn write_object_props_held(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: &BTreeMap<String, String>,
+        precondition: Option<&WritePrecondition>,
+        actor: Option<&str>,
+    ) -> std::result::Result<bool, InvokeError> {
+        let caller = principal.label();
+        // Refusals independent of stored state come first, so they answer alike
+        // for an existing unreadable object and an absent path.
+        write_stateless_refusal(&self.registry, object_path, principal, incoming)?;
+        let mut fresh = self
+            .store
+            .get_attrs(object_path)
+            .map_err(|e| store_fault(object_path, "read", &e))?;
+        let was_created = fresh.is_empty();
+        // ADR-0087 / spec secrets: a NEW object under the secrets mount is
+        // born owner-only in its creating write, whatever the body — a
+        // value-less `PUT {}` included, which would otherwise leave an
+        // `$owner`-only slot inheriting the workspace grant (editors could
+        // read its metadata and substitute its value). A creating write
+        // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
+        // BEFORE the gates below, so creation-admission (self-anchoring) and
+        // the manage-tightening gate see exactly what the mediated
+        // value-bearing create (`secret_mount_put`) presents.
+        let mut incoming = incoming.clone();
+        // "Creation" here is `$owner` absent — the SAME test as
+        // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
+        // (`was_created`, kept for the lifecycle hook): an ownerless object
+        // holding other attributes would otherwise be claimed unstamped.
+        if !fresh.contains_key("$owner")
+            && !incoming.contains_key("$policy")
+            && self.is_secret_mount_path(object_path)
+        {
+            incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+        }
+        // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
+        // write under a marked anchor requires the anchor's `write` policy to
+        // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
+        // anchor and the ADR-0085 gate on, admission instead requires the
+        // creating write's OWN `incoming` to establish `$policy`
+        // (self-anchoring). No-op when governed-tree-admitted / gate off /
+        // already-owned. Placed before the precondition's comparison, so a CAS create
+        // under a governed anchor still passes the admission gate.
+        self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
+        // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
+        // ADR-0064): a `$policy` write on a governed descendant requires the
+        // anchor's owner (Manage), not mere write access, AND — separately —
+        // a `$policy` write on an object whose OWN current record is itself a
+        // marked anchor requires THAT object's own owner. Both checks run in
+        // sequence via `?`, so "if both apply, both must pass" falls out for
+        // free: a descendant that is ALSO its own marked anchor (nested
+        // anchors) must clear the ancestor's owner check first, then its own.
+        // Each returns `false` (not an error) when it doesn't apply — an
+        // ungoverned/unmarked object is unaffected and ADR-0031's write-gated
+        // `$policy` rule (inside `check_object_write`) stands unchanged.
+        // The readability decision comes first: a caller who may not read an
+        // existing object is answered as for an absent one, by these gates too.
+        let effective = self.effective_object_policy(object_path, &fresh);
+        effective.require_resolved()?;
+        let policy_write_authorized = if incoming.contains_key("$policy") {
+            let governed_descendant = self
+                .authorize_governed_policy_write(object_path, principal)
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+            let marked_self = self
+                .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+            governed_descendant || marked_self
+        } else {
+            false
+        };
+        check_object_write(
+            &self.registry,
+            object_path,
+            principal,
+            &fresh,
+            &incoming,
+            &effective,
+            WriteFlags { policy_write_authorized, pending_create: false },
+        )
+        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+        drop(effective);
+        // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
+        // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
+        // CAS check and the write it guards are one indivisible compare-and-swap.
+        // Object authority comes first: a caller who may not write (or may not
+        // even read) the object is answered by the gates above, never by a
+        // comparison that would tell them whether the stored value matched.
+        if let Some(pre) = precondition {
+            self.check_precondition(object_path, principal, &fresh, pre)?;
+        }
+        // Data-plane `If-Match` / `If-None-Match`: evaluated after the write
+        // authorization gates, so an unauthorized caller never learns whether the
+        // object exists.
+        if let Some(WritePrecondition::Http(pre)) = precondition {
+            self.check_http_preconditions(object_path, principal, &fresh, pre)?;
+        }
+        // ADR-0094 amendment item 6: an object CREATED under the declared
+        // connector prefix must be born governed — its creating write
+        // carries its own `$policy` whose `write`/`delete` are each exactly
+        // `["owner"]`. Placed HERE, after the write-authorization gates
+        // above, for two reasons: an unauthorized writer must get the
+        // authorization refusal and never this one (otherwise the 422/403
+        // split is an existence oracle for the prefix), and `was_created` is
+        // decided under this lock, so the create/update classification
+        // cannot race a concurrent first write. Inert — and free — unless
+        // the feature is configured (`egress_connector_prefix` is `None`).
+        if let Some(e) = crate::egress::connector_birth_refusal(
+            self.egress_connector_prefix.as_deref(),
+            object_path,
+            was_created,
+            incoming.get("$policy").map(String::as_str),
+        ) {
+            return Err(InvokeError::Refused {
+                code: e.code.to_string(),
+                detail: e.detail,
+            });
+        }
+        for (name, value) in &incoming {
+            fresh.insert(name.clone(), value.clone());
+        }
+        // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only. A
+        // write to an existing ownerless (legacy) object never records its writer
+        // as owner -- that object stays owned by the anonymous identity.
+        if was_created {
+            fresh
+                .entry("$owner".to_string())
+                .or_insert_with(|| caller.to_string());
+        }
+        check_object_size(&fresh)?;
+        // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
+        // writes below, so it commits atomically with the write it describes,
+        // on every backend; a refusal above returned before this line. The
+        // actor is the delegation record of the write's frame or request.
+        crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor, was_created);
+        // ADR-0100 D4: `restact.store.op` wraps the actual store write —
+        // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
+        // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
+        // covers both. A precondition present (whole-object `If-Match` or a
+        // per-property CAS) records `op="cas"` (D4's closed enum distinguishes
+        // a compare-and-swap from a plain unconditional `put`).
+        let op = if precondition.is_some() { "cas" } else { "put" };
+        let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), op);
+        let _entered = span.enter();
+        let op_start = std::time::Instant::now();
+        let result = self
+            .store
+            .put_attrs(object_path, &fresh)
+            .map_err(|e| store_fault(object_path, "write", &e));
+        crate::telemetry::facade::record_store_op_duration(
+            self.store.backend_tag(),
+            op,
+            result.is_ok(),
+            op_start.elapsed().as_secs_f64(),
+        );
+        result?;
+        Ok(was_created)
+    }
+
     /// [`write_object_props`](Self::write_object_props) with an optional
     /// **precondition** evaluated INSIDE the object's write lock, so the
     /// check-and-write is one atomic compare-and-swap (ADR-0061, feature
@@ -1419,7 +1664,6 @@ impl ExecCtx {
         );
         // The write-authorization core lives in `check_object_write` (shared with
         // the atomic-invocation buffered/commit paths, ADR-0046).
-        let caller = principal.label();
         // Was-created (ADR-0035): true iff the object had NO stored data before this
         // write — the same notion of existence the object listing (`GET /v1`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
@@ -1436,155 +1680,8 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            // Refusals independent of stored state come first, so they answer alike
-            // for an existing unreadable object and an absent path.
-            write_stateless_refusal(&self.registry, object_path, principal, &incoming)?;
-            let mut fresh = self
-                .store
-                .get_attrs(object_path)
-                .map_err(|e| store_fault(object_path, "read", &e))?;
-            was_created = fresh.is_empty();
-            // ADR-0087 / spec secrets: a NEW object under the secrets mount is
-            // born owner-only in its creating write, whatever the body — a
-            // value-less `PUT {}` included, which would otherwise leave an
-            // `$owner`-only slot inheriting the workspace grant (editors could
-            // read its metadata and substitute its value). A creating write
-            // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
-            // BEFORE the gates below, so creation-admission (self-anchoring) and
-            // the manage-tightening gate see exactly what the mediated
-            // value-bearing create (`secret_mount_put`) presents.
-            let mut incoming = incoming.clone();
-            // "Creation" here is `$owner` absent — the SAME test as
-            // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
-            // (`was_created`, kept for the lifecycle hook): an ownerless object
-            // holding other attributes would otherwise be claimed unstamped.
-            if !fresh.contains_key("$owner")
-                && !incoming.contains_key("$policy")
-                && self.is_secret_mount_path(object_path)
-            {
-                incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
-            }
-            // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
-            // write under a marked anchor requires the anchor's `write` policy to
-            // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
-            // anchor and the ADR-0085 gate on, admission instead requires the
-            // creating write's OWN `incoming` to establish `$policy`
-            // (self-anchoring). No-op when governed-tree-admitted / gate off /
-            // already-owned. Placed after the precondition so a CAS create under a
-            // governed anchor still passes the admission gate.
-            self.check_creation_gate(object_path, &fresh, principal, incoming.contains_key("$policy"))?;
-            // Manage-tightening (ADR-0062 Q3, extended to the anchor itself by
-            // ADR-0064): a `$policy` write on a governed descendant requires the
-            // anchor's owner (Manage), not mere write access, AND — separately —
-            // a `$policy` write on an object whose OWN current record is itself a
-            // marked anchor requires THAT object's own owner. Both checks run in
-            // sequence via `?`, so "if both apply, both must pass" falls out for
-            // free: a descendant that is ALSO its own marked anchor (nested
-            // anchors) must clear the ancestor's owner check first, then its own.
-            // Each returns `false` (not an error) when it doesn't apply — an
-            // ungoverned/unmarked object is unaffected and ADR-0031's write-gated
-            // `$policy` rule (inside `check_object_write`) stands unchanged.
-            // The readability decision comes first: a caller who may not read an
-            // existing object is answered as for an absent one, by these gates too.
-            let effective = self.effective_object_policy(object_path, &fresh);
-            effective.require_resolved()?;
-            let policy_write_authorized = if incoming.contains_key("$policy") {
-                let governed_descendant = self
-                    .authorize_governed_policy_write(object_path, principal)
-                    .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
-                let marked_self = self
-                    .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                    .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
-                governed_descendant || marked_self
-            } else {
-                false
-            };
-            check_object_write(
-                &self.registry,
-                object_path,
-                principal,
-                &fresh,
-                &incoming,
-                &effective,
-                WriteFlags { policy_write_authorized, pending_create: false },
-            )
-            .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
-            drop(effective);
-            // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
-            // reloaded committed state UNDER this lock — so an `If-Match` / `set-at-if`
-            // CAS check and the write it guards are one indivisible compare-and-swap,
-            // not the old best-effort HTTP-handler pre-check with an unlocked window.
-            // Object authority comes first: a caller who may not write (or may not
-            // even read) the object is answered by the gates above, never by a
-            // comparison that would tell them whether the stored value matched.
-            if let Some(pre) = &precondition {
-                self.check_precondition(object_path, principal, &fresh, pre)?;
-            }
-            // Data-plane `If-Match` / `If-None-Match` (ADR-0061, restact#182): after
-            // the authorization gates, so an unauthorized caller never learns
-            // whether the object exists (RFC 9110 13.2.1).
-            if let Some(WritePrecondition::Http(pre)) = &precondition {
-                self.check_http_preconditions(object_path, principal, &fresh, pre)?;
-            }
-            // ADR-0094 amendment item 6: an object CREATED under the declared
-            // connector prefix must be born governed — its creating write
-            // carries its own `$policy` whose `write`/`delete` are each exactly
-            // `["owner"]`. Placed HERE, after the write-authorization gates
-            // above, for two reasons: an unauthorized writer must get the
-            // authorization refusal and never this one (otherwise the 422/403
-            // split is an existence oracle for the prefix), and `was_created` is
-            // decided under this lock, so the create/update classification
-            // cannot race a concurrent first write. Inert — and free — unless
-            // the feature is configured (`egress_connector_prefix` is `None`).
-            if let Some(e) = crate::egress::connector_birth_refusal(
-                self.egress_connector_prefix.as_deref(),
-                object_path,
-                was_created,
-                incoming.get("$policy").map(String::as_str),
-            ) {
-                return Err(InvokeError::Refused {
-                    code: e.code.to_string(),
-                    detail: e.detail,
-                });
-            }
-            for (name, value) in &incoming {
-                fresh.insert(name.clone(), value.clone());
-            }
-            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only. A
-            // write to an existing ownerless (legacy) object never records its writer
-            // as owner -- that object stays owned by the anonymous identity.
-            if was_created {
-                fresh
-                    .entry("$owner".to_string())
-                    .or_insert_with(|| caller.to_string());
-            }
-            check_object_size(&fresh)?;
-            // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
-            // writes below, so it commits atomically with the write it describes,
-            // on every backend; a refusal above returned before this line. The
-            // actor is the delegation record of the write's frame or request.
-            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor.as_deref(), was_created);
-            // ADR-0100 D4: `restact.store.op` wraps the actual store write —
-            // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
-            // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
-            // covers both. A precondition present (whole-object `If-Match` or a
-            // per-property CAS) records `op="cas"` (D4's closed enum distinguishes
-            // a compare-and-swap from a plain unconditional `put`).
-            let op = if precondition.is_some() { "cas" } else { "put" };
-            let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), op);
-            let _entered = span.enter();
-            let op_start = std::time::Instant::now();
-            let result = self
-                .store
-                .put_attrs(object_path, &fresh)
-                .map_err(|e| store_fault(object_path, "write", &e));
-            crate::telemetry::facade::record_store_op_duration(
-                self.store.backend_tag(),
-                op,
-                result.is_ok(),
-                op_start.elapsed().as_secs_f64(),
-            );
-            result
+            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref())?;
+            Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
         // write this same object via `object.set`/`set-at`, which re-acquires the
@@ -1913,10 +2010,18 @@ impl ExecCtx {
     pub(crate) fn object_shape(&self, object_path: &str, principal: &Principal) -> ObjShape {
         // ADR-0083 half 1: `shape`/`shape-at` (both funnel here) read `object_path`.
         observe_read(object_path);
-        let properties = self
-            .read_object(object_path, principal)
-            .map(|m| m.into_keys().collect())
-            .unwrap_or_default();
+        let properties = if is_addressable_object_path(object_path) {
+            let attrs = self.store.get_attrs(object_path).unwrap_or_default();
+            self.read_object_from_attrs_held(object_path, &attrs, principal)
+                .map(|(m, holders)| {
+                    // restact#449: the listed names include inherited members.
+                    holders.iter().for_each(|h| observe_read(h));
+                    m.into_keys().collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Direct children: an addressable object path exactly one segment deeper,
         // included on the SAME rule as `GET /v1` (ADR-0028, so shape's children ⊆
         // what the collection listing would show — no extra existence oracle): a
@@ -2046,6 +2151,11 @@ impl ExecCtx {
                     // here. The inherited branch is NOT gated by the child's ACL alone.
                     None if p.inherit && !attrs.is_empty() => self
                         .inherited_holder_value(path, &p, principal)
+                        .map(|(holder, v)| {
+                            // restact#449: the read depends on the holder.
+                            observe_read(&holder);
+                            v
+                        })
                         .or_else(|| {
                             p.default
                                 .clone()
@@ -2067,6 +2177,26 @@ impl ExecCtx {
         }
     }
 
+    /// The holder-gated inherited value for a bound `get` of `name` when the
+    /// snapshot did not seed it (a member only ANOTHER verb declares `inherit`,
+    /// restact#451): `None` when the member is not an inheritable, locally absent,
+    /// instance-scoped declaration; `Some(None)` when it is but no holder admits
+    /// it; `Some(Some((holder, value)))` otherwise.
+    pub(crate) fn inherit_candidate(
+        &self,
+        object_path: &str,
+        instance_attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+        name: &str,
+    ) -> Option<Option<(String, String)>> {
+        if is_reserved_property(name) || instance_attrs.contains_key(name) {
+            return None;
+        }
+        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
+        (p.scope != PropScope::Shared && p.inherit)
+            .then(|| self.inherited_holder_value(object_path, &p, principal))
+    }
+
     /// Read decision for the `object` capability's bound `get` on `this`, evaluated
     /// against the in-invocation buffer (`instance_attrs`/`shared_attrs`) so reads
     /// see this invocation's own writes (read-your-writes). Mirrors the data plane's
@@ -2080,7 +2210,7 @@ impl ExecCtx {
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
         shared_attrs: &BTreeMap<String, String>,
-        inherited: &BTreeMap<String, String>,
+        inherited: &BTreeMap<String, (String, String)>,
         def_path: &str,
         principal: &Principal,
         name: &str,
@@ -2130,9 +2260,14 @@ impl ExecCtx {
                 // instance scope, the declaring owner for `shared`, as resolved above).
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
+                // restact#451: `inherited` also carries members only ANOTHER verb
+                // declares (resolved on first `get`, see `inherit_candidate`).
+                // restact#449: record the holder that supplied the value.
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
-                    if let Some(v) = inherited.get(name) {
-                        return Some(v.clone());
+                    let held = inherited.get(name).cloned();
+                    if let Some((holder, v)) = held {
+                        observe_read(&holder);
+                        return Some(v);
                     }
                 }
                 let single = std::iter::once((name.to_string(), p)).collect();
@@ -2151,8 +2286,25 @@ impl ExecCtx {
         }
     }
 
+    /// `final` (write-once) for an instance-scoped member is decided against the
+    /// invocation's OVERLAID view (the stored value plus this invocation's own
+    /// writes), so a second `set` of a final member in one invocation is refused
+    /// at the call, like shared-scope `final`. The ACL, `prop:` and policy
+    /// context stay on the stored view (restact#448).
+    pub(crate) fn overlay_final_violation(
+        &self,
+        object_path: &str,
+        name: &str,
+        overlay: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let (p, _, _) = self.registry.resolve_property(object_path, name)?;
+        (p.scope != PropScope::Shared && p.final_ && overlay.contains_key(name))
+            .then(|| format!("property '{name}' is final (write-once) and already set"))
+    }
+
     /// Write decision for the `object` capability's bound `set` on `this`, evaluated
-    /// against the in-invocation buffer. Mirrors the data plane's `write_object_props`
+    /// against the STORED snapshot (`instance_attrs` is the stored view here, not the
+    /// overlaid buffer; `final` is checked separately against the overlay). Mirrors the data plane's `write_object_props`
     /// authorization (C1): a DECLARED property follows its own write ACL resolved
     /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, with
     /// `shared` state keeping the declaring owner) plus `final`/scope; an UNDECLARED
@@ -2222,7 +2374,8 @@ impl ExecCtx {
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
-            let creating = !instance_attrs.contains_key("$owner");
+            // A birth is an absent object, as on the data plane (restact#418).
+            let creating = pending_create || instance_attrs.is_empty();
             // Creation admission was decided above, at the call, so a creator the anchor
             // denies got that refusal and never learns the connector prefix from the birth
             // refusal (mirrors the atomic `set-at` order).
@@ -7398,6 +7551,7 @@ mod tests {
             )
         };
         let foreign = |attrs: &[(&str, &str)]| super::ForeignBuf {
+            stored: BTreeMap::new(),
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
             pending_create: true,
