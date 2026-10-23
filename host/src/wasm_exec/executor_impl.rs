@@ -27,6 +27,36 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
     }
+    fn withdraw_script_runtime(&self, media_type: &str) {
+        WasmtimeExecutor::withdraw_script_runtime(self, media_type)
+    }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_deploy(self, route, bytes, want_wasm, opts)
+    }
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        WasmtimeExecutor::commit_deploy(self, route, bytes, prepared, opts)
+    }
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_create_held(self, object_path, principal)
+    }
+    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
+        WasmtimeExecutor::object_fire_created(self, object_path, principal)
+    }
+    fn object_discard_created(&self, object_path: &str) {
+        WasmtimeExecutor::object_discard_created(self, object_path)
+    }
     fn register_script_runtime(
         &self,
         media_type: &str,
@@ -82,8 +112,9 @@ impl Executor for WasmtimeExecutor {
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_code(self, route, wasm, deployed_by, via)
+        WasmtimeExecutor::replace_code(self, route, wasm, deployed_by, via, hint)
     }
     fn replace_source(
         &self,
@@ -92,8 +123,21 @@ impl Executor for WasmtimeExecutor {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by, via)
+        WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by, via, hint)
+    }
+    fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
+        WasmtimeExecutor::prepare_replace(self, route, bytes, media_type)
+    }
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<PreparedReplace> {
+        WasmtimeExecutor::prepare_rollback(self, route, target_sha256, target_source_sha256, target_source_media_type)
     }
     fn set_policy(
         &self,
@@ -135,6 +179,7 @@ impl Executor for WasmtimeExecutor {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         WasmtimeExecutor::rollback(
             self,
@@ -144,6 +189,7 @@ impl Executor for WasmtimeExecutor {
             target_source_media_type,
             deployed_by,
             via,
+            hint,
         )
     }
     fn remove(&self, route: &str) -> Option<std::result::Result<(), DeployError>> {
@@ -292,7 +338,8 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         pre: &crate::Preconditions,
+        cascade: bool,
     ) -> std::result::Result<(), InvokeError> {
-        WasmtimeExecutor::secret_mount_delete(self, object_path, principal, pre)
+        WasmtimeExecutor::secret_mount_delete(self, object_path, principal, pre, cascade)
     }
 }

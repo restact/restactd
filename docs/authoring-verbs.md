@@ -158,8 +158,10 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
   that the caller could read on that ancestor directly, else the declared default.
-- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`) or when
-  a write-once (`final`) property is already set (`property-final`). Writes to the bound object
+- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
+  a write-once (`final`) property is already set (`property-final`), or `not-found` when the
+  object exists but the caller may not read it (the answer `set` gets for an absent object).
+  A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.
@@ -269,7 +271,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
@@ -280,7 +282,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); the Python tier does not bridge it |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id when a delegation bounds this frame, else `undefined` |
 
@@ -407,15 +409,20 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `log(msg)` | `host.log` | structured logging |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent) |
+| `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
+| `caller.actor()` | `identity.actor` | the subject acting for the caller under delegation, or `None` |
+| `caller.invoker()` | `identity.invoker` | the subject that invoked the verb, when it was deployed with the invoker grant, else `None` |
 
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`

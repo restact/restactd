@@ -43,7 +43,7 @@ mod private_tempdir;
 
 use std::time::Duration;
 
-use c7a_host::{fatal_lines, free_port, spawn_expect_exit, HostProc};
+use c7a_host::{closed_port, fatal_lines, spawn_expect_exit, HostProc};
 use openbao_stub::{local_nonloopback_ipv4, OpenBaoStub};
 
 const BOUNDED_WAIT: Duration = Duration::from_secs(15);
@@ -236,12 +236,12 @@ fn sec_url_fragment_is_refused_at_boot_never_silently_accepted() {
 
 /// Loopback (127.0.0.1) plaintext http is silent — no `warning:` line at
 /// all, regardless of whether the boot otherwise succeeds or fails (this
-/// dials a reserved-but-unbound port, so it fails on connection refused;
+/// dials a held-closed port, so it fails on connection refused;
 /// that failure is not what's under test here).
 #[test]
 fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{closed}/secret")),
@@ -269,7 +269,7 @@ fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
 #[test]
 fn sec_url_plaintext_http_localhost_literal_is_silent() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://localhost:{closed}/secret")),
@@ -294,7 +294,7 @@ fn sec_url_plaintext_http_localhost_literal_is_silent() {
 #[test]
 fn sec_url_plaintext_http_loopback_ipv6_is_silent() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://[::1]:{closed}/secret")),
@@ -321,7 +321,7 @@ fn sec_url_plaintext_http_loopback_ipv6_is_silent() {
 fn sec_url_https_to_nonloopback_host_is_silent() {
     let (_dir, token_file) = make_token_file();
     let ip = local_nonloopback_ipv4();
-    let closed = free_port();
+    let closed = closed_port();
     let (stderr, _status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("https://{ip}:{closed}/secret")),

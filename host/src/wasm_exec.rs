@@ -54,6 +54,7 @@ mod types;
 mod clocks;
 mod data;
 mod deploy;
+pub use deploy::{PreparedDeploy, PreparedReplace};
 mod executor_impl;
 mod lifecycle;
 pub use lifecycle::StoreRole;
@@ -168,6 +169,9 @@ pub(crate) struct ExecCtx {
     /// interpreter component. Populated at bootstrap and rebuilt from the store
     /// on restart; consulted by `deploy_source`.
     script_runners: Arc<Mutex<HashMap<String, ScriptRuntime>>>,
+    /// Source media types whose runtime the operator withdrew at boot (a runner pin the
+    /// file did not match). A reload of a stored verb must not re-register one.
+    withdrawn_runtimes: Arc<Mutex<HashSet<String>>>,
     /// In-memory cache of source blobs (content-addressed, immutable) so a hot
     /// source-language verb doesn't re-read the store every invoke (perf-F1).
     /// Bounded; keyed by `source_sha256`.
@@ -564,7 +568,7 @@ pub(crate) fn fire_hook(
     let owner = dv.policy.owner.clone();
     let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
-    if ctx.quotas.is_exceeded(&owner) {
+    if ctx.quotas.hook_refused(&owner) {
         // `owner` is a trusted-identity-header value (ADR-0026 Phase 1): a
         // registrant-chosen label a space in which is already a field
         // boundary to a naive reader (the c7a principal precedent).
@@ -583,23 +587,10 @@ pub(crate) fn fire_hook(
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
     let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor);
-    // MOD-C2: charge the hook's compute to the REGISTRANT against this `ctx.quotas`.
-    // This meters correctly when `fire_hook` runs IN the host process:
-    //   * a data-plane PUT/DELETE (`on_object_write`/`on_object_delete` via
-    //     `object_put`/`object_delete`) always does — `ProcessExecutor` delegates
-    //     those to the inner `WasmtimeExecutor`, so it holds even under isolation; and
-    //   * any invocation under the in-process backend.
-    // KNOWN RESIDUAL (backend divergence): a hook triggered by an in-verb capability
-    // write (`object.set`/`set-at` → `persist_object_data`/`write_object_props`) runs
-    // wherever the verb tree runs. Under `RESTACT_ISOLATION=process` that is the WORKER
-    // subprocess, whose `ctx.quotas` is ephemeral (its env-configured caps are stripped
-    // at spawn and its debits don't reach the parent ledger), so such a hook is NOT
-    // charged to the registrant's real quota and the over-quota gate above is inert
-    // there. It stays bounded by the worker wall-clock deadline (`RESTACT_WORKER_
-    // TIMEOUT_MS`), so this is a denial-of-wallet under-count, not an unbounded DoS.
-    // Folding worker-side hook fuel back into the parent ledger needs a per-registrant
-    // side-channel in the worker protocol; tracked as a refinement.
-    ctx.quotas.debit(&owner, consumed);
+    // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
+    // on the real ledger; in a process-isolation worker it is recorded and returned in the
+    // worker's response, and the parent debits it, so the charge is the same on both backends.
+    ctx.quotas.debit_hook(&owner, consumed);
     // ADR-0100 D6: flush any guest-log drops this hook tree accrued (fix
     // round 3, Minor B9: `flush_drops` walks the whole pending map, not a
     // caller-selected tenant, so this call's own attribution comes from
@@ -822,10 +813,15 @@ struct ObjData {
     /// def-path the buffered enforcement core compares against to tell THIS verb's
     /// own `shared` state apart from another verb's (C1).
     def_path: String,
-    /// `instance`-scoped snapshot, overlaid with this invocation's writes. Carries
-    /// the object's reserved `$owner`/`$policy` keys too, so the buffered read/write
-    /// decision applies the SAME whole-object `$policy` gate as the data plane.
+    /// `instance`-scoped snapshot, overlaid with this invocation's writes (what
+    /// `get` reads, and what `final` is checked against). Carries the object's
+    /// reserved `$owner`/`$policy` keys too, so the buffered read decision applies
+    /// the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: BTreeMap<String, String>,
+    /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
+    /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
+    /// against this, as the commit and the data plane decide against stored state.
+    stored_instance: BTreeMap<String, String>,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
     shared_attrs: BTreeMap<String, String>,
     /// Names written this invocation (per scope), merged back on success.
@@ -845,14 +841,19 @@ struct ObjData {
     pending_create: bool,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
-    /// size, never `final`-present: only `get` reads it.
-    inherited: BTreeMap<String, String>,
+    /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
+    inherited: BTreeMap<String, (String, String)>,
+    /// Inherited members already resolved lazily this invocation (a miss included).
+    inherit_checked: HashSet<String>,
 }
 
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
     attrs: BTreeMap<String, String>,
+    /// The snapshot as loaded, never overlaid: the write decision's view (see
+    /// `ObjData::stored_instance`).
+    stored: BTreeMap<String, String>,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
     /// The foreign object did not exist at snapshot time: the writer is its pending
@@ -972,9 +973,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // marked anchor, the runs-as-caller must be admitted by the
                     // anchor's `write` policy; with no anchor and the ADR-0085 gate
                     // on, a verb can never self-anchor (verbs never write `$policy`,
-                    // R2) so the create refuses. Drop the whole write if denied
-                    // (best-effort commit). No-op when governed-tree-admitted /
-                    // gate off / already owned.
+                    // R2) so the create refuses. The call itself refused such a
+                    // write already (`creation_gate_at_call`); this recheck under
+                    // the object lock is the race backstop (the anchor or the
+                    // object changed since), and drops the whole write if denied.
+                    // No-op when governed-tree-admitted / gate off / already owned.
                     // restact#375: an EXISTING ownerless object (legacy data, no
                     // `$owner`) is held to the same anchor admission, as on the data
                     // plane; a no-op without a governing anchor.
@@ -1122,6 +1125,13 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         }
                         admitted.push((name.clone(), v.clone()));
                     }
+                }
+                // Rule (restact#612): a refused write records no provenance,
+                // publishes no change event and fires no lifecycle hook. When every
+                // written name was dropped, creating commit included, nothing is
+                // stored, owned, stamped, published or fired.
+                if admitted.is_empty() {
+                    return Ok(());
                 }
                 for (n, v) in admitted {
                     fresh.insert(n, v);
@@ -1754,8 +1764,9 @@ impl HostState {
     /// Buffer a FOREIGN `set-at` under atomic-invocation (ADR-0046): load the
     /// target's snapshot on first touch (brief lock, like the bound snapshot),
     /// run the SAME write-authorization core the synchronous path applies
-    /// (`check_object_write`, against the buffered view so this invocation's own
-    /// prior writes are visible to the decision), enforce the size caps, and
+    /// (`check_object_write`, against the STORED snapshot, as the commit and the
+    /// data plane decide; only `final` also sees this invocation's own prior
+    /// writes), enforce the size caps, and
     /// record the write. Commit-time re-validation under the real locks happens
     /// in `persist_object_data`.
     fn buffer_foreign_set(
@@ -1790,6 +1801,13 @@ impl HostState {
             ));
         }
         let ctx = self.ctx.clone();
+        {
+            let mut probe = BTreeMap::new();
+            probe.insert(name.clone(), value.clone());
+            if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &probe) {
+                return Err(invoke_error_to_ie(e));
+            }
+        }
         let d = match self.data.as_mut() {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
@@ -1815,6 +1833,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
+                    stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
                 },
@@ -1824,16 +1843,6 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
-        // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
-        // secrets-mount object; refused here, at the call (the commit-time recheck
-        // is the race backstop), so the guest sees the error rather than silently
-        // losing the invocation's write set.
-        if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
-            return Err(ie(
-                "forbidden",
-                format!("'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"),
-            ));
-        }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
@@ -1844,30 +1853,51 @@ impl HostState {
         // refuses. Re-checked authoritatively under the object lock at commit;
         // this is the early buffer-time rejection.
         {
-            let effective = ctx.effective_object_policy(&path, &buf.attrs);
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
             let checked = ctx
-                .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
+                .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
                         &path,
                         &self.principal,
-                        &buf.attrs,
+                        &buf.stored,
                         &incoming,
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
+                    // The same shaping the direct write applies: a non-reader is
+                    // answered as the same write is at a free path.
+                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, e))
+                })
+                // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
+                // secrets-mount object; refused here, at the call (the commit-time
+                // recheck is the race backstop), so the guest sees the error rather
+                // than silently losing the invocation's write set. After the
+                // authorization gates, so a caller refused those is answered by them.
+                .and_then(|()| {
+                    if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+                        Err(InvokeError::Forbidden(format!(
+                            "'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                        )))
+                    } else {
+                        Ok(())
+                    }
                 })
                 // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
                 // AFTER the authorization gates (no existence oracle for the prefix),
                 // so the guest sees `connector-birth-ungoverned` instead of losing
                 // the write silently; the commit-time recheck is the race backstop.
                 .and_then(|()| {
-                    ctx.connector_birth_check(&path, !buf.attrs.contains_key("$owner"))
+                    ctx.connector_birth_check(&path, buf.stored.is_empty())
                 });
+            let checked = checked.and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+                Some(m) => Err(InvokeError::PropertyFinal(m)),
+                None => Ok(()),
+            });
             if let Err(e) = checked {
-                return Err(invoke_error_to_ie(e));
+                return Err(object_write_error_to_ie(e));
             }
         }
         // Size caps against the candidate post-merge view.
@@ -1932,6 +1962,21 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return None;
         }
+        // restact#451: resolve (and remember, a miss included) an inherited member the
+        // snapshot did not seed, so repeated gets agree and do not re-walk.
+        {
+            let d = self.data.as_mut()?;
+            if !d.inherited.contains_key(&name) && !d.inherit_checked.contains(&name) {
+                if let Some(found) =
+                    self.ctx.inherit_candidate(&d.object_path, &d.instance_attrs, &self.principal, &name)
+                {
+                    d.inherit_checked.insert(name.clone());
+                    if let Some(hv) = found {
+                        d.inherited.insert(name.clone(), hv);
+                    }
+                }
+            }
+        }
         let d = self.data.as_ref()?;
         self.ctx.buffered_prop_read(
             &d.object_path,
@@ -1972,7 +2017,7 @@ impl rest_act::plugin::object::Host for HostState {
             };
             self.ctx.buffered_prop_write_check(
                 &d.object_path,
-                &d.instance_attrs,
+                &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
                 &self.principal,
@@ -1995,6 +2040,9 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Ok(false) => {
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
                 // restact#262: the per-object size caps apply to a bound `set` at
                 // EVERY consistency level, at the call (same refusal as a foreign
                 // `set-at` and the data-plane PUT), so the guest sees the error.
@@ -2092,7 +2140,7 @@ impl rest_act::plugin::object::Host for HostState {
         // confused deputy.
         self.ctx
             .object_set_at(&path, &name, value, &self.principal)
-            .map_err(invoke_error_to_ie)
+            .map_err(object_write_error_to_ie)
     }
 
     fn set_at_if(
@@ -2150,7 +2198,7 @@ impl rest_act::plugin::object::Host for HostState {
         // (cross-object write-policy intersection).
         self.ctx
             .object_set_at_if(&path, &name, value, expected, &self.principal)
-            .map_err(invoke_error_to_ie)
+            .map_err(object_write_error_to_ie)
     }
 
     fn shape(&mut self) -> rest_act::plugin::object::ObjectShape {
@@ -2574,6 +2622,15 @@ fn ie(code: &str, message: String) -> InvocationError {
     }
 }
 
+/// The guest-visible form of a refused object write. A not-found here is the target object
+/// (absent, or hidden from a caller who may not read it), never a sub-verb.
+fn object_write_error_to_ie(e: InvokeError) -> InvocationError {
+    match e {
+        InvokeError::NotFound => ie("not-found", "object not found".into()),
+        other => invoke_error_to_ie(other),
+    }
+}
+
 fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
     match e {
         InvokeError::Timeout => ie("timeout", "sub-verb wall-clock deadline exceeded".into()),
@@ -2946,6 +3003,11 @@ fn invoke_core(
         }
     }
 
+    // A worker past its wasm deadline starts no further frame.
+    if worker_deadline_passed() {
+        return Err(InvokeError::Timeout);
+    }
+
     // Shared budget: cheap early-out if the pool is already drained (skips the
     // compile below). The actual reservation is atomic, just before instantiation.
     if pool.load(Ordering::Acquire) == 0 {
@@ -2961,7 +3023,7 @@ fn invoke_core(
     // the epoch analog of C3's fuel pool) would tighten the tree to one frame's wall;
     // it needs a host-side epoch counter in lockstep with `increment_epoch` and is
     // tracked as a refinement.
-    let deadline = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
+    let frame_ticks = (dv.limits.wall_clock_ms / ctx.tick_ms).max(1);
 
     call_stack.lock_safe().push(route.to_string());
 
@@ -3025,6 +3087,15 @@ fn invoke_core(
             // was last doing. The scope is set and restored here, per frame, so a
             // frame with no actor (or a different one) cannot inherit its caller's.
             let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+                // The clamp is taken here, right before the epoch deadline is armed, after the
+                // component load and snapshot above, and a frame that is already late never starts.
+                if worker_deadline_passed() {
+                    // Nothing ran: the store carries the whole grant back so it is refunded.
+                    let mut store = Store::new(&ctx.engine, state);
+                    let _ = store.set_fuel(grant);
+                    return (Err(InvokeError::Timeout), store);
+                }
+                let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
                 let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
@@ -3048,6 +3119,59 @@ fn invoke_core(
 
     call_stack.lock_safe().pop();
     run
+}
+
+/// The instant by which a process-isolation worker must have stopped running wasm, set once
+/// from the parent's request. The parent kills the worker some margin after it, so wasm always
+/// ends first and the response still carries the fuel and hook usage to be charged.
+static WORKER_DEADLINE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Record the worker's wasm deadline as a unix-epoch millisecond timestamp (the form the parent
+/// sends). A deadline already past makes every frame stop at its first tick.
+pub(crate) fn set_worker_deadline(unix_ms: u64) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = WORKER_DEADLINE
+        .set(std::time::Instant::now() + std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms)));
+}
+
+/// Has `at` (a worker deadline, when one is set) been reached by `now`?
+fn deadline_passed(at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    at.is_some_and(|at| now >= at)
+}
+
+/// Is this a worker whose wasm deadline has passed? No new frame (root, composed child or
+/// lifecycle hook) may start then, so the worker returns its response before the parent's kill.
+fn worker_deadline_passed() -> bool {
+    deadline_passed(WORKER_DEADLINE.get().copied(), std::time::Instant::now())
+}
+
+/// A frame's epoch deadline in ticks, cut down to the worker's overall deadline when there is one.
+fn clamp_to_worker_deadline(ticks: u64, tick_ms: u64) -> u64 {
+    match WORKER_DEADLINE.get() {
+        None => ticks,
+        Some(at) => {
+            let left_ms = at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+            ticks.min(left_ms.div_ceil(tick_ms.max(1)).max(1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_deadline_tests {
+    use super::deadline_passed;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_frame_may_not_start_once_the_worker_deadline_has_passed() {
+        let now = Instant::now();
+        assert!(!deadline_passed(None, now), "no worker deadline: never passed");
+        assert!(!deadline_passed(Some(now + Duration::from_secs(5)), now), "time left: may start");
+        assert!(deadline_passed(Some(now), now), "at the deadline: may not start");
+        assert!(deadline_passed(Some(now - Duration::from_millis(1)), now), "past it: may not start");
+    }
 }
 
 /// Load the per-invocation object-data snapshot for a verb granted `object`
@@ -3089,14 +3213,16 @@ fn load_object_snapshot(
     // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
     // DIFFERENT keys; no lock is held across the guest run.
     let mut inherited = BTreeMap::new();
+    let mut inherit_checked = HashSet::new();
     for p in &dv.data_properties {
         if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
             continue;
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
-                if let Some(v) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), v);
+                inherit_checked.insert(p.name.clone());
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                    inherited.insert(p.name.clone(), hv);
                 }
             }
         }
@@ -3105,6 +3231,7 @@ fn load_object_snapshot(
     ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
+        stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
         wrote_instance: HashSet::new(),
@@ -3112,6 +3239,7 @@ fn load_object_snapshot(
         foreign: BTreeMap::new(),
         pending_create,
         inherited,
+        inherit_checked,
     }
 }
 
@@ -4092,6 +4220,8 @@ mod script_blob_read_tests {
                 foreign: BTreeMap::new(),
                 pending_create: false,
                 inherited: BTreeMap::new(),
+                stored_instance: BTreeMap::new(),
+                inherit_checked: HashSet::new(),
             }),
             request: None,
             script_heap,

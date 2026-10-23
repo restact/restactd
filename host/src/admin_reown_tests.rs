@@ -209,6 +209,17 @@ impl Fx {
         self.deploy_ok("carol", &format!("{}:cv", self.acme), &marker(&self.tag, "c", 1), "").await;
     }
 
+    /// Hand the pattern hook `acme/{id}:onCreate` to carol, so an exact-path reown of `acme`
+    /// selects only the verbs bound to `acme` itself (the pattern hook is anchored there too, and
+    /// sorts first, which would otherwise be the verb a store fault stops on).
+    fn park_hook(&self) {
+        let route = self.hook();
+        let mut rec = self.st.store.deployment(&route).expect("store read").expect("hook record");
+        rec.owner = "carol".to_string();
+        self.st.store.put_deployment(&rec).expect("store write");
+        self.st.exec.reload_route(&route);
+    }
+
     async fn reown(&self, tok: Option<&str>, body: &Value) -> Resp {
         raw(&self.st, "POST", "/admin/reown", tok, Some("application/json"), &body.to_string()).await
     }
@@ -554,13 +565,16 @@ async fn reown_exact_path_moves_object_and_verbs_on_it() {
         assert_eq!(resp["subtree"], json!(false));
         assert_eq!(resp["dryRun"], json!(false));
         assert_eq!(resp["objects"], json!(1), "only the object itself: {resp}");
-        assert_eq!(routes(&resp), vec![fx.elev(), fx.v()], "only the verbs on the object, not the pattern hook: {resp}");
+        let mut want = vec![fx.hook(), fx.elev(), fx.v()];
+        want.sort();
+        assert_eq!(routes(&resp), want, "the verbs on the object and the definitions anchored at it: {resp}");
         assert_eq!(fx.obj_owner(&fx.acme).await, "alice");
         assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
         assert_eq!(fx.verb_owner("alice", &fx.elev()).await, "alice");
-        // Not selected with subtree:false.
+        assert_eq!(fx.verb_owner("alice", &fx.hook()).await, "alice", "the pattern hook is anchored at acme");
+        // Not selected with subtree:false: the descendant object, and a sibling's definitions.
         assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
-        assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &format!("{}:v", fx.acmex)).await, "bob");
     });
 }
 
@@ -1374,7 +1388,13 @@ struct ConflictExec {
 impl Executor for ConflictExec {
     fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
     fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
+    fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
     fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
+    fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> { self.inner.prepare_deploy(route, bytes, want_wasm, opts) }
+    fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.commit_deploy(route, bytes, prepared, opts) }
+    fn object_create_held(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_create_held(p, who) }
+    fn object_fire_created(&self, p: &str, who: &crate::auth::Principal) { self.inner.object_fire_created(p, who) }
+    fn object_discard_created(&self, p: &str) { self.inner.object_discard_created(p) }
     fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
     }
@@ -1389,10 +1409,12 @@ impl Executor for ConflictExec {
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
     fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
-    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via) }
-    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, mt, by, via)
+    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
+    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_source(route, source, mt, by, via, hint)
     }
+    fn prepare_replace(&self, route: &str, bytes: &[u8], mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_replace(route, bytes, mt) }
+    fn prepare_rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_rollback(route, sha, src, mt) }
     fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> {
         if self.conflict.load(Ordering::SeqCst) {
             return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
@@ -1403,8 +1425,8 @@ impl Executor for ConflictExec {
     fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>, writer: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props, writer, via) }
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
-    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.rollback(route, sha, src, mt, by, via)
+    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.rollback(route, sha, src, mt, by, via, hint)
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
     fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
@@ -1441,7 +1463,7 @@ impl Executor for ConflictExec {
     fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(p, who, value, other, pre)
     }
-    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre) }
+    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre, cascade) }
 }
 
 /// Every `admin reown by` audit line captured so far.
@@ -1472,6 +1494,7 @@ async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
         let ps = ProbeStore::new(b.store.clone());
         let fx = Fx::on(ps.clone(), &runner, None);
         fx.seed().await;
+        fx.park_hook();
         let elev = fx.elev();
 
         ps.fail_blob.store(true, Ordering::SeqCst);
@@ -1760,6 +1783,7 @@ async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     coord.clear();
     ps.put_dep_fault.store(1, Ordering::SeqCst);
     let r = fx.op_reown(&fx.acme, false, false).await;
@@ -1779,6 +1803,7 @@ async fn reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves() 
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     coord.clear();
     ps.put_dep_fault.store(2, Ordering::SeqCst);
     let r = fx.op_reown(&fx.acme, false, false).await;
@@ -1801,6 +1826,7 @@ async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     let elev = fx.elev();
     coord.clear();
 
@@ -1843,6 +1869,7 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     let (st, coord) = rec_state(&ps);
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
+    fx.park_hook();
     let elev = fx.elev();
     coord.clear();
     ps.legacy_next.store(true, Ordering::SeqCst);

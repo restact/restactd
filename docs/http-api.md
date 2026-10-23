@@ -85,7 +85,7 @@ curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
 `GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). `POST` and
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -515,9 +515,12 @@ absent or not readable by the caller is the plain `404` whatever the headers say
 is `400` only for a caller who may read the object. `If-Match` is evaluated first.
 
 On a `PUT` the same rule applies to JSON values, binary values and the secrets mount, evaluated inside the
-write lock after the write-authority check (RFC 9110 section 13.2.1): a caller who may not write the object
-gets `403`, never a `412` that shows it exists, and never a `400` for a malformed header or for a
-precondition the secrets mount does not support. `If-None-Match: *` makes the write create-only: it creates
+write lock after the write-authority check (RFC 9110 section 13.2.1). A caller who may read an object but
+not write it gets `403`, never a `412` that shows whether its state matched, and never a `400` for a malformed
+header or for a precondition the secrets mount does not support. A caller who may not read an existing object
+is answered as the same request is at an absent path, where a write that would create is still refused the same way: the precondition's outcome (`412` for an `If-Match`
+that nothing can satisfy, `400` for a malformed header or a secrets-mount precondition) is part of that
+answer, and `404` comes only after it. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
 step, so of several concurrent first-creates exactly one wins. An `If-None-Match` list of validators returns
 `412` when one matches the object's current `ETag` and proceeds otherwise; `If-Match` returns `412` when none
@@ -537,8 +540,8 @@ value compares against the content hash `GET` serves, repeated `If-Match` lines 
 delete gets `403` whatever the headers say. In a coupled object-binding mode the caller's authority over
 the bound verbs is checked before the precondition, so a caller who may delete the object but not a
 verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's rule: the precondition
-is checked after the authority gates and before the backend is purged, so a refused request leaves the
-secret in place.
+is checked after the authority gates and before the backend is purged, and the purge and the reference
+removal run in the same critical section, so a refused request leaves the secret in place.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
@@ -669,8 +672,9 @@ boolean. `from: "anonymous"` is allowed. The request body is limited to about 64
 What moves, and what does not:
 
 - Selection is literal and owner-filtered: an object whose path equals `path` (or, with `subtree`,
-  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route's
-  object part matches the same way **and** whose owner is `from`. Native verbs are never selected.
+  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route is
+  anchored at `path` (or, with `subtree`, under it) **and** whose owner is `from`. A route's anchor
+  is its leading run of literal segments, so `ws/acme/{id}:onCreate` is anchored at `ws/acme`. Native verbs are never selected.
 - A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
   lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
   owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.

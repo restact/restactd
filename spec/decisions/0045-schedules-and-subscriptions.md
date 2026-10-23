@@ -100,9 +100,8 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
   runs-as-owner ADR-0044, and now registrations).
 - `last_fired` persistence writes `registrations.json` once per firing — fine at reference scale
   (noted; a per-record store layout would amortize it if registration counts grow).
-- Known divergence (the in-worker hook under-count): under process isolation the firing itself meters
-  correctly (the parent debits), but a hook fired *inside* the worker by the target's capability
-  writes is under-counted, as for any invocation.
+- Under process isolation the firing meters in the parent, and a hook fired inside the worker by the
+  target's capability writes is charged to its registrant when the worker's response returns.
 - Coverage: `scripts/schedule-test.sh` (black-box, both backends) and conformance
   `REG/SCHEDULE-CRUD` + `REG/SUBSCRIPTION-FIRES` gated on the tokens.
 

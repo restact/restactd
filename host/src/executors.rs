@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
 
 /// A bare object's representation for one data-plane GET: its binary value, its
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
@@ -101,10 +101,49 @@ pub trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
+    /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
+    /// component when `want_wasm`, else source), touching neither the store nor the
+    /// registry. [`Self::commit_deploy`] finishes it.
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<PreparedDeploy, DeployError>;
+
+    /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
+    /// validated. `deploy`/`deploy_source` are the two halves back to back.
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError>;
+
+    /// Create bare object `object_path` for `principal` while the CALLER holds that
+    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
+    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
+    /// object was newly created.
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
+
+    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
+    /// the object's lock is released.
+    fn object_fire_created(&self, object_path: &str, principal: &Principal);
+
+    /// Remove an object [`Self::object_create_held`] just created, because the work it
+    /// was created for failed. The caller still holds the object's lock.
+    fn object_discard_created(&self, object_path: &str);
+
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
         -> Result<String, DeployError>;
+
+    /// Withdraw a source media type's interpreter tier from new deploys and discovery
+    /// (a runner pin the file did not match). Verbs already deployed keep their runner.
+    fn withdraw_script_runtime(&self, media_type: &str);
 
     /// Invoke a verb as a request root for `principal` (enforces method/kind,
     /// authorization, attenuation, limits, and the per-tenant quota).
@@ -164,6 +203,7 @@ pub trait Executor: Send + Sync {
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace a source-language verb's source (ADR-0024), preserving its other
@@ -176,7 +216,24 @@ pub trait Executor: Send + Sync {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
+
+    /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
+    /// slow half runs outside them: `media_type` is `None` for a wasm component, else the
+    /// source language. The result goes to `replace_code` / `replace_source` as their `hint`.
+    /// `None` when the verb does not exist.
+    fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace>;
+
+    /// [`Self::prepare_replace`] for a rollback to the named history entry; the result goes to
+    /// `rollback` as its `hint`. `None` when the verb or the target cannot be resolved.
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<PreparedReplace>;
 
     /// Replace an existing verb's policy. `deployed_by` — see `replace_code`
     /// (ADR-0089 D2 discards it here since the code itself is unchanged).
@@ -214,6 +271,7 @@ pub trait Executor: Send + Sync {
     /// Roll `route` back to a prior deployment named by its full hash triple,
     /// which must currently appear in its history ring (ADR-0089 D4). See
     /// `WasmtimeExecutor::rollback`'s doc comment for the full contract.
+    #[allow(clippy::too_many_arguments)]
     fn rollback(
         &self,
         route: &str,
@@ -222,6 +280,7 @@ pub trait Executor: Send + Sync {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
@@ -510,11 +569,14 @@ pub trait Executor: Send + Sync {
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
     /// backend before removing the reference.
+    /// `cascade` removes the verbs anchored at the object, as the ordinary `DELETE` does under
+    /// a coupled binding mode.
     fn secret_mount_delete(
         &self,
         object_path: &str,
         principal: &Principal,
         pre: &crate::Preconditions,
+        cascade: bool,
     ) -> Result<(), InvokeError>;
 }
 

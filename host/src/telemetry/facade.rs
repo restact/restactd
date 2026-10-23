@@ -314,19 +314,19 @@ impl WorkerExit {
     }
 }
 
-/// `restact.verb.kind`/`restact.verb.tier`: `function`/`action`; `wasm`/`js`.
-/// `tier` is derived from the deployed verb's `source_media_type`
-/// (ADR-0024's interpreted path): `js` for anything other than
-/// `"application/wasm"` — the only interpreted tier this host runs today —
-/// `wasm` for `"application/wasm"` itself. The predicate lives HERE, in
-/// the facade, not spelled out at each call
+/// `restact.verb.kind`/`restact.verb.tier`: `function`/`action`; `wasm`/`js`/`py`.
+/// `tier` is derived from the deployed verb's `source_media_type`: `wasm` for
+/// `"application/wasm"`, `py` for `"text/x-python"`, and `js` for anything
+/// else (the JavaScript tier is the remaining interpreted source). The set is
+/// closed, so a caller-chosen media type can never mint a new label value.
+/// The predicate lives HERE, in the facade, not spelled out at each call
 /// site — every telemetry call site passes the raw `source_media_type`
 /// straight through.
 pub(crate) fn verb_tier(source_media_type: &str) -> &'static str {
-    if source_media_type != "application/wasm" {
-        "js"
-    } else {
-        "wasm"
+    match source_media_type {
+        "application/wasm" => "wasm",
+        "text/x-python" => "py",
+        _ => "js",
     }
 }
 
@@ -939,6 +939,7 @@ const EGRESS_STATUS_CLASS: &str = "restact.egress.status_class";
 const EGRESS_DIRECTION: &str = "restact.egress.direction";
 const LLM_OUTCOME: &str = "restact.llm.outcome";
 const LLM_DIRECTION: &str = "restact.llm.direction";
+const LLM_PROVIDER: &str = "restact.llm.provider";
 const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
 
 // ── D5 instrument names ───────────────────────────────────────────────────
@@ -1360,24 +1361,25 @@ pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
     crate::telemetry::metrics::add_counter(M_EGRESS_BYTES, n, &a);
 }
 
-/// `restact.llm.calls`/`.tokens` (`restact.connector` REMOVED, same ruling;
-/// `restact.llm.provider` OMITTED here — the ruling keeps it only as a
-/// closed, code-validated enum, and threading the validated
-/// `LlmConnectorRecord.provider` back out of `dispatch`'s many early-return
-/// arms is left for a follow-up; D5 does not require it on either row).
-/// `outcome` reuses [`EgressOutcome`] — `llm.rs`'s `LlmError` IS
-/// `EgressError` (`type LlmError = EgressError`), so [`egress_outcome`]'s
-/// classification already covers it.
-pub(crate) fn record_llm_call(outcome: EgressOutcome) {
-    let a = [(LLM_OUTCOME, outcome.as_str().to_string())];
+/// `restact.llm.calls`/`.tokens` (`restact.connector` REMOVED, same ruling).
+/// `provider` is the connector's registered provider (a closed, code-defined
+/// set, so a bounded label); it is `None`, and the label absent, for a call
+/// that never reached a registered provider. The verb-supplied model string
+/// never labels either instrument. `outcome` reuses [`EgressOutcome`] —
+/// `llm.rs`'s `LlmError` IS `EgressError` (`type LlmError = EgressError`), so
+/// [`egress_outcome`]'s classification already covers it.
+pub(crate) fn record_llm_call(provider: Option<&'static str>, outcome: EgressOutcome) {
+    let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string())];
+    a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
     crate::telemetry::metrics::add_counter(M_LLM_CALLS, 1, &a);
 }
 
-pub(crate) fn record_llm_tokens(outcome: EgressOutcome, direction: &'static str, n: u64) {
+pub(crate) fn record_llm_tokens(provider: Option<&'static str>, outcome: EgressOutcome, direction: &'static str, n: u64) {
     if n == 0 {
         return;
     }
-    let a = [(LLM_OUTCOME, outcome.as_str().to_string()), (LLM_DIRECTION, direction.to_string())];
+    let mut a = vec![(LLM_OUTCOME, outcome.as_str().to_string()), (LLM_DIRECTION, direction.to_string())];
+    a.extend(provider.map(|p| (LLM_PROVIDER, p.to_string())));
     crate::telemetry::metrics::add_counter(M_LLM_TOKENS, n, &a);
 }
 
@@ -1837,6 +1839,25 @@ pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// restact#309: the `restact.verb.tier` value is a bounded closed set, one value per source
+    /// representation. A Python verb must not be reported as JavaScript.
+    #[test]
+    fn verb_tier_names_each_source_representation() {
+        assert_eq!(verb_tier("application/wasm"), "wasm");
+        assert_eq!(verb_tier("text/javascript"), "js");
+        assert_eq!(verb_tier("text/x-python"), "py");
+    }
+
+    /// restact#309: the tier is a metric/span label, so a caller-chosen media type must never
+    /// mint a new value. Anything outside the three registered representations falls inside
+    /// the same closed set.
+    #[test]
+    fn verb_tier_is_a_closed_set_for_any_input() {
+        for mt in ["", "text/plain", "text/x-python; charset=utf-8", "TEXT/X-PYTHON", "application/x-anything-an-attacker-picks"] {
+            assert!(["wasm", "js", "py"].contains(&verb_tier(mt)), "{mt:?} -> {:?}", verb_tier(mt));
+        }
+    }
 
     #[test]
     fn caller_kind_covers_the_three_shapes() {
