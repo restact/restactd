@@ -261,11 +261,11 @@ code "PUT widget/10 (creates the fence topic object)" 204 -X PUT -H "$JA" -d '{"
 IREG="$(curl -gs -X POST -H "$JA" -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules")"
 ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$ISID" ] && ok "schedule registered under isolation ($ISID)" || bad "registration failed: $IREG"
-# Each isolation firing spawns a worker subprocess (~1s+ cold under load), and
-# the sweep serializes firings — poll up to ~12s for two firings rather than
-# assuming the 1s cadence holds wall-clock (flake-proofing).
+# Each isolation firing spawns a worker subprocess (5-7 s cold under heavy load),
+# and the sweep serializes firings: poll up to 30 s for two firings rather than
+# assuming the 1 s cadence holds in wall-clock time.
 CI=0
-for _ in $(seq 1 24); do CI="$(count_or_zero)"; [ "$CI" -ge 2 ] && break; sleep 0.5; done
+for _ in $(seq 1 60); do CI="$(count_or_zero)"; [ "$CI" -ge 2 ] && break; sleep 0.5; done
 [ "$CI" -ge 2 ] && ok "schedule fires through the worker backend (count=$CI)" || bad "no firing under isolation (count=$CI)"
 # The subscription targets get their OWN objects (`sub`, `fence`), so a schedule
 # firing can never touch their records (restact#610: one shared counter let a
@@ -294,7 +294,14 @@ fence() {
   FENCES=$((FENCES+1))
   curl -gs -o /dev/null -X PUT -H "$JA" -d "{\"f\":\"$FENCES\"}" "$B/v1/widget/10"
   local _
-  for _ in $(seq 1 60); do [ "$(entries "$(fencelog)")" -ge "$FENCES" ] && return 0; sleep 0.5; done
+  local n
+  for _ in $(seq 1 60); do
+    n="$(entries "$(fencelog)")"
+    # More entries than fences published means a stray delivery: every later fence
+    # would be one behind, so fail rather than settle on the wrong point.
+    [ "$n" -gt "$FENCES" ] && { bad "isolation: fence log has $n entries for $FENCES fences"; return 1; }
+    [ "$n" -eq "$FENCES" ] && return 0; sleep 0.5
+  done
   bad "isolation: fence $FENCES never landed (log: '$(fencelog)')"; return 1
 }
 
@@ -306,8 +313,9 @@ FIDI="$(printf '%s' "$FENI" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$FIDI" ] && ok "fence subscription registered ($FIDI)" || bad "fence subscription registration failed: $FENI"
 
 # Settle the schedule: DELETE, then wait (bounded) until the listing is empty
-# and the schedule's counter has not moved across reads a worker-latency apart,
-# so no in-flight firing is left over.
+# and the schedule's counter is stable across two reads 2 s apart. That can't
+# rule out a firing still in a slow worker, but the subscription's records are
+# separate objects, so a late firing cannot touch what is asserted below.
 [ -n "$ISID" ] && code "delete isolation schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ISID"
 SETTLED=0; PREV=-1
 for _ in $(seq 1 15); do
