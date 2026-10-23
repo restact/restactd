@@ -250,3 +250,218 @@ fn a_fifo_in_the_store_is_refused_without_hanging() {
     assert!(e.to_string().contains("link"), "{e}");
     assert!(!snap.exists());
 }
+
+// ---- T3b round-1 review (#522): tests that fail until the review's items are fixed ----------
+
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+/// Every file and directory under `dir`, relative, with its mode.
+fn modes(dir: &Path) -> Vec<(String, bool, u32)> {
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, bool, u32)>) {
+        for e in fs::read_dir(cur).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let is_dir = p.is_dir();
+            out.push((rel, is_dir, mode_of(&p)));
+            if is_dir {
+                walk(root, &p, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// M1: a snapshot's files take the process's default modes (`0o666 & !umask`), never the bits the
+/// store's files happen to carry. The defaults are measured, not assumed: a file and a directory
+/// created the ordinary way in a scratch directory.
+#[test]
+fn snapshot_files_do_not_inherit_the_source_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = tempfile::tempdir().unwrap();
+    fs::write(scratch.path().join("f"), "x").unwrap();
+    fs::create_dir(scratch.path().join("d")).unwrap();
+    let default_file = mode_of(&scratch.path().join("f"));
+    let default_dir = mode_of(&scratch.path().join("d"));
+
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    // Widen every source file to 0o777 and every source directory to 0o777; one file read-only.
+    for (rel, _, _) in modes(root.path()) {
+        if rel.starts_with("locks") || rel.starts_with("snapshots") {
+            continue;
+        }
+        let p = root.path().join(&rel);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let blob = first_blob(root.path());
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o400)).unwrap();
+
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    store.checkpoint(&snap).unwrap();
+    for (rel, is_dir, mode) in modes(&snap) {
+        let allowed = if is_dir { default_dir } else { default_file };
+        assert_eq!(
+            mode & !allowed,
+            0,
+            "{rel}: mode {mode:o} carries bits beyond the process default {allowed:o} (the source's bits leaked)"
+        );
+        assert!(mode & 0o200 != 0, "{rel}: mode {mode:o} must stay writable by its owner, even from a read-only source");
+    }
+}
+
+/// M2: the live copy order holds on the REAL path, `FsStore::checkpoint`, not only on the planner.
+/// An obstruction planted in the destination makes the copy stop at a known artifact, and what it
+/// left behind shows how far it got: the index files before `state/`, and `state/` before `blobs/`.
+#[test]
+fn the_real_checkpoint_copies_index_files_then_state_then_blobs() {
+    let index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"];
+    // Stop at state/: every index file is already there, blobs/ is not.
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    fs::create_dir(&snap).unwrap();
+    fs::write(snap.join("state"), "obstruction").unwrap();
+    assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
+    for n in index {
+        if root.path().join(n).exists() {
+            assert!(snap.join(n).exists(), "{n} was copied before state/");
+        }
+    }
+    assert!(!snap.join("blobs").exists(), "blobs/ is not copied before state/");
+
+    // Stop at blobs/: state/ is already there.
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    fs::create_dir(&snap).unwrap();
+    fs::write(snap.join("blobs"), "obstruction").unwrap();
+    assert!(store.checkpoint(&snap).is_err(), "control: the obstruction stops the copy");
+    assert!(snap.join("state").is_dir() && fs::read_dir(snap.join("state")).unwrap().count() > 0, "state/ was copied before blobs/");
+    assert!(snap.join("format.json").exists(), "the index files were copied before blobs/");
+}
+
+fn history_entry(sha: &str, source: Option<&str>) -> serde_json::Value {
+    let mut e = serde_json::json!({ "sha256": sha, "kind": "action", "superseded_at_unix": 1 });
+    if let Some(s) = source {
+        e["source_sha256"] = serde_json::json!(s);
+        e["source_media_type"] = serde_json::json!("text/javascript");
+    }
+    e
+}
+
+/// M3: a deployment record's history ring names blobs too (a rollback target), so a snapshot whose
+/// ring names a blob it lacks is refused.
+#[test]
+fn verify_store_root_checks_the_blobs_a_history_entry_names() {
+    let missing = "ab".repeat(32);
+    for (what, entry, ok) in [
+        ("a history entry naming a blob the snapshot holds", history_entry(&sha256_hex(b"fake component bytes"), None), true),
+        ("history[].sha256 naming a missing blob", history_entry(&missing, None), false),
+        (
+            "history[].source_sha256 naming a missing blob",
+            history_entry(&sha256_hex(b"fake component bytes"), Some(&missing)),
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
+        store.checkpoint(&snap).unwrap();
+        let path = snap.join("deployments.json");
+        let mut recs: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        recs[0]["history"] = serde_json::json!([entry]);
+        fs::write(&path, serde_json::to_vec(&recs).unwrap()).unwrap();
+        assert_eq!(verify_store_root(&snap).is_ok(), ok, "{what}: {:?}", verify_store_root(&snap));
+    }
+}
+
+/// M4: the stamp is replaced, never rewritten in place. A stamp that is a hard link to another
+/// file must not change that file.
+#[test]
+fn write_stamp_replaces_the_file_instead_of_writing_through_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let precious = outside.path().join("precious");
+    fs::write(&precious, "precious bytes").unwrap();
+    fs::hard_link(&precious, dir.path().join("CHECKPOINT.json")).unwrap();
+    crate::checkpoint::write_stamp(dir.path(), 5, "live").unwrap();
+    assert_eq!(fs::read_to_string(&precious).unwrap(), "precious bytes", "the linked file was written through");
+    let stamp: serde_json::Value = serde_json::from_slice(&fs::read(dir.path().join("CHECKPOINT.json")).unwrap()).unwrap();
+    assert_eq!(stamp["reason"], "live", "{stamp}");
+}
+
+/// M5: a file swapped for a FIFO or a symlink between the copy's stat of it and its open is refused,
+/// not followed and not waited on. The window is a few microseconds wide, so a thread swaps one
+/// blob between a regular file and the hostile one as fast as it can while the store is copied
+/// thousands of times. A copy that follows the link leaks the target's bytes into the snapshot;
+/// one that opens the FIFO blocks for ever.
+#[test]
+fn a_file_swapped_in_during_the_copy_is_refused_without_hanging() {
+    const SECRET: &[u8] = b"TOP-SECRET-OUTSIDE-THE-STORE";
+    for kind in ["symlink", "fifo"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let secret = scratch.path().join("secret");
+        fs::write(&secret, SECRET).unwrap();
+        let victim = first_blob(root.path());
+        let master = scratch.path().join("master");
+        fs::copy(&victim, &master).unwrap();
+        let fifo = scratch.path().join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success(), "setup: mkfifo");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cycles = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (s2, c2, v2, sc, m2, f2) =
+            (stop.clone(), cycles.clone(), victim.clone(), scratch.path().to_path_buf(), master.clone(), fifo.clone());
+        let flipper = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                n += 1;
+                let bad = sc.join(format!("bad-{n}"));
+                let made = if kind == "fifo" { fs::hard_link(&f2, &bad) } else { std::os::unix::fs::symlink(&secret, &bad) };
+                if made.is_ok() {
+                    let _ = fs::rename(&bad, &v2);
+                }
+                let good = sc.join(format!("good-{n}"));
+                if fs::hard_link(&m2, &good).is_ok() {
+                    let _ = fs::rename(&good, &v2);
+                }
+                c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap_base = snap_root.path().to_path_buf();
+        let name = victim.file_name().unwrap().to_owned();
+        std::thread::spawn(move || {
+            let mut leaked = false;
+            for i in 0..4000 {
+                let snap = snap_base.join(format!("snap-{i}"));
+                if store.checkpoint(&snap).is_ok() {
+                    leaked |= fs::read(snap.join("blobs").join(&name)).map(|b| b.starts_with(SECRET)).unwrap_or(false);
+                }
+                let _ = fs::remove_dir_all(&snap);
+                if leaked {
+                    break;
+                }
+            }
+            let _ = tx.send(leaked);
+        });
+        let got = rx.recv_timeout(Duration::from_secs(30));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        flipper.join().unwrap();
+        assert!(cycles.load(std::sync::atomic::Ordering::Relaxed) > 0, "{kind}: test setup: the swapper never ran");
+        let leaked = got.unwrap_or_else(|_| panic!("{kind}: the copy hung on a swapped-in file"));
+        assert!(!leaked, "{kind}: the symlink target's bytes were copied into the snapshot");
+    }
+}
