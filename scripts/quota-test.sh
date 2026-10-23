@@ -201,10 +201,11 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
 undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that finishes after its code is deleted is still charged
   local p="$1"; shift
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
-  hq_start "$p" 1000000000 RESTACT_MAX_VERB_WALL_MS=60000 RESTACT_WORKER_TIMEOUT_MS=60000 "$@" || return 1
-  local W='wall_ms=60000&fuel=100000000000'
-  # Finite but long: spins for 6s of wall clock whatever the CPU speed (burns well over the cap),
-  # then returns normally.
+  hq_start "$p" 1000000000 RESTACT_MAX_VERB_WALL_MS=60000 RESTACT_WORKER_TIMEOUT_MS=60000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
+  local W='wall_ms=60000&fuel=100000000000000'
+  # Finite but long: spins for 6s of wall clock whatever the CPU speed (burns well over the cap;
+  # the fuel ceiling is lifted as in timeout_matrix so no CPU runs out of fuel first), then
+  # returns normally.
   local LONG='function invoke(i){ var x=0, e=Date.now()+6000; while(Date.now()<e){ for(var k=0;k<200000;k++){ x=(x+k)%1000003; } } obj.setAt("hqlog","n","1"); return String(x); }'
   local PING='function invoke(i){ return "pong"; }' POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
   code "[$p] bob deploys a long-running hook" 201 -X POST -H "$Bo" -H "$JSH" --data-binary "$LONG" "$B/v1/modules?verb=hq/%7Bid%7D:onChange&kind=action&object=allow&lang=text/javascript&$W"
