@@ -35,7 +35,7 @@ A host with no authentication configured is intentionally open: every caller is 
 - [ ] Durable store. Set `RESTACT_DATA_DIR` (a volume, writable by the server's user) or `RESTACT_DATABASE_URL`. Without either, every restart loses everything. See [Pick a store](storage.md#pick-a-store).
 - [ ] PostgreSQL over TLS. Use `sslmode=verify-full` with a CA. Do not set `RESTACT_PG_ALLOW_PLAINTEXT` (it takes `1`, `true`, `on` or `yes`; any other value refuses boot).
 - [ ] Postgres sizing for a cluster. `max_connections` at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few), PgBouncer in session mode for large fleets. See [PostgreSQL active-active](storage.md#postgresql-active-active).
-- [ ] Backups, and a tested restore. Filesystem: checkpoints copied off the machine. PostgreSQL: `pg_dump` or snapshots. See [Back up](storage.md#back-up).
+- [ ] Backups, and a tested restore. Filesystem: checkpoints copied off the machine. PostgreSQL: `pg_dump` or snapshots. See [Backup and restore](storage.md#backup-and-restore).
 
 ## Monitoring
 
