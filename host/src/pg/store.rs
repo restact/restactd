@@ -77,6 +77,7 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
 /// `object_attrs_path_pattern` and the order bytewise. A row is foreign when it has no `$owner`,
 /// is owned by `anonymous`, or by anyone but `$3`; the first foreign row (by path) wins, else the
 /// `n = $4` row means the bound was reached.
+#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, attrs->>'$owner' AS owner, ($3::text IS NULL OR (attrs->>'$owner') IS NULL OR (attrs->>'$owner') = 'anonymous' OR (attrs->>'$owner') <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
@@ -434,9 +435,7 @@ impl Store for PgStore {
         owner: Option<&str>,
         bound: usize,
     ) -> io::Result<Probe> {
-        if prefix.starts_with('@') {
-            return Ok(Probe::None);
-        }
+        crate::store::check_probe_prefix(prefix)?;
         if bound == 0 {
             return Ok(Probe::BoundReached);
         }
@@ -1832,7 +1831,46 @@ mod tests {
         let got = with_rows(&pg, &[(row.clone(), None)], || {
             pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
         });
+        assert!(matches!(got, Probe::Foreign { ref path, owner: None } if *path == row), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_foreign_result_carries_path_and_owner() {
+        let Some(url) = ancestry_url("pg_a_ancestry_foreign_result_carries_path_and_owner") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        let got = with_rows(&pg, &[(row.clone(), Some("bob"))], || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+        });
+        assert!(
+            matches!(got, Probe::Foreign { ref path, owner: Some(ref o) } if *path == row && o == "bob"),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_no_owner_makes_every_descendant_foreign() {
+        let Some(url) = ancestry_url("pg_a_ancestry_no_owner_makes_every_descendant_foreign") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        let got = with_rows(&pg, &[(row.clone(), Some("alice"))], || {
+            pg.store.probe_foreign_descendant(&x, None, 10_000).unwrap()
+        });
         assert!(matches!(got, Probe::Foreign { ref path, .. } if *path == row), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_an_internal_prefix_is_refused() {
+        let Some(url) = ancestry_url("pg_a_ancestry_an_internal_prefix_is_refused") else { return };
+        let pg = lp_connect(&url);
+        let e = pg.store.probe_foreign_descendant("@shared", Some("alice"), 100).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     /// D1/D3: anonymous-owned and ownerless rows are foreign even to a writer whose `sub`
@@ -1868,11 +1906,6 @@ mod tests {
         assert!(matches!(got, Probe::BoundReached), "{got:?}");
         let got = with_rows(&pg, &own[..4], || {
             pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
-        });
-        assert!(matches!(got, Probe::None), "{got:?}");
-        let internal = format!("@shared/{x}");
-        let got = with_rows(&pg, &[(format!("{internal}/d"), None)], || {
-            pg.store.probe_foreign_descendant("@shared", Some("alice"), 10_000).unwrap()
         });
         assert!(matches!(got, Probe::None), "{got:?}");
     }
@@ -1924,11 +1957,14 @@ mod tests {
         let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
         let run = async {
             sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
+            // ~20k rows outside the prefix and a few dozen inside it: the range is selective,
+            // so an index scan is the planner's real choice on any database, however many rows
+            // earlier runs left (this test also deletes what it seeds).
             let seed = format!(
                 "INSERT INTO object_attrs (object_path, attrs) \
-                   SELECT '{x}/' || n, '{{\"$owner\":\"alice\"}}'::jsonb FROM generate_series(1, 20000) n; \
+                   SELECT '{x}/' || n, '{{\"$owner\":\"alice\"}}'::jsonb FROM generate_series(1, 40) n; \
                  INSERT INTO object_attrs (object_path, attrs) \
-                   SELECT '{tag}/o/' || n, '{{\"$owner\":\"bob\"}}'::jsonb FROM generate_series(1, 5000) n"
+                   SELECT '{tag}/o/' || n, '{{\"$owner\":\"bob\"}}'::jsonb FROM generate_series(1, 20000) n"
             );
             sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
             sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
@@ -1958,12 +1994,20 @@ mod tests {
             let root = plan.get(0).and_then(|p| p.get("Plan")).expect("plan shape");
             let mut nodes = Vec::new();
             plan_nodes(root, &mut nodes);
+            assert!(
+                !nodes.iter().any(|n| n["Node Type"] == "Seq Scan"),
+                "({mode}) seq scan: {plan}"
+            );
+            // The selective range is served by the pattern index, as a plain or a bitmap index
+            // scan (a PK walk would carry another index name).
             let scan = nodes
                 .iter()
-                .find(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
-                .unwrap_or_else(|| panic!("({mode}) no object_attrs node: {plan}"));
-            assert_eq!(scan["Node Type"], "Index Scan", "({mode}) {plan}");
-            assert_eq!(scan["Index Name"], "object_attrs_path_pattern", "({mode}) {plan}");
+                .find(|n| n.get("Index Name").and_then(|r| r.as_str()) == Some("object_attrs_path_pattern"))
+                .unwrap_or_else(|| panic!("({mode}) no scan of object_attrs_path_pattern: {plan}"));
+            assert!(
+                scan["Node Type"] == "Index Scan" || scan["Node Type"] == "Bitmap Index Scan",
+                "({mode}) {plan}"
+            );
             let cond = scan["Index Cond"].as_str().unwrap_or("");
             assert!(cond.contains("~>=~") && cond.contains("~<~"), "({mode}) cond {cond:?}");
         }
