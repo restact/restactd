@@ -752,9 +752,10 @@ pub mod rest_act {
             /// `final`, the object `$policy.write`, first-writer-owns, and the per-object
             /// size caps — so it never writes what the caller could not. Rejects the reserved
             /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
-            /// Authority is decided before the comparison, so a caller who may not write the
-            /// target (or may not read it, and then gets the absent-target answer) never
-            /// receives `precondition-failed`.
+            /// Authority is decided before the comparison, so a caller who may read the target
+            /// but not write it never learns whether the stored value matched. A caller who may
+            /// not read an existing target gets exactly what an absent target gives, the
+            /// outcome of the comparison against nothing included.
             ///
             /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
             /// amendment, 2026-08-08): while an invocation executes at that level, this
