@@ -103,6 +103,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -253,7 +259,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -293,19 +299,19 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        status_of(ureq::post(&url).send_string(body))
+        status_of(http().post(&url).send(body))
     }
 
     /// Like `post_route`, but also returns the response BODY — used as a
@@ -316,24 +322,20 @@ impl HostProc {
     /// HTTP layer answered.
     fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
-        match ureq::post(&url).send_string(body) {
+        match http().post(&url).send(body) {
             Ok(resp) => {
-                let status = resp.status();
-                let text = resp.into_string().unwrap_or_default();
+                let status = resp.status().as_u16();
+                let text = resp.into_body().read_to_string().unwrap_or_default();
                 (status, text)
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_string().unwrap_or_default())
             }
             Err(e) => panic!("request failed to even get a status: {e}"),
         }
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -564,15 +566,15 @@ fn b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_gue
     // a single call site.
     let modules_url = format!("{}/v1/modules", host.base);
     let status = status_of(
-        ureq::post(&modules_url)
-            .set("Content-Type", "text/javascript")
+        http().post(&modules_url)
+            .header("Content-Type", "text/javascript")
             .query("verb", "relay:go")
             .query("kind", "action")
             .query("lang", "text/javascript")
             .query("calls", "*:touch")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000")
-            .send_string(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
+            .send(r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#),
     );
     assert_eq!(
         status, 201,
@@ -1071,7 +1073,7 @@ impl PipedHostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -1109,26 +1111,23 @@ impl PipedHostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
-        match ureq::post(&url).send_string(body) {
+        match http().post(&url).send(body) {
             Ok(resp) => {
-                let status = resp.status();
-                let text = resp.into_string().unwrap_or_default();
+                let status = resp.status().as_u16();
+                let text = resp.into_body().read_to_string().unwrap_or_default();
                 (status, text)
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                (code, resp.into_string().unwrap_or_default())
             }
             Err(e) => panic!("request failed to even get a status: {e}"),
         }

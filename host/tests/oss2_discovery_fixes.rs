@@ -12,7 +12,7 @@ mod c7a_host;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use c7a_host::{spawn_expect_exit, status_of, HostProc};
+use c7a_host::{http, spawn_expect_exit, status_of, HostProc};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -70,7 +70,7 @@ fn runner_or_skip(t: &Tier) -> Option<PathBuf> {
 }
 
 fn discovery(host: &HostProc) -> serde_json::Value {
-    let body = ureq::get(&format!("{}/.well-known/restact", host.base)).call().unwrap().into_string().unwrap();
+    let body = http().get(&format!("{}/.well-known/restact", host.base)).call().unwrap().into_body().read_to_string().unwrap();
     serde_json::from_str(&body).unwrap()
 }
 
@@ -84,13 +84,12 @@ fn offers(host: &HostProc, media: &str) -> bool {
 
 fn deploy(host: &HostProc, route: &str, media: &str, src: &str) -> u16 {
     let url = format!("{}/v1/modules?verb={route}&kind=action&lang={media}&wall_ms=30000", host.base);
-    status_of(ureq::post(&url).set("Content-Type", media).send_string(src))
+    status_of(http().post(&url).header("Content-Type", media).send(src))
 }
 
 fn invoke(host: &HostProc, route: &str) -> (u16, String) {
-    match ureq::post(&format!("{}/v1/{route}", host.base)).send_string("x") {
-        Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
-        Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+    match http().post(&format!("{}/v1/{route}", host.base)).send("x") {
+        Ok(r) => (r.status().as_u16(), r.into_body().read_to_string().unwrap_or_default()),
         Err(e) => panic!("transport: {e}"),
     }
 }
@@ -166,11 +165,11 @@ fn policy_write_on_withdrawn_tier(t: &Tier, runner: PathBuf, isolation: Option<&
     assert!(!offers(&host, t.media));
 
     let url = format!("{}/v1/pol:old/policy", host.base);
-    let mut pol: serde_json::Value = serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap();
+    let mut pol: serde_json::Value = serde_json::from_str(&http().get(&url).call().unwrap().into_body().read_to_string().unwrap()).unwrap();
     pol["write"] = serde_json::json!(["owner", "sub:bob"]);
-    let put = status_of(ureq::put(&url).set("Content-Type", "application/json").send_string(&pol.to_string()));
+    let put = status_of(http().put(&url).header("Content-Type", "application/json").send(&pol.to_string()));
     assert_eq!(put, 204, "a policy-only write to a running verb succeeds on a withdrawn tier; stderr:\n{}", host.stderr_text());
-    let after = ureq::get(&url).call().unwrap().into_string().unwrap();
+    let after = http().get(&url).call().unwrap().into_body().read_to_string().unwrap();
     assert!(after.contains("sub:bob"), "the new policy took effect: {after}");
     assert_eq!(invoke(&host, "pol:old"), (200, "old:x".to_string()), "the verb still runs after the policy write");
     assert_eq!(deploy(&host, "pol:old", t.media, t.new_src), 415, "a code redeploy of the withdrawn tier is still refused");

@@ -2764,13 +2764,13 @@ fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     // The JWKS is the crypto trust root: a plaintext fetch is MITM-able (an
     // on-path attacker substitutes signing keys and forges any token). Require
     // HTTPS, except explicit loopback for the dev/test harness.
-    if !jwks_url_is_secure(&jwks_url) {
+    let Some(jwks_url) = secure_jwks_url(&jwks_url) else {
         // ADR-0100 ruling 9 (2026-09-24, P-3): redact the URL (it may carry userinfo).
         let shown = crate::telemetry::redact_url(&jwks_url);
         return Err(format!(
             "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
         ));
-    }
+    };
     // The token header must be a syntactically valid HTTP header name, or it
     // would silently never match and leave OIDC inert.
     let header = nonblank("RESTACT_OIDC_JWT_HEADER")?.unwrap_or_else(oidc::OidcConfig::default_header);
@@ -2869,40 +2869,35 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
 /// separate guard (`oidc.rs`'s agent pins `.redirects(0)` so no such second
 /// hop exists to worry about — see its own doc comment).
 ///
-/// Decided entirely by `url::Url::parse` — the SAME parser **ureq 2** (the
-/// crate version that actually fetches the JWKS today) uses internally;
-/// `cargo tree -i url` resolves both `restactd` and `ureq` to one `url`
-/// version in the dependency graph. A hand-written string scan previously
-/// did this job and disagreed with `url::Url::parse` on what a URL's
-/// *authority* is whenever the input carried a `#` fragment, a `?` query, or
-/// a literal `\` before an `@`-delimited tail — each of those ends the
-/// authority under RFC 3986 / the WHATWG URL spec (which `url`/ureq follow),
-/// but the hand scan's `/`-only split read past them and found the smuggled
-/// loopback literal placed after the delimiter. That let e.g.
-/// `http://evil.invalid#@127.0.0.1/` pass as loopback-secure while ureq
-/// actually dialed `evil.invalid` in the clear — a JWKS MITM. Parsing with
-/// the real parser closes that class by construction, for the first hop:
-/// there is no second, independent notion of "the host" left to disagree
-/// with the one ureq 2 dials.
+/// Decided entirely by `url::Url::parse`. A hand-written string scan once did
+/// this job and disagreed with `url::Url::parse` on what a URL's *authority* is
+/// whenever the input carried a `#` fragment, a `?` query, or a literal `\`
+/// before an `@`-delimited tail, so `http://evil.invalid#@127.0.0.1/` passed as
+/// loopback-secure while the client dialed `evil.invalid` in the clear (a JWKS
+/// MITM). Using the real parser closes that class for the first hop.
 ///
-/// **ureq-3 caveat.** This premise is ureq-2-specific: ureq 2 always parses
-/// the target with the `url` crate and dials `url::Url::host()`
-/// (`ureq-2.12.1/src/unit.rs:248-250`, `stream.rs:361`). ureq 3 makes `url`
-/// optional and dials `http::Uri`'s host instead
-/// (`ureq-3.4.2/src/unversioned/transport/connect.rs:92`) — a DIFFERENT
-/// parser with its own authority-splitting rules, which this function does
-/// not consult. `docs/dependency-majors-2026-09.md` O3 plans a ureq 3 bump;
-/// this function MUST be re-derived (a fresh differential re-check against
-/// whatever `http::Uri` accepts) at that bump, not assumed to still agree.
-fn jwks_url_is_secure(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false; // unparseable → refused (fail-closed)
-    };
-    match parsed.scheme() {
+/// **Why the client dials a canonical string.** ureq 3 dials `http::Uri`'s
+/// host, a different parser from `url::Url` with its own authority-splitting and
+/// host-normalisation rules (`http://127.1/` and `http://0x7f.1/` are loopback
+/// to `url` but unresolved names to `Uri`). So [`secure_jwks_url`] parses the
+/// configured value ONCE with `url::Url` at boot, runs this check on that
+/// value, and returns its `as_str()` serialization; that string is what the
+/// provider dials and what error text is redacted against. The checked host and
+/// the dialed host are then the same by construction, and anything `url` and
+/// `Uri` would disagree on is already normalised away.
+fn secure_jwks_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?; // unparseable → refused (fail-closed)
+    let secure = match parsed.scheme() {
         "https" => true,
         "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
         _ => false, // any other scheme (or none) → refused
-    }
+    };
+    secure.then(|| parsed.as_str().to_string())
+}
+
+#[cfg(test)]
+fn jwks_url_is_secure(url: &str) -> bool {
+    secure_jwks_url(url).is_some()
 }
 
 /// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so

@@ -430,7 +430,7 @@ fn unspecified_ipv6_bind_maps_to_ipv6_loopback() {
     assert_eq!(heads.lock().unwrap().len(), 1, "intercept fired");
 }
 
-/// The timeout bounds the TCP connect too (ureq's connect timeout is separate, 30 s by default).
+/// The timeout bounds the TCP connect too (ureq 3's global timeout covers the connect, and there is no default timeout without it).
 /// 192.0.2.1 is TEST-NET-1: an unreachable network fails fast, a black hole is cut at the
 /// timeout, and only a connect that ignores `--timeout` runs long. The child gets its own outer
 /// guard so a regression fails in 10 s instead of hanging.
@@ -508,4 +508,67 @@ fn an_overflowing_timeout_is_a_usage_error_not_a_panic() {
             err(&o)
         );
     }
+}
+
+/// restact#502: the probe never reads a proxy variable. With every proxy variable pointing at a
+/// stub that answers 200 and the target port closed, the exit is 1 and the proxy saw nothing.
+#[test]
+fn proxy_variables_are_ignored() {
+    let d = private_tempdir::private_tempdir();
+    let proxy = stub(|_| Some(200));
+    let closed = free_port();
+    let purl = format!("http://127.0.0.1:{}", proxy.port);
+    let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
+        .arg("healthcheck")
+        .env("RESTACT_BIND", format!("127.0.0.1:{closed}"))
+        .env("RESTACT_DATA_DIR", d.path().join("must-not-exist"))
+        .env_remove("RESTACT_JWT_SECRET")
+        .env("HTTP_PROXY", &purl)
+        .env("http_proxy", &purl)
+        .env("ALL_PROXY", &purl)
+        .env("all_proxy", &purl)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn restactd");
+    assert_eq!(o.status.code(), Some(1), "closed port is unhealthy; stderr {:?}", err(&o));
+    assert_one_stderr_line(&o, "closed port behind proxy variables");
+    assert!(heads(&proxy).is_empty(), "the proxy must not be used: {:?}", heads(&proxy));
+}
+
+/// restact#502: a 3xx is reported, not followed.
+#[test]
+fn a_redirect_is_reported_not_followed() {
+    let d = private_tempdir::private_tempdir();
+    let target = stub(|_| Some(200));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let location = format!("http://127.0.0.1:{}/healthz", target.port);
+    let hits = Arc::new(Mutex::new(0u32));
+    let h2 = hits.clone();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut s) = conn else { break };
+            let mut buf = [0u8; 4096];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            *h2.lock().unwrap() += 1;
+            let _ = write!(
+                s,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let o = run(&["healthcheck"], &format!("127.0.0.1:{port}"), d.path());
+    assert_eq!(o.status.code(), Some(1), "stderr {:?}", err(&o));
+    assert_one_stderr_line(&o, "302");
+    assert!(err(&o).contains("answered 302"), "the line says what answered: {:?}", err(&o));
+    assert_eq!(*hits.lock().unwrap(), 1, "intercept fired: the redirecting server was hit once");
+    assert!(heads(&target).is_empty(), "the redirect target must not be contacted");
 }

@@ -40,6 +40,12 @@ const HDR: &str = "X-Forwarded-User";
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 fn drain(mut stream: impl Read + Send + 'static) -> Log {
     let log: Log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -116,7 +122,7 @@ impl Host {
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
-        while ureq::get(&format!("{base}/healthz")).call().is_err() {
+        while !http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
             assert!(Instant::now() < deadline, "host not healthy; stderr:\n{}", text(&err));
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -125,20 +131,19 @@ impl Host {
 
     /// `(status, body)` of a request with an optional bearer and extra headers.
     fn req(&self, method: &str, path: &str, bearer: Option<&str>, hs: &[(&str, &str)], body: Option<&str>) -> (u16, String) {
-        let mut r = ureq::request(method, &format!("{}{path}", self.base));
+        let mut r = ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base));
         if let Some(b) = bearer {
-            r = r.set("Authorization", &format!("Bearer {b}"));
+            r = r.header("Authorization", format!("Bearer {b}"));
         }
         for (k, v) in hs {
-            r = r.set(k, v);
+            r = r.header(*k, *v);
         }
         let res = match body {
-            Some(b) => r.set("Content-Type", "application/json").send_string(b),
-            None => r.call(),
+            Some(b) => http().run(r.header("Content-Type", "application/json").body(b.to_string()).expect("request")),
+            None => http().run(r.body(()).expect("request")),
         };
         match res {
-            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
-            Err(ureq::Error::Status(c, resp)) => (c, resp.into_string().unwrap_or_default()),
+            Ok(resp) => (resp.status().as_u16(), resp.into_body().read_to_string().unwrap_or_default()),
             Err(e) => panic!("{method} {path}: {e}; stderr:\n{}", text(&self.err)),
         }
     }
@@ -319,15 +324,15 @@ fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
         let h = Host::start(iso, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:"), ("RESTACT_MCP", "1")]));
         let call = |who: &str| {
             let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
-            let r = ureq::post(&format!("{}/mcp", h.base))
-                .set("Content-Type", "application/json")
-                .set("Accept", "application/json, text/event-stream")
-                .set("mcp-protocol-version", "2025-11-25")
-                .set(HDR, who)
-                .send_string(body);
+            let r = http()
+                .post(&format!("{}/mcp", h.base))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-11-25")
+                .header(HDR, who)
+                .send(body);
             let (s, t) = match r {
-                Ok(x) => (x.status(), x.into_string().unwrap_or_default()),
-                Err(ureq::Error::Status(c, x)) => (c, x.into_string().unwrap_or_default()),
+                Ok(x) => (x.status().as_u16(), x.into_body().read_to_string().unwrap_or_default()),
                 Err(e) => panic!("[{m}] /mcp: {e}"),
             };
             (s, serde_json::from_str::<serde_json::Value>(&t).unwrap_or_default(), t)
