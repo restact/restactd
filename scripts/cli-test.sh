@@ -18,6 +18,11 @@
 # chunked or ended by close), a trickled body cut at --timeout, no ambient proxy for http:// targets,
 # credentials checked on the open handle, origin-bound tokens, one-line fields, --json usage errors.
 #
+# T7 (restact#486): deploy, call, ls, get, put, rm against a recording fixture (modes rec and h-<hostile>)
+# and against restactd on both backends, incl. the terminal guard and rm confirmation through a pty.
+# Needs the JS/Python runners and the demo example for the real-host deploy legs; RESTACT_REQUIRE_JS=1 /
+# RESTACT_REQUIRE_PY=1 turn a missing one into a failure.
+#
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
 set -u
@@ -42,7 +47,7 @@ CLI="${RESTACT_BIN:-$ROOT/target/debug/restact}"
 SECRET="cli-test-secret-$$-padding-to-32-bytes"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-cli.XXXXXX")"
 HOMED="$TMP/home"; CFGDIR="$TMP/cfg"; CFG="$CFGDIR/config.toml"; CRED="$CFGDIR/credentials.toml"
-CTRL="$TMP/ctrl"; FLOG="$TMP/fixture.log"; HLOG="$TMP/host.log"
+CTRL="$TMP/ctrl"; FLOG="$TMP/fixture.log"; RLOG="$TMP/fixture.req"; HLOG="$TMP/host.log"
 mkdir -p "$HOMED"
 PASS=0; FAIL=0; HOST=; FIX=
 PKG_VERSION="$(sed -nE '/^\[workspace.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p}' Cargo.toml | head -1)"
@@ -224,7 +229,9 @@ say "starting the hostile-server fixture on :$P1 (landing :$P2)"
 read -r -d '' FIXTURE_PY <<'PY'
 import sys, json, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-ctrl, log, p1, p2 = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+ctrl, log, p1, p2, rlog = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+import base64, hashlib
+from urllib.parse import urlsplit, parse_qs
 lock = threading.Lock()
 def note(line):
     with lock:
@@ -235,6 +242,51 @@ def mode():
         return open(ctrl).read().strip() or "ok"
     except OSError:
         return "ok"
+def disc_variant():
+    try:
+        return open(ctrl + ".disc").read().strip() or "full"
+    except OSError:
+        return "full"
+def disc_doc():
+    v = disc_variant()
+    feats = ["data-plane", "object-listing", "object-listing-prefix", "object-query", "verb-reference-deployment",
+             "verb-conditional-requests", "source-languages"]
+    langs = ["application/wasm", "text/javascript"]
+    if v == "nolist":
+        feats = [f for f in feats if not f.startswith("object-listing")]
+    if v == "noprefix":
+        feats.remove("object-listing-prefix")
+    if v == "nocond":
+        feats.remove("verb-conditional-requests")
+    if v == "nodeploy":
+        feats.remove("verb-reference-deployment")
+    if v == "withpy":
+        langs.append("text/x-python")
+    fn = lambda r, k, d="d": {"route": r, "verb": {"name": r.rsplit(":", 1)[1], "kind": k, "description": d}}
+    return {"service": {"version": "1.0.0", "objectBinding": "strict", "features": feats, "acceptedSourceLanguages": langs},
+            "verbs": [fn("docs:summarize", "function", "Summarize a document"), fn("jobs:run", "action"),
+                      fn("docs/{id}:read", "function"), fn("docs/{id}:rebuild", "action"),
+                      fn("amb/{id}:go", "function"), fn("amb/{a}:go", "action")]}
+def read_body(h):
+    if h.headers.get("Transfer-Encoding", "").lower() == "chunked":
+        out = b""
+        while True:
+            n = int(h.rfile.readline().split(b";")[0].strip() or b"0", 16)
+            if n == 0:
+                h.rfile.readline()
+                return out
+            out += h.rfile.read(n)
+            h.rfile.readline()
+    n = int(h.headers.get("Content-Length") or 0)
+    return h.rfile.read(min(n, 8 << 20)) if n else b""
+def record(h, port, body):
+    u = urlsplit(h.path)
+    rec = {"port": port, "method": h.command, "path": u.path, "query": parse_qs(u.query, keep_blank_values=True),
+           "headers": {k.lower(): v for k, v in h.headers.items()}, "len": len(body),
+           "sha": hashlib.sha256(body).hexdigest(), "body": base64.b64encode(body).decode()}
+    with lock:
+        with open(rlog, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 DOC = {"service": {"version": "1.0.0", "objectBinding": "strict",
                    "features": ["data-plane", "object-listing"],
                    "acceptedSourceLanguages": ["application/wasm"]},
@@ -261,9 +313,37 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_address[1]
         note("%d %s %s %s" % (port, self.command, self.path, self.headers.get("Authorization", "-")))
+        body = read_body(self)
+        record(self, port, body)
         if port == p2:
             return self.reply(200, b"landed", "text/plain")
         m = mode()
+        u = urlsplit(self.path)
+        # rec: a recording server for the T7 commands. h-<mode>: the same discovery document, then the
+        # hostile <mode> for every other path.
+        if m == "rec" or m.startswith("h-"):
+            if u.path == "/.well-known/restact":
+                return self.reply(200, json.dumps(disc_doc()).encode())
+            if m.startswith("h-"):
+                m = m[2:]
+        if m == "rec":
+            q = parse_qs(u.query)
+            if u.path == "/v1" and self.command == "GET":
+                if q.get("pageToken") == ["T1"]:
+                    return self.reply(200, json.dumps({"objects": [{"path": "a/3", "properties": 1}]}).encode())
+                return self.reply(200, json.dumps({"objects": [{"path": "a/1", "properties": 1}, {"path": "a/2", "properties": 1}],
+                                                   "nextPageToken": "T1"}).encode())
+            if u.path == "/v1/modules" and self.command == "POST":
+                return self.reply(201, b"{}")
+            if self.command in ("PUT", "DELETE"):
+                return self.reply(204, b"", "text/plain")
+            if ":" in u.path.rsplit("/", 1)[-1] or ":" in u.path:
+                return self.reply(200, ("called-" + self.command).encode(), "text/plain")
+            return self.reply(200, b'{"k":"v"}')
+        if m == "ansi-body":
+            return self.reply(200, b"hello \x1b[31mred\x1b]0;pwned\x07 \xc2\x9bC1 end\n", "text/plain")
+        if m == "bin-body":
+            return self.reply(200, b"\x00\x01\x02\xff\x1b[2JBODYMARK7", "application/octet-stream")
         problem = lambda code, detail: json.dumps({"type": "about:blank", "title": "t", "status": code, "detail": detail}).encode()
         if m == "ok":
             return self.reply(200, json.dumps(DOC).encode())
@@ -271,7 +351,7 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(EVIL).encode())
         if m == "redirect":
             return self.reply(302, b"", "text/plain", [("Location", "http://127.0.0.1:%d/landing" % p2)])
-        if m in ("s401", "s403", "s500", "s501"):
+        if m in ("s401", "s403", "s404", "s405", "s412", "s500", "s501"):
             code = int(m[1:])
             return self.reply(code, problem(code, "refused by fixture"), "application/problem+json")
         if m == "problem-ansi":
@@ -363,7 +443,7 @@ fmode() { printf '%s' "$1" > "$CTRL"; }
 hits() { grep -c "^$1 " "$FLOG" 2>/dev/null || true; }
 last_auth() { grep "^$1 " "$FLOG" | tail -1 | cut -d' ' -f4-; }
 fmode ok
-python3 -I -c "$FIXTURE_PY" "$CTRL" "$FLOG" "$P1" "$P2" >"$TMP/fixture.out" 2>&1 &
+python3 -I -c "$FIXTURE_PY" "$CTRL" "$FLOG" "$P1" "$P2" "$RLOG" >"$TMP/fixture.out" 2>&1 &
 FIX=$!
 up=; for _ in $(seq 1 100); do curl -sf "localhost:$P1/.well-known/restact" >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
 [ -n "$up" ] || { bad "fixture did not start: $(head -c 300 "$TMP/fixture.out")"; }
@@ -771,14 +851,686 @@ cli --json=true frobnicate
 rc_is "--json=true with an unknown subcommand" 2
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 2'; then ok "--json=true: the usage error is a JSON envelope on stdout"; else bad "--json=true usage error: stdout was: $(printf '%s' "$OUT" | head -c 200)"; fi
 
+# ---- 3c. T7 commands (deploy, call, ls, get, put, rm) against the recording fixture (restact#486) --
+# Mode `rec` is a recording server: every request lands in $RLOG as JSON (method, path, query,
+# headers, body hash). Mode `h-<m>` serves the same discovery document and then the hostile mode <m>
+# for every other path, so a hostile answer reaches the command itself and not its discovery read.
+# $CTRL.disc picks the discovery variant: full (default), nolist, noprefix, nocond, nodeploy, withpy.
+T7="$TMP/t7"; mkdir -p "$T7"
+printf 'function invoke(i){ return "x"; }\n' > "$T7/v.js"
+printf 'def invoke(i):\n    return "x"\n' > "$T7/v.py"
+printf 'puts 1\n' > "$T7/v.rb"
+printf '\0asm\1\0\0\0' > "$T7/v.wasm"
+printf '{"title":"hello","kind":"note"}' > "$T7/data.json"
+printf 'plain note\n' > "$T7/note.txt"
+(printf '\0\377'; head -c 3000 /dev/urandom) > "$T7/bin.dat"
+fdisc() { printf '%s' "$1" > "$CTRL.disc"; }
+# rq OP METHOD PATHPREFIX [FIELD]: OP count | last (FIELD: path, q:KEY, h:NAME, sha, len, body). The last
+# matching request to the fixture's main port; "<none>" when there is none or the field is absent.
+rq() {
+  python3 -I -c '
+import sys, json, base64
+op, method, prefix = sys.argv[3], sys.argv[4], sys.argv[5]
+field = sys.argv[6] if len(sys.argv) > 6 else ""
+recs = []
+try:
+    for line in open(sys.argv[1]):
+        r = json.loads(line)
+        if r["port"] == int(sys.argv[2]) and (not method or r["method"] == method) and r["path"].startswith(prefix):
+            recs.append(r)
+except OSError:
+    pass
+if op == "count":
+    print(len(recs)); sys.exit(0)
+if not recs:
+    print("<none>"); sys.exit(0)
+r = recs[-1]
+if field == "path": v = r["path"]
+elif field.startswith("q:"): v = (r["query"].get(field[2:]) or [None])[0]
+elif field.startswith("h:"): v = r["headers"].get(field[2:])
+elif field == "body": v = base64.b64decode(r["body"]).decode("utf-8", "replace")
+else: v = r.get(field)
+print("<none>" if v is None else v)' "$RLOG" "$P1" "$@"
+}
+rcount() { rq count "$1" "$2"; }
+rlast()  { rq last "$1" "$2" "$3"; }
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+# A usage refusal that is the CLI's own: exit 2, and not clap rejecting an unknown subcommand.
+own_usage() {
+  if [ "$RC" = 2 ] && ! printf '%s' "$ERR" | grep -qE 'unrecognized subcommand|unexpected argument .* found'; then ok "$1 (exit 2)"
+  else bad "$1: wanted the command's own exit 2, got $RC; stderr: $(printf '%s' "$ERR" | head -c 200)"; fi
+}
+# A failure that is the command's own, not clap rejecting an unknown subcommand.
+fails_own() {
+  if [ "$RC" != 0 ] && ! printf '%s' "$ERR" | grep -qE 'unrecognized subcommand'; then ok "$1 (exit $RC)"
+  else bad "$1: wanted a failure of the command itself, got exit $RC; stderr: $(printf '%s' "$ERR" | head -c 200)"; fi
+}
+unsent() { # unsent LABEL METHOD PATHPREFIX BEFORE
+  [ "$(rcount "$2" "$3")" = "$4" ] && ok "$1" || bad "$1: a $2 $3 request was sent"
+}
+# A terminal for the command: stdin, stdout and stderr are a pty. ptycli INPUT [NAME=VAL]... ARGS...
+# sets RC and OUT (the transcript) and ERR to the same text.
+PTY_PY='
+import os, pty, sys, select, time, json, signal
+inp, env, cli = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(cli, [cli] + sys.argv[4:], env)
+try:
+    os.write(fd, inp.encode())
+except OSError:
+    pass
+out, end = b"", time.time() + 30
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 1)
+    if r:
+        try:
+            d = os.read(fd, 65536)
+        except OSError:
+            break
+        if not d:
+            break
+        out += d
+else:
+    os.kill(pid, signal.SIGKILL)
+sys.stdout.buffer.write(out)
+_, st = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(st))'
+ptycli() {
+  local input="$1"; shift
+  local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
+  while [[ "${1:-}" == [A-Za-z]*=* ]]; do E[${1%%=*}]="${1#*=}"; shift; done
+  local ej; ej="$(for k in "${!E[@]}"; do printf '%s\0%s\0' "$k" "${E[$k]}"; done | python3 -I -c '
+import sys, json
+p = sys.stdin.buffer.read().split(b"\0")[:-1]
+print(json.dumps({p[i].decode(): p[i+1].decode() for i in range(0, len(p), 2)}))')"
+  python3 -I -c "$PTY_PY" "$input" "$ej" "$CLI" "$@" >"$TMP/pty.out" 2>/dev/null; RC=$?
+  OUT="$(tr -d '\r' < "$TMP/pty.out")"; ERR="$OUT"; ALL="$OUT"
+}
+
+say "the T7 subcommands exist"
+for c in deploy call ls get put rm; do
+  cli "$c" --help
+  if [ "$RC" = 0 ] && printf '%s' "$OUT" | grep -q "restact $c"; then ok "restact $c --help prints its usage"; else bad "restact $c --help: exit $RC; $(printf '%s' "$ERR" | head -c 120)"; fi
+done
+cli ls verbs --help
+rc_is "restact ls verbs --help" 0
+cli ls objects --help
+rc_is "restact ls objects --help" 0
+
+say "T7 deploy against a recording server (3.1)"
+fmode rec; fdisc full; : > "$FLOG"; : > "$RLOG"
+cli deploy "$T7/v.js" --verb docs:rec --kind function
+rc_is "deploy a .js file" 0
+eq "deploy: one POST /v1/modules" 1 "$(rcount POST /v1/modules)"
+eq "deploy: the verb parameter" docs:rec "$(rlast POST /v1/modules q:verb)"
+eq "deploy: the kind parameter" function "$(rlast POST /v1/modules q:kind)"
+eq "deploy: .js is lang text/javascript" text/javascript "$(rlast POST /v1/modules q:lang)"
+eq "deploy: Content-Type is the language" text/javascript "$(rlast POST /v1/modules h:content-type)"
+eq "deploy: the body is the file" "$(sha_of "$T7/v.js")" "$(rlast POST /v1/modules sha)"
+eq "deploy: the stored token is sent" "Bearer $TOK_FX" "$(rlast POST /v1/modules h:authorization)"
+out_has "deploy: the result names the route" docs:rec
+cli deploy "$T7/v.js" --verb docs:def
+k="$(rlast POST /v1/modules q:kind)"
+case "$k" in "<none>"|action) ok "deploy: --kind defaults to action, as the server does ($k)" ;; *) bad "deploy default kind was '$k'" ;; esac
+cli deploy "$T7/v.wasm" --verb docs:w
+rc_is "deploy a .wasm file" 0
+eq "deploy .wasm: no lang parameter (the body is a component)" "<none>" "$(rlast POST /v1/modules q:lang)"
+eq "deploy .wasm: Content-Type application/wasm" application/wasm "$(rlast POST /v1/modules h:content-type)"
+eq "deploy .wasm: the body is the file" "$(sha_of "$T7/v.wasm")" "$(rlast POST /v1/modules sha)"
+cli --json deploy "$T7/v.js" --verb docs:j
+rc_is "deploy --json" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert isinstance(d, dict)'; then ok "deploy --json: one JSON object on stdout"; else bad "deploy --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+
+say "deploy options map to the wire, and cannot inject others"
+cli deploy "$T7/v.js" --verb docs:opt --kind action --calls docs:wc --produces text/html --description "d1" --exec public \
+  --deny object --deny llm --fuel 1000 --mem-mb 16 --wall-ms 500 --runs-as owner
+rc_is "deploy with every option" 0
+for kv in verb=docs:opt kind=action calls=docs:wc produces=text/html description=d1 exec=public object=deny llm=deny fuel=1000 mem_mb=16 wall_ms=500 runs_as=owner; do
+  eq "deploy option ${kv%%=*}" "${kv#*=}" "$(rlast POST /v1/modules "q:${kv%%=*}")"
+done
+for cap in compose event; do
+  cli deploy "$T7/v.js" --verb docs:cap --deny $cap
+  eq "deploy --deny $cap" deny "$(rlast POST /v1/modules "q:$cap")"
+done
+cli deploy "$T7/v.js" --verb docs:inj --description 'a&exec=public&verb=evil:x#frag'
+rc_is "a description holding query syntax" 0
+eq "the description is one value, percent-encoded" 'a&exec=public&verb=evil:x#frag' "$(rlast POST /v1/modules q:description)"
+eq "the description injected no exec parameter" "<none>" "$(rlast POST /v1/modules q:exec)"
+eq "the description did not replace the verb" docs:inj "$(rlast POST /v1/modules q:verb)"
+n0="$(rcount POST /v1/modules)"
+cli deploy "$T7/v.js" --verb docs:x --exec bogus;      own_usage "deploy --exec bogus is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --deny bogus;      own_usage "deploy --deny bogus is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --kind both;       own_usage "deploy --kind both is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --fuel many;       own_usage "deploy --fuel many is refused locally"
+for r in 'a?b:c' 'a/../b:c' 'a#b:c' 'a%2fb:c' 'a/b:c d'; do
+  cli deploy "$T7/v.js" --verb "$r";                   own_usage "deploy --verb '$r' is refused locally"
+done
+cli deploy "$T7/nosuch.js" --verb docs:x;              own_usage "deploy of a missing file is refused locally"
+cli deploy "$T7/v.js" --verb docs:x --update --create-only; own_usage "deploy --update with --create-only is refused"
+unsent "deploy: none of the refused runs sent a module" POST /v1/modules "$n0"
+
+say "deploy: languages, gates and --update / --create-only"
+n0="$(rcount POST /v1/modules)"
+cli deploy "$T7/v.py" --verb docs:py
+rc_is "a .py file the server does not accept is exit 3" 3
+err_has "the refusal names the language" text/x-python
+unsent "an unaccepted language sent nothing" POST /v1/modules "$n0"
+cli deploy "$T7/v.rb" --verb docs:rb
+own_usage "an unknown extension is a usage error"
+unsent "an unknown extension sent nothing" POST /v1/modules "$n0"
+cli --json deploy "$T7/v.py" --verb docs:py
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["error"]["exit"] == 3'; then ok "--json: the unsupported language is an envelope with exit 3"; else bad "--json envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
+fdisc withpy
+cli deploy "$T7/v.py" --verb docs:py
+rc_is "a .py file when the server accepts Python" 0
+eq "deploy .py is lang text/x-python" text/x-python "$(rlast POST /v1/modules q:lang)"
+fdisc full
+cli deploy "$T7/v.js" --verb docs:rec --update
+rc_is "deploy --update" 0
+eq "--update is one PUT of the verb's code" 1 "$(rcount PUT /v1/docs:rec/code)"
+eq "--update: Content-Type is the language" text/javascript "$(rlast PUT /v1/docs:rec/code h:content-type)"
+eq "--update: the body is the file" "$(sha_of "$T7/v.js")" "$(rlast PUT /v1/docs:rec/code sha)"
+eq "--update sent no POST" "$(rcount POST /v1/modules)" "$n0"
+cli deploy "$T7/v.wasm" --verb docs:rec --update
+eq "--update of a .wasm: Content-Type application/wasm" application/wasm "$(rlast PUT /v1/docs:rec/code h:content-type)"
+cli deploy "$T7/v.js" --verb docs:co --create-only
+rc_is "deploy --create-only" 0
+eq "--create-only sends If-None-Match: *" '*' "$(rlast POST /v1/modules h:if-none-match)"
+cli deploy "$T7/v.js" --verb docs:plain
+eq "a plain deploy sends no If-None-Match" "<none>" "$(rlast POST /v1/modules h:if-none-match)"
+n1="$(rcount POST /v1/modules)"
+fdisc nocond
+cli deploy "$T7/v.js" --verb docs:co --create-only
+rc_is "--create-only without verb-conditional-requests is exit 3" 3
+unsent "the gate fired before any write" POST /v1/modules "$n1"
+fdisc nodeploy
+cli deploy "$T7/v.js" --verb docs:nd
+rc_is "without verb-reference-deployment the request is still sent (absence is not proof)" 0
+eq "...and it went out" "$((n1+1))" "$(rcount POST /v1/modules)"
+fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 404 is exit 3" 3
+fmode h-s405; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 405 is exit 3" 3
+fmode h-s501; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 501 is exit 3" 3
+fdisc full
+fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd; rc_is "404 on deploy is exit 3 whatever discovery said" 3
+fmode h-s412; cli deploy "$T7/v.js" --verb docs:co --create-only
+rc_is "--create-only on an existing verb (412) is exit 1" 1
+cli --json deploy "$T7/v.js" --verb docs:co --create-only
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 412'; then ok "--json: the 412 envelope carries exit 1 and status 412"; else bad "412 envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
+fmode h-s401; cli deploy "$T7/v.js" --verb docs:x; rc_is "deploy 401 is exit 4" 4
+fmode h-s403; cli deploy "$T7/v.js" --verb docs:x; rc_is "deploy 403 is exit 4" 4
+fmode rec
+
+say "call: the method comes from discovery (3.1)"
+: > "$RLOG"
+cli call docs:summarize
+rc_is "call a function" 0
+eq "a function is a GET" 1 "$(rcount GET /v1/docs:summarize)"
+eq "...and not a POST" 0 "$(rcount POST /v1/docs:summarize)"
+out_has "call prints the response body" called-GET
+cli call jobs:run --input hello
+rc_is "call an action" 0
+eq "an action is a POST" 1 "$(rcount POST /v1/jobs:run)"
+eq "the --input body is sent" hello "$(rlast POST /v1/jobs:run body)"
+printf 'from a file' > "$T7/in.txt"
+cli call jobs:run --input-file "$T7/in.txt"
+eq "--input-file sends the file" "from a file" "$(rlast POST /v1/jobs:run body)"
+STDIN_DATA='from stdin' cli call jobs:run -
+eq "'-' reads the input from stdin" "from stdin" "$(rlast POST /v1/jobs:run body)"; unset STDIN_DATA
+cli call docs:summarize --query a=b --query c=d
+eq "--query a=b" b "$(rlast GET /v1/docs:summarize q:a)"
+eq "--query c=d" d "$(rlast GET /v1/docs:summarize q:c)"
+cli call jobs:run --query 'k=v&w=x' --input z
+eq "a --query value with '&' is one value" 'v&w=x' "$(rlast POST /v1/jobs:run q:k)"
+eq "...and injected no parameter" "<none>" "$(rlast POST /v1/jobs:run q:w)"
+cli call docs:summarize --accept text/plain
+eq "--accept" text/plain "$(rlast GET /v1/docs:summarize h:accept)"
+cli call jobs:run --idempotency-key key-123 --input z
+eq "--idempotency-key" key-123 "$(rlast POST /v1/jobs:run h:idempotency-key)"
+cli call jobs:run --get
+eq "--get overrides an action" 1 "$(rcount GET /v1/jobs:run)"
+n0="$(rcount POST /v1/docs:summarize)"
+cli call docs:summarize --post
+eq "--post overrides a function" "$((n0+1))" "$(rcount POST /v1/docs:summarize)"
+cli call docs:summarize -o "$T7/call.out"
+rc_is "call -o FILE" 0
+eq "-o FILE holds the body" called-GET "$(cat "$T7/call.out")"
+eq "-o FILE: stdout stays empty" "" "$OUT"
+cli --json call docs:summarize
+rc_is "call --json" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; json.loads(sys.stdin.read())'; then ok "call --json: one JSON document on stdout"; else bad "call --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+
+say "call: {id} routes and an unknown kind"
+cli call 'docs/{id}:read'
+rc_is "call a wildcard route as written" 0
+p="$(rlast GET /v1/docs/ path)"
+case "$p" in /v1/docs/%7Bid%7D:read|/v1/docs/%7Bid%7D%3Aread) ok "the braces are percent-encoded once on the wire ($p)" ;; *) bad "wire path was '$p'" ;; esac
+cli call docs/42:read
+eq "a concrete instance of a function template is a GET" /v1/docs/42:read "$(rlast GET /v1/docs/42 path | sed 's/%3A/:/')"
+cli call docs/42:rebuild --input x
+eq "a concrete instance of an action template is a POST" 1 "$(rcount POST /v1/docs/42)"
+n0="$(rcount "" /v1/amb)"
+cli call amb/x:go
+own_usage "an ambiguous kind without an override"
+err_has "the refusal points at --get and --post" --get
+cli call nosuch:thing
+own_usage "a route discovery does not list, without an override"
+unsent "neither was sent" "" /v1/amb "$n0"
+eq "the unknown route was not sent" 0 "$(rcount "" /v1/nosuch)"
+cli call nosuch:thing --post
+rc_is "an unlisted route with --post is sent" 0
+eq "...as a POST" 1 "$(rcount POST /v1/nosuch)"
+cli call docs:summarize --get --post;                    own_usage "--get with --post"
+cli call jobs:run --input a --input-file "$T7/in.txt";   own_usage "--input with --input-file"
+for r in 'a/../b:c' 'a?x:c' 'a#x:c' 'a%2fb:c'; do
+  cli call "$r" --post;                                  own_usage "call '$r' is refused locally"
+done
+eq "no refused call was sent" 0 "$(rcount "" /v1/a)"
+
+say "ls verbs and ls objects"
+n0="$(rcount GET /v1)"
+cli ls verbs
+rc_is "ls verbs" 0
+for r in docs:summarize jobs:run 'docs/{id}:read'; do out_has "ls verbs lists $r" "$r"; done
+out_has "ls verbs shows the kind" function
+cli ls verbs jobs
+rc_is "ls verbs PREFIX" 0
+out_has "ls verbs PREFIX keeps the match" jobs:run
+case "$OUT" in *docs:summarize*) bad "ls verbs PREFIX shows a verb outside the prefix" ;; *) ok "ls verbs PREFIX drops the others" ;; esac
+cli --json ls verbs
+rc_is "ls verbs --json" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "jobs:run" in json.dumps(d)'; then ok "ls verbs --json: one JSON document with the routes"; else bad "ls verbs --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+eq "ls verbs reads discovery only" 0 "$(( $(rcount GET /v1) - n0 ))"
+: > "$RLOG"
+cli ls objects
+rc_is "ls objects" 0
+for r in a/1 a/2 a/3; do out_has "ls objects follows nextPageToken to $r" "$r"; done
+eq "ls objects made two list requests" 2 "$(rcount GET /v1)"
+eq "...the second with the token" T1 "$(rlast GET /v1 q:pageToken)"
+: > "$RLOG"
+cli ls objects --limit 2
+rc_is "ls objects --limit 2" 0
+out_has "--limit 2 shows a/1" a/1; out_has "--limit 2 shows a/2" a/2
+case "$OUT" in *a/3*) bad "--limit 2 shows a third entry" ;; *) ok "--limit 2 stops at two entries" ;; esac
+eq "--limit 2 needed one request" 1 "$(rcount GET /v1)"
+: > "$RLOG"
+cli ls objects --limit 3
+case "$OUT" in *a/3*) ok "--limit 3 reaches the second page" ;; *) bad "--limit 3 lacks a/3" ;; esac
+cli ls objects --prefix 'ws/7/' --filter kind=note
+eq "--prefix is sent" 'ws/7/' "$(rlast GET /v1 q:prefix)"
+eq "--filter is sent" kind=note "$(rlast GET /v1 q:filter)"
+cli --json ls objects
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "a/3" in json.dumps(d)'; then ok "ls objects --json: one JSON document with every page"; else bad "ls objects --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+fdisc nolist; n0="$(rcount GET /v1)"
+cli ls objects;                       rc_is "ls objects without object-listing is exit 3" 3
+cli ls objects --prefix 'a/';         rc_is "ls objects --prefix without object-listing is exit 3" 3
+unsent "...before any list request" GET /v1 "$n0"
+fdisc noprefix
+cli ls objects --prefix 'a/';         rc_is "ls objects --prefix without object-listing-prefix is exit 3" 3
+unsent "...and sent nothing" GET /v1 "$n0"
+cli ls objects;                       rc_is "ls objects without a prefix still works there" 0
+fdisc full
+
+say "get, put and rm against the recording server"
+: > "$RLOG"
+cli get docs/a
+rc_is "get" 0
+eq "get is a GET of /v1/PATH" 1 "$(rcount GET /v1/docs/a)"
+out_has "get prints the body" '"k":"v"'
+cli get docs:summarize/policy
+eq "get passes a verb property through" /v1/docs:summarize/policy "$(rlast GET /v1/docs:summarize path | sed 's/%3A/:/')"
+cli put docs/a "$T7/data.json"
+rc_is "put a .json file" 0
+eq "put: one PUT" 1 "$(rcount PUT /v1/docs/a)"
+eq "put: .json is application/json" application/json "$(rlast PUT /v1/docs/a h:content-type)"
+eq "put: the body is the file" "$(sha_of "$T7/data.json")" "$(rlast PUT /v1/docs/a sha)"
+eq "put: the stored token is sent" "Bearer $TOK_FX" "$(rlast PUT /v1/docs/a h:authorization)"
+cli put docs/a "$T7/bin.dat"
+eq "put: any other extension is application/octet-stream" application/octet-stream "$(rlast PUT /v1/docs/a h:content-type)"
+eq "put: binary bytes are sent unchanged" "$(sha_of "$T7/bin.dat")" "$(rlast PUT /v1/docs/a sha)"
+cli put docs/a "$T7/note.txt" --content-type text/plain
+eq "put --content-type" text/plain "$(rlast PUT /v1/docs/a h:content-type)"
+STDIN_DATA='{"s":1}' cli put docs/a -; unset STDIN_DATA
+eq "put - reads the body from stdin" '{"s":1}' "$(rlast PUT /v1/docs/a body)"
+cli put docs/a "$T7/data.json" --if-match '"abc"'
+eq "put --if-match" '"abc"' "$(rlast PUT /v1/docs/a h:if-match)"
+cli rm docs/a --yes
+rc_is "rm an object with --yes" 0
+eq "rm: one DELETE of the object" 1 "$(rcount DELETE /v1/docs/a)"
+cli rm docs:rec --yes
+rc_is "rm a route with --yes" 0
+eq "rm ROUTE:VERB deletes the verb's code" /v1/docs:rec/code "$(rlast DELETE /v1/docs:rec path | sed 's/%3A/:/')"
+n0="$(rcount DELETE /v1)"
+cli rm docs/b
+own_usage "rm without --yes and without a terminal"
+err_has "...and says what to pass" --yes
+unsent "...and deleted nothing" DELETE /v1 "$n0"
+cli rm docs:rec
+own_usage "rm of a verb without --yes and without a terminal"
+unsent "...and removed no verb" DELETE /v1 "$n0"
+n0="$(rcount "" /v1/)"
+for bad_path in '../x' 'a/../b' 'a/./b' 'a?b' 'a#b' 'a%2e%2e/b' 'a%2fb' 'a\b'; do
+  cli get "$bad_path";            own_usage "get '$bad_path' is refused locally"
+  cli put "$bad_path" "$T7/data.json"; own_usage "put '$bad_path' is refused locally"
+  cli rm "$bad_path" --yes;       own_usage "rm '$bad_path' is refused locally"
+done
+cli put docs/a "$T7/nosuch.json";  own_usage "put of a missing file is refused locally"
+unsent "no refused get, put or rm reached the wire" "" /v1/ "$n0"
+# An ad-hoc target takes no stored token (3.3), for every new command.
+: > "$RLOG"
+cli --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json";   eq "put to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount PUT /v1/docs/a) $(rlast PUT /v1/docs/a h:authorization)"
+cli --url "http://127.0.0.1:$P1" rm docs/a --yes;              eq "rm to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount DELETE /v1/docs/a) $(rlast DELETE /v1/docs/a h:authorization)"
+cli --url "http://127.0.0.1:$P1" get docs/a;                   eq "get from an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount GET /v1/docs/a) $(rlast GET /v1/docs/a h:authorization)"
+cli --url "http://127.0.0.1:$P1" call jobs:run --input x;      eq "call on an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /v1/jobs:run) $(rlast POST /v1/jobs:run h:authorization)"
+cli --url "http://127.0.0.1:$P1" deploy "$T7/v.js" --verb docs:x; eq "deploy to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /v1/modules) $(rlast POST /v1/modules h:authorization)"
+cli RESTACT_TOKEN=env-t7-token --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json"
+eq "put to an ad-hoc target: RESTACT_TOKEN is sent" "Bearer env-t7-token" "$(rlast PUT /v1/docs/a h:authorization)"
+
+say "get, rm and -o on a terminal (3.4)"
+fmode rec
+ptycli "" get docs/a
+rc_is "get of text on a terminal" 0
+out_has "...prints the body" '"k":"v"'
+fmode h-bin-body; : > "$RLOG"
+ptycli "" get docs/a
+own_usage "get of binary on a terminal without -o is refused"
+all_has "...and names -o" -o
+case "$OUT" in *BODYMARK7*) bad "binary bytes reached the terminal" ;; *) ok "...no body bytes reached the terminal" ;; esac
+ptycli "" call jobs:run --input x
+own_usage "call of binary on a terminal without -o is refused"
+ptycli "" get docs/a -o "$T7/tty-bin.out"
+rc_is "get -o FILE of binary on a terminal" 0
+eq "...the file is the body, unsanitized" "$(printf '\000\001\002\377\033[2JBODYMARK7' | sha256sum | cut -d' ' -f1)" "$(sha_of "$T7/tty-bin.out")"
+cli get docs/a
+rc_is "get of binary with stdout redirected" 0
+eq "...writes the body as it is" "$(printf '\000\001\002\377\033[2JBODYMARK7' | sha256sum | cut -d' ' -f1)" "$(sha256sum "$TMP/stdout" | cut -d' ' -f1)"
+fmode h-ansi-body
+ptycli "" get docs/a
+rc_is "get of text with escapes on a terminal" 0
+out_has "...the text is there" hello
+has_ctl "$OUT" && bad "get on a terminal: control bytes reached the screen" || ok "get on a terminal: the escapes are sanitized"
+ptycli "" call jobs:run --input x
+has_ctl "$OUT" && bad "call on a terminal: control bytes reached the screen" || ok "call on a terminal: the escapes are sanitized"
+cli get docs/a
+eq "get with stdout redirected: the body as it is" "$(printf 'hello \033[31mred\033]0;pwned\007 \302\233C1 end\n' | sha256sum | cut -d' ' -f1)" "$(sha256sum "$TMP/stdout" | cut -d' ' -f1)"
+cli get docs/a -o "$T7/ansi.out"
+eq "get -o FILE: the body as it is" "$(printf 'hello \033[31mred\033]0;pwned\007 \302\233C1 end\n' | sha256sum | cut -d' ' -f1)" "$(sha_of "$T7/ansi.out")"
+fmode rec; : > "$RLOG"
+ptycli $'n\n' rm docs/a
+fails_own "rm on a terminal: answering n does not succeed"
+eq "...and sent no DELETE" 0 "$(rcount DELETE /v1/docs/a)"
+ptycli $'y\n' rm docs/a
+rc_is "rm on a terminal: answering y" 0
+eq "...sends the DELETE" 1 "$(rcount DELETE /v1/docs/a)"
+
+say "hostile server: every T7 command"
+HOSTILE=(
+  "deploy|deploy $T7/v.js --verb docs:h --kind function"
+  "deploy-update|deploy $T7/v.js --verb docs:h --update"
+  "call|call jobs:run --input x"
+  "ls-objects|ls objects"
+  "get|get docs/a"
+  "put|put docs/a $T7/data.json"
+  "rm|rm docs/a --yes"
+)
+hcli() { local spec="$1"; shift; local a; read -ra a <<< "${spec#*|}"; cli "$@" "${a[@]}"; }
+for spec in "${HOSTILE[@]}"; do
+  nm="${spec%%|*}"
+  fmode h-redirect; : > "$FLOG"
+  hcli "$spec"
+  rc_is "[$nm] a 3xx is exit 1" 1
+  all_has "[$nm] the Location is reported" /landing
+  eq "[$nm] the redirect target got no request, so no token" 0 "$(hits $P2)"
+  [ "$(hits $P1)" -ge 1 ] && ok "[$nm] the command's own request reached the fixture (the intercept fired)" || bad "[$nm] only $(hits $P1) fixture request(s)"
+  fmode h-s401; hcli "$spec"; rc_is "[$nm] 401 is exit 4" 4
+  fmode h-s403; hcli "$spec"; rc_is "[$nm] 403 is exit 4" 4
+  fmode h-s500; hcli "$spec"; rc_is "[$nm] 500 is exit 1" 1
+  fmode h-s500; hcli "$spec" --json
+  if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 500'; then ok "[$nm] --json: one error envelope with exit 1 and status 500 on stdout"; else bad "[$nm] --json envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
+  fmode h-problem-ansi; hcli "$spec"
+  rc_is "[$nm] a problem with escapes is exit 1" 1
+  has_ctl "$ALL" && bad "[$nm] control bytes in the output" || ok "[$nm] the problem text is sanitized"
+  fmode h-problem-forge; hcli "$spec"
+  if printf '%s' "$ERR" | grep -q '^restact: forged'; then bad "[$nm] a problem detail forged a diagnostic line"; else ok "[$nm] a problem detail cannot start a line of its own"; fi
+  for hm in huge chunked close; do
+    fmode "h-$hm"; hcli "$spec" --max-bytes 100000
+    rc_is "[$nm] a $hm body over --max-bytes is exit 5" 5
+  done
+  fmode h-trickle; hcli "$spec" --timeout 2
+  rc_is "[$nm] a trickled body is cut at --timeout (exit 5)" 5
+done
+fmode h-redirect; : > "$FLOG"
+cli ls verbs
+rc_is "[ls-verbs] a 3xx on discovery is exit 1" 1
+eq "[ls-verbs] the redirect target got nothing" 0 "$(hits $P2)"
+fmode ansi
+cli ls verbs
+rc_is "[ls-verbs] a hostile discovery document lists" 0
+has_ctl "$ALL" && bad "[ls-verbs] control bytes in the output" || ok "[ls-verbs] the output is sanitized"
+fmode evilroute
+cli ls verbs
+if printf '%s' "$OUT" | grep -q '^features:  FAKE'; then bad "[ls-verbs] a route forged a line"; else ok "[ls-verbs] a route cannot start a forged line"; fi
+fmode h-ansi-body
+cli ls objects
+has_ctl "$ALL" && bad "[ls-objects] control bytes in the output" || ok "[ls-objects] the output is clean"
+fmode ok; fdisc full
+
 # ---- 4. discover against restactd, both backends ---------------------------------------------
 start_host() { # start_host [extra env...]
   stop_host
   DATA="$TMP/data.$RANDOM"; mkdir -p "$DATA"
-  env RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_DATA_DIR="$DATA" "$@" "$HOSTBIN" >"$HLOG" 2>&1 &
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=strict RESTACT_DATA_DIR="$DATA" ${JS_RUNNER:+RESTACT_JS_RUNNER_WASM=$JS_RUNNER} ${PY_RUNNER:+RESTACT_PY_RUNNER_WASM=$PY_RUNNER} "$@" "$HOSTBIN" >"$HLOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "localhost:$P/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "restactd did not come up: $(tail -3 "$HLOG")"; return 1
+}
+
+# ---- 4b. T7 commands against restactd, both backends -----------------------------------------
+# The runners and the example verb are found in this checkout, else in the main checkout (a worktree
+# has no build output of its own). A missing artifact skips its legs; RESTACT_REQUIRE_JS=1 /
+# RESTACT_REQUIRE_PY=1 turn the skip into a failure, as the other suites do.
+MAINROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/.." 2>/dev/null && pwd)"
+find_art() { local r; for r in "$ROOT" "$MAINROOT"; do [ -n "$r" ] && [ -f "$r/$1" ] && { echo "$r/$1"; return; }; done; }
+JS_RUNNER="$(find_art examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm)"
+PY_RUNNER="$(find_art examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm)"
+DEMO_WASM="$(find_art examples/demo/target/wasm32-wasip1/release/demo.wasm)"
+need_art() { # need_art PATH LABEL REQUIRE_VAR
+  [ -n "$1" ] && return 0
+  if [ "${!3:-}" = 1 ]; then bad "$2 not built but $3=1"; else say "skip: $2 not built"; fi
+  return 1
+}
+curl_auth() { local tok="$1"; shift; curl -gs -H "Authorization: Bearer $tok" "$@"; }
+jeq() { # jeq A B: do two JSON texts hold the same value?
+  python3 -I -c 'import sys,json; sys.exit(0 if json.loads(sys.argv[1]) == json.loads(sys.argv[2]) else 1)' "$1" "$2" 2>/dev/null
+}
+
+t7_real() {
+  local L="$1" TOKA TOKB B="http://127.0.0.1:$P"
+  TOKA="$(mint alice)"; TOKB="$(mint bob)"
+  say "[$L] T7: put, get, ls objects, rm on restactd"
+  cli put t7/doc1 "$T7/data.json"
+  rc_is "[$L] put a JSON file" 0
+  cli get t7/doc1
+  rc_is "[$L] get it back" 0
+  jeq "$OUT" "$(cat "$T7/data.json")" && ok "[$L] get returns the stored JSON" || bad "[$L] get returned: $(printf '%s' "$OUT" | head -c 200)"
+  STDIN_DATA='{"a":1}' cli put t7/doc2 -; unset STDIN_DATA
+  rc_is "[$L] put - from stdin" 0
+  cli get t7/doc2
+  jeq "$OUT" '{"a":1}' && ok "[$L] stdin body stored" || bad "[$L] doc2 was: $OUT"
+  cli put t7/txt "$T7/note.txt" --content-type text/plain
+  rc_is "[$L] put --content-type text/plain" 0
+  case "$(curl_auth "$TOKA" -sI "$B/v1/t7/txt")" in *[Tt]ext/plain*) ok "[$L] the stored content type is text/plain" ;; *) bad "[$L] content type lost" ;; esac
+  cli put t7/bin "$T7/bin.dat"
+  rc_is "[$L] put a binary file" 0
+  case "$(curl_auth "$TOKA" -sI "$B/v1/t7/bin")" in *application/octet-stream*) ok "[$L] binary defaults to application/octet-stream" ;; *) bad "[$L] binary content type" ;; esac
+  cli get t7/bin -o "$T7/bin.out"
+  rc_is "[$L] get -o FILE of binary" 0
+  cmp -s "$T7/bin.dat" "$T7/bin.out" && ok "[$L] -o FILE holds the bytes unchanged" || bad "[$L] -o FILE differs"
+  cli get t7/bin
+  rc_is "[$L] get of binary with stdout redirected" 0
+  cmp -s "$T7/bin.dat" "$TMP/stdout" && ok "[$L] stdout holds the bytes unchanged" || bad "[$L] stdout bytes differ"
+  ptycli "" get t7/bin
+  own_usage "[$L] get of binary on a terminal without -o is refused"
+  all_has "[$L] ...and names -o" -o
+  [ "${#OUT}" -lt 1000 ] && ok "[$L] ...no body reached the terminal" || bad "[$L] the terminal got ${#OUT} chars"
+  ptycli "" get t7/bin -o "$T7/bin.tty.out"
+  rc_is "[$L] get -o FILE of binary on a terminal" 0
+  cmp -s "$T7/bin.dat" "$T7/bin.tty.out" && ok "[$L] ...the file holds the bytes" || bad "[$L] tty -o file differs"
+  # --if-match: the object's ETag from the data plane.
+  local et; et="$(curl_auth "$TOKA" -sI "$B/v1/t7/doc1" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+  [ -n "$et" ] && ok "[$L] the object has an ETag ($et)" || bad "[$L] no ETag on t7/doc1"
+  printf '{"title":"second"}' > "$T7/data2.json"
+  cli put t7/doc1 "$T7/data2.json" --if-match '"stale-tag"'
+  rc_is "[$L] put with a stale --if-match is exit 1 (412)" 1
+  cli get t7/doc1
+  jeq "$OUT" "$(cat "$T7/data.json")" && ok "[$L] ...and the object is unchanged" || bad "[$L] the stale put changed the object"
+  cli put t7/doc1 "$T7/data2.json" --if-match "$et"
+  rc_is "[$L] put with the current --if-match" 0
+  cli get t7/doc1
+  jeq "$OUT" '{"title":"second"}' && ok "[$L] ...and the object changed" || bad "[$L] doc1 after: $OUT"
+  cli RESTACT_TOKEN=not-a-valid-token put t7/doc9 "$T7/data.json"
+  rc_is "[$L] put with a bad token is exit 4" 4
+  cli get t7/never-written
+  rc_is "[$L] get of an absent object is exit 1" 1
+  cli get 't7/../etc'
+  own_usage "[$L] get of a dot-segment path is refused locally"
+
+  say "[$L] T7: ls objects"
+  cli put t7/ls/a "$T7/data.json"; cli put t7/ls/b "$T7/data2.json"; cli put other/c "$T7/data.json"
+  cli ls objects --prefix t7/ls/
+  rc_is "[$L] ls objects --prefix" 0
+  out_has "[$L] the prefix lists t7/ls/a" t7/ls/a
+  out_has "[$L] the prefix lists t7/ls/b" t7/ls/b
+  case "$OUT" in *other/c*) bad "[$L] the prefix listed other/c" ;; *) ok "[$L] the prefix excludes other/c" ;; esac
+  cli ls objects --prefix t7/ls/ --limit 1
+  eq "[$L] --limit 1 lists one object" 1 "$(printf '%s\n' "$OUT" | grep -c 't7/ls/')"
+  cli ls objects --prefix t7/ls/ --filter kind=note
+  out_has "[$L] --filter keeps the matching object" t7/ls/a
+  case "$OUT" in *t7/ls/b*) bad "[$L] --filter listed a non-matching object" ;; *) ok "[$L] --filter drops the others" ;; esac
+  cli --json ls objects --prefix t7/ls/
+  if printf '%s' "$OUT" | python3 -I -c 'import sys,json; t=json.dumps(json.loads(sys.stdin.read())); assert "t7/ls/a" in t and "t7/ls/b" in t'; then ok "[$L] ls objects --json"; else bad "[$L] ls objects --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+
+  say "[$L] T7: rm"
+  cli put t7/rmme "$T7/data.json"
+  cli rm t7/rmme
+  own_usage "[$L] rm without --yes and without a terminal"
+  cli get t7/rmme
+  rc_is "[$L] ...the object is still there" 0
+  ptycli $'n\n' rm t7/rmme
+  fails_own "[$L] rm on a terminal: n does not delete"
+  cli get t7/rmme
+  rc_is "[$L] ...still there" 0
+  ptycli $'y\n' rm t7/rmme
+  rc_is "[$L] rm on a terminal: y deletes" 0
+  cli get t7/rmme
+  rc_is "[$L] ...gone" 1
+  cli rm t7/doc2 --yes
+  rc_is "[$L] rm --yes" 0
+  cli get t7/doc2
+  rc_is "[$L] ...gone" 1
+  cli RESTACT_TOKEN=not-a-valid-token rm t7/doc1 --yes
+  rc_is "[$L] rm with a bad token is exit 4" 4
+  cli get t7/doc1
+  rc_is "[$L] ...the object survived" 0
+
+  # ---- deploy and call ----
+  say "[$L] T7: deploy and call"
+  cli put t7js "$T7/data.json"; cli put t7w "$T7/data.json"; cli put t7w/42 "$T7/data.json"; cli put t7py "$T7/data.json"
+  if need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; then
+    printf 'function invoke(i){ return "js1:"+i; }\n' > "$T7/e1.js"
+    printf 'function invoke(i){ return "js2:"+i; }\n' > "$T7/e2.js"
+    printf 'function invoke(i){ return "fn:"+i; }\n' > "$T7/fn.js"
+    printf 'function invoke(i){ return "who"; }\n' > "$T7/who.js"
+    printf 'function invoke( {{{\n' > "$T7/bad.js"
+    cli deploy "$T7/e1.js" --verb t7js:priv --kind action
+    rc_is "[$L] deploy a JS verb" 0
+    cli deploy "$T7/e1.js" --verb t7js:pub --kind action --exec public --description "T7 echo"
+    rc_is "[$L] deploy a public JS action" 0
+    cli ls verbs t7js
+    out_has "[$L] ls verbs lists the new verb" t7js:pub
+    out_has "[$L] ...with its kind" action
+    cli call t7js:pub --input hi
+    rc_is "[$L] call an action (kind from discovery)" 0
+    out_has "[$L] ...the verb ran" js1:hi
+    cli deploy "$T7/fn.js" --verb t7js:fn --kind function --exec public
+    cli call t7js:fn
+    rc_is "[$L] call a function (a GET from discovery)" 0
+    out_has "[$L] ...the function ran" fn:
+    cli ls verbs t7js:fn
+    out_has "[$L] ls verbs shows a function as a function" function
+    cli get t7js:pub/policy
+    rc_is "[$L] get a verb property through the data-plane command" 0
+    out_has "[$L] ...the policy names the owner" alice
+    cli deploy "$T7/bad.js" --verb t7js:bad --kind action
+    rc_is "[$L] a script that does not parse is refused (exit 1, 422)" 1
+    # authorisation: born private, the owner's token only
+    cli RESTACT_TOKEN="$TOKB" call t7js:priv --input x
+    rc_is "[$L] bob cannot call alice's private verb (exit 4)" 4
+    cli RESTACT_TOKEN="$TOKB" call t7js:pub --input hi
+    rc_is "[$L] bob can call the --exec public verb" 0
+    cli RESTACT_TOKEN="$TOKB" deploy "$T7/e2.js" --verb t7js:pub --update
+    rc_is "[$L] bob cannot --update alice's verb (exit 4)" 4
+    cli RESTACT_TOKEN="$TOKB" rm t7js:pub --yes
+    rc_is "[$L] bob cannot remove alice's verb (exit 4)" 4
+    cli call t7js:pub --input hi
+    out_has "[$L] ...alice's verb is unchanged" js1:hi
+    cli --url "$B" deploy "$T7/e2.js" --verb t7js:anon
+    rc_is "[$L] an anonymous deploy is refused (exit 4)" 4
+    cli ls verbs t7js:anon
+    case "$OUT" in *t7js:anon*) bad "[$L] the refused deploy registered a verb" ;; *) ok "[$L] ...nothing was registered" ;; esac
+    # --update, --create-only, rm
+    cli deploy "$T7/e2.js" --verb t7js:pub --update
+    rc_is "[$L] deploy --update" 0
+    cli call t7js:pub --input hi
+    out_has "[$L] ...the new code runs" js2:hi
+    cli deploy "$T7/e1.js" --verb t7js:pub --create-only
+    rc_is "[$L] --create-only on an existing verb is exit 1 (412)" 1
+    cli --json deploy "$T7/e1.js" --verb t7js:pub --create-only
+    if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read())["error"]; assert d["exit"] == 1 and d["status"] == 412'; then ok "[$L] ...--json carries status 412"; else bad "[$L] 412 envelope: $(printf '%s' "$OUT" | head -c 200)"; fi
+    cli call t7js:pub --input hi
+    out_has "[$L] ...the refused create-only changed nothing" js2:hi
+    cli deploy "$T7/e1.js" --verb t7js:fresh --kind action --create-only
+    rc_is "[$L] --create-only on a free route" 0
+    cli rm t7js:fresh
+    own_usage "[$L] rm of a verb without --yes and without a terminal"
+    cli ls verbs t7js:fresh
+    out_has "[$L] ...the verb is still registered" t7js:fresh
+    cli rm t7js:fresh --yes
+    rc_is "[$L] rm of a verb with --yes" 0
+    cli ls verbs t7js:fresh
+    case "$OUT" in *t7js:fresh*) bad "[$L] the removed verb is still listed" ;; *) ok "[$L] ...it is gone from discovery" ;; esac
+    cli call t7js:fresh --post --input x
+    fails_own "[$L] ...calling it fails"
+    # a wildcard route, called through an instance
+    cli deploy "$T7/who.js" --verb 't7w/{id}:who' --kind function --exec public
+    rc_is "[$L] deploy a {id} route" 0
+    cli ls verbs t7w
+    out_has "[$L] discovery lists the template" '{id}'
+    cli call t7w/42:who
+    rc_is "[$L] call an instance of a wildcard verb (kind from the template)" 0
+    out_has "[$L] ...it ran" who
+  fi
+  if need_art "$PY_RUNNER" "Python runner" RESTACT_REQUIRE_PY; then
+    printf 'def invoke(input):\n    return "py:" + input\n' > "$T7/e.py"
+    cli deploy "$T7/e.py" --verb t7py:echo --kind action --exec public
+    rc_is "[$L] deploy a Python verb" 0
+    cli call t7py:echo --input hi
+    rc_is "[$L] call it" 0
+    out_has "[$L] ...the Python verb ran" py:hi
+  fi
+  if need_art "$DEMO_WASM" "the demo example (.wasm)" RESTACT_REQUIRE_JS; then
+    cli deploy "$DEMO_WASM" --verb t7w:wc --kind action --exec public
+    rc_is "[$L] deploy a .wasm verb" 0
+    cli call t7w:wc --input 'count a b c d e'
+    rc_is "[$L] call it" 0
+    out_has "[$L] ...the component ran" 5
+    cli deploy "$DEMO_WASM" --verb t7w:wc --create-only
+    rc_is "[$L] --create-only on an existing .wasm verb is exit 1" 1
+    cli deploy "$DEMO_WASM" --verb t7w:wc --update
+    rc_is "[$L] --update of a .wasm verb" 0
+  fi
+  cli deploy "$T7/v.rb" --verb t7x:rb
+  own_usage "[$L] an unknown extension is a usage error"
 }
 
 host_section() { # host_section LABEL [extra env...]
@@ -821,6 +1573,8 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
 
   cli --context nosuch discover
   rc_is "[$label] unknown context is exit 2" 2
+
+  t7_real "$label"
 }
 
 host_section in-process
