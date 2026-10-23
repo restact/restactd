@@ -85,7 +85,7 @@ curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
 `GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at a path with nothing stored (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -517,7 +517,7 @@ On a `PUT` the same rule applies to JSON values, binary values and the secrets m
 write lock after the write-authority check (RFC 9110 section 13.2.1). A caller who may read an object but
 not write it gets `403`, never a `412` that shows whether its state matched, and never a `400` for a malformed
 header or for a precondition the secrets mount does not support. A caller who may not read an existing object
-is answered exactly as for a path with nothing stored: the precondition's outcome (`412` for an `If-Match`
+is answered as the same request is at an absent path, where a write that would create is still refused the same way: the precondition's outcome (`412` for an `If-Match`
 that nothing can satisfy, `400` for a malformed header or a secrets-mount precondition) is part of that
 answer, and `404` comes only after it. `If-None-Match: *` makes the write create-only: it creates
 the object when none exists and returns `412` when one does, and the check and the write are one atomic
