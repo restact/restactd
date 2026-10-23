@@ -12,12 +12,14 @@
 //! and not of an unknown subcommand (which also exits 2).
 //!
 //! Needs the JS runner and the word-count Wasm example for the cases that deploy verbs
-//! (`RESTACT_REQUIRE_JS=1` turns a missing fixture into a failure). Run:
+//! (`RESTACT_REQUIRE_JS=1` and `RESTACT_REQUIRE_DEMO=1` turn a missing one into a failure). Run:
 //! `cargo test -p restactd --test checkpoint_restore_522`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "../src/require_artifact.rs"]
+mod require_artifact;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -65,13 +67,15 @@ struct Fixtures {
 }
 
 fn fixtures() -> Option<Fixtures> {
-    let (Some(runner), Some(wc)) = (js_runner_path(), word_count_path()) else {
-        let msg = "JS runner or word-count example missing; run scripts/build-js-runner.sh and \
-                   scripts/build-examples.sh, or set RESTACT_JS_RUNNER_WASM";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
+    // Each artifact is gated on its own build: the JS runner on RESTACT_REQUIRE_JS, the
+    // word-count example (scripts/build-examples.sh) on RESTACT_REQUIRE_DEMO. CI's otel job builds
+    // only the runner, so these cases skip there and run in full under host-tests.
+    let Some(runner) = js_runner_path() else {
+        require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
+        return None;
+    };
+    let Some(wc) = word_count_path() else {
+        require_artifact::missing(require_artifact::Artifact::Demo, "word_count.wasm");
         return None;
     };
     Some(Fixtures { runner, wasm: std::fs::read(wc).unwrap() })
