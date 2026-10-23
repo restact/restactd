@@ -1498,20 +1498,6 @@ fn property_op_locked(
             enforce_ancestor_ownership,
         ) {
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
-            // The host operator may enumerate every object, and a verb's existence is public
-            // (discovery lists it), so an operator's refusal for a verb that exists is the
-            // plain 403 in every binding mode, never an answer claiming the object is absent.
-            GateDecision::Hidden(_)
-                if is_operator(state.reset_policy.as_deref(), principal, deleg.is_some())
-                    && state.exec.verb_policy(route).is_some() =>
-            {
-                return problem(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    format!("'{}' may not define or modify a verb on this object", principal.label()),
-                    route,
-                )
-            }
             GateDecision::Hidden(inner) => match *inner {
                 GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
                 GateDecision::AutoCreate(obj) => {

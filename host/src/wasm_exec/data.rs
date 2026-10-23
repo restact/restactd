@@ -717,6 +717,12 @@ impl WasmtimeExecutor {
             // closes it. The audit op stays `rotate` for such a write (it is
             // not a birth); an explicit own `$policy` is never clobbered.
             let stamp_policy = was_created || !fresh.contains_key("$policy");
+            let effective = self.ctx.effective_object_policy(object_path, &fresh);
+            // A stored slot the caller may not read is judged by the creation rule a write at an
+            // absent slot meets (the manage gate below), so both paths reach the same refusal
+            // and no state of the stored slot shows through.
+            let hidden = !fresh.is_empty() && !effective.allows_read(principal);
+            let gate_stamp = stamp_policy || hidden;
             // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
             // legacy policy-less slot. Otherwise the stamp would lock the real
             // owner out while a planter keeps the power to substitute the value.
@@ -733,16 +739,13 @@ impl WasmtimeExecutor {
                 probe.insert("$policy".to_string(), String::new());
             }
             // What the same mediated PUT presents at an absent path: a creation always
-            // establishes its own `$policy`, whether or not this write does.
-            // Under a marked anchor the creation is a manage act that the slot's non-readers are
-            // not told about, so only an anchor-free path takes the self-anchoring probe.
+            // establishes its own `$policy` (the birth record), whether or not this write does,
+            // so the answer for a slot the caller may not read is decided by that same rule
+            // wherever an anchor does or does not govern the path.
             let mut hide_probe = probe.clone();
-            if matches!(self.ctx.nearest_marked_anchor(object_path), Ok(None)) {
-                hide_probe.insert("$policy".to_string(), String::new());
-            }
+            hide_probe.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             let free_check = |_: &BTreeMap<String, String>| check_mount_preconditions(object_path, pre, false);
             let free_pre: FreePre<'_> = Some(&free_check);
-            let effective = self.ctx.effective_object_policy(object_path, &fresh);
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
@@ -759,7 +762,7 @@ impl WasmtimeExecutor {
             // does: R2/D6.3 — post-birth, `$`-member writes stay off the
             // mediated PUT path entirely. A caller who may not read an existing slot
             // is answered as at an absent one, by these gates too.
-            let policy_write_authorized = if stamp_policy {
+            let policy_write_authorized = if gate_stamp {
                 let governed_descendant = self
                     .ctx
                     .authorize_governed_policy_write(object_path, principal)
@@ -1533,6 +1536,13 @@ impl ExecCtx {
         {
             incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
         }
+        // What the same write presents at an absent path: a secrets-mount object is born with its
+        // own `$policy` whatever the body, so a refusal for a stored object the caller may not
+        // read is decided against that same presentation.
+        let mut hide_incoming = incoming.clone();
+        if !hide_incoming.contains_key("$policy") && self.is_secret_mount_path(object_path) {
+            hide_incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+        }
         // Creation-admission (ADR-0062 rule 5, extended by ADR-0085): a first
         // write under a marked anchor requires the anchor's `write` policy to
         // admit the writer, BEFORE first-writer-owns assigns `$owner`; with no
@@ -1557,13 +1567,15 @@ impl ExecCtx {
         // existing object is answered as for an absent one, by these gates too.
         let effective = self.effective_object_policy(object_path, &fresh);
         effective.require_resolved()?;
-        let policy_write_authorized = if incoming.contains_key("$policy") {
+        // A stored object the caller may not read meets the gates its absent-path write meets.
+        let hidden = !fresh.is_empty() && !effective.allows_read(principal);
+        let policy_write_authorized = if incoming.contains_key("$policy") || (hidden && hide_incoming.contains_key("$policy")) {
             let governed_descendant = self
                 .authorize_governed_policy_write(object_path, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
             let marked_self = self
                 .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
             governed_descendant || marked_self
         } else {
             false
@@ -1577,7 +1589,7 @@ impl ExecCtx {
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
-        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
+        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
         drop(effective);
         // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
         // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
@@ -3695,6 +3707,15 @@ pub(crate) fn check_object_write(
             )));
         }
     }
+    // A write with no properties is still a write to the stored object: it refreshes the object's
+    // provenance and fires its hooks, so it needs the same object-level write grant a property
+    // write meets.
+    if incoming.is_empty()
+        && !current.is_empty()
+        && !data_member_object_grant(current, Some(effective), principal, &mut object_write_allowed)
+    {
+        return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
+    }
     for name in incoming.keys() {
         match registry.resolve_property(object_path, name) {
             Some((p, _decl_owner, _def)) => {
@@ -3712,9 +3733,7 @@ pub(crate) fn check_object_write(
                     principal,
                     &mut object_write_allowed,
                 ) {
-                    return Err(InvokeError::Forbidden(format!(
-                        "'{caller}' may not write property '{name}'"
-                    )));
+                    return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
                 let acl_owner = acl_owner_of(
@@ -3773,9 +3792,7 @@ pub(crate) fn check_object_write(
                             principal,
                         );
                         if !write_allowed {
-                            return Err(InvokeError::Forbidden(format!(
-                                "'{caller}' may not write property '{name}'"
-                            )));
+                            return Err(InvokeError::Forbidden(format!("'{caller}' may not write '{object_path}'")));
                         }
                     }
                 }

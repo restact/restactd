@@ -19926,7 +19926,8 @@ async fn newest_record_beats_stored_alias_deterministically() {
 
 /// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
 /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
-/// The refusal is 403 in every binding mode: the verb's existence is public.
+/// The operator holds no read-all, so the refusal is the one any other caller who may not read
+/// the object gets.
 #[tokio::test]
 async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
     if !artifact(JS_RUNNER).exists() {
@@ -19949,9 +19950,9 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
             let (d, _, _) = send(&st, req).await;
             assert_eq!(d, StatusCode::CREATED, "{bname} fs={fs}: alice deploys her own verb");
             let x = delete_as(&st, "/v1/alicedata:peek/code", &ops).await;
-            // A verb's existence is public (discovery lists it), so the refusal is the same 403
-            // in every binding mode, never an answer that claims the verb does not exist.
-            assert_eq!(x, StatusCode::FORBIDDEN, "{bname} fs={fs} {binding:?}: operator DELETE of a non-root verb it does not own");
+            let other = delete_as(&st, "/v1/alicedata:peek/code", &tok("bob")).await;
+            assert!(!x.is_success(), "{bname} fs={fs} {binding:?}: operator DELETE of a non-root verb it does not own");
+            assert_eq!(x, other, "{bname} fs={fs} {binding:?}: the operator is answered as any other caller who may not read the object");
             let (m, _) = get_as(&st, "/v1/alicedata:peek/meta", &alice).await;
             assert_eq!(m, StatusCode::OK, "{bname} fs={fs}: the verb is still there");
         }
