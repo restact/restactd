@@ -115,15 +115,7 @@ pub(crate) async fn run_checkpoint(
             // Best-effort metadata stamp: the snapshot itself is already
             // complete and layout-compatible; CHECKPOINT.json just records why
             // and when it was taken.
-            let _ = std::fs::write(
-                dest.join("CHECKPOINT.json"),
-                serde_json::json!({
-                    "format": "restact-checkpoint/1",
-                    "createdAt": started,
-                    "reason": reason,
-                })
-                .to_string(),
-            );
+            let _ = write_stamp(&dest, started, reason);
             prune_old(&state.checkpoint_dir);
             state.event_bus.publish(
                 HOST_CHECKPOINT_TOPIC,
@@ -147,11 +139,25 @@ pub(crate) async fn run_checkpoint(
     }
 }
 
+/// Stamp a snapshot with `CHECKPOINT.json`: when it was taken and why (`manual`, `interval`,
+/// `offline`, `live`).
+pub(crate) fn write_stamp(dest: &std::path::Path, created_at: u64, reason: &str) -> std::io::Result<()> {
+    std::fs::write(
+        dest.join("CHECKPOINT.json"),
+        serde_json::json!({
+            "format": "restact-checkpoint/1",
+            "createdAt": created_at,
+            "reason": reason,
+        })
+        .to_string(),
+    )
+}
+
 /// Delete the oldest `checkpoint-*` directories beyond the retention cap.
 /// Best-effort: a prune failure never fails the checkpoint that triggered it.
 /// Lexicographic sort works because the names embed the unix timestamp first
 /// (same-second snapshots are ordered by the monotonic seq suffix).
-fn prune_old(dir: &std::path::Path) {
+pub(crate) fn prune_old(dir: &std::path::Path) {
     let keep = std::env::var("RESTACT_CHECKPOINT_KEEP")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())

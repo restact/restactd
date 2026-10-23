@@ -156,6 +156,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
+        r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses" "" "Minor"
+        r_cli_store = restactd.host.cli -> restactd.host.store "uses" "" "Minor"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"

@@ -283,6 +283,17 @@ struct Backends {
     data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
 }
 
+/// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
+/// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
+pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
+    env_opt("RESTACT_CHECKPOINT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| match data_dir {
+            Some(dir) => std::path::Path::new(dir).join("snapshots"),
+            None => std::env::temp_dir().join("restact-snapshots"),
+        })
+}
+
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
@@ -435,9 +446,10 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
     if datadir_lock::restore_marker_present(path) {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
             path.display(),
-            datadir_lock::RESTORE_MARKER
+            datadir_lock::RESTORE_MARKER,
+            datadir_lock::interrupted_restore_source(path)
         );
         std::process::exit(1);
     }
@@ -1618,12 +1630,7 @@ async fn serve(
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
-    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| match &data_dir {
-            Some(dir) => std::path::Path::new(dir).join("snapshots"),
-            None => std::env::temp_dir().join("restact-snapshots"),
-        });
+    let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
     match &checkpoint_policy {
         Some(subs) => println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",

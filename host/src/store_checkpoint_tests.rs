@@ -7,9 +7,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
 
-use crate::store::{sha256_hex, verify_store_root, DeploymentRecord, FsStore, Store};
+use crate::store::{checkpoint_plan, copy_plan, sha256_hex, verify_store_root, DeploymentRecord, FsStore, Store};
 
 fn deployment(route: &str, sha: &str) -> DeploymentRecord {
     serde_json::from_value(serde_json::json!({
@@ -184,45 +185,68 @@ fn verify_store_root_rejects_each_corruption() {
 }
 
 /// A live snapshot is reference-closed because the copy order is index files, then `state/`, then
-/// `blobs/`. Pinned deterministically: a FIFO planted in `blobs/` blocks the blob copy, and the
-/// copy so far must already hold the index files and `state/`.
+/// `blobs/`. The plan names the order, and the copy follows the plan: the artifacts reach the
+/// destination in exactly that sequence.
 #[test]
 fn live_copy_takes_index_files_then_state_then_blobs() {
     let root = tempfile::tempdir().unwrap();
-    let store = populated(root.path());
-    let fifo = root.path().join("blobs").join(format!("{}.wasm", "f".repeat(64)));
-    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
-    assert!(st.success(), "setup: mkfifo");
+    let _store = populated(root.path());
+    let plan = checkpoint_plan(root.path());
+    let names: Vec<String> =
+        plan.iter().map(|p| p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()).collect();
+    let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} is in the plan: {names:?}"));
+    let last_index = ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json"]
+        .iter()
+        .map(|n| pos(n))
+        .max()
+        .unwrap();
+    assert!(last_index < pos("state"), "index files come before state/: {names:?}");
+    assert!(pos("state") < pos("blobs"), "state/ comes before blobs/: {names:?}");
+    assert_eq!(names.len(), 7, "exactly the seven artifacts: {names:?}");
+
     let snap_root = tempfile::tempdir().unwrap();
     let snap = snap_root.path().join("snap");
+    let mut copied: Vec<String> = Vec::new();
+    copy_plan(&plan, &snap, |p| copied.push(p.strip_prefix(root.path()).unwrap().to_string_lossy().into_owned()))
+        .unwrap();
+    assert_eq!(copied, names, "the copy takes the artifacts in the plan's order");
+    assert!(verify_store_root(&snap).is_ok(), "and the result verifies");
+}
 
-    let (tx, rx) = mpsc::channel();
-    let snap2 = snap.clone();
-    let worker = std::thread::spawn(move || {
-        let r = store.checkpoint(&snap2);
-        let _ = tx.send(());
-        r
-    });
+/// A FIFO (or a symlink, socket, device) inside the store root is refused promptly, naming the
+/// path, and the partial snapshot is removed. `fs::copy` would block on a FIFO forever, so the
+/// refusal runs on a thread the test can give up on.
+#[test]
+fn a_fifo_in_the_store_is_refused_without_hanging() {
+    for (sub, label) in [("blobs", "blobs/"), ("state", "state/")] {
+        let root = tempfile::tempdir().unwrap();
+        let store = populated(root.path());
+        let fifo = root.path().join(sub).join("planted");
+        let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(st.success(), "setup: mkfifo");
+        let snap_root = tempfile::tempdir().unwrap();
+        let snap = snap_root.path().join("snap");
 
-    let state_file = || fs::read_dir(snap.join("state")).ok().and_then(|mut d| d.next()).is_some();
-    let want = ["deployments.json", "objects.json", "format.json"];
-    let end = Instant::now() + Duration::from_secs(10);
-    let mut ordered = false;
-    while Instant::now() < end {
-        if want.iter().all(|n| snap.join(n).is_file()) && state_file() && rx.try_recv().is_err() {
-            ordered = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        let (tx, rx) = mpsc::channel();
+        let snap2 = snap.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(store.checkpoint(&snap2));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(10));
+        // Unblock a copy that did open the FIFO, so a failure does not leave a thread behind.
+        let _ = fs::OpenOptions::new().write(true).custom_flags(0o4000).open(&fifo);
+        let r = got.unwrap_or_else(|_| panic!("{label}: the checkpoint hung on a FIFO"));
+        let e = r.expect_err("a FIFO must be refused");
+        assert!(e.to_string().contains("planted"), "{label}: the error names the path: {e}");
+        assert!(!snap.exists(), "{label}: the partial snapshot is removed");
     }
-    let blocked = rx.try_recv().is_err();
-    // Release the blocked read so the copy returns whatever it was going to.
-    let _ = fs::OpenOptions::new().write(true).open(&fifo);
-    let _ = worker.join();
-    assert!(
-        ordered && blocked,
-        "while the blob copy was held, the snapshot should already hold the index files and state/ \
-         (copy order: index files, state/, blobs/); saw: {:?}",
-        top(&snap)
-    );
+    // A symlink is refused as well, not followed.
+    let root = tempfile::tempdir().unwrap();
+    let store = populated(root.path());
+    std::os::unix::fs::symlink("/etc/hostname", root.path().join("state").join("link")).unwrap();
+    let snap_root = tempfile::tempdir().unwrap();
+    let snap = snap_root.path().join("snap");
+    let e = store.checkpoint(&snap).expect_err("a symlink must be refused");
+    assert!(e.to_string().contains("link"), "{e}");
+    assert!(!snap.exists());
 }

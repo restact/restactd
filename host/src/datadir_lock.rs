@@ -178,16 +178,26 @@ impl std::fmt::Display for DirInUse {
 /// Why an offline command could not take the directory.
 #[derive(Debug)]
 pub(crate) enum OfflineRefusal {
-    Busy(String),
+    /// Another process holds the directory. `holder` is what its lock text recorded, if anything
+    /// (`server`, `checkpoint`, `restore`, ...); it words the message and picks a path, but the
+    /// refusal itself came from the `flock`.
+    Busy { message: String, holder: Option<String> },
     Unsupported(String),
 }
 
 impl OfflineRefusal {
+    /// Whether the recorded holder is another restactd command (not a server, and not unknown).
+    pub(crate) fn held_by_command(&self) -> bool {
+        matches!(
+            self,
+            OfflineRefusal::Busy { holder: Some(h), .. } if matches!(h.as_str(), "checkpoint" | "restore" | "reown")
+        )
+    }
+
     /// ADR-0125 D4: busy is 6, a filesystem that cannot lock is 3.
-    #[allow(dead_code)] // used by the offline commands (restact#522)
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
-            OfflineRefusal::Busy(_) => 6,
+            OfflineRefusal::Busy { .. } => 6,
             OfflineRefusal::Unsupported(_) => 3,
         }
     }
@@ -196,7 +206,7 @@ impl OfflineRefusal {
 impl std::fmt::Display for OfflineRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OfflineRefusal::Busy(m) | OfflineRefusal::Unsupported(m) => f.write_str(m),
+            OfflineRefusal::Busy { message: m, .. } | OfflineRefusal::Unsupported(m) => f.write_str(m),
         }
     }
 }
@@ -295,7 +305,6 @@ pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<Server
 
 /// An offline command's attempt (`checkpoint`, `restore`, `reown`). It cannot prove the
 /// directory is free on a filesystem that cannot lock, so that is a refusal.
-#[allow(dead_code)] // used by the offline commands (restact#522)
 pub(crate) fn acquire_offline(
     dir: &Path,
     command: &str,
@@ -318,7 +327,11 @@ pub(crate) fn acquire_offline(
             lock.write_holder(command);
             Ok(lock)
         }
-        Ok(false) => Err(OfflineRefusal::Busy(in_use(dir, &file).to_string())),
+        Ok(false) => {
+            let busy = in_use(dir, &file);
+            let holder = busy.holder.as_ref().map(|(h, _, _)| h.clone());
+            Err(OfflineRefusal::Busy { message: busy.to_string(), holder })
+        }
         Err(e) => Err(cannot(e)),
     }
 }
@@ -328,6 +341,22 @@ pub(crate) fn acquire_offline(
 /// then refuses it with the real error.
 pub(crate) fn restore_marker_present(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(RESTORE_MARKER)).is_ok()
+}
+
+/// The snapshot an interrupted restore was restoring, from its marker, for the boot refusal to
+/// name. Read through a size cap and escaped to one line; `<snapshot>` when the marker is
+/// unreadable or names nothing.
+pub(crate) fn interrupted_restore_source(dir: &Path) -> String {
+    use std::io::Read;
+    let from = File::open(dir.join(RESTORE_MARKER))
+        .ok()
+        .and_then(|f| {
+            let mut buf = Vec::new();
+            f.take(HOLDER_TEXT_CAP).read_to_end(&mut buf).ok()?;
+            serde_json::from_slice::<serde_json::Value>(&buf).ok()
+        })
+        .and_then(|v| v.get("from").and_then(|f| f.as_str()).map(one_line));
+    from.unwrap_or_else(|| "<snapshot>".to_string())
 }
 
 #[cfg(test)]

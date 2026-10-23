@@ -1979,8 +1979,7 @@ impl FsStore {
         // below, alongside the other post-tripwire side effects (`create_dir_all`
         // and the stamp write itself) — this half alone must never run before
         // the manifests are known-good.
-        const STORE_FORMAT: &str = "restact-fsstore/1";
-        let stamp = root.join("format.json");
+        let stamp = root.join(FORMAT_FILE);
         if stamp.is_file() {
             let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&stamp)?)
                 .map_err(|e| {
@@ -2539,23 +2538,28 @@ impl Store for FsStore {
         // the caches empty while the disk still holds data (a later write would then
         // half-commit the wipe), so on error the caches are rebuilt from what is on disk.
         let wiped = (|| -> io::Result<()> {
-            for dir in [&self.blobs_dir, &self.state_dir] {
-                for entry in fs::read_dir(dir)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_file() {
-                        fs::remove_file(entry.path())?;
+            // The artifact list is the one `checkpoint` and `restore` use. The format stamp stays: a
+            // wiped root is still a store root.
+            let root = self.root_dir();
+            for name in STORE_ARTIFACTS {
+                let path = root.join(name);
+                if is_dir_artifact(name) {
+                    for entry in fs::read_dir(&path)? {
+                        let entry = entry?;
+                        if entry.file_type()?.is_file() {
+                            fs::remove_file(entry.path())?;
+                        }
+                    }
+                } else if name != FORMAT_FILE {
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
                     }
                 }
             }
             // `page-token.key` is deliberately not removed: a wipe resets data, not the host's
             // key, and a running server holds it in memory (ADR-0071 A4).
-            for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
-                match fs::remove_file(f) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
             Ok(())
         })();
         if let Err(e) = wiped {
@@ -2588,48 +2592,239 @@ impl Store for FsStore {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
-        // Enumerate ONLY the known artifacts (`page-token.key` is not one: a restore
-        // regenerates the key, ADR-0071 A4) — never a directory walk of the
-        // root, which may contain the snapshots dir itself (a checkpoint must
-        // not recurse into prior checkpoints). The result is layout-compatible:
-        // a snapshot directory is itself a valid store root.
-        fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
-            fs::create_dir_all(dst)?;
-            for e in fs::read_dir(src)? {
-                let e = e?;
-                let to = dst.join(e.file_name());
-                if e.file_type()?.is_dir() {
-                    copy_dir(&e.path(), &to)?;
-                } else {
-                    fs::copy(e.path(), &to)?;
-                }
-            }
-            Ok(())
-        }
-        fs::create_dir_all(dest)?;
-        for (src, sub) in [(&self.blobs_dir, "blobs"), (&self.state_dir, "state")] {
-            if src.is_dir() {
-                copy_dir(src, &dest.join(sub))?;
-            }
-        }
-        let stamp = self.manifest_path.with_file_name("format.json");
-        for src in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path, &stamp] {
-            if src.is_file() {
-                let name = src.file_name().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "store artifact path has no file name",
-                    )
-                })?;
-                fs::copy(src, dest.join(name))?;
-            }
-        }
-        Ok(())
+        copy_store_root(self.root_dir(), dest)
     }
 }
 
 /// The page-token key file in an `FsStore` root (ADR-0071 A4).
-const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
+pub(crate) const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
+
+/// The layout stamp's file name, and the layout this host reads (ADR-0048).
+pub(crate) const FORMAT_FILE: &str = "format.json";
+pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
+
+/// The store artifacts of a filesystem root, and nothing else: what a snapshot carries, what
+/// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else in a data
+/// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
+/// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
+pub(crate) const STORE_ARTIFACTS: [&str; 7] =
+    ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", FORMAT_FILE];
+
+/// Whether an artifact is a directory of content files (`blobs/`, `state/`).
+pub(crate) fn is_dir_artifact(name: &str) -> bool {
+    name == "blobs" || name == "state"
+}
+
+/// The artifacts of a store root in the order a live copy takes them: the index files first, then
+/// `state/`, then `blobs/`. Blobs are write-once, so a snapshot copied in this order never holds a
+/// manifest or object naming a blob it lacks. Pure: it names paths and touches nothing.
+pub(crate) fn checkpoint_plan(root: &Path) -> Vec<PathBuf> {
+    STORE_ARTIFACTS
+        .iter()
+        .filter(|n| !is_dir_artifact(n))
+        .chain(["state", "blobs"].iter())
+        .map(|n| root.join(n))
+        .collect()
+}
+
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} is not a regular file or directory (a symlink, FIFO, socket or device); refusing to copy it",
+            path.display()
+        ),
+    )
+}
+
+/// Refuse anything under `path` that is not a regular file or directory, without following links
+/// or opening anything, so a FIFO cannot hang the copy.
+fn ensure_regular_tree(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.is_file() {
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Err(not_regular(path));
+    }
+    for e in fs::read_dir(path)? {
+        ensure_regular_tree(&e?.path())?;
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.is_file() {
+        fs::copy(src, dst)?;
+    } else if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else {
+        return Err(not_regular(src));
+    }
+    Ok(())
+}
+
+/// Copy `plan`'s artifacts into `dest` in the order given, calling `done` after each. A missing
+/// artifact is skipped. Anything that is not a regular file or directory is refused before the
+/// first byte is copied.
+pub(crate) fn copy_plan(plan: &[PathBuf], dest: &Path, mut done: impl FnMut(&Path)) -> io::Result<()> {
+    for src in plan {
+        ensure_regular_tree(src)?;
+    }
+    fs::create_dir_all(dest)?;
+    for src in plan {
+        let name = src
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "store artifact path has no file name"))?;
+        copy_tree(src, &dest.join(name))?;
+        done(src);
+    }
+    Ok(())
+}
+
+/// Copy the store artifacts of the root `src_root` into `dest` (created), in
+/// [`checkpoint_plan`]'s order. Only the known artifacts are enumerated, never a walk of the root,
+/// which may hold the snapshots directory itself. The result is itself a valid store root. A
+/// failure removes a `dest` this call created.
+pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
+    let existed = dest.exists();
+    let r = copy_plan(&checkpoint_plan(src_root), dest, |_| {});
+    if r.is_err() && !existed {
+        let _ = fs::remove_dir_all(dest);
+    }
+    r
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_of_file(path: &Path) -> io::Result<String> {
+    use io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Check a store root without writing anything (ADR-0125 D3): `format.json` names a layout this
+/// host reads; every JSON artifact parses with the store's own parsers; every blob hashes to its
+/// file name; every blob a deployment record or a stored `$blob` reference names is present.
+pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
+    let at = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", dir.display());
+    let stamp = match fs::read(dir.join(FORMAT_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(if dir.join("memstore.json").is_file() {
+                format!("{} is an in-memory diagnostic dump (memstore.json), not a filesystem store", dir.display())
+            } else {
+                format!("{} has no {FORMAT_FILE}, so it is not a store root", dir.display())
+            });
+        }
+        Err(e) => return Err(at(FORMAT_FILE, &e)),
+    };
+    let stamp: serde_json::Value =
+        serde_json::from_slice(&stamp).map_err(|e| at("unparseable format.json", &e))?;
+    if stamp.get("format").and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
+        return Err(format!(
+            "{} declares format {}, this host reads {STORE_FORMAT}",
+            dir.display(),
+            stamp.get("format").map(|f| f.to_string()).unwrap_or_else(|| "<none>".into())
+        ));
+    }
+    let deployments = read_manifest_or_refuse::<DeploymentRecord>(&dir.join("deployments.json"), "deployments")
+        .map_err(|e| e.to_string())?;
+    read_manifest_or_refuse::<RegistrationRecord>(&dir.join("registrations.json"), "registrations")
+        .map_err(|e| e.to_string())?;
+    read_manifest_or_refuse::<GrantRecord>(&dir.join("grants.json"), "grants").map_err(|e| e.to_string())?;
+    match fs::read(dir.join("objects.json")) {
+        Ok(b) => {
+            serde_json::from_slice::<BTreeSet<String>>(&b).map_err(|e| at("objects.json is corrupt", &e))?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(at("objects.json", &e)),
+    }
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    for d in &deployments {
+        wanted.insert(d.sha256.clone());
+        wanted.extend(d.source_sha256.clone());
+    }
+    match fs::read_dir(dir.join("state")) {
+        Ok(entries) => {
+            for e in entries {
+                let e = e.map_err(|e| at("state/", &e))?;
+                let path = e.path();
+                if !e.file_type().map_err(|e| at("state/", &e))?.is_file()
+                    || path.extension().and_then(|x| x.to_str()) != Some("json")
+                {
+                    continue;
+                }
+                let bytes = fs::read(&path).map_err(|e| at("state file", &e))?;
+                let attrs: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "{} is not a stored-object record (line {} column {})",
+                        path.display(),
+                        e.line(),
+                        e.column()
+                    )
+                })?;
+                wanted.extend(attrs.get("$blob").cloned());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(at("state/", &e)),
+    }
+    let mut present: BTreeSet<String> = BTreeSet::new();
+    match fs::read_dir(dir.join("blobs")) {
+        Ok(entries) => {
+            for e in entries {
+                let e = e.map_err(|e| at("blobs/", &e))?;
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(stem) = name.strip_suffix(".wasm") else { continue };
+                if !e.file_type().map_err(|e| at("blobs/", &e))?.is_file() {
+                    return Err(not_regular(&path).to_string());
+                }
+                let actual = sha256_of_file(&path).map_err(|e| at("blob", &e))?;
+                if actual != stem {
+                    return Err(format!("blob {} does not hash to its name (on-disk hash {actual})", path.display()));
+                }
+                present.insert(stem.to_string());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(at("blobs/", &e)),
+    }
+    for sha in &wanted {
+        if !is_sha256_hex(sha) {
+            return Err(format!("{}: a record names {sha:?}, which is not a SHA-256", dir.display()));
+        }
+        if !present.contains(sha) {
+            return Err(format!("{}: blob {sha} is named by a record but is missing", dir.display()));
+        }
+    }
+    Ok(())
+}
 
 impl FsStore {
     fn root_dir(&self) -> &Path {
@@ -2643,7 +2838,7 @@ impl FsStore {
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Write `bytes` to `path` atomically (temp file + rename).
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
     // A UNIQUE temp name per call, unconditionally (ADR-0072). This used to be
     // `path.with_extension("tmp")` — ONE deterministic name shared by every writer of
