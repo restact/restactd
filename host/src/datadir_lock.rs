@@ -335,12 +335,23 @@ pub(crate) fn restore_marker_present(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(RESTORE_MARKER)).is_ok()
 }
 
+/// Open `path` read-only without following a link and without blocking on a FIFO, and accept only
+/// a regular file: a link, FIFO, device or directory in a marker's place is an error, never a hang.
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let f = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(f)
+}
+
 /// The snapshot an interrupted restore was restoring, from its marker, for the boot refusal to
 /// name. Read through a size cap and escaped to one line; `<snapshot>` when the marker is
 /// unreadable or names nothing.
 pub(crate) fn interrupted_restore_source(dir: &Path) -> String {
     use std::io::Read;
-    let from = File::open(dir.join(RESTORE_MARKER))
+    let from = open_regular(&dir.join(RESTORE_MARKER))
         .ok()
         .and_then(|f| {
             let mut buf = Vec::new();

@@ -31,7 +31,13 @@ const PRE_PREFIX: &str = "pre-restore-";
 
 /// Phase B installs `format.json` first, then the rest; the rollback undoes them in reverse, so
 /// `format.json` goes back to staging last.
-const INSTALL_ORDER: [&str; 7] = ["format.json", "blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json"];
+fn install_order() -> Vec<&'static str> {
+    std::iter::once(FORMAT_FILE).chain(STORE_ARTIFACTS.iter().copied().filter(|n| *n != FORMAT_FILE)).collect()
+}
+
+/// The one place a step touches the file system's names: production passes `std::fs::rename`, the
+/// unit tests pass a recording or failing stand-in.
+type Rename<'a> = &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>;
 
 /// Entries a data directory without a store may hold (D3 step 2).
 const ALLOWED_BESIDES: [&str; 4] = ["lost+found", "locks", "snapshots", PAGE_TOKEN_KEY_FILE];
@@ -74,11 +80,11 @@ fn remove_any(path: &Path) -> std::io::Result<()> {
 }
 
 /// Rename `from` to `to`, which must not exist.
-fn move_to(from: &Path, to: &Path) -> Result<(), String> {
+fn move_to(from: &Path, to: &Path, rename: Rename) -> Result<(), String> {
     if exists(to) {
         return Err(format!("{} is in the way of {}", one_line(&to.display().to_string()), one_line(&from.display().to_string())));
     }
-    std::fs::rename(from, to)
+    rename(from, to)
         .map_err(|e| format!("cannot move {} to {}: {e}", one_line(&from.display().to_string()), one_line(&to.display().to_string())))
 }
 
@@ -113,7 +119,6 @@ fn marker_body(ts: &str, from: &Path) -> String {
 /// command's format. Anything else is unreadable (exit 1, nothing touched).
 fn read_marker(data: &Path) -> Result<Marker, Failure> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = data.join(RESTORE_MARKER);
     let unreadable = |why: String| {
         fail(
@@ -124,15 +129,7 @@ fn read_marker(data: &Path) -> Result<Marker, Failure> {
             ),
         )
     };
-    let flags = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(&path)
-        .map_err(|e| unreadable(e.to_string()))?;
-    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err(unreadable("not a regular file".into()));
-    }
+    let f = crate::datadir_lock::open_regular(&path).map_err(|e| unreadable(e.to_string()))?;
     let mut buf = Vec::new();
     f.take(MARKER_CAP).read_to_end(&mut buf).map_err(|e| unreadable(e.to_string()))?;
     let v: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| unreadable(format!("not valid JSON: {e}")))?;
@@ -144,16 +141,16 @@ fn read_marker(data: &Path) -> Result<Marker, Failure> {
 /// staged copy always holds `format.json`, phase B moves it out first and this moves it back last,
 /// so staging holds it exactly when no live artifact came from staging. Nothing is deleted until
 /// every original is back.
-fn roll_back(data: &Path, marker: &Marker) -> Result<(), String> {
+fn roll_back(data: &Path, marker: &Marker, rename: Rename) -> Result<(), String> {
     let staging = marker.staging(data);
     let previous = marker.previous(data);
     let staged_has_format = std::fs::symlink_metadata(staging.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false);
     if !staged_has_format {
         // Every live artifact came from staging: send each back, `format.json` last.
-        for name in INSTALL_ORDER.iter().rev() {
+        for name in install_order().iter().rev() {
             let live = data.join(name);
             if exists(&live) {
-                move_to(&live, &staging.join(name))?;
+                move_to(&live, &staging.join(name), rename)?;
             }
         }
     }
@@ -161,7 +158,7 @@ fn roll_back(data: &Path, marker: &Marker) -> Result<(), String> {
         for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
             let kept = previous.join(name);
             if exists(&kept) {
-                move_to(&kept, &data.join(name))?;
+                move_to(&kept, &data.join(name), rename)?;
             }
         }
     }
@@ -174,7 +171,7 @@ fn roll_back(data: &Path, marker: &Marker) -> Result<(), String> {
 }
 
 /// Step 4: finish off whatever an earlier run left behind.
-fn recover(data: &Path) -> Result<(), Failure> {
+fn recover(data: &Path, rename: Rename) -> Result<(), Failure> {
     if restore_marker_present(data) {
         let marker = read_marker(data)?;
         let (staging, previous) = (marker.staging(data), marker.previous(data));
@@ -194,7 +191,7 @@ fn recover(data: &Path) -> Result<(), Failure> {
                 format!("{} is not a directory; inspect it and run the command again", one_line(&previous.display().to_string())),
             ));
         }
-        roll_back(data, &marker).map_err(|e| fail(1, format!("rolling back the interrupted restore failed ({e}); run the command again")))?;
+        roll_back(data, &marker, rename).map_err(|e| fail(1, format!("rolling back the interrupted restore failed ({e}); run the command again")))?;
     }
     // A staging directory no marker names is a copy that never reached its marker.
     if let Ok(entries) = std::fs::read_dir(data) {
@@ -284,8 +281,31 @@ fn pick_ts(data: &Path) -> String {
     now.to_string()
 }
 
+/// Phase A (every current artifact and the page-token key into `previous`), then phase B (every
+/// staged artifact into place, `format.json` first).
+fn swap(data: &Path, staging: &Path, previous: &Path, rename: Rename) -> Result<(), String> {
+    std::fs::create_dir(previous).map_err(|e| format!("cannot create {}: {e}", one_line(&previous.display().to_string())))?;
+    for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
+        let live = data.join(name);
+        if exists(&live) {
+            move_to(&live, &previous.join(name), rename)?;
+        }
+    }
+    // The moves out must be durable before any move in (a crash between would otherwise be
+    // undecidable from the directory alone).
+    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))?;
+    sync_dir(previous).map_err(|e| format!("cannot flush {}: {e}", one_line(&previous.display().to_string())))?;
+    for name in install_order() {
+        let staged = staging.join(name);
+        if exists(&staged) {
+            move_to(&staged, &data.join(name), rename)?;
+        }
+    }
+    sync_dir(data).map_err(|e| format!("cannot flush the data directory: {e}"))
+}
+
 fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Failure> {
-    recover(dir)?;
+    recover(dir, &mut |a, b| std::fs::rename(a, b))?;
     // Step 5: the staging directory is created create-new; a lost race picks the next counter.
     let (marker, staging) = loop {
         let m = Marker { ts: pick_ts(dir) };
@@ -314,24 +334,9 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
             abandon(format!("cannot write the restore marker: {e}"))
         })?;
     let previous = marker.previous(dir);
-    let swap = || -> Result<(), String> {
-        std::fs::create_dir(&previous).map_err(|e| format!("cannot create {}: {e}", one_line(&previous.display().to_string())))?;
-        for name in STORE_ARTIFACTS.iter().chain([PAGE_TOKEN_KEY_FILE].iter()) {
-            let live = dir.join(name);
-            if exists(&live) {
-                move_to(&live, &previous.join(name))?;
-            }
-        }
-        for name in INSTALL_ORDER {
-            let staged = staging.join(name);
-            if exists(&staged) {
-                move_to(&staged, &dir.join(name))?;
-            }
-        }
-        sync_dir(dir).map_err(|e| format!("cannot flush the data directory: {e}"))
-    };
-    if let Err(msg) = swap() {
-        return Err(match roll_back(dir, &marker) {
+    let mut real = |a: &Path, b: &Path| std::fs::rename(a, b);
+    if let Err(msg) = swap(dir, &staging, &previous, &mut real) {
+        return Err(match roll_back(dir, &marker, &mut real) {
             Ok(()) => fail(1, format!("{msg}; the previous state was put back")),
             Err(why) => fail(
                 1,
@@ -350,5 +355,4 @@ fn restore_locked(dir: &Path, shown_from: &Path, from: &Path) -> Result<Done, Fa
 }
 
 #[cfg(test)]
-#[path = "restore_tests.rs"]
 mod tests;

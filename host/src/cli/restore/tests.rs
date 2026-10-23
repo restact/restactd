@@ -269,6 +269,7 @@ fn dying_at(
 /// Stop at every rename of the swap, then run recovery: the originals are back, whole. A swap that
 /// is not stopped installs the snapshot whole.
 #[test]
+#[allow(clippy::explicit_counter_loop)]
 fn a_swap_stopped_at_any_rename_recovers_to_the_originals_or_installs_the_snapshot() {
     let mut stopped = 0;
     for n in 1..60 {

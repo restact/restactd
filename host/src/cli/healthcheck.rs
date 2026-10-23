@@ -22,7 +22,7 @@ fn usage(msg: String) -> Failure {
 /// such as `localhost` yields every address it resolves to. An unspecified address maps to the
 /// loopback of its family, an IP literal is kept as given, port 0 (the OS picks a port, so none is
 /// knowable) is refused, and so is a value that does not resolve.
-pub(super) fn targets(bind: &str) -> Result<Vec<SocketAddr>, Failure> {
+fn targets(bind: &str) -> Result<Vec<SocketAddr>, Failure> {
     let resolved: Vec<SocketAddr> = bind
         .to_socket_addrs()
         .map_err(|e| usage(format!("RESTACT_BIND {bind:?} does not resolve to an address and port: {e}")))?

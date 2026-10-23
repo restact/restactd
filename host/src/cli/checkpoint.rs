@@ -177,7 +177,7 @@ pub(super) fn run(args: Args) -> Result<Done, Failure> {
             drop(lock);
             r
         }
-        Err(OfflineRefusal::Busy { holder: Some(h), .. }) if h == "server" => live(&dir, &args, out, timeout, started),
+        Err(OfflineRefusal::Busy { holder: Some(h), .. }) if h == "server" => live(&dir, &args, out, timeout),
         // Any other holder text (`starting`, `stopping`, an offline command, nothing readable) is
         // another holder, never a server to send a bearer to.
         Err(e) => Err(fail(e.exit_code() as u8, e.to_string())),
@@ -220,8 +220,10 @@ fn out_target(shown: PathBuf, resolved: PathBuf) -> Target {
 /// Copy with `fill`, then stamp, verify, flush and give the snapshot its name. A failure removes
 /// the partial directory.
 fn publish(t: &Target, created: u64, reason: &str, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), Failure> {
-    // A leftover from an earlier process with this pid is not ours to extend.
-    let _ = std::fs::remove_dir_all(&t.partial);
+    // Create-new: whatever stands at the partial path is not ours to extend or to delete.
+    if let Err(e) = std::fs::create_dir(&t.partial) {
+        return Err(fail(1, format!("cannot create {}: {e}", shown(&t.partial))));
+    }
     let run = || -> Result<(), String> {
         fill(&t.partial)?;
         write_stamp(&t.partial, created, reason).map_err(|e| format!("cannot stamp the snapshot: {e}"))?;
@@ -340,7 +342,6 @@ fn live(
     args: &Args,
     out: Option<(PathBuf, PathBuf)>,
     timeout: Duration,
-    started: Instant,
 ) -> Result<Done, Failure> {
     let token = if args.token_stdin { Some(read_token()?) } else { None };
     let bind = crate::bind_setting();
@@ -358,6 +359,8 @@ fn live(
     if let Some(t) = &token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
+    // The clock covers the request, not the lock or the stdin read before it.
+    let started = Instant::now();
     let resp = match req.send_bytes(b"") {
         Ok(r) => r,
         Err(ureq::Error::Status(code @ (401 | 403), r)) => {

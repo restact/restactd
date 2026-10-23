@@ -2006,7 +2006,7 @@ fn partial_a_snapshot_is_named_only_when_it_is_whole() {
 }
 
 // ================================================================================================
-// T3b round 2 (ADR-0125 D2, D3). The restore's own steps are in `src/cli/restore_tests.rs`.
+// T3b round 2 (ADR-0125 D2, D3). The restore's own steps are in `src/cli/restore/tests.rs`.
 // ================================================================================================
 
 /// Run a command to completion within `secs`; a command still running then is killed and `None`
