@@ -251,8 +251,8 @@ impl Registry {
     /// precedes this call. So a reconcile that has not yet started reads a store that already lacks
     /// the verb and cannot re-add it; only one holding the lock now (floor taken, snapshot possibly
     /// older than the delete) can. If the lock is free there is no such reconcile, and no tombstone
-    /// is kept: the set stays empty on a backend that never reconciles (the reset's clear records
-    /// none either).
+    /// is kept: the set stays empty on a backend that never reconciles or resets. The reset's clear
+    /// records none; a removal racing a reset can leave one, which the next reconcile prunes.
     fn tombstone(&self, path: Vec<Seg>, verb: String) {
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {

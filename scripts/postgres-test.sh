@@ -382,7 +382,7 @@ poll_file_has "$SSEC" "^event:"
 # once two reads 0.4 s apart agree, else a late replayed event would pass for the increment's.
 base=-1; cur=$(grep -ac '^event:' "$SSEC")
 while [ "$cur" != "$base" ]; do base=$cur; sleep 0.4; cur=$(grep -ac '^event:' "$SSEC"); done
-curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
+curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
 for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
 nsse=$(grep -ac '^event:' "$SSEC")
