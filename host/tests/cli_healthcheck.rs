@@ -13,7 +13,7 @@ mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 
-use bound_port::{free_port, BoundHost};
+use bound_port::{closed_port, free_port, BoundHost};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -144,7 +144,8 @@ fn closed_port_exits_1_within_the_timeout_with_one_stderr_line() {
     let host = live_host();
     let d = private_tempdir::private_tempdir();
     control_passes(&host, d.path());
-    let bind = format!("127.0.0.1:{}", free_port());
+    let closed = closed_port();
+    let bind = format!("127.0.0.1:{closed}");
     let t0 = Instant::now();
     let o = run(&["healthcheck"], &bind, d.path());
     let took = t0.elapsed();

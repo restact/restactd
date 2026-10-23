@@ -26,10 +26,10 @@
 //! Because the port comes from the kernel at the moment the child actually
 //! binds, no other process can ever hold it first: the whole race class
 //! (`BIND_RACE_RETRIES`, `looks_like_stolen_port`) is gone, not bounded.
-//! `free_port()` itself stays, for callers that need a port GUARANTEED
-//! closed (a misconfigured-endpoint target, or a `RESTACT_WORKER` child's
-//! `RESTACT_BIND`, which a worker never actually binds) — never for a
-//! process this harness itself expects to bind and dial.
+//! `free_port()` itself stays, for a `RESTACT_WORKER` child's
+//! `RESTACT_BIND`, which a worker never actually binds — never for a
+//! process this harness itself expects to bind and dial, and never as a
+//! closed endpoint (that is `closed_port()`, which holds its port).
 //!
 //! The identity check below still matters for a DIFFERENT reason than
 //! before: `lib.rs`'s boot line
@@ -45,7 +45,7 @@
 #[path = "bound_port.rs"]
 mod bound_port;
 #[allow(unused_imports)]
-pub use bound_port::{closed_port, ClosedPort};
+pub use bound_port::closed_port;
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -54,10 +54,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A port GUARANTEED closed at the moment this returns — for a target that
-/// must never accept a connection (a misconfigured-endpoint control, D3(iv))
-/// or for a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never
-/// actually binds. Never for a process THIS harness itself spawns and
+/// A released port, free at the moment this returns — for a
+/// `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never actually
+/// binds. Not a closed endpoint: another test can take it before the dial,
+/// so use `closed_port()` for a target that must refuse (restact#605). Never for a process THIS harness itself spawns and
 /// expects to bind and dial — `start_in`/`spawn_expect_exit` use a literal
 /// `:0` and read the real port back off the child's own boot line instead
 /// (F-PORT, ADR-0100 C.10 — see this file's header comment), because a

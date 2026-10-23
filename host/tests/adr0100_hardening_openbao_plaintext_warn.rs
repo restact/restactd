@@ -236,7 +236,7 @@ fn sec_url_fragment_is_refused_at_boot_never_silently_accepted() {
 
 /// Loopback (127.0.0.1) plaintext http is silent — no `warning:` line at
 /// all, regardless of whether the boot otherwise succeeds or fails (this
-/// dials a reserved-but-unbound port, so it fails on connection refused;
+/// dials a held-closed port, so it fails on connection refused;
 /// that failure is not what's under test here).
 #[test]
 fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
