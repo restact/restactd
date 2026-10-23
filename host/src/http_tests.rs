@@ -5231,9 +5231,8 @@ async fn governed_creation_atomic_foreign_create_refuses_ungoverned() {
 
 /// The non-atomic buffered BOUND `object.set` commit path (ADR-0035-adjacent,
 /// the conditional-consistency default) also honors ADR-0085: a bound verb
-/// creating its own (ungoverned) backing object via `obj.set` has the write
-/// silently dropped (best-effort, per-key commit — not a trap), while the same
-/// shape under a governed anchor lands normally.
+/// creating its own (ungoverned) backing object via `obj.set` is refused at the
+/// call, while the same shape under a governed anchor lands normally.
 #[tokio::test]
 async fn governed_creation_bound_set_create_refuses_ungoverned() {
     let st = match js_governed_state() {
@@ -5253,14 +5252,14 @@ async fn governed_creation_bound_set_create_refuses_ungoverned() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
 
-    // The invocation itself succeeds (best-effort commit, not a trap) but the
-    // bound object is never actually created — the create was dropped.
+    // The refusal is raised at the call (the guest sees `forbidden`), never an Ok
+    // followed by a write dropped at commit; the object is not created.
     let (s, b) = post_as(&st, "/v1/zzz/never/seen:make", &alice, b"").await;
-    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
     assert_eq!(
         get_as(&st, "/v1/zzz/never/seen", &alice).await.0,
         StatusCode::NOT_FOUND,
-        "the bound create was silently dropped (ungoverned, gate on)"
+        "the refused bound create made nothing (ungoverned, gate on)"
     );
 
     // Under a governed anchor, the same shape lands.
@@ -7070,9 +7069,9 @@ fn binary_object_value_honors_read_and_write_policy() {
     assert!(
         matches!(
             exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
-            Err(crate::wasm_exec::InvokeError::Forbidden(_))
+            Err(crate::wasm_exec::InvokeError::NotFound)
         ),
-        "write-denied"
+        "write-denied, and as bob may not read it, answered as for an absent object"
     );
 }
 
@@ -14081,7 +14080,13 @@ async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, Stri
     (st, backend, alice, bob)
 }
 
-/// The editor sees nothing of the slot: 404 on read, 403 on a `value` write
+/// What the same write gets at an ABSENT slot under the same anchor (the answer a write to an
+/// existing slot the caller may not read must equal).
+async fn r4_absent_slot_status(st: &Arc<AppState>, who: &str, body: &[u8]) -> StatusCode {
+    put_json_as(st, "/v1/ws/w1/secrets/r4-absent-sibling", who, body).await
+}
+
+/// The editor sees nothing of the slot: 404 on read, and a `value` write answered as at an absent slot
 /// (and the refused write never reaches the backend), absent from the listing.
 async fn assert_slot_owner_only_for_editor(
     st: &Arc<AppState>,
@@ -14094,7 +14099,12 @@ async fn assert_slot_owner_only_for_editor(
     assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
     let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
     let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
-    assert_eq!(ws, StatusCode::FORBIDDEN, "{what}: an ungranted editor must not write the slot's value");
+    assert_eq!(
+        ws,
+        r4_absent_slot_status(st, bob, br#"{"value":"sk_editor_substitution"}"#).await,
+        "{what}: an ungranted editor's value write is answered as the same write on an absent slot"
+    );
+    assert_ne!(ws, StatusCode::NO_CONTENT, "{what}: an ungranted editor must not write the slot's value");
     assert_eq!(
         backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
         before,
@@ -14136,7 +14146,12 @@ async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
     let uri = format!("/v1/{MOUNT_PATH}");
     assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
     let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "editor substitution into an empty slot must be refused");
+    assert_eq!(
+        status,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_attacker_chosen"}"#).await,
+        "editor substitution into an empty slot is answered as the same write on an absent slot"
+    );
+    assert_ne!(status, StatusCode::NO_CONTENT, "editor substitution into an empty slot must be refused");
     assert!(
         !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
         "the refused substitution must never have reached the backend"
@@ -14273,7 +14288,12 @@ async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+    assert_eq!(
+        sub,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+        "an editor's substitution is answered as the same write on an absent slot"
+    );
+    assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
     assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
 }
 
@@ -14290,7 +14310,12 @@ async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
     assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
     let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
-    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+    assert_eq!(
+        sub,
+        r4_absent_slot_status(&st, &bob, br#"{"value":"sk_bob_substituted"}"#).await,
+        "an editor's substitution is answered as the same write on an absent slot"
+    );
+    assert_ne!(sub, StatusCode::NO_CONTENT, "an editor must never be able to substitute the owner's value");
 }
 
 /// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
@@ -19522,7 +19547,7 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             .await;
             put_json_as(&st, "/v1/app/doc1", &alice, br#"{"secret":"doc-secret"}"#).await;
             let before = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
-            assert_eq!(before, StatusCode::FORBIDDEN, "{ctx}: precondition: bob is refused before any declaration");
+            assert_eq!(before, StatusCode::NOT_FOUND, "{ctx}: precondition: bob is refused before any declaration");
 
             let ops = tok("ops");
             let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
@@ -19532,10 +19557,16 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             if ps != StatusCode::FORBIDDEN || !pb.contains("data properties may not be declared") {
                 fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
             }
-            for (uri, expect) in [("/v1/alicepriv", "alice-priv"), ("/v1/app/doc1", "doc-secret")] {
+            // The owner-only object is unreadable to bob (404, as for an absent one); `app/doc1`
+            // is readable to him (inheritance is off here, so its own default policy applies)
+            // but not writable (403).
+            for (uri, expect, want) in [
+                ("/v1/alicepriv", "alice-priv", StatusCode::NOT_FOUND),
+                ("/v1/app/doc1", "doc-secret", StatusCode::FORBIDDEN),
+            ] {
                 let w = put_json_as(&st, uri, &bob, br#"{"secret":"bob-wrote"}"#).await;
-                if w != StatusCode::FORBIDDEN {
-                    fails.push(format!("{ctx}: bob PUT {uri} after the declaration attempt: got {w}, want 403"));
+                if w != want {
+                    fails.push(format!("{ctx}: bob PUT {uri} after the declaration attempt: got {w}, want {want}"));
                 }
                 let (_, g) = get_as(&st, uri, &alice).await;
                 if !g.contains(expect) || g.contains("bob-wrote") {
@@ -19806,7 +19837,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                 let st = rv3_state(store.clone(), binding);
                 let b2 = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-after-restart"}"#).await;
                 let (_, ag) = get_as(&st, "/v1/alicepriv", &alice).await;
-                if b2 != StatusCode::FORBIDDEN || ag.contains("bob-after-restart") {
+                if b2 != StatusCode::NOT_FOUND || ag.contains("bob-after-restart") {
                     fails.push(format!("{ctx}: bob's props write after restart: {b2}, alice sees {ag}"));
                 }
             }
@@ -19895,8 +19926,10 @@ async fn newest_record_beats_stored_alias_deterministically() {
 
 /// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
 /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
+/// The operator holds no read-all, so the refusal is the one any other caller who may not read
+/// the object gets.
 #[tokio::test]
-async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
+async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
         return;
@@ -19917,7 +19950,9 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
             let (d, _, _) = send(&st, req).await;
             assert_eq!(d, StatusCode::CREATED, "{bname} fs={fs}: alice deploys her own verb");
             let x = delete_as(&st, "/v1/alicedata:peek/code", &ops).await;
-            assert_eq!(x, StatusCode::FORBIDDEN, "{bname} fs={fs}: operator DELETE of a non-root verb it does not own");
+            let other = delete_as(&st, "/v1/alicedata:peek/code", &tok("bob")).await;
+            assert!(!x.is_success(), "{bname} fs={fs} {binding:?}: operator DELETE of a non-root verb it does not own");
+            assert_eq!(x, other, "{bname} fs={fs} {binding:?}: the operator is answered as any other caller who may not read the object");
             let (m, _) = get_as(&st, "/v1/alicedata:peek/meta", &alice).await;
             assert_eq!(m, StatusCode::OK, "{bname} fs={fs}: the verb is still there");
         }
@@ -22872,6 +22907,205 @@ fn oidc_jwks_canonical_url_is_what_the_provider_dials() {
 }
 
 // =========================================================================
+// A caller who may not read an object gets the same answer from every data-plane method as for
+// an absent object (404); a caller who may read it but not change it gets 403.
+// =========================================================================
+
+
+/// alice owns `p/priv` (read/write/delete owner-only) and `p/shared` (bob may read, only the
+/// owner may write or delete).
+async fn private_and_shared_state() -> (Arc<AppState>, String, String) {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/p/priv",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/p/shared",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    (st, alice, bob)
+}
+
+/// The whole observable response, normalised so two answers about different paths compare equal
+/// when they say the same thing: status, content type, the SET of other header names (so an
+/// ETag or policy header that one answer carries and the other lacks shows up), and the body
+/// with the request path blanked.
+#[derive(Debug, PartialEq)]
+struct Answer {
+    status: StatusCode,
+    content_type: Option<String>,
+    other_headers: std::collections::BTreeSet<String>,
+    body: String,
+}
+
+async fn answer(state: &Arc<AppState>, req: Request<Body>, path: &str) -> Answer {
+    let (status, h, b) = send(state, req).await;
+    let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from);
+    let other_headers = h
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .filter(|k| !matches!(k.as_str(), "content-length" | "content-type" | "date"))
+        .collect();
+    let body = String::from_utf8_lossy(&b)
+        .replace(&format!("/v1/{path}"), "<P>")
+        .replace(path, "<P>");
+    Answer { status, content_type, other_headers, body }
+}
+
+fn req_as(method: &str, path: &str, token: &str, ctype: &str, body: &[u8]) -> Request<Body> {
+    raw_req(method, &format!("/v1/{path}"), Some(token), ctype, body, &[])
+}
+
+/// A governed state where alice's marked anchor `ws` is owner-only: `ws/priv` exists and bob
+/// cannot read it; `ws/ghost` is truly absent. A non-reader's write to an absent child of an
+/// anchor they cannot read is answered 404 (governed creation), so it is the absent baseline
+/// for a PUT.
+async fn governed_private_state() -> (Arc<AppState>, String, String) {
+    let st = auth_state_governed();
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    (st, alice, bob)
+}
+
+/// DELETE of an object the caller may not read answers like GET and like an absent object:
+/// the same status, problem body and headers.
+#[tokio::test]
+async fn delete_of_an_unreadable_object_is_404_like_get() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
+    let absent = answer(&st, req_as("DELETE", "p/absent", &bob, "", b""), "p/absent").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable = answer(&st, req_as("DELETE", "p/priv", &bob, "", b""), "p/priv").await;
+    assert_eq!(
+        unreadable, absent,
+        "a caller who cannot read the object gets the whole absent-object response from DELETE"
+    );
+    assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.0, StatusCode::OK, "the object is untouched");
+}
+
+/// PUT to an object the caller may not read answers like GET and like an absent object.
+#[tokio::test]
+async fn put_to_an_unreadable_object_is_404_like_get() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
+    let status = put_json_as(&st, "/v1/p/priv", &bob, br#"{"k":"mine"}"#).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a caller who cannot read the object learns nothing more from PUT than from GET"
+    );
+    assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A JSON PUT by a non-reader to an existing object answers with the whole response a PUT to an
+/// absent path under the same unreadable governing anchor gets: status, problem body, headers.
+#[tokio::test]
+async fn put_json_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
+    let (st, alice, bob) = governed_private_state().await;
+    let body = br#"{"k":"mine"}"#;
+    let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/json", body), "ws/ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
+    assert_eq!(unreadable, absent, "PUT must not tell a non-reader the object exists");
+    assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A binary (non-JSON) PUT by a non-reader to an existing object answers exactly as a binary PUT
+/// to an absent path under the same anchor does, and stores nothing.
+#[tokio::test]
+async fn put_blob_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
+    let (st, alice, bob) = governed_private_state().await;
+    let body = b"\x00\x01bob-bytes";
+    let absent =
+        answer(&st, req_as("PUT", "ws/ghost", &bob, "application/octet-stream", body), "ws/ghost").await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline");
+    let unreadable =
+        answer(&st, req_as("PUT", "ws/priv", &bob, "application/octet-stream", body), "ws/priv").await;
+    assert_eq!(unreadable, absent, "a binary PUT must not tell a non-reader the object exists");
+    assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A binary PUT by a reader who may not write is an honest 403 (the object is readable to them).
+#[tokio::test]
+async fn put_blob_to_a_readable_unwritable_object_is_403() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
+    let r = answer(&st, req_as("PUT", "p/shared", &bob, "application/octet-stream", b"\x01\x02"), "p/shared").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(get_as(&st, "/v1/p/shared", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A plain write by a non-reader to a marked anchor they cannot read answers as the same write at
+/// an absent path (here the governed-creation refusal); a `$policy` write, which an absent path
+/// would accept, is `not-found` and names no anchor.
+#[tokio::test]
+async fn policy_put_on_an_unreadable_marked_anchor_answers_as_absent() {
+    let (st, alice, bob) = governed_private_state().await;
+    assert_eq!(get_as(&st, "/v1/ws", &bob).await.0, StatusCode::NOT_FOUND, "the anchor is unreadable to bob");
+    let plain = answer(&st, req_as("PUT", "ws", &bob, "application/json", br#"{"k":"mine"}"#), "ws").await;
+    let plain_absent = answer(&st, req_as("PUT", "wsnone", &bob, "application/json", br#"{"k":"mine"}"#), "wsnone").await;
+    assert_eq!(plain_absent.status, StatusCode::FORBIDDEN, "the free-path baseline: {}", plain_absent.body);
+    assert_eq!(plain.status, plain_absent.status, "{}", plain.body);
+    assert_eq!(plain.body.replace("'ws'", "'<P>'"), plain_absent.body.replace("'wsnone'", "'<P>'"), "the plain write is answered as at a free path");
+    let rewrite_policy = br#"{"$policy":{"inherit":true,"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+    let policy = answer(&st, req_as("PUT", "ws", &bob, "application/json", rewrite_policy), "ws").await;
+    assert_eq!(policy.status, StatusCode::NOT_FOUND, "a $policy write must not reveal the anchor to a non-reader: {}", policy.body);
+    assert!(!policy.body.to_lowercase().contains("anchor"), "no anchor detail: {}", policy.body);
+    assert_eq!(get_as(&st, "/v1/ws/priv", &alice).await.0, StatusCode::OK, "governance untouched");
+    assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob was not admitted");
+}
+
+/// A bare data object has no PATCH handler, so PATCH of an unreadable object and of an absent
+/// one both answer 405; this pins that the two whole responses (status, `Allow`, body) are
+/// identical.
+#[tokio::test]
+async fn patch_of_an_unreadable_object_answers_405_exactly_as_an_absent_one() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    let body = br#"{"k":"mine"}"#;
+    let absent = answer(&st, req_as("PATCH", "p/absent", &bob, "application/json", body), "p/absent").await;
+    assert_eq!(absent.status, StatusCode::METHOD_NOT_ALLOWED, "absent baseline");
+    let unreadable = answer(&st, req_as("PATCH", "p/priv", &bob, "application/json", body), "p/priv").await;
+    assert_eq!(unreadable, absent);
+    assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
+}
+
+/// A caller who may read the object but not delete or write it gets an honest 403.
+#[tokio::test]
+async fn a_readable_but_unwritable_object_is_403_on_delete_and_put() {
+    let (st, alice, bob) = private_and_shared_state().await;
+    assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
+    assert_eq!(delete_as(&st, "/v1/p/shared", &bob).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, "/v1/p/shared", &bob, br#"{"k":"mine"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(get_as(&st, "/v1/p/shared", &alice).await.0, StatusCode::OK, "still there, unchanged");
+}
+
+// =========================================================================
 // restact#182 — `If-None-Match: *` on an object PUT is a create-only write
 // restact#245 — a method-mismatch 405 carries `Allow` (RFC 9110 15.5.6)
 // =========================================================================
@@ -23736,4 +23970,1616 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
     }
     assert_eq!(get_as(&st, "/v1/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
+}
+
+// =========================================================================
+// A verb's `set-at` / `set-at-if` on an object its caller may not read is answered as an absent
+// target is, in every consistency mode; a reader without write access gets `forbidden`.
+// =========================================================================
+
+/// Governed state (so a non-reader's write to an absent path under an unreadable anchor is the
+/// not-found baseline): alice's owner-only anchor `ws` holds `ws/priv`; `ws/shared` is readable
+/// by bob but writable only by the owner. Deploys a public `vt:w` verb whose input is
+/// `<path>`; it `set-at`s (or `set-at-if`s) one property there and reports what the guest saw.
+async fn verb_write_state(atomic: bool, cas: bool) -> Option<(Arc<AppState>, String, String)> {
+    let st = if atomic { js_atomic_governed_state()? } else { js_governed_state()? };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/ws/priv", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/shared",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let call = if cas { r#"obj.setAtIf(String(i),"x","y",undefined)"# } else { r#"obj.setAt(String(i),"x","y")"# };
+    let src = format!(
+        r#"function invoke(i){{ try {{ {call}; return "wrote"; }} catch(e){{ return "refused:"+String((e&&e.message)||e); }} }}"#
+    );
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=vt:w&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        &src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    Some((st, alice, bob))
+}
+
+async fn verb_write(st: &Arc<AppState>, who: &str, path: &str) -> String {
+    let (s, b) = post_as(st, "/v1/vt:w", who, path.as_bytes()).await;
+    assert_eq!(s, StatusCode::OK, "the verb must not trap: {b}");
+    b
+}
+
+async fn verb_unreadable_write_is_not_found(atomic: bool) {
+    let Some((st, alice, bob)) = verb_write_state(atomic, false).await else { return };
+    assert_eq!(verb_write(&st, &alice, "ws/priv").await, "wrote", "vacuity: the owner may write it");
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
+    let unreadable = verb_write(&st, &bob, "ws/priv").await;
+    assert_eq!(unreadable, absent, "a verb's write to an unreadable object is answered as to an absent one");
+    assert!(
+        !unreadable.contains("sub-verb") && !unreadable.contains("deployed"),
+        "an object write's not-found must not name sub-verbs: {unreadable}"
+    );
+    let shared = verb_write(&st, &bob, "ws/shared").await;
+    assert!(shared.contains("forbidden"), "a reader without write access is forbidden: {shared}");
+    assert!(!shared.contains("not-found"), "{shared}");
+}
+
+#[tokio::test]
+async fn verb_set_at_on_an_unreadable_object_is_not_found() {
+    verb_unreadable_write_is_not_found(false).await;
+}
+
+#[tokio::test]
+async fn verb_set_at_on_an_unreadable_object_is_not_found_atomic_invocation() {
+    verb_unreadable_write_is_not_found(true).await;
+}
+
+/// `set-at-if` is a conditional-consistency feature; under atomic invocation it is refused
+/// before any existence check, so there the two targets must simply answer the same.
+#[tokio::test]
+async fn verb_set_at_if_on_an_unreadable_object_is_not_found() {
+    let Some((st, alice, bob)) = verb_write_state(false, true).await else { return };
+    assert_eq!(verb_write(&st, &alice, "ws/priv").await, "wrote", "vacuity: the owner may write it");
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
+    let unreadable = verb_write(&st, &bob, "ws/priv").await;
+    assert_eq!(unreadable, absent);
+    assert!(!unreadable.contains("sub-verb") && !unreadable.contains("deployed"), "{unreadable}");
+    let shared = verb_write(&st, &bob, "ws/shared").await;
+    assert!(shared.contains("forbidden") && !shared.contains("not-found"), "{shared}");
+}
+
+#[tokio::test]
+async fn verb_set_at_if_gives_the_same_answer_for_unreadable_and_absent_atomic_invocation() {
+    let Some((st, _alice, bob)) = verb_write_state(true, true).await else { return };
+    let absent = verb_write(&st, &bob, "ws/ghost").await;
+    assert!(absent.contains("unsupported-consistency"), "the intercept must fire: {absent}");
+    assert_eq!(verb_write(&st, &bob, "ws/priv").await, absent);
+}
+
+/// A coupled DELETE by a caller who may delete the object but not read it, and who lacks authority
+/// over a bound verb, is answered as for an absent object; a reader gets the honest 403.
+#[tokio::test]
+async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("exec"));
+    let st = mk_state_bound(
+        exec.clone(),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let (alice, bob) = alice_bob();
+    assert_eq!(upload_as(&st, "verb=r3np:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    let mut rec = store.deployment("r3np:v").unwrap().expect("record exists");
+    rec.owner = "bob".to_string();
+    store.put_deployment(&rec).unwrap();
+    exec.reload_route("r3np:v");
+    // Alice may read, so the refusal is the honest 403.
+    let r = send(&st, raw_req("DELETE", "/v1/r3np", Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
+    // Alice keeps delete rights but loses read access.
+    let pol = br#"{"$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/r3np", &alice, pol).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, "/v1/r3np", &alice).await.0, StatusCode::NOT_FOUND, "alice cannot read it");
+    let r = answer(&st, req_as("DELETE", "r3np", &alice, "", b""), "r3np").await;
+    let absent = answer(&st, req_as("DELETE", "r3none", &alice, "", b""), "r3none").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert_eq!(r, absent, "answered exactly as an absent object");
+    assert_eq!(get_as(&st, "/v1/r3np:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
+}
+
+/// A write that no client may make at all (a host-managed system field) is refused the same way
+/// whether the target exists and is unreadable or holds nothing: the refusal never depends on
+/// stored state, so it is not turned into not-found.
+#[tokio::test]
+async fn reserved_field_write_answers_alike_for_unreadable_and_absent() {
+    let (st, _alice, bob) = governed_private_state().await;
+    let body = br#"{"$create_time":"x"}"#;
+    let absent = answer(&st, req_as("PUT", "ws/ghost", &bob, "application/json", body), "ws/ghost").await;
+    let unreadable = answer(&st, req_as("PUT", "ws/priv", &bob, "application/json", body), "ws/priv").await;
+    assert_ne!(absent.status, StatusCode::NOT_FOUND, "a reserved-field refusal is not a not-found: {}", absent.body);
+    assert_eq!(unreadable, absent);
+}
+
+// =========================================================================
+// A caller who may not read an object is answered exactly as for an absent object at that path,
+// including the answers whose free-path counterpart is a refusal other than 404 or a success
+// (restact#583, round 3).
+// =========================================================================
+
+#[derive(Clone, Copy)]
+struct R3 {
+    inherit: bool,
+    governed: bool,
+    atomic: bool,
+    js: bool,
+}
+
+/// A state over `store` with HS256 auth, the given binding mode and the executor + `AppState`
+/// flags set together (production sets both from the same env vars).
+fn r3_state(store: Arc<dyn Store>, c: R3, binding: crate::policy::ObjectBinding) -> Option<Arc<AppState>> {
+    if c.js && !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return None;
+    }
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_atomic_invocation(c.atomic);
+    exec.set_policy_inheritance(c.inherit);
+    exec.set_governed_creation(c.governed);
+    let mut st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    {
+        let s = Arc::get_mut(&mut st).expect("sole owner");
+        s.store = store;
+        s.policy_inheritance = c.inherit;
+        s.governed_creation = c.governed;
+    }
+    if c.js {
+        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    Some(st)
+}
+
+const R3_OWNER_ONLY: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+
+struct R3Fx {
+    st: Arc<AppState>,
+    u: String,
+    alice: String,
+    bob: String,
+}
+
+impl R3Fx {
+    /// A path under this fixture's private top-level namespace (the PostgreSQL leg shares one
+    /// database across tests).
+    fn p(&self, rest: &str) -> String {
+        format!("{}{}", self.u, rest)
+    }
+    async fn put(&self, who: &str, path: &str, body: &str) -> StatusCode {
+        put_json_as(&self.st, &format!("/v1/{path}"), who, body.as_bytes()).await
+    }
+    async fn must_put(&self, who: &str, path: &str, body: &str) {
+        let s = self.put(who, path, body).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "setup PUT {path}");
+    }
+    async fn json_as(&self, who: &str, path: &str, body: &str) -> Answer {
+        answer(&self.st, req_as("PUT", path, who, "application/json", body.as_bytes()), path).await
+    }
+    async fn blob_as(&self, who: &str, path: &str) -> Answer {
+        answer(&self.st, req_as("PUT", path, who, "application/octet-stream", b"\x00\x01bob-bytes"), path).await
+    }
+    async fn delete_answer(&self, who: &str, path: &str) -> Answer {
+        answer(&self.st, req_as("DELETE", path, who, "", b""), path).await
+    }
+    /// The whole stored representation as the owner sees it (body + validator).
+    async fn snapshot(&self, path: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+        let r = send(&self.st, req_as("GET", path, &self.alice, "", b"")).await;
+        let etag = r.1.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
+        (r.0, etag, r.2)
+    }
+    async fn deploy_js(&self, verb: &str, src: &str) {
+        let (s, b) = upload_src_as(
+            &self.st,
+            &format!("verb={verb}&kind=action&exec=public&lang=text/javascript"),
+            &self.alice,
+            "text/javascript",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {b}");
+    }
+    /// Invoke an action as `who`; the guest's reported text, with each of `paths` blanked.
+    async fn call(&self, who: &str, route: &str, body: &str, paths: &[&str]) -> String {
+        let (s, mut b) = post_as(&self.st, &format!("/v1/{route}"), who, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::OK, "the verb must not trap: {b}");
+        for p in paths {
+            b = b.replace(p, "<P>");
+        }
+        b
+    }
+}
+
+fn r3_fx(st: Arc<AppState>) -> R3Fx {
+    R3Fx { st, u: crate::grants_tests::uniq("r3"), alice: tok("alice"), bob: tok("bob") }
+}
+
+/// Alice's anchor `<u>ws` admits everyone to read and only the owner to write; `<u>ws/secret`
+/// carries its own owner-only policy, so bob can read the anchor but not the object. Bob holds
+/// no write authority under the anchor either, so a free path answers with the anchor's 403.
+async fn r3_read_anchor(store: Arc<dyn Store>, atomic: bool, js: bool) -> Option<R3Fx> {
+    let st = r3_state(store, R3 { inherit: true, governed: true, atomic, js }, crate::policy::ObjectBinding::Implicit)?;
+    let fx = r3_fx(st);
+    let ws = fx.p("ws");
+    fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put(&fx.alice, &format!("{ws}/secret"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+    assert_eq!(get_as(&fx.st, &format!("/v1/{ws}"), &fx.bob).await.0, StatusCode::OK, "bob may read the anchor");
+    assert_eq!(get_as(&fx.st, &format!("/v1/{ws}/secret"), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob may not read the object");
+    Some(fx)
+}
+
+/// Alice's anchor `<u>ws` is owner-only for everything: bob may neither read nor write under it.
+async fn r3_private_anchor(store: Arc<dyn Store>, c: R3) -> Option<R3Fx> {
+    let st = r3_state(store, c, crate::policy::ObjectBinding::Implicit)?;
+    let fx = r3_fx(st);
+    let ws = fx.p("ws");
+    fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
+    fx.must_put(&fx.alice, &format!("{ws}/priv"), r#"{"k":"v"}"#).await;
+    assert_eq!(get_as(&fx.st, &format!("/v1/{ws}/priv"), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    Some(fx)
+}
+
+const R3_CREATE_WITH_POLICY_FOR_BOB: &str = r#"{"x":"1","$policy":{"read":["sub:bob"],"write":["sub:bob"],"delete":["sub:bob"]}}"#;
+
+// ---- Part A: data plane --------------------------------------------------------------------
+
+/// A JSON PUT by a caller who may read the anchor but not the object, and may not write under it,
+/// gets the answer a PUT at a free path under that anchor gets (the anchor's 403, same detail).
+#[tokio::test]
+async fn r3_json_put_by_a_non_reader_equals_the_free_path_answer_under_a_readable_anchor() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        let (secret, free) = (fx.p("ws/secret"), fx.p("ws/free"));
+        let before = fx.snapshot(&secret).await;
+        let free_a = fx.json_as(&fx.bob, &free, r#"{"k":"mine"}"#).await;
+        assert_eq!(free_a.status, StatusCode::FORBIDDEN, "[{n}] free-path baseline: {}", free_a.body);
+        let hidden = fx.json_as(&fx.bob, &secret, r#"{"k":"mine"}"#).await;
+        assert_eq!(hidden, free_a, "[{n}] a non-reader's refused write is answered as at a free path");
+        assert_eq!(fx.snapshot(&secret).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3_blob_put_by_a_non_reader_equals_the_free_path_answer_under_a_readable_anchor() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        let (secret, free) = (fx.p("ws/secret"), fx.p("ws/free"));
+        let before = fx.snapshot(&secret).await;
+        let free_a = fx.blob_as(&fx.bob, &free).await;
+        assert_eq!(free_a.status, StatusCode::FORBIDDEN, "[{n}] free-path baseline: {}", free_a.body);
+        let hidden = fx.blob_as(&fx.bob, &secret).await;
+        assert_eq!(hidden, free_a, "[{n}] a binary PUT is answered as at a free path");
+        assert_eq!(fx.snapshot(&secret).await, before, "[{n}] unchanged");
+    }
+}
+
+/// A DELETE keeps the absent answer (404) even where a PUT at a free path under the anchor is a 403.
+#[tokio::test]
+async fn r3_delete_by_a_non_reader_stays_not_found_under_a_readable_anchor() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        let (secret, free) = (fx.p("ws/secret"), fx.p("ws/free"));
+        let free_a = fx.delete_answer(&fx.bob, &free).await;
+        assert_eq!(free_a.status, StatusCode::NOT_FOUND, "[{n}] free-path baseline: {}", free_a.body);
+        assert_eq!(fx.delete_answer(&fx.bob, &secret).await, free_a, "[{n}]");
+        assert_eq!(fx.snapshot(&secret).await.0, StatusCode::OK, "[{n}] still stored");
+    }
+}
+
+/// An anchor that refuses the caller both write and read answers 404 for a hidden object and for a
+/// free path alike, for JSON, binary and DELETE.
+#[tokio::test]
+async fn r3_a_private_anchor_answers_not_found_for_hidden_and_free_alike() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: true, atomic: false, js: false };
+        let fx = r3_private_anchor(b.store.clone(), c).await.unwrap();
+        let (hidden, free) = (fx.p("ws/priv"), fx.p("ws/free"));
+        let (fj, hj) = (fx.json_as(&fx.bob, &free, r#"{"k":"m"}"#).await, fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await);
+        assert_eq!(fj.status, StatusCode::NOT_FOUND, "[{n}] {}", fj.body);
+        assert_eq!(hj, fj, "[{n}] json");
+        let (fb, hb) = (fx.blob_as(&fx.bob, &free).await, fx.blob_as(&fx.bob, &hidden).await);
+        assert_eq!(fb.status, StatusCode::NOT_FOUND, "[{n}] {}", fb.body);
+        assert_eq!(hb, fb, "[{n}] blob");
+        let (fd, hd) = (fx.delete_answer(&fx.bob, &free).await, fx.delete_answer(&fx.bob, &hidden).await);
+        assert_eq!(fd.status, StatusCode::NOT_FOUND, "[{n}] {}", fd.body);
+        assert_eq!(hd, fd, "[{n}] delete");
+    }
+}
+
+async fn r3_governed_no_anchor_fixture(store: Arc<dyn Store>) -> R3Fx {
+    let st = r3_state(
+        store,
+        R3 { inherit: true, governed: true, atomic: false, js: false },
+        crate::policy::ObjectBinding::Implicit,
+    )
+    .unwrap();
+    let fx = r3_fx(st);
+    fx.must_put(&fx.alice, &fx.p("priv"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("priv")), &fx.bob).await.0, StatusCode::NOT_FOUND, "hidden");
+    fx
+}
+
+/// Governed creation with no anchor: a write without `$policy` is answered with the creation
+/// rules' 403 whether the object exists or not.
+#[tokio::test]
+async fn r3_governed_creation_without_an_anchor_answers_a_plain_write_as_a_free_path() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_governed_no_anchor_fixture(b.store.clone()).await;
+        let (hidden, free) = (fx.p("priv"), fx.p("free"));
+        let before = fx.snapshot(&hidden).await;
+        let free_a = fx.json_as(&fx.bob, &free, r#"{"x":"1"}"#).await;
+        assert_eq!(free_a.status, StatusCode::FORBIDDEN, "[{n}] governed-creation baseline: {}", free_a.body);
+        assert_eq!(fx.json_as(&fx.bob, &hidden, r#"{"x":"1"}"#).await, free_a, "[{n}] json");
+        let free_b = fx.blob_as(&fx.bob, &free).await;
+        assert_eq!(free_b.status, StatusCode::FORBIDDEN, "[{n}] blob baseline: {}", free_b.body);
+        assert_eq!(fx.blob_as(&fx.bob, &hidden).await, free_b, "[{n}] blob");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
+    }
+}
+
+/// A write that carries `$policy` would be admitted at a free path, so for a non-reader of an
+/// existing object it is 404 and nothing (data, owner, policy) changes.
+#[tokio::test]
+async fn r3_governed_creation_without_an_anchor_answers_a_policy_write_as_not_found() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_governed_no_anchor_fixture(b.store.clone()).await;
+        let hidden = fx.p("priv");
+        let before = fx.snapshot(&hidden).await;
+        assert_eq!(fx.put(&fx.bob, &fx.p("free2"), R3_CREATE_WITH_POLICY_FOR_BOB).await, StatusCode::NO_CONTENT, "[{n}] vacuity: a free path admits it");
+        let with_policy = fx.json_as(&fx.bob, &hidden, R3_CREATE_WITH_POLICY_FOR_BOB).await;
+        assert_eq!(with_policy.status, StatusCode::NOT_FOUND, "[{n}] {}", with_policy.body);
+        assert!(with_policy.body.contains("not-found"), "[{n}] {}", with_policy.body);
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] data, owner and policy unchanged");
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}"), &fx.bob).await.0, StatusCode::NOT_FOUND, "[{n}] bob was not admitted");
+    }
+}
+
+/// A default host (no anchor, no governed creation): a write a free path would accept is 404 when
+/// the object exists and the caller may not read it, and creates or changes nothing.
+#[tokio::test]
+async fn r3_a_write_a_free_path_would_accept_is_not_found_for_a_non_reader_on_a_default_host() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(
+            b.store.clone(),
+            R3 { inherit: false, governed: false, atomic: false, js: false },
+            crate::policy::ObjectBinding::Implicit,
+        )
+        .unwrap();
+        let fx = r3_fx(st);
+        let (hidden, free) = (fx.p("priv"), fx.p("free"));
+        fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        let before = fx.snapshot(&hidden).await;
+        assert_eq!(fx.put(&fx.bob, &free, r#"{"k":"m"}"#).await, StatusCode::NO_CONTENT, "[{n}] a free path is created");
+        let json = fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await;
+        assert_eq!(json.status, StatusCode::NOT_FOUND, "[{n}] json: {}", json.body);
+        assert!(json.body.contains("not-found"), "[{n}] {}", json.body);
+        let blob = fx.blob_as(&fx.bob, &hidden).await;
+        assert_eq!(blob.status, StatusCode::NOT_FOUND, "[{n}] blob: {}", blob.body);
+        let pol = fx.json_as(&fx.bob, &hidden, R3_CREATE_WITH_POLICY_FOR_BOB).await;
+        assert_eq!(pol.status, StatusCode::NOT_FOUND, "[{n}] policy: {}", pol.body);
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
+    }
+}
+
+// ---- Part A: the verb tier -----------------------------------------------------------------
+
+const R3_SET_AT: &str = r#"function invoke(i){ try { obj.setAt(String(i),"x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#;
+const R3_BOUND_SET: &str = r#"function invoke(i){ try { obj.set("x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#;
+
+/// `set-at` by a caller who may not write a free path under a readable anchor is `forbidden`, and
+/// the same at an existing object they cannot read, in both consistency modes.
+async fn r3_set_at_equals_free(atomic: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = r3_read_anchor(b.store.clone(), atomic, true).await else { return };
+        let (secret, free) = (fx.p("ws/secret"), fx.p("ws/free"));
+        let w = fx.p("vt:w");
+        fx.deploy_js(&w, R3_SET_AT).await;
+        assert_eq!(fx.call(&fx.alice, &w, &secret, &[]).await, "wrote", "[{n}] vacuity: the owner may write it");
+        let free_a = fx.call(&fx.bob, &w, &free, &[&free]).await;
+        assert!(free_a.starts_with("refused:") && free_a.contains("forbidden"), "[{n}] free baseline: {free_a}");
+        let hidden = fx.call(&fx.bob, &w, &secret, &[&secret]).await;
+        assert_eq!(hidden, free_a, "[{n}] a verb's refused write is answered as at a free path");
+        assert_eq!(fx.snapshot(&free).await.0, StatusCode::NOT_FOUND, "[{n}] nothing created");
+    }
+}
+
+#[tokio::test]
+async fn r3_verb_set_at_by_a_non_reader_equals_the_free_path_answer() {
+    r3_set_at_equals_free(false).await;
+}
+
+#[tokio::test]
+async fn r3_verb_set_at_by_a_non_reader_equals_the_free_path_answer_atomic_invocation() {
+    r3_set_at_equals_free(true).await;
+}
+
+/// A bound `set` (the invoked object) by a non-reader of an existing object, on a default host with
+/// no anchor: `not-found` at the call, and nothing is written.
+async fn r3_bound_set_default_host(atomic: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(
+            b.store.clone(),
+            R3 { inherit: false, governed: false, atomic, js: true },
+            crate::policy::ObjectBinding::Implicit,
+        );
+        let Some(st) = st else { return };
+        let fx = r3_fx(st);
+        let hidden = fx.p("p/secret");
+        fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        fx.deploy_js(&fx.p("p/{id}:w"), R3_BOUND_SET).await;
+        let before = fx.snapshot(&hidden).await;
+        let free = fx.p("p/free");
+        let free_a = fx.call(&fx.bob, &format!("{free}:w"), "", &[&free]).await;
+        assert_eq!(free_a, "wrote", "[{n}] vacuity: a free path admits the bound set");
+        let r = fx.call(&fx.bob, &format!("{hidden}:w"), "", &[&hidden]).await;
+        assert!(r.starts_with("refused:") && r.contains("not-found"), "[{n}] {r}");
+        assert!(!r.contains("forbidden"), "[{n}] {r}");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] nothing written");
+    }
+}
+
+#[tokio::test]
+async fn r3_bound_set_by_a_non_reader_on_a_default_host_is_not_found() {
+    r3_bound_set_default_host(false).await;
+}
+
+#[tokio::test]
+async fn r3_bound_set_by_a_non_reader_on_a_default_host_is_not_found_atomic_invocation() {
+    r3_bound_set_default_host(true).await;
+}
+
+/// Under a readable anchor a bound `set` is refused AT THE CALL with the same `forbidden` for an
+/// existing object the caller cannot read and for a free path; the free path is never created.
+async fn r3_bound_set_equals_free(atomic: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = r3_read_anchor(b.store.clone(), atomic, true).await else { return };
+        let (secret, free) = (fx.p("ws/secret"), fx.p("ws/free"));
+        fx.deploy_js(&fx.p("ws/{id}:w"), R3_BOUND_SET).await;
+        let before = fx.snapshot(&secret).await;
+        let free_a = fx.call(&fx.bob, &format!("{free}:w"), "", &[&free]).await;
+        assert!(
+            free_a.starts_with("refused:") && free_a.contains("forbidden"),
+            "[{n}] a refused creation is refused at the call, never Ok-then-dropped: {free_a}"
+        );
+        let hidden = fx.call(&fx.bob, &format!("{secret}:w"), "", &[&secret]).await;
+        assert_eq!(hidden, free_a, "[{n}]");
+        assert_eq!(fx.snapshot(&free).await.0, StatusCode::NOT_FOUND, "[{n}] nothing created");
+        assert_eq!(fx.snapshot(&secret).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3_bound_set_by_a_non_reader_equals_the_free_path_answer() {
+    r3_bound_set_equals_free(false).await;
+}
+
+#[tokio::test]
+async fn r3_bound_set_by_a_non_reader_equals_the_free_path_answer_atomic_invocation() {
+    r3_bound_set_equals_free(true).await;
+}
+
+// ---- Part C: the round-2 review's findings -------------------------------------------------
+
+/// Under an anchor that refuses the caller write and read, a bound `set` (verb `b`) or a `set-at`
+/// of the bound path (verb `sa`, rerouted to the bound write) answers `not-found` AT THE CALL for an
+/// existing object and for an absent one alike; the absent one is never Ok-then-dropped.
+async fn r3_bound_write_private_anchor(atomic: bool, verb: &str, src: &str, body_is_path: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: false, atomic, js: true };
+        let Some(fx) = r3_private_anchor(b.store.clone(), c).await else { return };
+        let (priv_, ghost) = (fx.p("ws/priv"), fx.p("ws/ghost"));
+        fx.deploy_js(&fx.p(&format!("ws/{{id}}:{verb}")), src).await;
+        let before = fx.snapshot(&priv_).await;
+        let call = |p: &str| {
+            let body = if body_is_path { p.to_string() } else { String::new() };
+            let route = format!("{p}:{verb}");
+            let fx = &fx;
+            let p = p.to_string();
+            async move { fx.call(&fx.bob, &route, &body, &[&p]).await }
+        };
+        let absent = call(&ghost).await;
+        assert!(
+            absent.starts_with("refused:") && absent.contains("not-found"),
+            "[{n}] :{verb} a refused creation is refused at the call, never Ok-then-dropped: {absent}"
+        );
+        assert_eq!(call(&priv_).await, absent, "[{n}] :{verb} existing-unreadable equals absent");
+        assert_eq!(fx.snapshot(&ghost).await.0, StatusCode::NOT_FOUND, "[{n}] nothing created");
+        assert_eq!(fx.snapshot(&priv_).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3_bound_set_under_a_private_anchor_is_refused_at_the_call() {
+    r3_bound_write_private_anchor(false, "b", R3_BOUND_SET, false).await;
+}
+
+#[tokio::test]
+async fn r3_bound_set_under_a_private_anchor_is_refused_at_the_call_atomic_invocation() {
+    r3_bound_write_private_anchor(true, "b", R3_BOUND_SET, false).await;
+}
+
+#[tokio::test]
+async fn r3_set_at_of_the_bound_path_under_a_private_anchor_is_refused_at_the_call() {
+    r3_bound_write_private_anchor(false, "sa", R3_SET_AT, true).await;
+}
+
+#[tokio::test]
+async fn r3_set_at_of_the_bound_path_under_a_private_anchor_is_refused_at_the_call_atomic_invocation() {
+    r3_bound_write_private_anchor(true, "sa", R3_SET_AT, true).await;
+}
+
+/// A PATCH through a public `:update` accessor that writes with a bound `set` is answered the same
+/// for an existing object the caller cannot read and for an absent one, and creates nothing.
+async fn r3_patch_accessor(atomic: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: false, atomic, js: true };
+        let Some(fx) = r3_private_anchor(b.store.clone(), c).await else { return };
+        let (priv_, ghost) = (fx.p("ws/priv"), fx.p("ws/ghost"));
+        fx.deploy_js(&fx.p("ws/{id}:update"), r#"function invoke(i){ obj.set("k","patched"); return "{}"; }"#).await;
+        let before = fx.snapshot(&priv_).await;
+        let absent = answer(&fx.st, req_as("PATCH", &ghost, &fx.bob, "application/json", br#"{"k":"x"}"#), &ghost).await;
+        assert_eq!(absent.status, StatusCode::NOT_FOUND, "[{n}] absent baseline: {}", absent.body);
+        let hidden = answer(&fx.st, req_as("PATCH", &priv_, &fx.bob, "application/json", br#"{"k":"x"}"#), &priv_).await;
+        assert_eq!(hidden, absent, "[{n}]");
+        assert_eq!(fx.snapshot(&ghost).await.0, StatusCode::NOT_FOUND, "[{n}] nothing created");
+        assert_eq!(fx.snapshot(&priv_).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent() {
+    r3_patch_accessor(false).await;
+}
+
+#[tokio::test]
+async fn r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent_atomic_invocation() {
+    r3_patch_accessor(true).await;
+}
+
+/// `set-at-if` decides authority before it compares: a non-reader gets the absent answer and a
+/// reader without write access gets `forbidden`, never `precondition-failed`, even with a wrong
+/// expected value.
+#[tokio::test]
+async fn r3_set_at_if_decides_authority_before_the_compare() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: false, atomic: false, js: true };
+        let Some(fx) = r3_private_anchor(b.store.clone(), c).await else { return };
+        let (priv_, ghost, shared) = (fx.p("ws/priv"), fx.p("ws/ghost"), fx.p("ws/shared"));
+        fx.must_put(
+            &fx.alice,
+            &shared,
+            r#"{"k":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#,
+        )
+        .await;
+        let cas = fx.p("vt:c");
+        fx.deploy_js(
+            &cas,
+            r#"function invoke(i){ try { obj.setAtIf(String(i),"k","y","wrong"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#,
+        )
+        .await;
+        let absent = fx.call(&fx.bob, &cas, &ghost, &[&ghost]).await;
+        assert!(absent.contains("not-found") && !absent.contains("precondition"), "[{n}] absent baseline: {absent}");
+        let hidden = fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await;
+        assert_eq!(hidden, absent, "[{n}] a non-reader gets the absent answer, not precondition-failed");
+        let reader = fx.call(&fx.bob, &cas, &shared, &[&shared]).await;
+        assert!(reader.contains("forbidden") && !reader.contains("precondition"), "[{n}] a reader without write: {reader}");
+    }
+}
+
+/// `$owner` written to an ungoverned path: an object the caller cannot read is answered as an
+/// absent path is (the refusal to change the owner), and an absent path is not created.
+#[tokio::test]
+async fn r3_owner_put_on_an_ungoverned_path_answers_alike_for_unreadable_and_absent() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Implicit).unwrap();
+        let fx = r3_fx(st);
+        let (hidden, absent_p) = (fx.p("p/priv"), fx.p("p/absent"));
+        fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        let before = fx.snapshot(&hidden).await;
+        let absent = fx.json_as(&fx.bob, &absent_p, r#"{"$owner":"bob"}"#).await;
+        assert_eq!(absent.status, StatusCode::FORBIDDEN, "[{n}] absent baseline: {}", absent.body);
+        let h = fx.json_as(&fx.bob, &hidden, r#"{"$owner":"bob"}"#).await;
+        assert_eq!(h, absent, "[{n}]");
+        assert_eq!(fx.snapshot(&absent_p).await.0, StatusCode::NOT_FOUND, "[{n}] the absent path is not created");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
+    }
+}
+
+/// The 404 a data-plane PUT or DELETE gives names object data, as GET's does, for an absent and for
+/// an unreadable object alike.
+#[tokio::test]
+async fn r3_data_plane_not_found_detail_names_object_data_like_get() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: true, atomic: false, js: false };
+        let fx = r3_private_anchor(b.store.clone(), c).await.unwrap();
+        let (hidden, free) = (fx.p("ws/priv"), fx.p("ws/free"));
+        let detail = |a: &Answer, p: &str| -> String {
+            let v: serde_json::Value = serde_json::from_str(&a.body).unwrap_or_else(|e| panic!("problem body {e}: {}", a.body));
+            v["detail"].as_str().unwrap_or("").replace(p, "<P>")
+        };
+        let get_a = answer(&fx.st, req_as("GET", &free, &fx.bob, "", b""), &free).await;
+        assert_eq!(get_a.status, StatusCode::NOT_FOUND);
+        let want = detail(&get_a, &free);
+        assert!(want.contains("object data"), "[{n}] GET baseline: {want}");
+        for (what, a, p) in [
+            ("PUT free", fx.json_as(&fx.bob, &free, r#"{"k":"m"}"#).await, &free),
+            ("PUT hidden", fx.json_as(&fx.bob, &hidden, r#"{"k":"m"}"#).await, &hidden),
+            ("DELETE free", fx.delete_answer(&fx.bob, &free).await, &free),
+            ("DELETE hidden", fx.delete_answer(&fx.bob, &hidden).await, &hidden),
+        ] {
+            assert_eq!(a.status, StatusCode::NOT_FOUND, "[{n}] {what}: {}", a.body);
+            let d = detail(&a, p);
+            assert!(!d.contains("no verb deployed"), "[{n}] {what}: {d}");
+            assert_eq!(d, want, "[{n}] {what} names object data as GET does");
+        }
+    }
+}
+
+// ---- Part C: the secrets mount ---------------------------------------------------------------
+
+/// A secrets-mount state whose workspace anchor `ws/w1` is owner-only, with a pre-existing slot at
+/// `MOUNT_PATH` that is alice's and has no own `$policy`: bob can neither read nor write it.
+async fn r3_mount_fixture(
+    atomic: bool,
+    js: bool,
+) -> Option<(Arc<AppState>, Arc<TestSecretsBackend>, String, String)> {
+    if js && !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let keep = store.clone();
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    exec.set_atomic_invocation(atomic);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    if js {
+        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    let anchor = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "alice".to_string());
+    keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
+    Some((st, backend, alice, bob))
+}
+
+const R3_OTHER_SLOT: &str = "ws/w1/secrets/other";
+
+/// A non-reader's mediated `{"value"}` PUT on an existing slot is answered as at an absent sibling.
+#[tokio::test]
+async fn r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling() {
+    let (st, backend, _alice, bob) = r3_mount_fixture(false, false).await.unwrap();
+    let body = br#"{"value":"sk_bob"}"#;
+    let absent = answer(&st, req_as("PUT", R3_OTHER_SLOT, &bob, "application/json", body), R3_OTHER_SLOT).await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "absent baseline: {}", absent.body);
+    let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+    assert_eq!(hidden, absent, "the mount PUT must not tell a non-reader the slot exists");
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+}
+
+/// Refusals that do not depend on stored state keep their 403, and are the same for an existing
+/// slot and an absent one: a shared-scoped member and a host-managed field.
+#[tokio::test]
+async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent() {
+    let Some(demo) = read_artifact(DEMO) else {
+        return crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+    };
+    let (st, backend, alice, bob) = r3_mount_fixture(false, false).await.unwrap();
+    deploy_demo_as(&st, "verb=ws/{ws}/secrets/{name}:m&kind=action", &alice, &demo).await;
+    let (s, _, b) = send(
+        &st,
+        raw_req(
+            "PUT",
+            "/v1/ws/{ws}/secrets/{name}:m/props",
+            Some(&alice),
+            "application/json",
+            br#"[{"name":"tagx","scope":"shared"}]"#,
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "declare the shared member: {}", String::from_utf8_lossy(&b));
+    for (what, body, status) in [
+        ("shared-scoped member", br#"{"value":"x","tagx":"1"}"# as &[u8], StatusCode::FORBIDDEN),
+        // The mount PUT refuses a `$`-member beside `value` outright (400), whatever is stored.
+        ("host-managed field", br#"{"value":"x","$bogus":"1"}"#, StatusCode::BAD_REQUEST),
+    ] {
+        let absent = answer(&st, req_as("PUT", R3_OTHER_SLOT, &bob, "application/json", body), R3_OTHER_SLOT).await;
+        assert_eq!(absent.status, status, "{what}: absent baseline {}", absent.body);
+        let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+        assert_eq!(hidden, absent, "{what}: the same answer for an existing slot and an absent one");
+    }
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+}
+
+/// Atomic invocation's buffered refusal to birth a mount object does not run ahead of authority: a
+/// non-reader's `set-at` is answered the same (not-found) for an existing slot and an absent path.
+async fn r3_mount_birth(atomic: bool) {
+    let Some((st, _backend, alice, bob)) = r3_mount_fixture(atomic, true).await else { return };
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=r3mb:w&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ try { obj.setAt(String(i),"notes","x"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let call = |who: String, p: &'static str| {
+        let st = st.clone();
+        async move {
+            let (s, b) = post_as(&st, "/v1/r3mb:w", &who, p.as_bytes()).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            b.replace(p, "<P>")
+        }
+    };
+    if atomic {
+        let owner = call(alice.clone(), R3_OTHER_SLOT).await;
+        assert!(owner.starts_with("refused:"), "the intercept must fire for the anchor owner: {owner}");
+    }
+    let absent = call(bob.clone(), R3_OTHER_SLOT).await;
+    assert!(absent.starts_with("refused:") && absent.contains("not-found"), "absent baseline: {absent}");
+    let hidden = call(bob.clone(), MOUNT_PATH).await;
+    assert_eq!(hidden, absent, "an existing unreadable slot is answered as an absent mount path");
+}
+
+#[tokio::test]
+async fn r3_atomic_mount_birth_refusal_does_not_precede_authority() {
+    r3_mount_birth(true).await;
+}
+
+#[tokio::test]
+async fn r3_conditional_mount_set_at_answers_alike_for_unreadable_and_absent() {
+    r3_mount_birth(false).await;
+}
+
+// ---- Part B: the object-binding gate --------------------------------------------------------
+
+fn r3_upload_req(query: &str, token: &str, bytes: &[u8]) -> Request<Body> {
+    raw_req("POST", &format!("/v1/modules?{query}&wall_ms=30000"), Some(token), "application/wasm", bytes, &[])
+}
+
+async fn r3_upload_answer(st: &Arc<AppState>, route: &str, object: &str, token: &str, demo: &[u8]) -> Answer {
+    answer(st, r3_upload_req(&format!("verb={route}&kind=action"), token, demo), object).await
+}
+
+/// Alice's `<u>priv` (owner-only), `<u>pub` (everyone reads, owner writes), and their first verb.
+async fn r3_binding_fixture(
+    store: Arc<dyn Store>,
+    binding: crate::policy::ObjectBinding,
+    demo: &[u8],
+) -> R3Fx {
+    let st = r3_state(store, R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
+    let fx = r3_fx(st);
+    fx.must_put(&fx.alice, &fx.p("priv"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+    fx.must_put(&fx.alice, &fx.p("pub"), r#"{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+    for o in ["priv", "pub"] {
+        let (s, b) = upload_as(&fx.st, &format!("verb={}:a&kind=action", fx.p(o)), &fx.alice, demo).await;
+        assert_eq!(s, StatusCode::CREATED, "{o}: {b}");
+    }
+    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("priv")), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read priv");
+    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("pub")), &fx.bob).await.0, StatusCode::OK, "bob can read pub");
+    fx
+}
+
+/// Under `strict`, a deploy onto an existing object the caller does not own and cannot read is
+/// answered as a deploy onto an absent object (409 object-binding); a reader keeps the 403.
+#[tokio::test]
+async fn r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::Strict, &demo).await;
+        let (hidden, nope) = (fx.p("priv"), fx.p("nope"));
+        let before = fx.snapshot(&hidden).await;
+        let absent = r3_upload_answer(&fx.st, &format!("{nope}:x"), &nope, &fx.bob, &demo).await;
+        assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] absent baseline: {}", absent.body);
+        assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
+        let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
+        assert_eq!(h, absent, "[{n}] the binding gate does not tell a non-reader the object exists");
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] alice's object is intact");
+        let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
+        assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
+    }
+}
+
+/// Under `auto-create`, the same deploy is `not-found`: it neither registers a verb nor touches the object.
+#[tokio::test]
+async fn r3_auto_create_deploy_onto_a_hidden_object_is_not_found_and_changes_nothing() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::AutoCreate, &demo).await;
+        let (hidden, nope) = (fx.p("priv"), fx.p("nope"));
+        let before = fx.snapshot(&hidden).await;
+        let (s, b2) = upload_as(&fx.st, &format!("verb={nope}:x&kind=action"), &fx.bob, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] vacuity: an absent object is auto-created: {b2}");
+        let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
+        assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] {}", h.body);
+        assert!(h.body.contains("not-found"), "[{n}] {}", h.body);
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
+        assert!(!get(&fx.st, "/.well-known/restact").await.1.contains(&format!("{hidden}:x")), "[{n}] not in discovery");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is untouched");
+        let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
+        assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
+    }
+}
+
+/// A verb-property write by a non-owner who cannot read the object is answered as for an absent
+/// object, in both coupled modes; a reader keeps the 403.
+async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_binding_fixture(b.store.clone(), binding, &demo).await;
+        // The absent baseline is a child of `pub` that does not exist: the collection verb `pub:a`
+        // resolves there by inheritance, so the gate (not a missing-verb 404) decides.
+        let (hidden, nope, public) = (fx.p("priv"), fx.p("pub/zz"), fx.p("pub"));
+        let before = fx.snapshot(&hidden).await;
+        let code_before = get_as(&fx.st, &format!("/v1/{hidden}:a/code"), &fx.alice).await;
+        let mk = |obj: &str, prop: &str, method: &str| -> Request<Body> {
+            let (ct, body): (&str, &[u8]) = match (prop, method) {
+                ("code", "PUT") => ("application/wasm", &demo),
+                ("policy", "PUT") => ("application/json", br#"{"execute":["public"]}"#),
+                _ => ("", b""),
+            };
+            raw_req(method, &format!("/v1/{obj}:a/{prop}"), Some(&fx.bob), ct, body, &[])
+        };
+        for (prop, method) in [("code", "PUT"), ("policy", "PUT"), ("code", "DELETE")] {
+            let absent = answer(&fx.st, mk(&nope, prop, method), &nope).await;
+            assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {method} :{prop} absent baseline: {}", absent.body);
+            assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
+            let h = answer(&fx.st, mk(&hidden, prop, method), &hidden).await;
+            assert_eq!(h, absent, "[{n}] {method} :{prop}");
+            let r = answer(&fx.st, mk(&public, prop, method), &public).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] {method} :{prop} a reader keeps the 403: {}", r.body);
+        }
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:a/code"), &fx.alice).await, code_before, "[{n}] the verb is unchanged");
+        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
+    r3_property_plane(crate::policy::ObjectBinding::Strict).await;
+}
+
+#[tokio::test]
+async fn r3_auto_create_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
+    r3_property_plane(crate::policy::ObjectBinding::AutoCreate).await;
+}
+
+/// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
+/// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
+/// whatever the caller may read).
+#[tokio::test]
+async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::Implicit, &demo).await;
+        let (s, body) = upload_as(&fx.st, &format!("verb={}:x&kind=action", fx.p("priv")), &fx.bob, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] implicit: {body}");
+    }
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        for b in crate::grants_tests::backends() {
+            let n = b.name;
+            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
+            let fx = r3_fx(st);
+            let own = fx.p("own");
+            fx.must_put(&fx.alice, &own, r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#).await;
+            assert_eq!(get_as(&fx.st, &format!("/v1/{own}"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] alice cannot read her own object");
+            let (s, body) = upload_as(&fx.st, &format!("verb={own}:a&kind=action"), &fx.alice, &demo).await;
+            assert_eq!(s, StatusCode::CREATED, "[{n}] the owner's deploy proceeds: {body}");
+            let (s, _, body) = send(&fx.st, raw_req("PUT", &format!("/v1/{own}:a/code"), Some(&fx.alice), "application/wasm", &demo, &[])).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] the owner's property write proceeds: {}", String::from_utf8_lossy(&body));
+        }
+    }
+}
+
+// =========================================================================
+// restact#598: a definition never outlives its anchor, even when a
+// verb-property write overlaps the coupled DELETE
+// =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum PropWrite {
+    Policy,
+    Code,
+    Props,
+    Rollback,
+}
+
+const ALL_PROP_WRITES: [PropWrite; 4] = [PropWrite::Policy, PropWrite::Code, PropWrite::Props, PropWrite::Rollback];
+
+struct AnchorFx {
+    st: Arc<AppState>,
+    fs: Arc<crate::fault_store_tests::FaultStore>,
+    alice: String,
+    /// The URL spelling of the defining route, e.g. `o1:v` or `o1/%7Bid%7D:w`.
+    url_route: String,
+    /// The stored route, e.g. `o1:v` or `o1/{id}:w`.
+    route: String,
+    demo_sha: String,
+    demo: Vec<u8>,
+}
+
+/// Object `o1` (alice's) with one verb defined at it, exactly (`o1:v`) or as a pattern
+/// (`o1/{id}:w`), whose history holds two entries so a rollback has a target.
+async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Option<AnchorFx> {
+    let demo = read_artifact(DEMO)?;
+    let wc = read_artifact(WC)?;
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    // The executor and the state share ONE coordinator, as the running host wires them, so a
+    // verb-property write and a DELETE of its anchor contend on the same object lock.
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = WasmtimeExecutor::with_backends(
+        store,
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.coordinator = coord;
+    let st = Arc::new(st);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/o1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+    let (route, url_route, q) = if pattern {
+        ("o1/{id}:w", "o1/%7Bid%7D:w", "verb=o1/%7Bid%7D:w&kind=action")
+    } else {
+        ("o1:v", "o1:v", "verb=o1:v&kind=action")
+    };
+    let (s, b) = upload_as(&st, &format!("{q}&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy {route}: {b}");
+    assert_eq!(put_code_as(&st, &format!("/v1/{url_route}/code"), &alice, &wc).await, StatusCode::NO_CONTENT);
+    let demo_sha = crate::store::sha256_hex(&demo);
+    Some(AnchorFx { st, fs, alice, url_route: url_route.into(), route: route.into(), demo_sha, demo })
+}
+
+async fn prop_write(fx: &AnchorFx, w: PropWrite) -> StatusCode {
+    let base = format!("/v1/{}", fx.url_route);
+    match w {
+        PropWrite::Policy => {
+            put_json_as(&fx.st, &format!("{base}/policy"), &fx.alice, br#"{"write":"public"}"#).await
+        }
+        PropWrite::Code => put_code_as(&fx.st, &format!("{base}/code"), &fx.alice, &fx.demo).await,
+        PropWrite::Props => {
+            put_json_as(&fx.st, &format!("{base}/props"), &fx.alice, br#"[{"name":"ok"}]"#).await
+        }
+        PropWrite::Rollback => {
+            rollback_as(&fx.st, &format!("{base}/rollback"), &fx.alice, &fx.demo_sha, None, None).await.0
+        }
+    }
+}
+
+/// No definition anchored at `o1` survives, on every surface a client or the store shows.
+async fn assert_no_definition(fx: &AnchorFx, ctx: &str) {
+    assert_eq!(get(&fx.st, "/v1/o1").await.0, StatusCode::NOT_FOUND, "{ctx}: object gone");
+    let (s, b) = get_as(&fx.st, &format!("/v1/{}/meta", fx.url_route), &fx.alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: meta of the definition: {b}");
+    let (_, disc) = get(&fx.st, "/.well-known/restact").await;
+    let dv: serde_json::Value = serde_json::from_str(&disc).unwrap();
+    let in_disc = dv["verbs"].as_array().into_iter().flatten().any(|e| e["route"] == fx.route.as_str());
+    assert!(!in_disc, "{ctx}: discovery still lists {}", fx.route);
+    use crate::store::Store;
+    let stored = fx.fs.deployments().unwrap().iter().any(|r| r.route == fx.route);
+    assert!(!stored, "{ctx}: the store still holds {}", fx.route);
+}
+
+/// Park `w` after it has resolved the verb and before it saves, run the coupled DELETE of
+/// the anchor, release the write, and check the rule. Returns nothing; asserts.
+async fn overlap_case(binding: crate::policy::ObjectBinding, pattern: bool, w: PropWrite) {
+    let Some(fx) = anchor_fx(binding, pattern).await else { return };
+    let ctx = format!("{binding:?} pattern={pattern} write={w:?}");
+    let fx = Arc::new(fx);
+    let park = fx.fs.park_next_put_deployment();
+    let wfx = fx.clone();
+    let write = tokio::spawn(async move { prop_write(&wfx, w).await });
+    // Deadline-driven, not a fixed short wait: the write recompiles a module on some paths
+    // (a rollback), and on a loaded box that alone can outlast any small constant. The wait
+    // ends the moment the write parks, or as soon as the write task has finished without
+    // parking (the hook did not fire), and only a generous ceiling bounds a true hang.
+    let started = std::time::Instant::now();
+    let mut reached = false;
+    while started.elapsed() < std::time::Duration::from_secs(120) {
+        let p = park.clone();
+        reached = tokio::task::spawn_blocking(move || p.wait_reached(std::time::Duration::from_millis(200)))
+            .await
+            .unwrap();
+        if reached || write.is_finished() {
+            break;
+        }
+    }
+    assert!(reached, "{ctx}: the write never reached its save (the hook did not fire) after {:?}", started.elapsed());
+    eprintln!("{ctx}: the write parked after {:?}", started.elapsed());
+
+    let dfx = fx.clone();
+    let mut del = tokio::spawn(async move { delete_as(&dfx.st, "/v1/o1", &dfx.alice).await });
+    // The DELETE either finishes while the write is parked, or waits behind it.
+    let early = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut del).await;
+    let delete_finished_first = early.is_ok();
+    park.release();
+    let write_status = write.await.unwrap();
+    let del_status = match early {
+        Ok(r) => r.unwrap(),
+        Err(_) => del.await.unwrap(),
+    };
+    assert_eq!(del_status, StatusCode::NO_CONTENT, "{ctx}: coupled DELETE");
+    if delete_finished_first {
+        // The delete returned before the write saved: the write must not report success.
+        assert_eq!(
+            write_status,
+            StatusCode::NOT_FOUND,
+            "{ctx}: a write that lost to the DELETE is answered as for an absent verb"
+        );
+    } else {
+        assert!(
+            matches!(write_status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
+            "{ctx}: the write serialized before the DELETE, or found it gone; got {write_status}"
+        );
+    }
+    assert_no_definition(&fx, &ctx).await;
+    // A later write is answered as for a verb that does not exist.
+    assert_eq!(prop_write(&fx, w).await, StatusCode::NOT_FOUND, "{ctx}: a write after the DELETE");
+}
+
+macro_rules! overlap_tests {
+    ($($name:ident, $pname:ident: $w:expr),* $(,)?) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() {
+            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+                overlap_case(binding, false, $w).await;
+            }
+        }
+        /// The same rule for a pattern definition anchored at the object (`o1/{id}:w`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $pname() {
+            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+                overlap_case(binding, true, $w).await;
+            }
+        }
+    )*};
+}
+
+overlap_tests! {
+    coupled_delete_leaves_no_definition_when_a_policy_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_policy_write_overlaps: PropWrite::Policy,
+    coupled_delete_leaves_no_definition_when_a_code_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_code_write_overlaps: PropWrite::Code,
+    coupled_delete_leaves_no_definition_when_a_props_write_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_props_write_overlaps: PropWrite::Props,
+    coupled_delete_leaves_no_definition_when_a_rollback_overlaps,
+        coupled_delete_leaves_no_pattern_definition_when_a_rollback_overlaps: PropWrite::Rollback,
+}
+
+/// The other order: the write completes first, then the DELETE removes what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        for w in ALL_PROP_WRITES {
+            let Some(fx) = anchor_fx(binding, false).await else { return };
+            let ctx = format!("{binding:?} write={w:?}");
+            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+            assert_no_definition(&fx, &ctx).await;
+        }
+    }
+}
+
+/// A pattern definition anchored at the object goes with it, as an exact one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        let Some(fx) = anchor_fx(binding, true).await else { return };
+        let ctx = format!("{binding:?} pattern");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
+    }
+}
+
+// =========================================================================
+// Precondition parity (restact#583): the outcome of a precondition is part of the answer a
+// caller gets for an object it may not read. An existing-but-unreadable object answers exactly
+// as an absent path does, for `If-Match` over HTTP and for `set-at-if` in a verb.
+// =========================================================================
+
+/// Alice's `<u>hid` is owner-only; bob may neither read nor write it. There is no anchor, so
+/// bob's write to a free path would succeed and its precondition decides the answer.
+async fn r3p_hidden_fixture(store: Arc<dyn Store>) -> R3Fx {
+    let st = r3_state(store, R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Implicit).unwrap();
+    let fx = r3_fx(st);
+    fx.must_put(&fx.alice, &fx.p("hid"), &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+    assert_eq!(get_as(&fx.st, &format!("/v1/{}", fx.p("hid")), &fx.bob).await.0, StatusCode::NOT_FOUND, "bob cannot read it");
+    fx
+}
+
+fn r3p_with_header(method: &str, path: &str, who: &str, ctype: &str, body: &[u8], if_match: &str) -> Request<Body> {
+    raw_req(method, &format!("/v1/{path}"), Some(who), ctype, body, &[("if-match", if_match.as_bytes())])
+}
+
+const R3P_HEADERS: [(&str, StatusCode); 3] = [
+    ("*", StatusCode::PRECONDITION_FAILED),
+    ("\"x\"", StatusCode::PRECONDITION_FAILED),
+    ("not-a-validator", StatusCode::BAD_REQUEST),
+];
+
+async fn r3p_put_parity(binary: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3p_hidden_fixture(b.store.clone()).await;
+        let (hid, free) = (fx.p("hid"), fx.p("free"));
+        let (ctype, body): (&str, &[u8]) = if binary {
+            ("application/octet-stream", b"\x00\x01bob-bytes")
+        } else {
+            ("application/json", br#"{"k":"mine"}"#)
+        };
+        let before = fx.snapshot(&hid).await;
+        for (h, want) in R3P_HEADERS {
+            let absent = answer(&fx.st, r3p_with_header("PUT", &free, &fx.bob, ctype, body, h), &free).await;
+            assert_eq!(absent.status, want, "[{n}] binary={binary} If-Match {h}: absent baseline {}", absent.body);
+            assert!(!absent.other_headers.contains("etag"), "[{n}] the absent answer carries no validator");
+            let hidden = answer(&fx.st, r3p_with_header("PUT", &hid, &fx.bob, ctype, body, h), &hid).await;
+            assert_eq!(hidden, absent, "[{n}] binary={binary} If-Match {h}: a hidden object answers as an absent path");
+        }
+        assert_eq!(fx.snapshot(&hid).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3p_json_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
+    r3p_put_parity(false).await;
+}
+
+#[tokio::test]
+async fn r3p_binary_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
+    r3p_put_parity(true).await;
+}
+
+/// The same rule for a conditional DELETE of an object the caller may not read.
+#[tokio::test]
+async fn r3p_delete_if_match_by_a_non_reader_equals_the_absent_path_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3p_hidden_fixture(b.store.clone()).await;
+        let (hid, free) = (fx.p("hid"), fx.p("free"));
+        let before = fx.snapshot(&hid).await;
+        for (h, _) in R3P_HEADERS {
+            let absent = answer(&fx.st, r3p_with_header("DELETE", &free, &fx.bob, "", b"", h), &free).await;
+            let hidden = answer(&fx.st, r3p_with_header("DELETE", &hid, &fx.bob, "", b"", h), &hid).await;
+            assert_eq!(hidden, absent, "[{n}] If-Match {h}: a hidden object answers as an absent path (absent was {})", absent.status);
+        }
+        assert_eq!(fx.snapshot(&hid).await, before, "[{n}] unchanged");
+    }
+}
+
+/// `set-at-if` with a wrong expected value: an existing object the caller may neither read nor
+/// write gives what an absent path gives, whatever the anchor above it.
+async fn r3p_cas(anchor: Option<&str>) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(b.store.clone(), R3 { inherit: true, governed: false, atomic: false, js: true }, crate::policy::ObjectBinding::Implicit);
+        let Some(st) = st else { return };
+        let fx = r3_fx(st);
+        let (hid, ghost) = match anchor {
+            Some(pol) => {
+                fx.must_put(&fx.alice, &fx.p("ws"), &format!(r#"{{"$policy":{pol}}}"#)).await;
+                (fx.p("ws/hid"), fx.p("ws/ghost"))
+            }
+            None => (fx.p("hid"), fx.p("ghost")),
+        };
+        fx.must_put(&fx.alice, &hid, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hid}"), &fx.bob).await.0, StatusCode::NOT_FOUND, "[{n}] bob cannot read it");
+        let cas = fx.p("vt:c");
+        fx.deploy_js(
+            &cas,
+            r#"function invoke(i){ try { obj.setAtIf(String(i),"k","y","wrong"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#,
+        )
+        .await;
+        let before = fx.snapshot(&hid).await;
+        let absent = fx.call(&fx.bob, &cas, &ghost, &[&ghost]).await;
+        assert!(absent.contains("precondition-failed"), "[{n}] absent baseline: {absent}");
+        let hidden = fx.call(&fx.bob, &cas, &hid, &[&hid]).await;
+        assert_eq!(hidden, absent, "[{n}] a hidden object answers a wrong expected value as an absent path");
+        assert_eq!(fx.snapshot(&hid).await, before, "[{n}] unchanged");
+    }
+}
+
+#[tokio::test]
+async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_under_a_writable_readable_anchor_equals_absent() {
+    r3p_cas(Some(r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#)).await;
+}
+
+#[tokio::test]
+async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent() {
+    r3p_cas(None).await;
+}
+
+/// The private-anchor case keeps the absent answer (the creation is refused before any compare).
+#[tokio::test]
+async fn r3p_set_at_if_wrong_expected_under_a_private_anchor_equals_absent() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let c = R3 { inherit: true, governed: false, atomic: false, js: true };
+        let Some(fx) = r3_private_anchor(b.store.clone(), c).await else { return };
+        let (priv_, ghost) = (fx.p("ws/priv"), fx.p("ws/ghost"));
+        let cas = fx.p("vt:c");
+        fx.deploy_js(
+            &cas,
+            r#"function invoke(i){ try { obj.setAtIf(String(i),"k","y","wrong"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }"#,
+        )
+        .await;
+        let absent = fx.call(&fx.bob, &cas, &ghost, &[&ghost]).await;
+        assert!(absent.contains("not-found"), "[{n}] absent baseline: {absent}");
+        assert_eq!(fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await, absent, "[{n}]");
+    }
+}
+
+/// A secrets-mount state like `r3_mount_fixture`, with a chosen binding mode and governed
+/// creation, an optional owner-only anchor at `ws/w1`, and the slot at `MOUNT_PATH` optionally
+/// carrying its own owner-only `$policy`.
+async fn r3p_mount_fixture(
+    binding: crate::policy::ObjectBinding,
+    governed: bool,
+    own_policy: bool,
+    anchor: bool,
+) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
+    let store = Arc::new(MemStore::new());
+    let keep = store.clone();
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    exec.set_governed_creation(governed);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+        m.governed_creation = governed;
+    }
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    let anchor_body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    if anchor {
+        assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor_body).await, StatusCode::NO_CONTENT);
+    }
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "alice".to_string());
+    if own_policy {
+        attrs.insert("$policy".to_string(), R3_OWNER_ONLY.to_string());
+    }
+    keep.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "bob cannot read the slot");
+    (st, backend, alice, bob)
+}
+
+/// A non-reader's mediated PUT with `If-Match` on an existing slot is answered as at an absent
+/// sibling, whatever that answer is.
+#[tokio::test]
+async fn r3p_secret_mount_put_if_match_by_a_non_reader_equals_the_absent_sibling() {
+    let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, false, true, false).await;
+    let body = br#"{"value":"sk_bob"}"#;
+    for h in ["*", "\"x\"", "not-a-validator"] {
+        let absent = answer(&st, r3p_with_header("PUT", R3_OTHER_SLOT, &bob, "application/json", body, h), R3_OTHER_SLOT).await;
+        assert!(
+            !matches!(absent.status, StatusCode::NO_CONTENT | StatusCode::NOT_FOUND),
+            "If-Match {h}: the absent sibling must answer with its precondition outcome: {} {}",
+            absent.status,
+            absent.body
+        );
+        let hidden = answer(&st, r3p_with_header("PUT", MOUNT_PATH, &bob, "application/json", body, h), MOUNT_PATH).await;
+        assert_eq!(hidden, absent, "If-Match {h}: the mount PUT answers a hidden slot as an absent one");
+    }
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+}
+
+/// Under governed creation, a slot that carries its own `$policy` is answered to a non-reader
+/// with "there is nothing to write" (404), never with the creation gate's 403: a mediated
+/// creation carries its own `$policy`, so the free path clears that gate.
+#[tokio::test]
+async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
+    let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
+    let body = br#"{"value":"sk_bob"}"#;
+    let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND, "a slot with its own policy answers a non-reader as an absent one: {}", hidden.body);
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+}
+
+/// In the coupled binding modes, deleting a secrets-mount object removes every verb definition
+/// anchored at it, as the ordinary data-plane DELETE does.
+#[tokio::test]
+async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_in_coupled_modes() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
+        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "{binding:?}: deploy a verb anchored at the slot: {b}");
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "{binding:?}: the definition exists");
+        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "{binding:?}: DELETE the slot");
+        let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{binding:?}: the definition must not outlive the slot: {b}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "{binding:?}: discovery still lists the definition");
+    }
+}
+
+/// A coordinator whose locks cannot be taken, with an internal-looking error text.
+struct R3pFailingLocks {
+    inner: crate::coordinator::InProcessCoordinator,
+}
+
+const R3P_INTERNAL_TEXT: &str = "r3p-internal-lock-detail-7f3a";
+
+impl crate::coordinator::Coordinator for R3pFailingLocks {
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn with_locks(&self, _keys: &[&str], _body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>) -> Result<(), crate::wasm_exec::InvokeError> {
+        Err(crate::wasm_exec::InvokeError::Trap(R3P_INTERNAL_TEXT.to_string()))
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+        self.inner.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.inner.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
+}
+
+/// When the anchor's lock cannot be taken, a verb-property write answers 503 with a fixed
+/// message; the lock error's text never reaches the response body.
+#[tokio::test]
+async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text() {
+    let Some(fx) = anchor_fx(crate::policy::ObjectBinding::Strict, false).await else { return };
+    let AnchorFx { st, alice, url_route, .. } = fx;
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    let store = st.store.clone();
+    st.coordinator = Arc::new(R3pFailingLocks { inner: crate::coordinator::InProcessCoordinator::new(store) });
+    let st = Arc::new(st);
+    let (s, h, b) = send(
+        &st,
+        raw_req("PUT", &format!("/v1/{url_route}/policy"), Some(&alice), "application/json", br#"{"write":"public"}"#, &[]),
+    )
+    .await;
+    let body = String::from_utf8_lossy(&b);
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the intercept must fire: {body}");
+    assert!(h.contains_key(header::CONTENT_TYPE));
+    assert!(!body.contains(R3P_INTERNAL_TEXT), "the 503 body must not carry the internal error text: {body}");
+}
+
+// =========================================================================
+// Round 4 (restact#583, restact#612): a refused write to an existing object the caller may not
+// read is answered exactly as the same request is where nothing is stored, in every case: a
+// secrets slot under a marked anchor, a write with no properties, and the host operator.
+// =========================================================================
+
+const R4_ABSENT_SLOT: &str = "ws/w1/secrets/r4-absent-sibling";
+
+/// An editor the anchor admits to write is refused for an existing owner-only slot exactly as for
+/// an absent slot under the same anchor (a create under a marked anchor is the anchor owner's
+/// act), whatever the body carries, and the slot is left as it was.
+#[tokio::test]
+async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the editor cannot read the slot");
+    let before = get_as(&st, &uri, &alice).await;
+    let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    let mut mismatches = Vec::new();
+    for (what, body) in [
+        ("value", &br#"{"value":"sk_editor"}"#[..]),
+        ("notes", &br#"{"notes":"x"}"#[..]),
+        ("empty object", &b"{}"[..]),
+    ] {
+        let absent = answer(&st, req_as("PUT", R4_ABSENT_SLOT, &bob, "application/json", body), R4_ABSENT_SLOT).await;
+        assert_eq!(
+            absent.status,
+            StatusCode::FORBIDDEN,
+            "{what}: the absent-slot baseline is the anchor's refusal: {}",
+            absent.body
+        );
+        let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;
+        if hidden != absent {
+            mismatches.push(format!("{what}: hidden {} vs absent {}", hidden.status, absent.status));
+        }
+    }
+    assert!(mismatches.is_empty(), "an existing hidden slot answers as an absent one: {mismatches:?}");
+    assert_eq!(get_as(&st, &uri, &alice).await, before, "the owner's slot is unchanged");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was never reached");
+}
+
+/// `updated.subject` of `path` as the owner reads it through the provenance facet.
+async fn r4_updated_subject(fx: &R3Fx, path: &str) -> String {
+    let (s, b) = get_as(&fx.st, &format!("/v1/{path}?meta=provenance"), &fx.alice).await;
+    assert_eq!(s, StatusCode::OK, "provenance of {path}: {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    v["updated"]["subject"].as_str().unwrap_or_else(|| panic!("no updated.subject: {b}")).to_string()
+}
+
+/// A write with no properties is a write: for an object the caller may not write it is the
+/// refusal the same write gets on an absent path, and leaves the object and its provenance as
+/// they were.
+async fn r4_empty_put_changes_nothing(fx: &R3Fx, n: &str, hidden: &str, free: &str, baseline: StatusCode) {
+    let before = fx.snapshot(hidden).await;
+    assert_eq!(r4_updated_subject(fx, hidden).await, "alice", "[{n}] the prior writer");
+    let absent = fx.json_as(&fx.bob, free, "{}").await;
+    assert_eq!(absent.status, baseline, "[{n}] absent baseline: {}", absent.body);
+    let h = fx.json_as(&fx.bob, hidden, "{}").await;
+    assert_eq!(h, absent, "[{n}] an empty-body write answers as at an absent path");
+    assert_eq!(fx.snapshot(hidden).await, before, "[{n}] the object is unchanged");
+    assert_eq!(r4_updated_subject(fx, hidden).await, "alice", "[{n}] provenance still names the prior writer");
+}
+
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_under_a_readable_anchor_equals_the_absent_path_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/secret"), &fx.p("ws/free"), StatusCode::FORBIDDEN).await;
+    }
+}
+
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_under_a_private_anchor_equals_the_absent_path_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_private_anchor(b.store.clone(), R3 { inherit: true, governed: true, atomic: false, js: false })
+            .await
+            .unwrap();
+        r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/priv"), &fx.p("ws/ghost"), StatusCode::NOT_FOUND).await;
+    }
+}
+
+/// Where a free path would accept the write, a non-reader's write to the existing object is the
+/// answer its same write with a property gets, never a success.
+#[tokio::test]
+async fn r4_empty_put_by_a_non_reader_on_a_default_host_answers_as_a_write_with_a_property() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3p_hidden_fixture(b.store.clone()).await;
+        let hid = fx.p("hid");
+        let before = fx.snapshot(&hid).await;
+        assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] the prior writer");
+        let with_prop = fx.json_as(&fx.bob, &hid, r#"{"k":"mine"}"#).await;
+        assert_eq!(with_prop.status, StatusCode::NOT_FOUND, "[{n}] baseline: {}", with_prop.body);
+        let empty = fx.json_as(&fx.bob, &hid, "{}").await;
+        assert_eq!(empty, with_prop, "[{n}] an empty body is refused like any other body");
+        assert_eq!(fx.snapshot(&hid).await, before, "[{n}] the object is unchanged");
+        assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] provenance still names the prior writer");
+    }
+}
+
+/// A caller who can read an object but not write it gets the 403 a non-empty body gets.
+#[tokio::test]
+async fn r4_empty_put_by_a_reader_without_write_authority_is_the_403_a_property_write_gets() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let fx = r3_read_anchor(b.store.clone(), false, false).await.unwrap();
+        let open = fx.p("ws/open");
+        fx.must_put(&fx.alice, &open, r#"{"k":"v"}"#).await;
+        assert_eq!(get_as(&fx.st, &format!("/v1/{open}"), &fx.bob).await.0, StatusCode::OK, "[{n}] bob reads it");
+        let before = fx.snapshot(&open).await;
+        assert_eq!(r4_updated_subject(&fx, &open).await, "alice", "[{n}] the prior writer");
+        let with_prop = fx.json_as(&fx.bob, &open, r#"{"k":"mine"}"#).await;
+        assert_eq!(with_prop.status, StatusCode::FORBIDDEN, "[{n}] baseline: {}", with_prop.body);
+        let empty = fx.json_as(&fx.bob, &open, "{}").await;
+        assert_eq!(empty, with_prop, "[{n}] an empty body is refused like any other body");
+        assert_eq!(fx.snapshot(&open).await, before, "[{n}] the object is unchanged");
+        assert_eq!(r4_updated_subject(&fx, &open).await, "alice", "[{n}] provenance still names the prior writer");
+        // The authority holder's own empty write still proceeds (it is not refused outright).
+        assert_eq!(fx.put(&fx.alice, &open, "{}").await, StatusCode::NO_CONTENT, "[{n}] the owner's empty write");
+    }
+}
+
+/// The host operator holds no read-all: on a pattern-route verb its property write at an
+/// existing instance it cannot read is answered as at an absent instance, the answer a
+/// non-operator gets.
+#[tokio::test]
+async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the_absent_instance_answer() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = r3_state(
+            b.store.clone(),
+            R3 { inherit: false, governed: false, atomic: false, js: false },
+            crate::policy::ObjectBinding::Strict,
+        )
+        .unwrap();
+        let fx = r3_fx(with_reset_policy(st, &["sub:ops"]));
+        let ops = tok("ops");
+        let coll = fx.p("coll");
+        fx.must_put(&fx.alice, &coll, r#"{"k":"v"}"#).await;
+        let (s, body) = upload_as(&fx.st, &format!("verb={coll}/%7Bid%7D:a&kind=action&wall_ms=30000"), &fx.alice, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "[{n}] deploy the pattern verb: {body}");
+        let (hidden, nope) = (format!("{coll}/x"), format!("{coll}/nope"));
+        fx.must_put(&fx.alice, &hidden, &format!(r#"{{"k":"v","$policy":{R3_OWNER_ONLY}}}"#)).await;
+        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}"), &ops).await.0, StatusCode::NOT_FOUND, "[{n}] the operator cannot read it");
+        let meta = format!("/v1/{coll}/%7Bid%7D:a/meta");
+        let meta_before = get_as(&fx.st, &meta, &fx.alice).await;
+        assert_eq!(meta_before.0, StatusCode::OK, "[{n}] {}", meta_before.1);
+        for (who_name, who) in [("operator", &ops), ("non-operator", &fx.bob)] {
+            let mk = |obj: &str, prop: &str, method: &str| -> Request<Body> {
+                let (ct, body): (&str, &[u8]) = match (prop, method) {
+                    ("code", "PUT") => ("application/wasm", &demo),
+                    ("policy", "PUT") => ("application/json", br#"{"execute":["public"]}"#),
+                    _ => ("", b""),
+                };
+                raw_req(method, &format!("/v1/{obj}:a/{prop}"), Some(who), ct, body, &[])
+            };
+            for (prop, method) in [("code", "PUT"), ("code", "DELETE"), ("policy", "PUT")] {
+                let absent = answer(&fx.st, mk(&nope, prop, method), &nope).await;
+                assert_eq!(absent.status, StatusCode::CONFLICT, "[{n}] {who_name} {method} :{prop} absent baseline: {}", absent.body);
+                assert!(absent.body.contains("object-binding"), "[{n}] {}", absent.body);
+                let h = answer(&fx.st, mk(&hidden, prop, method), &hidden).await;
+                assert_eq!(h, absent, "[{n}] {who_name} {method} :{prop}: a hidden instance answers as an absent one");
+            }
+        }
+        assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
+    }
 }

@@ -84,6 +84,8 @@ mod page_token;
 mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
+#[cfg(test)]
+mod store_checkpoint_tests;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]
@@ -158,6 +160,9 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+// restact#612: a write dropped entirely at commit leaves no trace.
+#[cfg(test)]
+mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
 #[cfg(test)]
@@ -179,6 +184,9 @@ mod custom_route_credential_tests;
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;
@@ -299,6 +307,22 @@ struct Backends {
     data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
 }
 
+/// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
+/// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
+/// `restore` all word it this way.
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
+
+/// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
+/// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
+pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
+    env_opt("RESTACT_CHECKPOINT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| match data_dir {
+            Some(dir) => std::path::Path::new(dir).join("snapshots"),
+            None => std::env::temp_dir().join("restact-snapshots"),
+        })
+}
+
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
@@ -345,7 +369,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     if pg_url.is_some() {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL"
+            "fatal: {NO_POSTGRES_MESSAGE}"
         );
         std::process::exit(1);
     }
@@ -451,9 +475,10 @@ fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::Dat
     if datadir_lock::restore_marker_present(path) {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore` before starting the server",
-            path.display(),
-            datadir_lock::RESTORE_MARKER
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
+            datadir_lock::one_line(&path.display().to_string()),
+            datadir_lock::RESTORE_MARKER,
+            datadir_lock::interrupted_restore_source(path)
         );
         std::process::exit(1);
     }
@@ -1724,12 +1749,13 @@ async fn serve(
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
-    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| match &data_dir {
-            Some(dir) => std::path::Path::new(dir).join("snapshots"),
-            None => std::env::temp_dir().join("restact-snapshots"),
-        });
+    let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
+    // A copy cut off by an earlier run left `.partial-*` behind; none can be running yet. Only a
+    // filesystem-store host owns its checkpoint directory (the data-dir lock makes it the sole
+    // writer); an in-memory host dumps under a shared temp path and must not sweep it.
+    if data_dir.is_some() && !pg_active {
+        checkpoint::remove_stale_partials(&checkpoint_dir);
+    }
     match &checkpoint_policy {
         Some(subs) => println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",

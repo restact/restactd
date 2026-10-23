@@ -158,6 +158,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
+        r_cli_checkpoint = restactd.host.cli -> restactd.host.checkpoint "uses" "" "Minor"
+        r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
+        r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
@@ -191,7 +194,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses"
         r_management_auth = restactd.host.management -> restactd.host.auth "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
-        r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_policy = restactd.host.management -> restactd.host.policy "uses"
         r_management_telemetry = restactd.host.management -> restactd.host.telemetry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -338,7 +341,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostComponents" {
             include restactd.host.budget
+            include restactd.host.cli
             include restactd.host.data_plane
+            include restactd.host.datadir_lock
             include restactd.host.egress
             include restactd.host.llm
             include restactd.host.management
@@ -363,6 +368,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.policy
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.telemetry
@@ -392,7 +398,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_store
             exclude r_llm_budget
             exclude r_llm_store
-            exclude r_management_policy
             exclude r_process_exec_registry
             exclude r_process_exec_store
             exclude r_registry_policy
@@ -401,10 +406,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
+            include restactd.host.cli
+            include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_management_auth
             exclude r_process_exec_auth
             exclude r_process_exec_store
             exclude r_wasm_exec_auth
@@ -444,8 +452,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.events
+            include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
+            exclude r_budget_store
+            exclude r_checkpoint_store
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {

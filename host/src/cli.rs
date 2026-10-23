@@ -7,8 +7,10 @@
 
 use clap::{Parser, Subcommand};
 
+mod checkpoint;
 mod duration;
 mod healthcheck;
+mod restore;
 mod token;
 
 /// The build line printed by `--version` and as the first stdout line of a serving host.
@@ -47,6 +49,45 @@ enum Cmd {
         /// Give up after this long: a whole number and s, m, h or d (default 3s)
         #[arg(long, value_name = "D", allow_hyphen_values = true)]
         timeout: Option<String>,
+    },
+    /// Write a verified snapshot of the filesystem store
+    ///
+    /// With the data directory free the command copies the store itself. With a server running it
+    /// asks that server (POST /admin/checkpoint on the loopback form of RESTACT_BIND), so
+    /// RESTACT_ADMIN_CHECKPOINT and, under auth, a bearer apply. The snapshot path is printed alone
+    /// on stdout. Exit codes: 0 done; 1 failed; 2 usage or configuration; 3 not available
+    /// (PostgreSQL, no endpoint, no file locks); 4 the server refused the bearer; 5 transport: a
+    /// server holds the directory but nothing answers, or --timeout passed before it replied (the
+    /// server still finishes the snapshot and announces it on @host/checkpoint); 6 busy: another
+    /// restactd command holds the directory, a server that is not yet or no longer serving does,
+    /// or the server answered 409 because a reset or another checkpoint is running.
+    Checkpoint {
+        /// Write the snapshot to DIR, which must not exist (default: the checkpoint directory)
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+        /// Read one bearer token line from stdin for the live request
+        #[arg(long)]
+        token_stdin: bool,
+        /// Bound the live request: a whole number and s, m, h or d (default 15m)
+        #[arg(long, value_name = "D", allow_hyphen_values = true)]
+        timeout: Option<String>,
+        /// Print {"snapshot": PATH, "mode": "live"|"offline", "durationMs": N}
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace a stopped host's store with a snapshot
+    ///
+    /// The snapshot is verified before anything is replaced. The previous artifacts are moved to
+    /// pre-restore-<time> in the data directory, whose path is printed alone on stdout; restoring
+    /// from that path undoes the restore. Exit 6 while a server or another command holds the
+    /// directory.
+    Restore {
+        /// The snapshot directory to restore
+        #[arg(long, value_name = "DIR")]
+        from: std::path::PathBuf,
+        /// Print {"restored": PATH, "previous": PATH}
+        #[arg(long)]
+        json: bool,
     },
     /// Token commands
     Token {
@@ -104,6 +145,56 @@ fn run_healthcheck(ready: bool, timeout: Option<String>) -> std::process::ExitCo
     }
 }
 
+/// Run `checkpoint`: the snapshot path (or the JSON object) alone on stdout, a refusal as one
+/// stderr line.
+fn run_checkpoint(args: checkpoint::Args, json: bool) -> std::process::ExitCode {
+    match checkpoint::run(args) {
+        Ok(d) if json => {
+            let checkpoint_json = serde_json::json!({
+                "snapshot": d.snapshot.display().to_string(),
+                "mode": d.mode,
+                "durationMs": d.duration_ms as u64,
+            });
+            println!("{checkpoint_json}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(d) => {
+            let snapshot = d.snapshot.display().to_string();
+            println!("{snapshot}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(f) => {
+            let msg = crate::datadir_lock::one_line(&f.msg);
+            eprintln!("restactd checkpoint: {msg}");
+            std::process::ExitCode::from(f.code)
+        }
+    }
+}
+
+/// Run `restore`: the previous state's path (or the JSON object) alone on stdout.
+fn run_restore(args: restore::Args, json: bool) -> std::process::ExitCode {
+    match restore::run(args) {
+        Ok(d) if json => {
+            let restore_json = serde_json::json!({
+                "restored": d.from.display().to_string(),
+                "previous": d.previous.display().to_string(),
+            });
+            println!("{restore_json}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(d) => {
+            let previous = d.previous.display().to_string();
+            println!("{previous}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(f) => {
+            let msg = crate::datadir_lock::one_line(&f.msg);
+            eprintln!("restactd restore: {msg}");
+            std::process::ExitCode::from(f.code)
+        }
+    }
+}
+
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
 fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
     match token::mint(args) {
@@ -126,13 +217,17 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
-/// parse succeeds. The `healthcheck` and `token` subcommands run to completion without starting
+/// parse succeeds. The `healthcheck`, `token`, `checkpoint` and `restore` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
     match Cli::try_parse_from(std::env::args_os()) {
         Ok(Cli { command: None, .. }) => crate::run_default().map(|()| std::process::ExitCode::SUCCESS),
         Ok(Cli { command: Some(Cmd::Healthcheck { ready, timeout }), .. }) => Ok(run_healthcheck(ready, timeout)),
+        Ok(Cli { command: Some(Cmd::Checkpoint { out, token_stdin, timeout, json }), .. }) => {
+            Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
+        }
+        Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
         }

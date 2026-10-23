@@ -103,27 +103,30 @@ pub(crate) async fn run_checkpoint(
     let seq = state.checkpoint_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let name = format!("checkpoint-{started}-{seq}");
     let dest = state.checkpoint_dir.join(&name);
+    let partial = state.checkpoint_dir.join(format!("{PARTIAL_PREFIX}{name}"));
     let exec = state.exec.clone();
-    let d2 = dest.clone();
-    let res = tokio::task::spawn_blocking(move || exec.checkpoint(&d2))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()));
+    let (d2, p2, why) = (dest.clone(), partial.clone(), reason.to_string());
+    // ADR-0125 D2: the copy goes into `.partial-<name>`, is stamped and flushed, and only then
+    // takes its name, so a `checkpoint-*` directory is always whole.
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let done = (|| {
+            exec.checkpoint(&p2)?;
+            write_stamp(&p2, started, &why)?;
+            crate::store::sync_tree(&p2)?;
+            std::fs::rename(&p2, &d2)?;
+            crate::store::sync_dir(d2.parent().unwrap_or(std::path::Path::new(".")))
+        })();
+        if done.is_err() {
+            let _ = std::fs::remove_dir_all(&p2);
+        }
+        done
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()));
     let duration_ms = t0.elapsed().as_millis();
     match res {
         Ok(()) => {
-            // Best-effort metadata stamp: the snapshot itself is already
-            // complete and layout-compatible; CHECKPOINT.json just records why
-            // and when it was taken.
-            let _ = std::fs::write(
-                dest.join("CHECKPOINT.json"),
-                serde_json::json!({
-                    "format": "restact-checkpoint/1",
-                    "createdAt": started,
-                    "reason": reason,
-                })
-                .to_string(),
-            );
             prune_old(&state.checkpoint_dir);
             state.event_bus.publish(
                 HOST_CHECKPOINT_TOPIC,
@@ -147,11 +150,43 @@ pub(crate) async fn run_checkpoint(
     }
 }
 
+/// The prefix of a snapshot still being written (ADR-0125 D2). `prune_old` only counts
+/// `checkpoint-*`, so a cut-off copy never uses up the retention.
+pub(crate) const PARTIAL_PREFIX: &str = ".partial-";
+
+/// Remove the `.partial-*` directories a cut-off copy left in a checkpoint directory. Only the
+/// caller that knows no copy is running may call it (the offline command, which holds the data
+/// directory lock, and boot, before the first checkpoint). Best-effort.
+pub(crate) fn remove_stale_partials(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let real_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if real_dir && e.file_name().to_string_lossy().starts_with(PARTIAL_PREFIX) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Stamp a snapshot with `CHECKPOINT.json`: when it was taken and why (`manual`, `interval`,
+/// `offline`, `live`). The stamp is replaced, never written through a link.
+pub(crate) fn write_stamp(dest: &std::path::Path, created_at: u64, reason: &str) -> std::io::Result<()> {
+    crate::store::write_atomic(
+        &dest.join("CHECKPOINT.json"),
+        serde_json::json!({
+            "format": "restact-checkpoint/1",
+            "createdAt": created_at,
+            "reason": reason,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+}
+
 /// Delete the oldest `checkpoint-*` directories beyond the retention cap.
 /// Best-effort: a prune failure never fails the checkpoint that triggered it.
 /// Lexicographic sort works because the names embed the unix timestamp first
 /// (same-second snapshots are ordered by the monotonic seq suffix).
-fn prune_old(dir: &std::path::Path) {
+pub(crate) fn prune_old(dir: &std::path::Path) {
     let keep = std::env::var("RESTACT_CHECKPOINT_KEEP")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())

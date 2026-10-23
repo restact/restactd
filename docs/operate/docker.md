@@ -41,6 +41,13 @@ The image sets these variables, so it works without any:
 
 The container runs as uid 10001. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 10001, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
 
+The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
+
+```sh
+docker run --rm -v restact-data:/data restactd:dev checkpoint
+docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/<name>
+```
+
 The image has a `HEALTHCHECK` that runs `restactd healthcheck` every 30 seconds. The command requests `/healthz` on the address in `RESTACT_BIND` (`--ready` requests `/readyz` instead), prints nothing on success and exits 1 with one line on stderr otherwise. The image carries no `curl`.
 
 > [!WARNING]

@@ -1152,8 +1152,8 @@ async fn s375_owner_matcher_means_the_anchors_owner() {
     }
 }
 
-/// An anchor bob cannot even read: the data plane answers 404 (no existence oracle), the verb
-/// plane answers 403 (the caller already named the object); the object is unchanged either way.
+/// An anchor bob cannot even read: the data plane and the verb plane both answer 404 (a non-reader
+/// is told what a path with nothing stored would tell them); the object is unchanged either way.
 #[tokio::test]
 async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alone() {
     if !have_runner() {
@@ -1171,7 +1171,7 @@ async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alon
             let r = call(&st, "PUT", "/v1/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{tag}] data plane: {}", r.text);
             let (s, b) = invoke_as(&st, "ws/x:touch", &bob).await;
-            assert!(is_forbidden(s, &b), "[{tag}] verb plane: {s} {b}");
+            assert!(s == StatusCode::NOT_FOUND && b.contains("\"restact_code\":\"not-found\""), "[{tag}] verb plane: {s} {b}");
             assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{tag}] changed ws/x");
         }
     }
