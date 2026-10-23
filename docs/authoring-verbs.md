@@ -271,7 +271,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
@@ -409,7 +409,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `log(msg)` | `host.log` | structured logging |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent) |

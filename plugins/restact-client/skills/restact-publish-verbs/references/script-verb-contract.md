@@ -48,7 +48,7 @@ invoker's rights.
 | `log(msg)` / `console.log` | `log(msg)` | `host.log` | structured log |
 | `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=` |
 | `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied |
-| `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises on ACL denial (`forbidden`), a set `final` property, or `not-found` when the object exists but the caller may not read it |
+| `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `obj.get_at(path, name)` | `object.get-at` | another object's property (note camelCase vs snake_case) |
 | `obj.setAt(path, name, value)` | `obj.set_at(path, name, value)` | `object.set-at` | cross-object write, gated as the caller |
 | `obj.getBytes()` / `obj.getBytesAt(p)` | `obj.get_bytes()` / `obj.get_bytes_at(p)` | `object.get-bytes` | `{contentType, data: Uint8Array}` / `(content_type, data)` or `undefined`/`None`; over 6 MiB raises `memory-limit` |
