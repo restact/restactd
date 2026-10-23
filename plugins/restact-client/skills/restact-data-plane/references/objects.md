@@ -48,6 +48,15 @@ verb's `object.set`.
 
 `GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
+`PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
+does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
+Both headers work the same on JSON values, binary values (the `ETag` is the content hash),
+`GET` and `DELETE`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`.
+A caller who may not write or delete gets `403`, never `412` or `400`. `GET` on an absent or
+unreadable object is the plain `404`; `DELETE` on an absent object is `404`, and on an object the
+caller cannot delete it is `403`. `If-Match: *` means "the object exists". A secrets-mount value has
+no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
+`If-None-Match: *` against an existing value is `412`).
 
 ## Binary values (features `binary-values` / `object-binary`)
 

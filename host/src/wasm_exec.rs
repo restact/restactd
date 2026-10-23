@@ -76,6 +76,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 pub(crate) use data::WritePrecondition;
+pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
@@ -4041,7 +4042,7 @@ mod script_blob_read_tests {
     }
 
     fn put(exec: &WasmtimeExecutor, path: &str, len: usize) {
-        exec.object_put_blob(path, &principal("alice"), "image/png", vec![0xAB; len]).expect("put blob");
+        exec.object_put_blob(path, &principal("alice"), "image/png", vec![0xAB; len], None).expect("put blob");
     }
 
     /// A frame for `who`; `script_heap` is `Some` for a script frame, `None` for a compiled one.
@@ -4221,13 +4222,13 @@ mod script_blob_read_tests {
             "image/\0png".to_string(),
             "image/png\u{7f}".to_string(),
         ] {
-            match exec.object_put_blob("media/evil", &alice, &ct, vec![1, 2, 3]) {
+            match exec.object_put_blob("media/evil", &alice, &ct, vec![1, 2, 3], None) {
                 Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
                 other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
             }
             assert!(exec.object_get_blob("media/evil", &alice).is_none(), "{ct:?}: nothing stored");
         }
         // An ordinary parameterised type still stores.
-        exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1]).expect("ok");
+        exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
     }
 }

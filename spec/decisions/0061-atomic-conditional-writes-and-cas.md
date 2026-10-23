@@ -162,6 +162,45 @@ the attempts must throw, or the verb returns as if it had committed.
 - Coverage: `scripts/cas-test.sh` (both backends) and conformance `OPT/ATOMICCOND-01/02` (gated on
   `atomic-conditional`).
 
+## Data-plane preconditions: one rule for every object write
+
+The HTTP data plane evaluates `If-Match` and `If-None-Match` for every object `PUT` (JSON values, binary
+values and the secrets mount), for `DELETE`, and for `GET`. The rules:
+
+- **Inside the coordinator section.** Both headers are checked under the same per-object lock that
+  serializes the write (`with_locks`: a process mutex, or a PostgreSQL advisory lock across nodes), so
+  `If-None-Match: *` is an atomic create-only write and racing first-creates resolve to one `204` and the
+  rest `412`.
+- **After the authority check (RFC 9110 section 13.2.1).** The write-authority gates, including the
+  governed-tree creation gate (and, for `DELETE`, the existence, delete-authority and, in a coupled
+  object-binding mode, bound-verb authority gates), run first. A
+  caller who may not write or delete gets `403` for either header, never a `412` that would reveal whether
+  the object exists, and never a `400` for a malformed header: the parse result is carried to the gate and
+  the `400` is answered after it. `If-Match` is then evaluated before `If-None-Match` (section 13.2.2).
+- **`If-Match: *` is an existence test.** It holds when a current representation exists, the test
+  `If-None-Match: *` uses, so a write-only caller can pass it and learns nothing `If-None-Match: *` did
+  not already tell them. A tag list compares against the ETag of a representation the caller can read.
+- **The ETag is the current representation's.** For a JSON object it is the hash of the caller-readable
+  property map; for a binary value it is the content hash `GET` serves. `If-Match` compares strongly,
+  `If-None-Match` weakly. The secrets mount has no readable value and so no ETag: it accepts only
+  `If-None-Match: *` (refused `412` when the slot exists, before the backend is touched); a malformed
+  header or anything else is `400`. This holds for the mount's `PUT` and `DELETE` alike, after the authority
+  gates and, for `DELETE`, before the backend purge and under the same lock.
+- **One parser.** `GET`, `PUT` and `DELETE` share a parser (`preconditions.rs`). Repeated lines combine as one comma
+  list; a value that is not `*` or a list of quoted entity-tags, `*` mixed with tags, and non-visible-ASCII
+  bytes are `400 invalid-input`. On these plain data-plane routes a precondition header is never ignored:
+  it is honoured or refused.
+- **`GET`.** Preconditions apply only where the response without them would be 2xx or `412` (section
+  13.2.1). A well-formed non-matching `If-Match` on a readable object is `412`; a matching `If-None-Match`
+  is `304`; an absent or unreadable object is the plain `404`.
+- **`DELETE`.** The pair is evaluated with the same function inside the delete's critical section, after
+  the existence (`404`) and delete-authority (`403`) gates. A binary value compares against the blob ETag
+  `GET` serves, and `If-None-Match: *` on an existing object is `412`.
+
+The executor takes the parsed preconditions on three write methods: `object_put` for JSON values,
+`object_put_blob` for binary values, and `object_delete`. The secrets mount's `PUT` and `DELETE` take
+them too. No new feature token: `atomic-conditional` already covers the data plane.
+
 ## Channel reach
 
 `If-Match` applies on the HTTP data plane; `set-at-if` on the verb `object` capability (js-runner

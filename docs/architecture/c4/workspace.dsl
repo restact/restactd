@@ -53,6 +53,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
+                    datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
@@ -64,6 +65,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     oidc = component "oidc" "Generic OIDC / JWKS bearer-JWT verification." "Rust module" "Component"
                     origin_guard = component "origin_guard" "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence)." "Rust module" "Component"
                     page_token = component "page_token" "Sealed continuation tokens." "Rust module" "Component"
+                    preconditions = component "preconditions" "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE." "Rust module" "Component"
                     provenance = component "provenance" "The provenance record of an object (?meta=provenance, object-provenance)." "Rust module" "Component"
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
@@ -154,6 +156,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_coordinator_sync = restactd.host.coordinator -> restactd.host.sync "uses" "" "Minor"
         r_coordinator_wasm_exec = restactd.host.coordinator -> restactd.host.wasm_exec "uses" "" "Minor"
         r_data_plane_executors = restactd.host.data_plane -> restactd.host.executors "uses" "" "Minor"
+        r_datadir_lock_coordinator = restactd.host.datadir_lock -> restactd.host.coordinator "uses" "" "Minor"
         r_delegation_http_util = restactd.host.delegation -> restactd.host.http_util "uses" "" "Minor"
         r_egress_app_state = restactd.host.egress -> restactd.host.app_state "uses" "" "Minor"
         r_egress_auth = restactd.host.egress -> restactd.host.auth "uses" "" "Minor"
@@ -426,6 +429,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.data_plane
+            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.events
             include restactd.host.wasm_exec
@@ -443,6 +447,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
+            include restactd.host.preconditions
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
