@@ -6,9 +6,9 @@
 # gates both tools out of discovery AND out of the call layer. This suite deploys JS verbs, so
 # (unlike m1-resources.sh) it requires the js-runner, same as m0-bridge.sh.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

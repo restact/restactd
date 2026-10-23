@@ -22,14 +22,14 @@
 # unenriched fallback has no `outputSchema` key whatsoever (see tools.rs's
 # `discovered_route_falls_back_to_permissive_schema_when_lookup_misses` unit test). So round 1
 # below asserts `outputSchema != null` rather than a non-permissive shape. Round 2 (env
-# override) uses the SAME `scripts/fixtures/m5.openapi.yaml` fixture m5-affordances.sh already
+# override) uses the SAME `fixtures/m5.openapi.yaml` fixture m5-affordances.sh already
 # relies on, whose demo:greet DOES have a non-permissive inputSchema (a real `name: string`
 # property) — a shape the host's own generated document could never produce, so seeing it
 # proves the env doc won, not the advertised one.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin
@@ -40,7 +40,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-FIXTURE="scripts/fixtures/m5.openapi.yaml"
+FIXTURE="fixtures/m5.openapi.yaml"
 
 # Same idiom as m5-affordances.sh's GREET_JS (self-contained per suite, not shared — see this
 # workspace's convention of each milestone script inlining its own fixture sources): a function

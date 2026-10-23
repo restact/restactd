@@ -11,11 +11,11 @@
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
 # recorded (`stop_host`) — it deliberately has no by-pattern kill.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 M9R_PORT="${M9R_PORT:-18194}"
 BASE="http://127.0.0.1:$M9R_PORT"
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

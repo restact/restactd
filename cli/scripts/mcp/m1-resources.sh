@@ -9,9 +9,9 @@
 # passes RESTACT_JS_RUNNER_WASM regardless (lib.sh), so this is a documented non-dependency, not a
 # workaround.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

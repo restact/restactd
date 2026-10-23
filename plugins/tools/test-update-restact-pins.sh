@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-update-mcp-pins.sh — fixture-driven dry-run test for update-mcp-pins.sh
+# test-update-restact-pins.sh — fixture-driven dry-run test for update-restact-pins.sh
 # (no network access: it points --checksums-file at
 # tools/testdata/checksums-fixture.txt and --pins-file at a scratch temp
 # file). Run directly, or via `make plugins-check` (wired from lint-skills.sh).
@@ -8,13 +8,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-UPDATER="$REPO_ROOT/plugins/tools/update-mcp-pins.sh"
+UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
 FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
 TAG="v9.9.9-fixture"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-PINS="$TMP/restact-mcp-pins.env"
+PINS="$TMP/restact-pins.env"
 
 FAILURES=0
 fail() {
@@ -96,7 +96,7 @@ fi
 # IS `dest` for every real caller — the old code's unconditional `mv` of a
 # file onto itself failed and, under `set -e`, killed the whole script after
 # a successful download.) Faked via a PATH shim (following
-# test-restact-mcp-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
+# test-restact-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
 # the real PATH that "downloads" by copying the fixture checksums.txt into
 # whatever `--dir` it's told, so no network call happens and `command -v gh`
 # still resolves to something.
@@ -131,7 +131,7 @@ else
 fi
 
 if [ "$FAILURES" -gt 0 ]; then
-  echo "test-update-mcp-pins: $FAILURES failure(s)" >&2
+  echo "test-update-restact-pins: $FAILURES failure(s)" >&2
   exit 1
 fi
-echo "test-update-mcp-pins: all checks passed"
+echo "test-update-restact-pins: all checks passed"

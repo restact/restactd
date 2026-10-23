@@ -5,14 +5,14 @@
 #
 # Drives ONLY shipped plugin scripts (discover/verify/mint/deploy/invoke/preflight)
 # plus the Codex/Cursor installer's lock semantics, plus (M5) the restact-client
-# plugin's bundled MCP bridge: builds `restact-mcp`, runs
-# plugins/restact-client/mcp/restact-mcp-bootstrap.sh with RESTACT_MCP_BOOTSTRAP_BIN
+# plugin's bundled MCP bridge: builds `restact`, runs
+# plugins/restact-client/mcp/restact-bootstrap.sh with RESTACT_MCP_BOOTSTRAP_BIN
 # pointing at it (the same short-circuit a dev checkout or CI would use — no
 # network download in this suite), and drives it as an MCP client over stdio.
 # Starts its own host with auth ON (HS256) and RESTACT_OBJECT_BINDING=strict —
 # the pickiest client-visible mode.
 #
-# Prereqs: the host + restact-mcp build (cargo), the JS runner TCB exists
+# Prereqs: the host + restact build (cargo), the JS runner TCB exists
 # (scripts/build-js-runner.sh) — the deploy tests upload text/javascript — and
 # jq is on PATH for the MCP JSON-RPC assertions.
 set -u
@@ -44,7 +44,7 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restactd -p restact-mcp || exit 1
+cargo build -p restactd -p restact || exit 1
 DATA_DIR="$(mktemp -d)"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
@@ -146,15 +146,15 @@ two="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
 case "$one" in *'"count":1'*) ok "first POST -> $one" ;; *) bad "first POST -> $one" ;; esac
 case "$two" in *'"count":2'*) ok "second POST -> $two" ;; *) bad "second POST -> $two" ;; esac
 
-say "restact MCP bridge (restact-mcp): bootstrap script + stdio JSON-RPC round-trip"
-MCP_BIN="$ROOT/target/debug/restact-mcp"
-BOOTSTRAP="$ROOT/plugins/restact-client/mcp/restact-mcp-bootstrap.sh"
+say "restact MCP bridge (restact mcp): bootstrap script + stdio JSON-RPC round-trip"
+MCP_BIN="$ROOT/target/debug/restact"
+BOOTSTRAP="$ROOT/plugins/restact-client/mcp/restact-bootstrap.sh"
 MCP_STDERR_LOG="$DATA_DIR/mcp-stderr.log"
 
 if [ -x "$MCP_BIN" ]; then
-  ok "restact-mcp built at $MCP_BIN"
+  ok "restact built at $MCP_BIN"
 else
-  bad "restact-mcp not built at $MCP_BIN"
+  bad "restact not built at $MCP_BIN"
 fi
 
 # RESTACT_MCP_BOOTSTRAP_BIN short-circuits the bootstrap straight to our locally
@@ -167,7 +167,7 @@ coproc MCP {
   env RESTACT_MCP_BOOTSTRAP_BIN="$MCP_BIN" \
       RESTACT_MCP_HOST_URL="$B" \
       RESTACT_MCP_BEARER="$TOKEN" \
-      "$BOOTSTRAP" 2>"$MCP_STDERR_LOG"
+      "$BOOTSTRAP" mcp 2>"$MCP_STDERR_LOG"
 }
 # bash's coproc machinery owns MCP_PID and UNSETS it when the coprocess
 # terminates — under `set -u` a bare "$MCP_PID" in teardown then aborts the

@@ -13,8 +13,8 @@
 # second marketplace.json anywhere under plugins/ would shadow it), the
 # vendored sources.lock is current, (if shellcheck is installed) every
 # plugins/**/*.sh passes shellcheck, and the mcp/restact-mcp-pins.env updater's
-# fixture test (tools/test-update-mcp-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-restact-mcp-bootstrap.sh) pass, and
+# fixture test (tools/test-update-restact-pins.sh) and the MCP bootstrap's
+# decision-logic fixture test (tools/test-restact-bootstrap.sh) pass, and
 # sources.lock's merge behaviour (tools/test-lock-merge.sh): different docs
 # merge cleanly, the same doc conflicts, a malformed lock fails --check-lock.
 set -uo pipefail
@@ -185,13 +185,13 @@ fi
 "$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
 
 # --- mcp/restact-mcp-pins.env updater fixture test (M4) -------------------------
-"$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-update-restact-pins.sh" || FAILURES=$((FAILURES + 1))
 
 # --- sources.lock merge behaviour (restact#590) --------------------------------
 "$REPO_ROOT/plugins/tools/test-lock-merge.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
-"$REPO_ROOT/plugins/tools/test-restact-mcp-bootstrap.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-restact-bootstrap.sh" || FAILURES=$((FAILURES + 1))
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

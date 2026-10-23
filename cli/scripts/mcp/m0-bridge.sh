@@ -2,9 +2,9 @@
 # M0 — bridge core. Discovery → tools/list, invoke → tools/call, RFC 9457 problems → MCP tool
 # errors. Needs the restactd build + js-runner (repo root).
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

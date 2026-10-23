@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Shared black-box helpers for restact-mcp milestone suites — adapted from
+# Shared black-box helpers for the `restact mcp` milestone suites — adapted from
 # the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
 # MCP-over-stdio layer, since restact-mcp's black box is a JSON-RPC bridge, not an HTTP host: a
 # milestone script starts the reference host, seeds it via curl, then drives the bridge as an
 # MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
 set -u
 
-# restact-mcp lives at mcp/ in the restact workspace (vendored, not a sibling checkout — see
-# mcp/CLAUDE.md); resolve the repo root from THIS file's own location (`${BASH_SOURCE[0]}`,
-# not `$0`, since every suite `cd`s into mcp/ before sourcing this file) so HOST_BIN/
+# The bridge is `restact mcp`, a subcommand of the restact CLI (cli/src/mcp/, see cli/CLAUDE.md);
+# resolve the repo root from THIS file's own location (`${BASH_SOURCE[0]}`, not `$0`, since every
+# suite `cd`s into cli/scripts/mcp/ before sourcing this file) so HOST_BIN/
 # JS_RUNNER_WASM default correctly regardless of the caller's cwd.
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restactd}"
-# restact-mcp is a workspace member, so `cargo build -p restact-mcp` lands its binary in the
-# shared WORKSPACE target/ (repo root), not mcp/target/.
-VBIN="${VBIN:-$REPO_ROOT/target/debug/restact-mcp}"
+# The restact CLI is a workspace member, so `cargo build -p restact` lands its binary in the
+# shared WORKSPACE target/ (repo root). Suites launch it as `"$VBIN" mcp ...`.
+VBIN="${VBIN:-$REPO_ROOT/target/debug/restact}"
+# Extra `restact mcp` flags (--context, --url) for the next mcp_start; reset by mcp_stop.
+MCP_ARGS=()
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (shared with scripts/).
 . "$REPO_ROOT/scripts/lib/test-host.sh"
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
@@ -181,7 +183,7 @@ mcp_start() {
   MCP_STDERR_LOG=$(mktemp)
   MCP_ID=0
   NOTIFS=()
-  coproc MCP { env "$@" "$VBIN" 2>>"$MCP_STDERR_LOG"; }
+  coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }
   printf '%s\n' \
     '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}' \
     >&"${MCP[1]}"
@@ -189,6 +191,9 @@ mcp_start() {
   if ! read -r -t 10 -u "${MCP[0]}" line; then
     BODY=""
     MCP_ERR="timeout"
+    # Say why, once: a bridge that exits at startup (a missing subcommand, a refused config) otherwise
+    # shows up only as a wall of unexplained assertion failures.
+    echo "restact mcp gave no initialize response; its stderr: $(head -c 300 "$MCP_STDERR_LOG" 2>/dev/null)" >&2
     return 1
   fi
   BODY="$line"
@@ -206,6 +211,9 @@ mcp_start() {
 # MCP_ERR="timeout".
 mcp_req() {
   local method="$1" params="$2"
+  # The bridge process is gone (bash unsets MCP_PID when the coproc is reaped): a counted failure
+  # for the caller's assertion, not an unbound-variable abort of the whole suite.
+  if [ -z "${MCP_PID:-}" ]; then BODY=""; MCP_ERR="timeout"; return 1; fi
   MCP_ID=$((MCP_ID + 1))
   local req_json
   req_json=$(jq -nc --argjson id "$MCP_ID" --arg method "$method" --argjson params "$params" \
@@ -247,6 +255,7 @@ mcp_req() {
 mcp_wait_notification() {
   local method="$1" secs="${2:-5}"
   local n
+  [ -n "${MCP_PID:-}" ] || return 1   # the bridge process is gone
   for n in "${NOTIFS[@]}"; do
     if printf '%s' "$n" | jq -e --arg m "$method" '.method == $m' >/dev/null 2>&1; then
       return 0
@@ -275,6 +284,7 @@ mcp_stop() {
     wait "$pid" 2>/dev/null
   fi
   MCP_PID=""
+  MCP_ARGS=()
   [ -n "$MCP_STDERR_LOG" ] && rm -f "$MCP_STDERR_LOG"
   MCP_STDERR_LOG=""
 }

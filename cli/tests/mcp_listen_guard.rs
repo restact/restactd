@@ -23,7 +23,8 @@ struct Run {
 }
 
 fn run(listen: &str, ack: bool) -> Run {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-mcp"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
+    cmd.arg("mcp");
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         // Unreachable host: startup tolerates it (lazy re-resolution) and nothing here

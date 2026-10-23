@@ -9,9 +9,9 @@
 # and the deploy_verb `host` arg — all transport-orthogonal, so it runs over the existing stdio
 # coproc client rather than HTTP.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin
@@ -191,9 +191,9 @@ BRIDGE_LOG=""
 start_http_bridge() {
   local port="$1"
   shift
-  test_host_kill_port "$port" 'restact-mcp*'   # a stale bridge would satisfy wait_http_listening
+  test_host_kill_port "$port" 'restact*'   # a stale bridge would satisfy wait_http_listening
   BRIDGE_LOG=$(mktemp)
-  env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" >"$BRIDGE_LOG" 2>&1 &
+  env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" mcp >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!
   if wait_http_listening "127.0.0.1:$port"; then
     return 0

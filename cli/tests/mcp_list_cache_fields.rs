@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-const DISCOVERY: &str = include_str!("../../cli/tests/fixtures/discovery-real.json");
+const DISCOVERY: &str = include_str!("fixtures/discovery-real.json");
 
 /// A minimal stub host: discovery at `/.well-known/restact`, an empty object listing under
 /// `/v1`, 404 for anything else. Returns its base URL.
@@ -59,7 +59,8 @@ fn stub_host() -> String {
 /// after the handshake closure runs. Returns the responses keyed by request id.
 fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     let host = stub_host();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_restact-mcp"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
+        .arg("mcp")
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RESTACT_MCP_HOST_URL", host)

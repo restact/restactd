@@ -11,12 +11,12 @@
 #
 # Port/kill discipline: own ports, killed only by the PID recorded (`stop_host`, STUB_PID).
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 M10_PORT="${M10_PORT:-18195}"
 M10_STUB_PORT="${M10_STUB_PORT:-18196}"
 BASE="http://127.0.0.1:$M10_PORT"
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

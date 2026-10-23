@@ -21,7 +21,8 @@ const BEARER_SENTINEL: &str = "SENTINEL-BEARER-5b2d8e4a";
 
 /// Runs one stdio MCP session and returns `(non-JSON stdout lines, stderr)`.
 fn session_output(rust_log: &str) -> (Vec<String>, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_restact-mcp"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
+        .arg("mcp")
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RUST_LOG", rust_log)

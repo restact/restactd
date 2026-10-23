@@ -10,7 +10,7 @@ use serde_json::json;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const DISCOVERY: &str = include_str!("../../cli/tests/fixtures/discovery-real.json");
+const DISCOVERY: &str = include_str!("fixtures/discovery-real.json");
 
 /// Answers discovery and `/openapi.json`; anything else is 404.
 async fn host() -> MockHost {
@@ -44,7 +44,8 @@ fn openapi_hits(h: &MockHost) -> usize {
 async fn run_bridge(with_proxy: bool) -> (MockHost, MockHost) {
     let target = host().await;
     let proxy = host().await;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-mcp"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
+    cmd.arg("mcp");
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RESTACT_MCP_HOST_URL", &target.url)

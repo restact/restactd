@@ -8,11 +8,11 @@
 # recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' by-path kill
 # lines would take down every other agent's host and bridge on a shared box).
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 M9_PORT="${M9_PORT:-18192}"
 BASE="http://127.0.0.1:$M9_PORT"
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin

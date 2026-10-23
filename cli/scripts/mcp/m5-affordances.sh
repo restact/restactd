@@ -32,9 +32,9 @@
 # override. Round 2 below was updated accordingly (outputSchema present, spec resource listed);
 # see m6-advertised-openapi.sh for the suite dedicated to the resolution chain itself.
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin
@@ -45,7 +45,7 @@ require_js_runner
 test_host_kill_port
 test_host_preflight
 
-FIXTURE="scripts/fixtures/m5.openapi.yaml"
+FIXTURE="fixtures/m5.openapi.yaml"
 
 # -- JS verb sources (same "parse input, fall back to {}" idiom as m0-bridge.sh's GREET_JS) ----
 
@@ -113,7 +113,7 @@ assert_openapi_startup_fails_fast() {
   mkfifo "$fifo"
   exec 3<>"$fifo"
   timeout 5 env RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_OPENAPI="$openapi_val" \
-    "$VBIN" <&3 >/dev/null 2>&1
+    "$VBIN" mcp <&3 >/dev/null 2>&1
   badrc=$?
   exec 3<&-
   rm -f "$fifo"

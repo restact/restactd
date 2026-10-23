@@ -9,9 +9,9 @@
 # (see the M3 task brief: single track, BLOCKED/NEEDS_CONTEXT if the bridge were
 # missing something).
 set -u
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
-. scripts/lib.sh
+. ./lib.sh
 
 require_jq
 require_host_bin
