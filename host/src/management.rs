@@ -144,6 +144,12 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
+/// What an accepted deploy debits from the tenant's quota: the flat `DEPLOY_FUEL`, or the
+/// fuel the source validation actually consumed when that is more (ADR-0123).
+fn deploy_debit(info: &crate::wasm_exec::DeployInfo) -> u64 {
+    DEPLOY_FUEL.max(info.validate_fuel)
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -862,7 +868,7 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
@@ -1068,9 +1074,10 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    if result.is_ok() {
+    if let Ok(info) = &result {
         // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
-        state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+        // A refused deploy (422/503) debits nothing: restact#541.
+        state.exec.quota_debit(principal.label(), deploy_debit(info));
     }
     match result {
         Ok(info) => {
@@ -1115,6 +1122,9 @@ async fn upload_module_inner(
             format!("no runtime for source language '{l}'"),
             &p.verb,
         ),
+        Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
+            crate::http_util::validation_timeout_problem(&p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
@@ -1475,13 +1485,16 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
+            // The in-flight wasm permit for this validation is held by the caller
+            // (`lib.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
                 state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
             } else {
                 state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
             };
-            if matches!(put_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused replace debits nothing: restact#541.
+            if let Some(Ok(info)) = &put_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match put_result {
                 Some(Ok(info)) => {
@@ -1512,6 +1525,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
@@ -1615,6 +1631,9 @@ fn property_op_locked(
                 }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1793,8 +1812,9 @@ fn property_op_locked(
                 deployed_by.clone(),
                 via.clone(),
             );
-            if matches!(rollback_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused rollback debits nothing: restact#541.
+            if let Some(Ok(info)) = &rollback_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match rollback_result {
                 Some(Ok(info)) => {
@@ -1823,6 +1843,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }

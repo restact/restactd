@@ -51,6 +51,7 @@ not accept deployment this way, and do not retry.
 | `413` | module/source over the size cap |
 | `415` | `unsupported-language` — no runner registered for that `Content-Type` |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
+| `503` | `unavailable` + `Retry-After` — the syntax check timed out (host busy / very large source); nothing stored, the source was not judged: retry the same upload |
 
 ## Coupled binding modes (check `service.objectBinding`)
 
