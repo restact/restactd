@@ -4397,6 +4397,25 @@ mod tests {
         assert_eq!(store.blob_reads(), reads, "a policy-only change must not re-read its code");
     }
 
+    /// The same-code shortcut also covers a record whose persisted `imports` is empty (a
+    /// component with no imports): no blob read, and the route still resolves after reload.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_no_import_code() {
+        let bytes = wat::parse_str(r#"(component (core module (func (export "f"))))"#).expect("wat");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("noimp:run", &bytes, deploy_opts()).expect("deploy");
+        let rec = store.deployments().expect("records").into_iter().find(|r| r.route == "noimp:run").expect("record");
+        assert!(rec.imports.is_empty(), "the fixture component imports nothing");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("noimp:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged no-import record must not re-read its code");
+        assert!(node_b.resolve_kind("noimp:run").is_some(), "the route still resolves after reload");
+    }
+
     /// Reconciles are serialized: a periodic reconcile that began with an older snapshot cannot
     /// outrank, or be outranked by, a peer-notification reload of a newer record.
     #[test]

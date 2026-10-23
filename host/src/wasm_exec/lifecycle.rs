@@ -425,7 +425,8 @@ impl WasmtimeExecutor {
     /// (the registry keeps a tombstone until the next reconcile), and a drop candidate is
     /// re-checked against the store. A verb that is in the store is never dropped.
     /// Per tick this reads the deployments table once, plus one indexed single-row read per
-    /// registry entry the snapshot lacks, plus the code blob of a record whose code changed.
+    /// registry entry the snapshot lacks, plus each distinct changed code blob once, however many
+    /// records point at it (a record whose registered code is unchanged reads none).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_all(&self) {
         let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
@@ -471,7 +472,8 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// Index a single deployment record into the registry: read its blob, index it, and
+    /// Index a single deployment record into the registry: read its blob (unless the registered
+    /// entry already runs this code, which needs no read), index it, and
     /// (for a source-language verb) ensure its interpreter runtime is registered. The
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
