@@ -154,7 +154,19 @@ async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<
     (s, String::from_utf8_lossy(&bytes).to_string())
 }
 
+/// The sweeps run at `base + 10k`. Schedules are created after this is read and stamp
+/// `last_fired` with the clock then, so the base sits well ahead of it: a clock second that
+/// ticks over during setup (slow on Fs) must not leave a schedule short of due.
+fn base_time() -> u64 {
+    crate::store::now_unix() + 30
+}
+
+/// The PostgreSQL leg shares one database across the tests, and `RegState::new` loads every
+/// row in it: the tests take turns and each starts from an empty registration table.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 struct Fx {
+    _turn: std::sync::MutexGuard<'static, ()>,
     st: Arc<AppState>,
     coord: Arc<HoldCoord>,
     store: Arc<dyn Store>,
@@ -162,6 +174,10 @@ struct Fx {
 }
 
 fn fx(leg: &Leg, runner: &str) -> Fx {
+    let turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for r in leg.store.registrations().expect("registrations") {
+        leg.store.delete_registration(&r.id).expect("clear registrations");
+    }
     let tok = token("alice");
     let coord = Arc::new(HoldCoord {
         inner: leg.inner.clone(),
@@ -187,7 +203,7 @@ fn fx(leg: &Leg, runner: &str) -> Fx {
     crate::bootstrap::bootstrap_js_runner(&st, runner);
     let st = Arc::new(st);
     coord.state.set(Arc::downgrade(&st)).ok();
-    Fx { st, coord, store: leg.store.clone(), tok }
+    Fx { _turn: turn, st, coord, store: leg.store.clone(), tok }
 }
 
 impl Fx {
@@ -220,14 +236,17 @@ impl Fx {
 
 /// Two schedules due together; the one fired first deletes the other mid-sweep. Returns the
 /// survivor's and the victim's (schedule id, root) after the sweep.
-async fn race(f: &Fx, t0: u64) -> ((String, &'static str), (String, &'static str), usize) {
-    let a = f.schedule("sda").await;
-    let b = f.schedule("sdb").await;
+async fn race(f: &Fx, t0: u64) -> ((String, String), (String, String), usize) {
+    // Fresh object roots per run: the PostgreSQL leg's objects outlive a test.
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let (ra, rb) = (format!("sda{n}"), format!("sdb{n}"));
+    let a = f.schedule(&ra).await;
+    let b = f.schedule(&rb).await;
     f.coord.armed.store(true, Ordering::SeqCst);
     let fired = crate::registrations::fire_due_schedules(&f.st, t0 + 10).await;
     let (victim, status) = f.coord.deleted.lock().unwrap().clone().expect("the hold point fired: a firing took a write lock and deleted the other schedule");
     assert_eq!(status, StatusCode::NO_CONTENT, "the DELETE during the sweep answers 204");
-    let (survivor, v_root, s_root) = if victim == a { (b, "sda", "sdb") } else { (a, "sdb", "sda") };
+    let (survivor, v_root, s_root) = if victim == a { (b, ra, rb) } else { (a, rb, ra) };
     ((survivor, s_root), (victim, v_root), fired)
 }
 
@@ -237,7 +256,7 @@ async fn a_schedule_deleted_mid_sweep_is_not_restored_to_the_live_table() {
     for leg in legs() {
         eprintln!("backend: {}", leg.name);
         let f = fx(&leg, &runner);
-        let t0 = crate::store::now_unix();
+        let t0 = base_time();
         let ((survivor, _), (victim, _), _) = race(&f, t0).await;
         assert!(!f.st.regs.live.read().unwrap().contains_key(&victim), "[{}] the deleted schedule is back in the live table", leg.name);
         assert!(f.st.regs.live.read().unwrap().contains_key(&survivor), "[{}] control: the other schedule stays live", leg.name);
@@ -252,7 +271,7 @@ async fn a_schedule_deleted_mid_sweep_leaves_no_row_in_the_store() {
     for leg in legs() {
         eprintln!("backend: {}", leg.name);
         let f = fx(&leg, &runner);
-        let t0 = crate::store::now_unix();
+        let t0 = base_time();
         let ((survivor, _), (victim, _), _) = race(&f, t0).await;
         let ids = f.stored_ids();
         assert!(!ids.contains(&victim), "[{}] the deleted schedule's row was written back to the store: {ids:?}", leg.name);
@@ -266,16 +285,16 @@ async fn a_schedule_deleted_mid_sweep_never_fires_again() {
     for leg in legs() {
         eprintln!("backend: {}", leg.name);
         let f = fx(&leg, &runner);
-        let t0 = crate::store::now_unix();
+        let t0 = base_time();
         let ((_, s_root), (_, v_root), fired) = race(&f, t0).await;
         assert_eq!(fired, 1, "[{}] the sweep fired a schedule that was deleted (204) before its claim", leg.name);
-        assert_eq!(f.count(s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
-        assert_eq!(f.count(v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
+        assert_eq!(f.count(&s_root).await.as_deref(), Some("1"), "[{}] control: the survivor fired once", leg.name);
+        assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran during the sweep", leg.name);
         for k in [20, 30, 40] {
             let n = crate::registrations::fire_due_schedules(&f.st, t0 + k).await;
             assert_eq!(n, 1, "[{}] sweep at +{k}s: only the surviving schedule fires", leg.name);
         }
-        assert_eq!(f.count(v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
+        assert_eq!(f.count(&v_root).await, None, "[{}] the deleted schedule's target ran on a later sweep", leg.name);
     }
 }
 
@@ -285,7 +304,7 @@ async fn a_host_restarted_after_the_race_does_not_load_the_deleted_schedule() {
     for leg in legs() {
         eprintln!("backend: {}", leg.name);
         let f = fx(&leg, &runner);
-        let t0 = crate::store::now_unix();
+        let t0 = base_time();
         let ((survivor, _), (victim, _), _) = race(&f, t0).await;
         // A restart rebuilds the registry from the store, exactly as `RegState::from_env` does.
         let reloaded = RegState::new(leg.store.clone(), true, 10, 32, 32, 1000);

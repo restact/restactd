@@ -574,16 +574,21 @@ async fn registration_item(
     match method {
         Method::GET => axum::Json(record_json(&rec)).into_response(),
         Method::DELETE => {
-            if let Err(e) = state.regs.store.delete_registration(&rec.id) {
-                // R3-I1 (review-F2.md round 3): same generic-body treatment as
-                // the create path above.
-                return crate::management::store_error_problem(
-                    "remove a schedule/subscription",
-                    &e.to_string(),
-                    noun,
-                );
+            // The store row and the live entry go under one live write lock, so a schedule
+            // sweep's claim (which holds it too) cannot write the row back after this.
+            {
+                let mut live = state.regs.live.write_safe();
+                if let Err(e) = state.regs.store.delete_registration(&rec.id) {
+                    // R3-I1 (review-F2.md round 3): same generic-body treatment as
+                    // the create path above.
+                    return crate::management::store_error_problem(
+                        "remove a schedule/subscription",
+                        &e.to_string(),
+                        noun,
+                    );
+                }
+                live.remove(&rec.id);
             }
-            state.regs.live.write_safe().remove(&rec.id);
             state.regs.sub_last_fired.lock_safe().remove(&rec.id);
             // Propagate the removal to peer nodes (ADR-0050); no-op single-node.
             state.coordinator.notify_registration_change();
@@ -769,13 +774,23 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
         // `last_fired` — in-process this single node always wins; on PostgreSQL a
         // compare-and-swap on `prev` means exactly ONE node fires each due row, so a
         // schedule fires once cluster-wide rather than once per node.
-        match state.coordinator.claim_schedule(&rec, prev) {
+        // The live write lock spans the presence re-check, the claim and the insert (never
+        // the firing), and DELETE holds the same lock across its store removal. So a delete
+        // either lands before this block, and the schedule is skipped with no row written, or
+        // after it, and removes the row and the entry this block wrote.
+        let claim = {
+            let mut live = state.regs.live.write_safe();
+            if !live.contains_key(&rec.id) {
+                continue;
+            }
+            let r = state.coordinator.claim_schedule(&rec, prev);
+            if matches!(r, Ok(true)) {
+                live.insert(rec.id.clone(), rec.clone());
+            }
+            r
+        };
+        match claim {
             Ok(true) => {
-                state
-                    .regs
-                    .live
-                    .write_safe()
-                    .insert(rec.id.clone(), rec.clone());
                 let payload = serde_json::json!({
                     "event": "schedule",
                     "schedule": rec.id,
