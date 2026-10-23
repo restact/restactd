@@ -4,7 +4,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     model {
         client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"
         author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"
-        agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"
+        agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"
         idp = softwareSystem "OIDC provider" "Issues the JWTs the host verifies against its JWKS." "External"
         postgres = softwareSystem "PostgreSQL" "Optional shared object, blob and registry store." "External"
         origins = softwareSystem "External HTTP services" "Origins that verbs reach through mediated egress." "External"
@@ -103,7 +103,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             }
         }
 
-        mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
+        mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
                 bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"

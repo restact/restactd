@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "restact": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/mcp/restact-mcp-bootstrap.sh"
+      "command": "${CLAUDE_PLUGIN_ROOT}/mcp/restact-bootstrap.sh",
+      "args": ["mcp"]
     }
   }
 }

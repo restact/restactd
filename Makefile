@@ -182,6 +182,8 @@ check-old-name: ## Fail if a retired name (slash-form protocol name, old host cr
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
 	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
+	@out=$$(git grep -nIP 'restact-mcp(?!:|-blackbox)' -- '*.sh' '*.json' ':!scripts/rebrand' ':!scripts/check-old-name-selftest.sh' ':!spec/decisions' | grep -v 'serverInfo'; [ $$? -le 1 ]) || exit 2; \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
 
 .PHONY: check-old-name-selftest
 check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not (restact#486)

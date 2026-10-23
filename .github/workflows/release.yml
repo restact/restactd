@@ -1,19 +1,19 @@
-# Release the `restact-mcp` MCP bridge (mcp/, vendored by a sibling milestone) as
-# prebuilt binaries attached to a GitHub Release, for every `v*` tag.
+# Release the `restact` client CLI (cli/, whose `restact mcp` subcommand is the MCP
+# bridge) as prebuilt binaries attached to a GitHub Release, for every `v*` tag.
 #
 # The restact-client plugin's MCP bootstrap (plugins/restact-client/mcp/
-# restact-mcp-bootstrap.sh) downloads one of these tarballs by target triple,
+# restact-bootstrap.sh) downloads one of these tarballs by target triple,
 # verifies it against the sha256 pinned in
-# plugins/restact-client/mcp/restact-mcp-pins.env, and falls back to
+# plugins/restact-client/mcp/restact-pins.env, and falls back to
 # `cargo install --git` (HEAD, or the pinned tag if one exists) if the pin is
 # empty (pre-first-release) or the download/verify fails. This
 # workflow only produces the release side; the pins file is refreshed
-# separately by running plugins/tools/update-mcp-pins.sh <tag> after a release
+# separately by running plugins/tools/update-restact-pins.sh <tag> after a release
 # publishes (see "Release ritual" in plugins/README.md) — deliberately not
 # automated here, so a human reviews the sha diff before it's trusted.
 #
 #   build   — matrix: native build (no cross toolchain) for three targets, each
-#             packaged as restact-mcp-<tag>-<target>.tar.gz.
+#             packaged as restact-<tag>-<target>.tar.gz.
 #   release — aggregates the three tarballs, generates ONE checksums.txt
 #             (`sha256sum` format), and attaches everything to the GitHub
 #             Release for the tag.
@@ -60,23 +60,23 @@ jobs:
         with:
           save-if: false
 
-      - name: Build restact-mcp (release)
-        run: cargo build --release --target ${{ matrix.target }} -p restact-mcp
+      - name: Build restact (release)
+        run: cargo build --release --target ${{ matrix.target }} -p restact
 
       - name: Package tarball
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME//\//-}"
           target="${{ matrix.target }}"
-          stage="dist/restact-mcp-${tag}-${target}"
+          stage="dist/restact-${tag}-${target}"
           mkdir -p "$stage"
-          cp "target/${target}/release/restact-mcp" "$stage/"
-          # mcp/README.md ships with the vendored restact-mcp crate (a sibling
-          # milestone); it should always be present by release time.
-          if [ -f mcp/README.md ]; then
-            cp mcp/README.md "$stage/"
+          cp "target/${target}/release/restact" "$stage/"
+          # The bridge README ships with the CLI (cli/docs/mcp/README.md); it
+          # should always be present by release time.
+          if [ -f cli/docs/mcp/README.md ]; then
+            cp cli/docs/mcp/README.md "$stage/"
           else
-            echo "warning: mcp/README.md not found — packaging without it" >&2
+            echo "warning: cli/docs/mcp/README.md not found — packaging without it" >&2
           fi
           # Include a root LICENSE file if/when one exists; none does today.
           for f in LICENSE LICENSE.md LICENSE.txt; do
@@ -85,12 +85,12 @@ jobs:
               break
             fi
           done
-          tar -czf "restact-mcp-${tag}-${target}.tar.gz" -C dist "restact-mcp-${tag}-${target}"
+          tar -czf "restact-${tag}-${target}.tar.gz" -C dist "restact-${tag}-${target}"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: restact-mcp-${{ matrix.target }}
-          path: restact-mcp-*-${{ matrix.target }}.tar.gz
+          name: restact-${{ matrix.target }}
+          path: restact-*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   release:
@@ -103,7 +103,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: restact-mcp-*
+          pattern: restact-*
           path: dist
           merge-multiple: true
 

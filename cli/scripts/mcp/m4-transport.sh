@@ -186,7 +186,7 @@ wait_http_listening() {
 BRIDGE_PID=""
 BRIDGE_LOG=""
 
-# start_http_bridge <port> [ENV=VAL ...] -> launches restact-mcp with RESTACT_MCP_LISTEN=127.0.0.1:
+# start_http_bridge <port> [ENV=VAL ...] -> launches `restact mcp` with RESTACT_MCP_LISTEN=127.0.0.1:
 # <port> in the background and waits for the listener to come up.
 start_http_bridge() {
   local port="$1"

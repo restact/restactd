@@ -5,7 +5,7 @@ Developer, build, and black-box test scripts. Run them from the **repository roo
 
 ### One port knob: `RESTACT_TEST_PORT`
 
-Every suite (and `mcp/scripts/m*.sh`) binds its host to `127.0.0.1:$RESTACT_TEST_PORT` (default
+Every suite (and `cli/scripts/mcp/m*.sh`) binds its host to `127.0.0.1:$RESTACT_TEST_PORT` (default
 `8080`, so CI is unchanged) and curls the same port. Where something else owns `:8080` (e.g. the
 k3d load balancer on the dev box), pick a free port: `RESTACT_TEST_PORT=9181 ./scripts/spike-smoke.sh`
 (`RESTACT_CONFORMANCE_PORT` remains an alias for `conformance-test.sh`; seed/demo scripts default
@@ -17,11 +17,11 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
   that is not a restactd, instead of the suite waiting out its healthz timeout against it.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
-  `mcp/scripts/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
+  `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host `RESTACT_SPIKE_DELEG_PORT` (8087), `egress-test.sh` (OS-chosen),
   `checkpoint-test.sh` (8085), `reset-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9*`/`m10` suites keep their dedicated ports.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`.
-- `mcp/scripts/m4-transport.sh` also needs `HTTP_PORT` (18080) free; it reaps a stale `restact-mcp` bridge there.
+- `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free; it reaps a stale `restact mcp` bridge there.
 
 ## Setup & build
 

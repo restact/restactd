@@ -1,14 +1,14 @@
-# restact-mcp
+# restact mcp
 
 > Every REST:ACT verb is an MCP tool — and an agent that's missing a tool can forge one.
 
-**restact-mcp** is the MCP bridge for [REST:ACT](https://github.com/stackumi/restactd) hosts,
+**`restact mcp`** is the MCP bridge for [REST:ACT](https://github.com/stackumi/restactd) hosts,
 plus the demo that motivates it: an agent that, mid-task, notices the tool it needs doesn't
 exist, **writes it as a verb, deploys it, and uses it** — capability-confined, metered, and
 policy-gated the whole way by the host.
 
 MCP standardizes how an agent *discovers and calls* the functionality a service chose to expose;
-REST:ACT standardizes how a caller *installs new functionality into* a service, safely. restact-mcp
+REST:ACT standardizes how a caller *installs new functionality into* a service, safely. `restact mcp`
 is the mechanical bridge between the two — written **once for every REST:ACT host in existence**,
 because the discovery document is uniform. Point it at the reference host, at
 [sigilverse](https://github.com/cognitivegears/sigilverse), or at any compliant server, and the
@@ -54,7 +54,7 @@ effects.
 
 ## Agent affordances
 
-An agent that connects to restact-mcp cold — no repo, no prior knowledge of REST:ACT — gets more
+An agent that connects to `restact mcp` cold — no repo, no prior knowledge of REST:ACT — gets more
 than a bare tool list: `initialize`'s `instructions` give a spec-first numbered recipe (read the
 OpenAPI spec resource FIRST, then read/write object data with the built-in data-plane tools, then
 invoke domain-logic verb tools, then — when deploy is allowed — forge one) and name both the
@@ -121,10 +121,10 @@ the reference host
 ## Build & test
 
 ```sh
-cargo build -p restact-mcp              # build the bridge
-cargo test -p restact-mcp               # unit tests only; black-box milestone suites are make mcp-black-box
-cargo clippy -p restact-mcp --all-targets -- -D warnings   # strict lints
-cargo run -p restact-mcp                # start the bridge on stdio against $RESTACT_MCP_HOST_URL
+cargo build -p restact                  # build the CLI, bridge included (feature `mcp`, on by default)
+cargo test -p restact                   # unit tests only; black-box milestone suites are make mcp-black-box
+cargo clippy -p restact --all-targets -- -D warnings   # strict lints
+cargo run -p restact -- mcp             # start the bridge on stdio against $RESTACT_MCP_HOST_URL
 ```
 
 The demo (M3) needs a running REST:ACT host — `cargo build -p restactd` from the workspace
@@ -168,8 +168,10 @@ one-time local setup cost, not a per-push one.
 
 **Host(s)**
 
-- `RESTACT_MCP_HOST_URL` — base URL of the single REST:ACT host to bridge (default
-  `http://127.0.0.1:8080`). Ignored when `RESTACT_MCP_HOSTS` is set.
+- `RESTACT_MCP_HOST_URL` — base URL of the single REST:ACT host to bridge (default `http://127.0.0.1:8080`). Ignored when
+  `RESTACT_MCP_HOSTS` is set. When this, `RESTACT_MCP_HOSTS` and every `RESTACT_MCP_BEARER*` variable
+  are unset, the host URL and bearer come from the selected `restact` context (`--context`, `--url`),
+  and the context's token goes only to that context's own origin.
 - `RESTACT_MCP_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
   **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each name must match
   `^[a-zA-Z0-9_-]{1,32}$`; duplicate names and empty names/URLs are startup errors. **Any** named
@@ -240,7 +242,7 @@ one-time local setup cost, not a per-push one.
   no global fallback — one document describes one service, so a host with no `_<NAME>` entry falls
   through to the same discovery-advertised/probe chain as the single-host form.
 
-The host's own variables are separate; restact-mcp adds no server configuration.
+The host's own variables are separate; `restact mcp` adds no server configuration.
 
 ## Repository layout
 

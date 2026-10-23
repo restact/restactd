@@ -19,7 +19,7 @@ workflows are **not parsed** — a "no hits" result over that material means *un
 hand-authored concept nodes — `restact-execution-engine`, `capability-confinement`,
 `executor-backends`, `discovery-gated-features`, `http-surface`, `mcp-bridge` — carry the
 seams the wiring graph cannot see (the WIT import boundary into guest code, the worker-subprocess
-wire, restact-mcp's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
+wire, the `restact mcp` bridge's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
 `graft ask` ranks them (tagged `[concept]`); `graft grep` does not search them. Use
 `callers`/`grep`/`skeleton` for symbols and call edges, the concept nodes for architecture, and
 CLAUDE.md and `spec/decisions/` as the authority.

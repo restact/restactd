@@ -44,9 +44,9 @@ Modules that serve several concerns: configuration of quotas and limits, telemet
 
 <!-- c4:HostSupport* -->
 
-## restact-mcp components
+## restact mcp components
 
-The MCP bridge is a separate program with its own small set of modules: tool listing and calling, the built-in admin tools and the transports. Discovery reading, route building and the HTTP calls live in the client core below. The bridge turns what the host advertises into tools an AI agent can call.
+The MCP bridge is the `restact mcp` subcommand, with its own small set of modules: tool listing and calling, the built-in admin tools and the transports. Discovery reading, route building and the HTTP calls live in the client core below. The bridge turns what the host advertises into tools an AI agent can call.
 
 <!-- c4:BridgeComponents -->
 

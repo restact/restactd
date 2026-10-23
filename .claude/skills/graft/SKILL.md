@@ -31,7 +31,7 @@ description: This repo is indexed by graft/. Use it to trace what calls a
 >    `## Concepts` block lists them: `restact-execution-engine`, `capability-confinement`,
 >    `executor-backends`, `discovery-gated-features`, `http-surface`, `mcp-bridge`. They
 >    cover the seams the wiring graph cannot see (the WIT import boundary into guest code, the
->    worker-subprocess wire, the HTTP hop from restact-mcp to the host) and they cite the
+>    worker-subprocess wire, the HTTP hop from `restact mcp` to the host) and they cite the
 >    unindexed `.wit`/`.sh`/`.md` files by path. `ask` ranks them (tagged `[concept]`); **`grep` does not
 >    search them.**
 > 4. **`graft build` writes `/graft/` into `.gitignore`.** Here `graft/` is a local cache,

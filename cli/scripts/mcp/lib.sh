@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared black-box helpers for the `restact mcp` milestone suites — adapted from
 # the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
-# MCP-over-stdio layer, since restact-mcp's black box is a JSON-RPC bridge, not an HTTP host: a
+# MCP-over-stdio layer, since the bridge's black box is a JSON-RPC bridge, not an HTTP host: a
 # milestone script starts the reference host, seeds it via curl, then drives the bridge as an
 # MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
 set -u

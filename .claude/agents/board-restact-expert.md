@@ -26,7 +26,7 @@ implementation rather than the other way round; interoperability (would a second
 implementation be able to build this from the draft alone?); the frozen `rest-act:plugin@0.1.0`
 world and additive-only evolution; ADR status honesty (`proposed` is not `accepted`; what strands
 if one reverses); and downstream burden — what stackumi (which pins this repo by rev and records
-every bump in its `docs/host-changes.md`) and the restact-mcp bridge must change, and whether that cost
+every bump in its `docs/host-changes.md`) and the `restact mcp` bridge must change, and whether that cost
 is stated. Spec changes need Chris's approval first.
 
 ## Board conduct (all members share these rules)

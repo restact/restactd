@@ -202,12 +202,12 @@ features and runs against any compliant server.
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
   fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
-  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `restact-mcp` and
-  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-mcp-bootstrap.sh`) as an
-  MCP client over stdio. That bootstrap script `exec`s a resolved `restact-mcp` binary (a
+  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `restact` and
+  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
+  MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
   `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
-  fallback); the pinned release tag/shas live in `restact-mcp-pins.env`, updated per the release ritual
-  in `plugins/README.md` via `plugins/tools/update-mcp-pins.sh <tag>`. If you change the HTTP surface,
+  fallback); the pinned release tag/shas live in `restact-pins.env`, updated per the release ritual
+  in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or

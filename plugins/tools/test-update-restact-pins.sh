@@ -80,7 +80,7 @@ else
 fi
 
 # --- 5. fails loudly on a malformed checksums line --------------------------
-printf 'not-a-sha  restact-mcp-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$TAG" >"$TMP/malformed.txt"
+printf 'not-a-sha  restact-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$TAG" >"$TMP/malformed.txt"
 if "$UPDATER" "$TAG" --checksums-file "$TMP/malformed.txt" --pins-file "$TMP/malformed.env" \
   >/dev/null 2>"$TMP/malformed.err"; then
   fail "write mode: expected nonzero exit on a malformed checksums.txt line"

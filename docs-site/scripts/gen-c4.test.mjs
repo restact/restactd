@@ -310,7 +310,7 @@ test('a group over 12 members splits into numbered views by sorted module name',
   assert.ok(!viewKeys(dsl).includes('HostSupport'));
 });
 
-test('restact-mcp components come from cli/src/mcp, without the module root', () => {
+test('restact mcp components come from cli/src/mcp, without the module root', () => {
   const dsl = gen(FULL);
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();

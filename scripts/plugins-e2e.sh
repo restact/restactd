@@ -160,7 +160,7 @@ fi
 # RESTACT_MCP_BOOTSTRAP_BIN short-circuits the bootstrap straight to our locally
 # built binary — no GitHub download, no cargo fallback — the same override a
 # dev checkout or CI would use. The bootstrap `exec`s it, so this coproc's
-# stdout is restact-mcp's OWN stdout: any stray banner text from the bootstrap
+# stdout is the bridge's OWN stdout: any stray banner text from the bootstrap
 # script itself before the exec would show up as the first (non-JSON-RPC)
 # line here.
 coproc MCP {
@@ -171,7 +171,7 @@ coproc MCP {
 }
 # bash's coproc machinery owns MCP_PID and UNSETS it when the coprocess
 # terminates — under `set -u` a bare "$MCP_PID" in teardown then aborts the
-# whole suite (seen in CI when restact-mcp exited during the idle purity read).
+# whole suite (seen in CI when the bridge exited during the idle purity read).
 # Keep our own copy that survives the coprocess.
 MCP_SRV_PID=$!
 
@@ -198,7 +198,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
     bad "bootstrap: tools/list response is not clean JSON-RPC: $tools_line"
   fi
   # The route deployed above (e2e:hello, a text/javascript function) must show
-  # up as an MCP tool named by restact-mcp's `:` -> `__` route encoding.
+  # up as an MCP tool named by the bridge's `:` -> `__` route encoding.
   if printf '%s' "$tools_line" | jq -e '.result.tools[] | select(.name=="e2e__hello")' >/dev/null 2>&1; then
     ok "bootstrap: deployed verb e2e:hello appears as MCP tool e2e__hello"
   else

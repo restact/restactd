@@ -311,7 +311,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push(`${pad(1)}model {`);
   L.push(`${pad(2)}client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"`);
   L.push(`${pad(2)}author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"`);
-  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"`);
+  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"`);
   for (const [id, , name, desc] of ext.filter((e) => e[0] !== 'conformance')) {
     L.push(`${pad(2)}${id} = softwareSystem ${q(name)} ${q(desc)} "External"`);
   }
@@ -362,7 +362,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
     const mods = modulesOf(mcpSrc, overrides.mcp).filter((m) => m.name !== 'mod');
     bridgeEdges = importEdges(wiring, 'cli/src/mcp/', new Set(mods.map((m) => m.name)), minCalls);
     L.push('');
-    L.push(`${pad(2)}mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
+    L.push(`${pad(2)}mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
     L.push(`${pad(3)}bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {`);
     for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
     L.push(`${pad(3)}}`);
