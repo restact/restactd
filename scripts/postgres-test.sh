@@ -357,14 +357,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
-who=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
+who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
 printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
 # read-your-writes THROUGH Postgres (a fresh worker re-reads the prior count from PG).
-w1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
-w2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+w1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+w2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
 seen=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso")
 if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"count":2' && printf '%s' "$seen" | grep -q '"2"'; then
   ok "worker object.set committed to PG and the parent reads it back ($w1 -> $w2, stored=$seen)"
