@@ -21,7 +21,7 @@
 # T7 (restact#486): deploy, call, ls, get, put, rm against a recording fixture (modes rec and h-<hostile>)
 # and against restactd on both backends, incl. the terminal guard and rm confirmation through a pty.
 # Needs the JS/Python runners and the demo example for the real-host deploy legs; RESTACT_REQUIRE_JS=1 /
-# RESTACT_REQUIRE_PY=1 turn a missing one into a failure.
+# RESTACT_REQUIRE_PY=1 / RESTACT_REQUIRE_DEMO=1 turn a missing one into a failure.
 #
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
@@ -260,6 +260,8 @@ def disc_doc():
         feats.remove("verb-conditional-requests")
     if v == "nodeploy":
         feats.remove("verb-reference-deployment")
+    if v == "noquery":
+        feats.remove("object-query")
     if v == "withpy":
         langs.append("text/x-python")
     fn = lambda r, k, d="d": {"route": r, "verb": {"name": r.rsplit(":", 1)[1], "kind": k, "description": d}}
@@ -326,6 +328,16 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, json.dumps(disc_doc()).encode())
             if m.startswith("h-"):
                 m = m[2:]
+        # Listing modes (round-1 review): pages-endless hands out a fresh token forever, with a 9000-byte
+        # entry per page; pages-repeat repeats one token; evilobj lists a path holding ESC and U+202E.
+        if m in ("pages-endless", "pages-repeat", "evilobj") and u.path == "/v1" and self.command == "GET":
+            q = parse_qs(u.query)
+            n = int((q.get("pageToken") or ["0"])[0]) if m == "pages-endless" else 0
+            if m == "evilobj":
+                return self.reply(200, json.dumps({"objects": [{"path": "x/\x1b[31mred\u202eEVIL", "properties": 1}]}).encode())
+            if m == "pages-endless":
+                return self.reply(200, json.dumps({"objects": [{"path": "p/%d/" % n + "x" * 9000}], "nextPageToken": str(n + 1)}).encode())
+            return self.reply(200, json.dumps({"objects": [{"path": "r/1"}], "nextPageToken": "SAME"}).encode())
         if m == "rec":
             q = parse_qs(u.query)
             if u.path == "/v1" and self.command == "GET":
@@ -855,7 +867,7 @@ if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.r
 # Mode `rec` is a recording server: every request lands in $RLOG as JSON (method, path, query,
 # headers, body hash). Mode `h-<m>` serves the same discovery document and then the hostile mode <m>
 # for every other path, so a hostile answer reaches the command itself and not its discovery read.
-# $CTRL.disc picks the discovery variant: full (default), nolist, noprefix, nocond, nodeploy, withpy.
+# $CTRL.disc picks the discovery variant: full (default), nolist, noprefix, nocond, nodeploy, noquery, withpy.
 T7="$TMP/t7"; mkdir -p "$T7"
 printf 'function invoke(i){ return "x"; }\n' > "$T7/v.js"
 printf 'def invoke(i):\n    return "x"\n' > "$T7/v.py"
@@ -936,6 +948,58 @@ else:
 sys.stdout.buffer.write(out)
 _, st = os.waitpid(pid, 0)
 sys.exit(os.waitstatus_to_exitcode(st))'
+# Mixed terminals: ptymix STDIN STDOUT STDERR INPUT [NAME=VAL]... ARGS... where each of the three is `pty`
+# or (stdin) `pipe` / (stdout, stderr) `file`. INPUT is written to the stdin (the pty, or the pipe, which is then
+# closed). OUT/ERR/ALL are the pty transcript (CRs stripped); POUT / PERR hold what was redirected to files.
+PTYMIX_PY='
+import os, pty, sys, select, time, json, subprocess, signal
+sin, sout, serr, inp, outf, errf, env, cli = sys.argv[1:9]
+env = json.loads(env)
+master, slave = pty.openpty()
+fo = open(outf, "wb") if sout == "file" else None
+fe = open(errf, "wb") if serr == "file" else None
+p = subprocess.Popen([cli] + sys.argv[9:], env=env,
+                     stdin=subprocess.PIPE if sin == "pipe" else slave,
+                     stdout=fo if fo else slave, stderr=fe if fe else slave, close_fds=True)
+os.close(slave)
+if sin == "pipe":
+    try:
+        p.stdin.write(inp.encode()); p.stdin.close()
+    except OSError:
+        pass
+else:
+    os.write(master, inp.encode())
+out, end = b"", time.time() + 30
+while time.time() < end:
+    r, _, _ = select.select([master], [], [], 1)
+    if r:
+        try:
+            d = os.read(master, 65536)
+        except OSError:
+            break
+        if not d:
+            break
+        out += d
+    elif p.poll() is not None:
+        break
+else:
+    p.kill()
+p.wait()
+sys.stdout.buffer.write(out)
+sys.exit(p.returncode)'
+ptymix() {
+  local sin="$1" sout="$2" serr="$3" input="$4"; shift 4
+  local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
+  while [[ "${1:-}" == [A-Za-z]*=* ]]; do E[${1%%=*}]="${1#*=}"; shift; done
+  local ej; ej="$(for k in "${!E[@]}"; do printf '%s\0%s\0' "$k" "${E[$k]}"; done | python3 -I -c '
+import sys, json
+p = sys.stdin.buffer.read().split(b"\0")[:-1]
+print(json.dumps({p[i].decode(): p[i+1].decode() for i in range(0, len(p), 2)}))')"
+  : > "$TMP/pty.stdout"; : > "$TMP/pty.stderr"
+  python3 -I -c "$PTYMIX_PY" "$sin" "$sout" "$serr" "$input" "$TMP/pty.stdout" "$TMP/pty.stderr" "$ej" "$CLI" "$@" >"$TMP/pty.out" 2>/dev/null; RC=$?
+  OUT="$(tr -d '\r' < "$TMP/pty.out")"; ERR="$OUT"; ALL="$OUT"
+  POUT="$(cat "$TMP/pty.stdout")"; PERR="$(cat "$TMP/pty.stderr")"
+}
 ptycli() {
   local input="$1"; shift
   local -A E=([PATH]="$PATH" [HOME]="$HOMED" [RESTACT_CONFIG]="$CFG")
@@ -1054,6 +1118,7 @@ fmode h-s405; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 405 is e
 fmode h-s501; cli deploy "$T7/v.js" --verb docs:nd; rc_is "nodeploy and 501 is exit 3" 3
 fdisc full
 fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd; rc_is "404 on deploy is exit 3 whatever discovery said" 3
+fmode h-s404; cli deploy "$T7/v.js" --verb docs:nd --update; rc_is "GUARD (M3, already implemented): 404 on deploy --update is exit 3 (the code endpoint is absent)" 3
 fmode h-s412; cli deploy "$T7/v.js" --verb docs:co --create-only
 rc_is "--create-only on an existing verb (412) is exit 1" 1
 cli --json deploy "$T7/v.js" --verb docs:co --create-only
@@ -1106,6 +1171,13 @@ cli call 'docs/{id}:read'
 rc_is "call a wildcard route as written" 0
 p="$(rlast GET /v1/docs/ path)"
 case "$p" in /v1/docs/%7Bid%7D:read|/v1/docs/%7Bid%7D%3Aread) ok "the braces are percent-encoded once on the wire ($p)" ;; *) bad "wire path was '$p'" ;; esac
+: > "$RLOG"
+cli call /docs/42:read
+rc_is "M7: call /docs/42:read (a leading slash) resolves like docs/42:read" 0
+eq "M7: ...as a GET of the same path" 1 "$(rcount GET /v1/docs/42)"
+cli call docs//42:rebuild --input x
+rc_is "M7: call docs//42:rebuild (an empty segment) resolves like docs/42:rebuild" 0
+eq "M7: ...as a POST of the same path" 1 "$(rcount POST /v1/docs/42)"
 cli call docs/42:read
 eq "a concrete instance of a function template is a GET" /v1/docs/42:read "$(rlast GET /v1/docs/42 path | sed 's/%3A/:/')"
 cli call docs/42:rebuild --input x
@@ -1162,6 +1234,47 @@ eq "--prefix is sent" 'ws/7/' "$(rlast GET /v1 q:prefix)"
 eq "--filter is sent" kind=note "$(rlast GET /v1 q:filter)"
 cli --json ls objects
 if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert "a/3" in json.dumps(d)'; then ok "ls objects --json: one JSON document with every page"; else bad "ls objects --json: $(printf '%s' "$OUT" | head -c 200)"; fi
+fdisc noquery; n0="$(rcount GET /v1)"
+cli ls objects --filter kind=note
+rc_is "GUARD (already implemented): --filter without object-query is exit 3" 3
+unsent "GUARD: ...and no listing was requested" GET /v1 "$n0"
+cli ls objects
+rc_is "GUARD: ls objects without --filter still works there" 0
+fdisc full
+: > "$RLOG"
+cli ls objects --limit 150
+eq "GUARD: pageSize is min(limit,100) on the wire (150 -> 100)" 100 "$(rlast GET /v1 q:pageSize)"
+cli ls objects --limit 5
+eq "GUARD: pageSize is the limit below 100 (5)" 5 "$(rlast GET /v1 q:pageSize)"
+cli ls objects
+eq "GUARD: no --limit sends no pageSize" "<none>" "$(rlast GET /v1 q:pageSize)"
+# I1: a total byte budget across pages (--max-bytes), and a repeated token.
+fmode h-pages-endless; : > "$RLOG"
+CLI_TMO=60 cli ls objects --max-bytes 20000
+rc_is "GUARD (I1): an endless listing of fresh tokens ends in exit 5 (today by the page limit)" 5
+err_has "I1: ...with the larger-than-max-bytes message" "larger than --max-bytes"
+np="$(rcount GET /v1)"
+[ "$np" -ge 1 ] && ok "GUARD (I1): the endless-pages fixture was reached ($np requests)" || bad "I1: the pages-endless intercept did not fire"
+[ "$np" -le 10 ] && ok "I1: ...after a bounded number of requests ($np)" || bad "I1: $np list requests for a 20000-byte budget of 9000-byte pages"
+: > "$RLOG"
+CLI_TMO=60 cli --json ls objects --max-bytes 20000
+rc_is "GUARD (I1): an endless listing ends in exit 5 under --json too" 5
+fmode h-pages-repeat; : > "$RLOG"
+CLI_TMO=60 cli ls objects
+rc_is "GUARD (already implemented): a repeated page token is exit 5" 5
+[ "$(rcount GET /v1)" -ge 2 ] && ok "GUARD: ...the repeat fixture was reached" || bad "GUARD: the pages-repeat intercept did not fire"
+[ "$(rcount GET /v1)" -le 3 ] && ok "GUARD: ...and it stopped at once" || bad "GUARD: the repeated token was followed"
+fmode rec; : > "$RLOG"
+cli ls objects --max-bytes 20000
+rc_is "GUARD: a small listing fits the --max-bytes budget" 0
+# M4: a listed path holding ESC and U+202E is neutralised.
+fmode h-evilobj
+cli ls objects
+rc_is "GUARD (M4): a listing with a hostile path lists" 0
+out_has "GUARD (M4): ...the visible part of the path is there" "x/"
+has_ctl "$ALL" && bad "M4: ls objects: control bytes from a path reached the output" || ok "GUARD (M4): ls objects: ESC in a path is neutralised"
+case "$ALL" in *$'\xe2\x80\xae'*) bad "GUARD (M4): ls objects: U+202E reached the output" ;; *) ok "GUARD (M4): ls objects: U+202E in a path is neutralised" ;; esac
+fmode rec
 fdisc nolist; n0="$(rcount GET /v1)"
 cli ls objects;                       rc_is "ls objects without object-listing is exit 3" 3
 cli ls objects --prefix 'a/';         rc_is "ls objects --prefix without object-listing is exit 3" 3
@@ -1193,6 +1306,33 @@ cli put docs/a "$T7/note.txt" --content-type text/plain
 eq "put --content-type" text/plain "$(rlast PUT /v1/docs/a h:content-type)"
 STDIN_DATA='{"s":1}' cli put docs/a -; unset STDIN_DATA
 eq "put - reads the body from stdin" '{"s":1}' "$(rlast PUT /v1/docs/a body)"
+eq "GUARD: put - with JSON on stdin is application/octet-stream (the body is not sniffed)" application/octet-stream "$(rlast PUT /v1/docs/a h:content-type)"
+STDIN_DATA='{"s":3}' cli put docs/a - --content-type application/json; unset STDIN_DATA
+eq "GUARD: put - --content-type is honoured" application/json "$(rlast PUT /v1/docs/a h:content-type)"
+n0="$(rcount PUT /v1/docs/a)"
+STDIN_DATA='{"s":2}' cli put docs/a; unset STDIN_DATA
+rc_is "M10: put PATH with no FILE reads stdin" 0
+eq "M10: ...one PUT was sent" "$((n0+1))" "$(rcount PUT /v1/docs/a)"
+eq "M10: ...with the stdin body" '{"s":2}' "$(rlast PUT /v1/docs/a body)"
+eq "M10: ...as application/octet-stream" application/octet-stream "$(rlast PUT /v1/docs/a h:content-type)"
+STDIN_DATA='{"s":4}' cli put docs/a --content-type application/json; unset STDIN_DATA
+eq "M10: put PATH with no FILE honours --content-type" application/json "$(rlast PUT /v1/docs/a h:content-type)"
+# M1: --max-bytes at u64::MAX must not overflow.
+STDIN_DATA='big' cli --max-bytes 18446744073709551615 put docs/a -; unset STDIN_DATA
+rc_is "M1: put - with --max-bytes u64::MAX does not panic" 0
+eq "M1: ...and sent the body" big "$(rlast PUT /v1/docs/a body)"
+STDIN_DATA='big2' cli --max-bytes 18446744073709551615 call jobs:run -; unset STDIN_DATA
+rc_is "M1: call - with --max-bytes u64::MAX does not panic" 0
+cli --max-bytes 18446744073709551615 put docs/a "$T7/note.txt"
+rc_is "GUARD: put FILE with --max-bytes u64::MAX" 0
+# M2: a file over --max-bytes is refused locally and nothing is sent.
+n0="$(rcount PUT /v1/docs/a)"
+cli --max-bytes 10 put docs/a "$T7/data.json"
+own_usage "GUARD: a file over --max-bytes is refused locally"
+err_has "GUARD: ...naming the cap" "larger than --max-bytes"
+eq "GUARD: ...nothing was sent" "$n0" "$(rcount PUT /v1/docs/a)"
+cli --help
+all_has "M2: --help describes --max-bytes as capping request and response bodies" "request and response"
 cli put docs/a "$T7/data.json" --if-match '"abc"'
 eq "put --if-match" '"abc"' "$(rlast PUT /v1/docs/a h:if-match)"
 cli rm docs/a --yes
@@ -1205,18 +1345,19 @@ n0="$(rcount DELETE /v1)"
 cli rm docs/b
 own_usage "rm without --yes and without a terminal"
 err_has "...and says what to pass" --yes
+err_has "I2: ...naming stdin, not stdout" "pass --yes when stdin is not a terminal"
 unsent "...and deleted nothing" DELETE /v1 "$n0"
 cli rm docs:rec
 own_usage "rm of a verb without --yes and without a terminal"
 unsent "...and removed no verb" DELETE /v1 "$n0"
-n0="$(rcount "" /v1/)"
+n0="$(rcount "" "")"
 for bad_path in '../x' 'a/../b' 'a/./b' 'a?b' 'a#b' 'a%2e%2e/b' 'a%2fb' 'a\b'; do
   cli get "$bad_path";            own_usage "get '$bad_path' is refused locally"
   cli put "$bad_path" "$T7/data.json"; own_usage "put '$bad_path' is refused locally"
   cli rm "$bad_path" --yes;       own_usage "rm '$bad_path' is refused locally"
 done
 cli put docs/a "$T7/nosuch.json";  own_usage "put of a missing file is refused locally"
-unsent "no refused get, put or rm reached the wire" "" /v1/ "$n0"
+unsent "GUARD (M4): no refused get, put or rm reached the wire (every path counted)" "" "" "$n0"
 # An ad-hoc target takes no stored token (3.3), for every new command.
 : > "$RLOG"
 cli --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json";   eq "put to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount PUT /v1/docs/a) $(rlast PUT /v1/docs/a h:authorization)"
@@ -1226,6 +1367,40 @@ cli --url "http://127.0.0.1:$P1" call jobs:run --input x;      eq "call on an ad
 cli --url "http://127.0.0.1:$P1" deploy "$T7/v.js" --verb docs:x; eq "deploy to an ad-hoc target: sent, without the stored token" "1 <none>" "$(rcount POST /v1/modules) $(rlast POST /v1/modules h:authorization)"
 cli RESTACT_TOKEN=env-t7-token --url "http://127.0.0.1:$P1" put docs/a "$T7/data.json"
 eq "put to an ad-hoc target: RESTACT_TOKEN is sent" "Bearer env-t7-token" "$(rlast PUT /v1/docs/a h:authorization)"
+
+say "404 on a verb property, the code endpoint and a plain get (M3, M6)"
+fmode h-s404; fdisc full
+cli get docs:summarize/policy
+rc_is "GUARD (M3, already implemented): get of a verb property under 404 is exit 3 (the property is not there)" 3
+cli get docs:summarize
+rc_is "M6: get docs:summarize (no property segment) under 404 is exit 1" 1
+cli get docs/a
+rc_is "GUARD: get of an object under 404 is exit 1" 1
+cli rm docs:rec --yes
+rc_is "GUARD (M3, already implemented): rm of a verb under 404 is exit 3 (the code endpoint is absent)" 3
+cli rm docs/a --yes
+rc_is "GUARD: rm of an object under 404 is exit 1" 1
+fmode rec
+
+say "--json on call and get: {status, contentType, body | bodyBase64} (M8)"
+fmode rec
+cli --json get docs/a
+rc_is "GUARD (M8): get --json of a JSON body" 0
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == 200 and d["body"] == {"k":"v"} and "bodyBase64" not in d'; then ok "GUARD: get --json carries a JSON body as body"; else bad "M8: get --json JSON shape: $(printf '%s' "$OUT" | head -c 200)"; fi
+cli --json call docs:summarize
+if printf '%s' "$OUT" | python3 -I -c 'import sys,json; d=json.loads(sys.stdin.read()); assert d["status"] == 200 and d["contentType"].startswith("text/plain") and d["body"] == "called-GET" and "bodyBase64" not in d'; then ok "GUARD: call --json carries UTF-8 text as body"; else bad "M8: call --json text shape: $(printf '%s' "$OUT" | head -c 200)"; fi
+fmode h-bin-body
+for cmd in "get docs/a" "call jobs:run --input x"; do
+  cli --json $cmd
+  rc_is "GUARD (M8): $cmd --json of a binary body" 0
+  if printf '%s' "$OUT" | python3 -I -c '
+import sys, json, base64
+d = json.loads(sys.stdin.read())
+assert d["status"] == 200 and d["contentType"] == "application/octet-stream"
+assert "body" not in d, "body must be absent for binary"
+assert base64.b64decode(d["bodyBase64"]) == b"\x00\x01\x02\xff\x1b[2JBODYMARK7"'; then ok "M8: $cmd --json: bodyBase64 holds the bytes, no nested base64 object"; else bad "M8: $cmd --json binary shape: $(printf '%s' "$OUT" | head -c 200)"; fi
+done
+fmode rec
 
 say "get, rm and -o on a terminal (3.4)"
 fmode rec
@@ -1251,6 +1426,8 @@ rc_is "get of text with escapes on a terminal" 0
 out_has "...the text is there" hello
 has_ctl "$OUT" && bad "get on a terminal: control bytes reached the screen" || ok "get on a terminal: the escapes are sanitized"
 ptycli "" call jobs:run --input x
+rc_is "GUARD (M4): call of text with escapes on a terminal" 0
+out_has "GUARD (M4): ...the text is there" hello
 has_ctl "$OUT" && bad "call on a terminal: control bytes reached the screen" || ok "call on a terminal: the escapes are sanitized"
 cli get docs/a
 eq "get with stdout redirected: the body as it is" "$(printf 'hello \033[31mred\033]0;pwned\007 \302\233C1 end\n' | sha256sum | cut -d' ' -f1)" "$(sha256sum "$TMP/stdout" | cut -d' ' -f1)"
@@ -1259,10 +1436,35 @@ eq "get -o FILE: the body as it is" "$(printf 'hello \033[31mred\033]0;pwned\007
 fmode rec; : > "$RLOG"
 ptycli $'n\n' rm docs/a
 fails_own "rm on a terminal: answering n does not succeed"
+rc_is "I2: a declined prompt is a user abort, exit 2" 2
+all_has "GUARD (I2): ...the prompt was shown" "Remove docs/a?"
 eq "...and sent no DELETE" 0 "$(rcount DELETE /v1/docs/a)"
+ptycli $'\n' rm docs/a
+rc_is "I2: an empty answer declines, exit 2" 2
+eq "I2: ...and sent no DELETE" 0 "$(rcount DELETE /v1/docs/a)"
 ptycli $'y\n' rm docs/a
 rc_is "rm on a terminal: answering y" 0
 eq "...sends the DELETE" 1 "$(rcount DELETE /v1/docs/a)"
+# I2: the prompt needs stdin AND stderr to be terminals; it goes to stderr, the answer comes from stdin.
+: > "$RLOG"
+ptymix pipe pty pty $'y\n' rm docs/a
+rc_is "I2: stdin a pipe carrying y, stdout and stderr on a terminal, no --yes: exit 2" 2
+all_has "I2: ...says to pass --yes when stdin is not a terminal" "pass --yes when stdin is not a terminal"
+eq "I2: ...and no DELETE was sent (the piped y was not taken as consent)" 0 "$(rcount DELETE /v1/docs/a)"
+: > "$RLOG"
+ptymix pty file file $'y\n' rm docs/a
+rc_is "GUARD (I2): stderr redirected (stdin and stdout on a terminal), no --yes: exit 2" 2
+eq "GUARD (I2): ...and no DELETE was sent" 0 "$(rcount DELETE /v1/docs/a)"
+: > "$RLOG"
+ptymix pty file pty $'y\n' rm docs/a
+rc_is "I2: stdout redirected to a file, stdin and stderr on a terminal: y deletes" 0
+all_has "I2: ...the prompt was shown on the terminal (stderr)" "Remove docs/a?"
+eq "I2: ...the DELETE was sent" 1 "$(rcount DELETE /v1/docs/a)"
+eq "GUARD (I2): ...and nothing went to the redirected stdout" "" "$POUT"
+: > "$RLOG"
+ptymix pty file pty $'n\n' rm docs/a
+rc_is "GUARD (I2): stdout redirected, answering n: exit 2" 2
+eq "GUARD (I2): ...and no DELETE was sent" 0 "$(rcount DELETE /v1/docs/a)"
 
 say "hostile server: every T7 command"
 HOSTILE=(
@@ -1291,7 +1493,10 @@ for spec in "${HOSTILE[@]}"; do
   fmode h-problem-ansi; hcli "$spec"
   rc_is "[$nm] a problem with escapes is exit 1" 1
   has_ctl "$ALL" && bad "[$nm] control bytes in the output" || ok "[$nm] the problem text is sanitized"
+  all_has "[$nm] GUARD (M4): the sanitized problem detail was printed" "red"
   fmode h-problem-forge; hcli "$spec"
+  all_has "[$nm] GUARD (M4): the forging detail was printed (its first line)" "line1"
+  all_has "[$nm] GUARD (M4): ...and its second line, on a line that is not a restact: diagnostic" "forged"
   if printf '%s' "$ERR" | grep -q '^restact: forged'; then bad "[$nm] a problem detail forged a diagnostic line"; else ok "[$nm] a problem detail cannot start a line of its own"; fi
   for hm in huge chunked close; do
     fmode "h-$hm"; hcli "$spec" --max-bytes 100000
@@ -1330,7 +1535,7 @@ start_host() { # start_host [extra env...]
 # ---- 4b. T7 commands against restactd, both backends -----------------------------------------
 # The runners and the example verb are found in this checkout, else in the main checkout (a worktree
 # has no build output of its own). A missing artifact skips its legs; RESTACT_REQUIRE_JS=1 /
-# RESTACT_REQUIRE_PY=1 turn the skip into a failure, as the other suites do.
+# RESTACT_REQUIRE_PY=1 / RESTACT_REQUIRE_DEMO=1 turn the skip into a failure, as the other suites do.
 MAINROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/.." 2>/dev/null && pwd)"
 find_art() { local r; for r in "$ROOT" "$MAINROOT"; do [ -n "$r" ] && [ -f "$r/$1" ] && { echo "$r/$1"; return; }; done; }
 JS_RUNNER="$(find_art examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm)"
@@ -1421,6 +1626,9 @@ t7_real() {
   rc_is "[$L] ...the object is still there" 0
   ptycli $'n\n' rm t7/rmme
   fails_own "[$L] rm on a terminal: n does not delete"
+  rc_is "[$L] I2: a declined prompt is exit 2" 2
+  ptymix pipe pty pty $'y\n' rm t7/rmme
+  rc_is "[$L] I2: a piped y with stdout and stderr on a terminal is not consent (exit 2)" 2
   cli get t7/rmme
   rc_is "[$L] ...still there" 0
   ptycli $'y\n' rm t7/rmme
@@ -1521,7 +1729,7 @@ t7_real() {
     rc_is "[$L] call it" 0
     out_has "[$L] ...the Python verb ran" py:hi
   fi
-  if need_art "$DEMO_WASM" "the demo example (.wasm)" RESTACT_REQUIRE_JS; then
+  if need_art "$DEMO_WASM" "the demo example (.wasm)" RESTACT_REQUIRE_DEMO; then
     cli deploy "$DEMO_WASM" --verb t7w:wc --kind action --exec public
     rc_is "[$L] deploy a .wasm verb" 0
     cli call t7w:wc --input 'count a b c d e'
