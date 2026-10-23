@@ -151,6 +151,8 @@ jobs:
         run: make check-old-name
       - name: the host binary is named restactd
         run: make check-bin-name
+      - name: the restact CLI's build info matches the host's (restact#486)
+        run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
       - name: wit/ declarations are unchanged (comments excepted)
@@ -391,6 +393,12 @@ jobs:
       # verb object.get-bytes/get-bytes-at path, on BOTH backends. Mirror of `make suites`.
       - name: binary object values + get-bytes (ADR-0053)
         run: bash scripts/binary-test.sh
+      # The `restact` client CLI (restact#486): context commands, target and token precedence,
+      # the credentials-file and plaintext refusals, discover, exit codes, and a hostile-server
+      # fixture (no redirect followed, terminal escapes sanitized, body capped), on BOTH backends.
+      # Builds its own restactd and restact. Mirror of `make suites`.
+      - name: restact CLI skeleton (restact#486)
+        run: bash scripts/cli-test.sh
       # Lifecycle hooks (ADR-0035): onCreate/onChange/onDelete fire on data-plane
       # PUT/DELETE, the action-kind deploy gate, best-effort keep-on-failure, the
       # RESTACT_LIFECYCLE_HOOKS=off inertness + direct-invoke path, and the onDelete
