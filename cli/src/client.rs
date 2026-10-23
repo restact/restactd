@@ -18,6 +18,9 @@ pub struct CliError {
     pub status: Option<u16>,
     pub problem: Option<Value>,
     pub message: String,
+    /// The command already wrote this failure to stdout (`events tail --json` ends its stream
+    /// with one error line), so `main` prints nothing more in `--json` mode.
+    pub reported: bool,
 }
 
 impl CliError {
@@ -27,6 +30,7 @@ impl CliError {
             status: None,
             problem: None,
             message: message.into(),
+            reported: false,
         }
     }
 
@@ -63,6 +67,7 @@ impl From<anyhow::Error> for CliError {
 pub struct Reply {
     pub status: u16,
     pub content_type: Option<String>,
+    pub etag: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -75,6 +80,8 @@ pub struct Opts {
 
 pub struct Client {
     http: reqwest::Client,
+    /// The same client with no total timeout, for a stream that is meant to stay open.
+    stream_http: reqwest::Client,
     base: String,
     bearer: Option<String>,
     max_bytes: u64,
@@ -97,11 +104,21 @@ impl Client {
         if restact::host::bypasses_ambient_proxy(base) {
             builder = builder.no_proxy();
         }
-        let http = builder
-            .build()
-            .map_err(|e| CliError::usage(format!("cannot build the HTTP client: {e}")))?;
+        let mut stream_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10).min(timeout))
+            .redirect(reqwest::redirect::Policy::none());
+        if restact::host::bypasses_ambient_proxy(base) {
+            stream_builder = stream_builder.no_proxy();
+        }
+        let build = |b: reqwest::ClientBuilder| {
+            b.build()
+                .map_err(|e| CliError::usage(format!("cannot build the HTTP client: {e}")))
+        };
+        let http = build(builder)?;
+        let stream_http = build(stream_builder)?;
         Ok(Client {
             http,
+            stream_http,
             base: base.trim_end_matches('/').to_string(),
             bearer,
             max_bytes,
@@ -137,7 +154,82 @@ impl Client {
         if let Some(t) = &self.bearer {
             req = req.bearer_auth(t);
         }
-        let mut resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        let resp = req.send().await.map_err(|e| self.transport_error(&e))?;
+        self.finish(resp).await
+    }
+
+    /// Open a response stream: `GET {base}{path}` with the given headers, no total timeout, and
+    /// `idle` as the time allowed to answer. A 2xx whose Content-Type `accept` refuses is
+    /// `exit 1` with the body unread and unprinted; every other status maps as in [`Client::request`].
+    pub async fn open_stream(
+        &self,
+        path: &str,
+        headers: &[(&'static str, String)],
+        idle: Duration,
+        accept: impl Fn(&str) -> bool,
+        what: &str,
+    ) -> Result<reqwest::Response, CliError> {
+        let url = format!("{}{path}", self.base);
+        if self.verbose {
+            eprintln!("> GET {}", restact::output::sanitize(&url));
+        }
+        let mut req = self.stream_http.get(&url);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        if let Some(t) = &self.bearer {
+            req = req.bearer_auth(t);
+        }
+        let resp = match tokio::time::timeout(idle, req.send()).await {
+            Ok(r) => r.map_err(|e| self.transport_error(&e))?,
+            Err(_) => {
+                return Err(CliError::transport(format!(
+                    "cannot reach {}: the request timed out",
+                    self.base
+                )))
+            }
+        };
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            if self.verbose {
+                eprintln!("< {status}");
+            }
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if status == 200 && accept(&ct) {
+                return Ok(resp);
+            }
+            let mut e = CliError::new(
+                exit::FAILED,
+                format!(
+                    "the server answered {status} with {}, not {what}",
+                    if ct.is_empty() {
+                        "no Content-Type".to_string()
+                    } else {
+                        sanitize_line(&ct)
+                    }
+                ),
+            );
+            e.status = Some(status);
+            return Err(e);
+        }
+        // Not a stream: the error path reads a capped body and builds the usual error.
+        match tokio::time::timeout(idle, self.finish(resp)).await {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(_)) => Err(CliError::new(exit::FAILED, "unexpected answer")),
+            Err(_) => Err(CliError::transport(format!(
+                "cannot reach {}: the request timed out",
+                self.base
+            ))),
+        }
+    }
+
+    /// Read the answer to a request: a 2xx is a [`Reply`], anything else the matching [`CliError`].
+    async fn finish(&self, mut resp: reqwest::Response) -> Result<Reply, CliError> {
         let status = resp.status().as_u16();
         if self.verbose {
             eprintln!("< {status}");
@@ -150,6 +242,11 @@ impl Client {
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         if resp.content_length().is_some_and(|n| n > self.max_bytes) {
@@ -166,6 +263,7 @@ impl Client {
             return Ok(Reply {
                 status,
                 content_type,
+                etag,
                 body,
             });
         }
