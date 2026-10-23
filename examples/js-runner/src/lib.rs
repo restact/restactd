@@ -37,8 +37,8 @@ use bindings::{Guest, InvocationError, Payload};
 
 use rquickjs::function::Opt;
 use rquickjs::{
-    Array, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Runtime, Value,
+    Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
+    Runtime, TypedArray, Value,
 };
 
 struct Component;
@@ -82,13 +82,17 @@ fn parse_frame(payload: &[u8]) -> Result<(u8, &[u8], &[u8]), &'static str> {
 /// its code or detail (review H1).
 const HOST_ERR_TAG: &str = "\u{1}restact-host-error\u{1}";
 
+/// The script heap. The host decides it (`SCRIPT_HEAP_BYTES` in `host/src/wasm_exec/frame.rs`) and
+/// derives the `get-bytes` read cap from it; a host unit test fails if the two drift (ADR-0126 D5).
+const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
+
 /// Create a QuickJS runtime with engine-level limits set BELOW the wasm sandbox
 /// ceilings, so a runaway script faults catchably (interrupt/RangeError) before
 /// tripping the outer wasm stack/memory trap — defense-in-depth atop the host's
 /// fuel/epoch/memory limits, and a cleaner `script-error` than a raw wasm trap.
 fn new_runtime() -> Result<Runtime, InvocationError> {
     let rt = Runtime::new().map_err(|e| err("script-runtime", e.to_string()))?;
-    rt.set_memory_limit(24 * 1024 * 1024); // < the host's 32 MiB memory limiter — this one bites.
+    rt.set_memory_limit(SCRIPT_HEAP_BYTES); // < the host's 32 MiB memory limiter — this one bites.
     // Best-effort stack cap, set below the host's 1 MiB wasm-stack ceiling. NOTE:
     // in the wasm build QuickJS's own overflow check does NOT reliably fire before
     // the wasm guard page (its per-frame C-stack accounting under-counts), so deep
@@ -103,6 +107,23 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
 /// Raise a (catchable) JS exception tagging a host-capability error with its code.
 fn throw(ctx: &Ctx, code: &str, message: &str) -> rquickjs::Error {
     Exception::throw_message(ctx, &format!("{HOST_ERR_TAG}{code}\u{1}{message}"))
+}
+
+/// A binary value (ADR-0126) crossing into JS: `None` is `undefined`; a content type that
+/// starts with the host-error tag is the host's refusal and is thrown with its code and detail;
+/// anything else is `{ contentType, data: Uint8Array }`.
+fn binary_to_js<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::Result<Value<'js>> {
+    let Some((content_type, data)) = v else {
+        return Ok(Value::new_undefined(ctx.clone()));
+    };
+    if let Some(rest) = content_type.strip_prefix(HOST_ERR_TAG) {
+        let (code, detail) = rest.split_once('\u{1}').unwrap_or((rest, ""));
+        return Err(throw(ctx, code, detail));
+    }
+    let out = Object::new(ctx.clone())?;
+    out.set("contentType", content_type)?;
+    out.set("data", TypedArray::<u8>::new(ctx.clone(), data)?)?;
+    Ok(out.into_value())
 }
 
 /// An object-shape (ADR-0033) crossing into JS as a plain object
@@ -391,6 +412,18 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |path: String, key: String| object::get_at(&path, &key))?,
     )?;
     obj.set(
+        "getBytes",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            binary_to_js(&ctx, object::get_bytes())
+        })?,
+    )?;
+    obj.set(
+        "getBytesAt",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Value<'js>> {
+            binary_to_js(&ctx, object::get_bytes_at(&path))
+        })?,
+    )?;
+    obj.set(
         "set",
         Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
@@ -543,14 +576,43 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
-/// Coerce a JS return value to response bytes: a string passes through; an
-/// object/array is JSON-stringified; null/undefined is an empty body.
+/// Coerce a JS return value to response bytes: a string passes through; a `Uint8Array` or
+/// `ArrayBuffer` leaves as its raw bytes (ADR-0126 D7); an object/array is JSON-stringified;
+/// null/undefined is an empty body.
 fn value_to_bytes<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<Vec<u8>, InvocationError> {
     if v.is_undefined() || v.is_null() {
         return Ok(Vec::new());
     }
     if let Some(s) = v.as_string() {
         return s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string()));
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(ta) = obj.as_typed_array::<u8>() {
+            // SAFETY: `as_bytes` borrows the backing store, which is only invalidated by running
+            // JS (a detach, a resize) or by dropping the buffer. Neither can happen between taking
+            // the slice and `to_vec()` on the next line: no script runs and `ta` is held. rquickjs
+            // 0.14 returns `None` for a detached buffer or an out-of-bounds view, so a stale length
+            // is never read.
+            return match unsafe { ta.as_bytes() } {
+                Some(b) => Ok(b.to_vec()),
+                None => Err(err("script-error", "invoke returned a detached or out-of-bounds buffer")),
+            };
+        } else if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
+            // SAFETY: as above. The slice is copied immediately, with no JS running and `ab` held;
+            // a detached buffer yields `None`, which is a `script-error`.
+            return match unsafe { ab.as_bytes() } {
+                Some(b) => Ok(b.to_vec()),
+                None => Err(err("script-error", "invoke returned a detached or out-of-bounds buffer")),
+            };
+        } else if ctx
+            .globals()
+            .get::<_, Value>("ArrayBuffer")
+            .map(|ctor| obj.is_instance_of(&ctor))
+            .unwrap_or(false)
+        {
+            // `ArrayBuffer::from_object` declines a detached buffer, so it is recognised by class.
+            return Err(err("script-error", "invoke returned a detached or out-of-bounds buffer"));
+        }
     }
     match ctx.json_stringify(v).map_err(|e| err("script-error", e.to_string()))? {
         Some(s) => s.to_string().map(String::into_bytes).map_err(|e| err("script-error", e.to_string())),
@@ -662,6 +724,149 @@ mod tests {
         oob.extend_from_slice(&100u32.to_le_bytes()); // claims 100 script bytes
         oob.extend_from_slice(b"short");
         assert!(parse_frame(&oob).is_err());
+    }
+
+    /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
+    const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
+        (a quarter of the 24 MiB script heap); read it from a compiled verb";
+    const TAG: &str = "\u{1}restact-host-error\u{1}";
+
+    /// Run `body` (a JS function body) with a global `fetched()` that returns `binary_to_js` of
+    /// `v`, exactly as `obj.getBytes()` does with the host's answer. The host imports are wasm-only,
+    /// so a native test drives the conversion seam, not the import. `Err` is the uncaught
+    /// exception as `(code, message)` the way `run` would surface it.
+    fn with_fetched(body: &str, v: Option<(String, Vec<u8>)>) -> Result<String, (String, String)> {
+        use rquickjs::{CatchResultExt, Context, Ctx, Function, Runtime, Value};
+        fn install<'js>(ctx: &Ctx<'js>, v: Option<(String, Vec<u8>)>) -> rquickjs::Result<()> {
+            ctx.globals().set(
+                "fetched",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+                    super::binary_to_js(&ctx, v.clone())
+                })?,
+            )
+        }
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            install(&ctx, v).unwrap();
+            ctx.eval::<String, _>(format!("(function(){{ {body} }})()"))
+                .catch(&ctx)
+                .map_err(|caught| {
+                    super::host_error_from(&caught)
+                        .unwrap_or_else(|| ("script-error".to_string(), caught.to_string()))
+                })
+        })
+    }
+
+    /// A value crosses as `{ contentType, data }` with `data` a `Uint8Array` holding the bytes.
+    #[test]
+    fn a_binary_value_becomes_content_type_and_a_uint8array() {
+        let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 128];
+        let out = with_fetched(
+            "var r = fetched(); return JSON.stringify([r.contentType, r.data instanceof Uint8Array, r.data.length, Array.from(r.data)]);",
+            Some(("image/png".into(), bytes.clone())),
+        )
+        .expect("a value is returned, not thrown");
+        assert_eq!(out, format!("[\"image/png\",true,7,{:?}]", bytes).replace(' ', ""));
+        // An empty value is still a value, not `undefined`.
+        let out = with_fetched(
+            "var r = fetched(); return r === undefined ? 'undef' : r.contentType + ':' + r.data.length;",
+            Some(("application/octet-stream".into(), vec![])),
+        )
+        .unwrap();
+        assert_eq!(out, "application/octet-stream:0");
+    }
+
+    #[test]
+    fn no_value_is_undefined() {
+        assert_eq!(with_fetched("return String(fetched());", None).unwrap(), "undefined");
+    }
+
+    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+    /// the code and detail the tag carries; it is never returned as a value.
+    #[test]
+    fn a_tagged_refusal_is_a_catchable_memory_limit_error() {
+        let refusal = Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]));
+        // Uncaught: the original code and detail survive to the invocation error.
+        let (code, message) = with_fetched("var r = fetched(); return 'returned ' + typeof r;", refusal.clone())
+            .expect_err("a refusal must throw");
+        assert_eq!(code, "memory-limit");
+        assert_eq!(message, DETAIL);
+        // Caught: the script sees an Error whose message names the code.
+        let out = with_fetched(
+            "try { fetched(); return 'no-throw'; } catch (e) { return e.message.includes('memory-limit') + ':' + e.message.includes('compiled verb'); }",
+            refusal,
+        )
+        .expect("a caught refusal is the script's own result");
+        assert_eq!(out, "true:true");
+    }
+
+    /// The tag is recognised at the START of the content type only: an ordinary value whose type
+    /// merely mentions it later is a value.
+    #[test]
+    fn the_tag_is_recognised_only_as_a_prefix() {
+        let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
+        let out = with_fetched("var r = fetched(); return r.data.length + ':' + (r.contentType.length > 0);", Some((ct, vec![1, 2])))
+            .expect("not a refusal");
+        assert_eq!(out, "2:true");
+    }
+
+    /// ADR-0126 D7 (restact#561): a returned `Uint8Array` or `ArrayBuffer` leaves as the raw bytes,
+    /// as a Python `bytes` already does, not as `{"0":137,...}`.
+    #[test]
+    fn a_returned_uint8array_is_the_raw_bytes() {
+        let png = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+        let out = run(b"function invoke(){ return new Uint8Array([137,80,78,71,13,10,26,10,0,255]); }", b"")
+            .expect("runs");
+        assert_eq!(out, png);
+        assert_eq!(run(b"function invoke(){ return new Uint8Array(0); }", b"").unwrap(), b"");
+    }
+
+    #[test]
+    fn a_returned_arraybuffer_is_the_raw_bytes() {
+        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,250]).buffer; }", b"").expect("runs");
+        assert_eq!(out, [1, 2, 3, 250]);
+    }
+
+    /// A view over part of a larger buffer returns only the view.
+    #[test]
+    fn a_returned_subarray_is_only_the_view() {
+        let out = run(b"function invoke(){ return new Uint8Array([1,2,3,4,5]).subarray(1,4); }", b"").expect("runs");
+        assert_eq!(out, [2, 3, 4]);
+    }
+
+    /// A detached buffer has no bytes to read: it is a `script-error`, not an empty or `{}` body.
+    #[test]
+    fn a_returned_detached_buffer_is_a_script_error() {
+        for src in [
+            &b"function invoke(){ var b = new ArrayBuffer(8); b.transfer(); return b; }"[..],
+            &b"function invoke(){ var b = new ArrayBuffer(8); var v = new Uint8Array(b); b.transfer(); return v; }"[..],
+        ] {
+            let e = run(src, b"").expect_err("a detached buffer is refused");
+            assert_eq!(e.code, "script-error");
+            assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
+        }
+    }
+
+    /// A length-tracking view over a resizable buffer shrunk below the view's offset is out of
+    /// bounds: the same `script-error`.
+    #[test]
+    fn a_returned_out_of_bounds_view_is_a_script_error() {
+        let e = run(
+            b"function invoke(){ var b = new ArrayBuffer(8, {maxByteLength: 16}); var v = new Uint8Array(b, 6); b.resize(2); return v; }",
+            b"",
+        )
+        .expect_err("an out-of-bounds view is refused");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("detached or out-of-bounds"), "{}", e.message);
+    }
+
+    /// Everything else is unchanged: a string passes through, a plain array and an object are JSON.
+    #[test]
+    fn other_return_values_keep_their_encoding() {
+        assert_eq!(run(b"function invoke(){ return 'hi'; }", b"").unwrap(), b"hi");
+        assert_eq!(run(b"function invoke(){ return [1,2]; }", b"").unwrap(), b"[1,2]");
+        assert_eq!(run(b"function invoke(){ return {a:1}; }", b"").unwrap(), br#"{"a":1}"#);
     }
 
     /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has

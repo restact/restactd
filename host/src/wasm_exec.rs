@@ -76,6 +76,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 pub(crate) use data::WritePrecondition;
+pub(crate) use data::MALFORMED_PRECONDITION;
 pub(crate) use data::capture_store_fault;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
@@ -808,6 +809,9 @@ struct HostState {
     /// method, plus a channel to set the response `Content-Type`. Present only on the
     /// ROOT frame (a composed sub-verb does not negotiate); `None` otherwise.
     request: Option<Arc<crate::request::RequestContext>>,
+    /// ADR-0126 D2: the script heap of this frame's verb when it is a source-language verb,
+    /// else `None`. A script frame's `get-bytes` is capped at a quarter of it.
+    script_heap: Option<usize>,
 }
 
 /// Loaded object-data state for one component invocation (ADR-0023).
@@ -1605,6 +1609,28 @@ impl rest_act::plugin::identity::Host for HostState {
 // trampoline can read the calling frame's live store fuel and debit the shared
 // budget at the compose boundary (C3 boundary-debit), then dispatch here.
 impl HostState {
+    /// `get-bytes`/`get-bytes-at` after the grant and path checks. A script frame reads through
+    /// the capped form and gets the tagged `memory-limit` refusal for a value over the cap
+    /// (ADR-0126 D2/D3); any other frame reads the whole value.
+    fn read_blob(&self, path: &str) -> Option<(String, Vec<u8>)> {
+        match self.script_heap {
+            Some(heap) => match self.ctx.object_get_blob_capped(path, &self.principal, heap / 4) {
+                Ok(v) => v,
+                Err(()) => Some((
+                    format!(
+                        "{}memory-limit\u{1}binary value is over the {}-byte read limit for script verbs \
+                         (a quarter of the {} MiB script heap); read it from a compiled verb",
+                        frame::HOST_ERROR_TAG,
+                        heap / 4,
+                        heap / (1024 * 1024)
+                    ),
+                    Vec::new(),
+                )),
+            },
+            None => self.ctx.object_get_blob(path, &self.principal),
+        }
+    }
+
     fn compose_invoke_inner(
         &mut self,
         verb: String,
@@ -2155,7 +2181,7 @@ impl rest_act::plugin::object::Host for HostState {
             return None;
         }
         let path = self.data.as_ref()?.object_path.clone();
-        self.ctx.object_get_blob(&path, &self.principal)
+        self.read_blob(&path)
     }
 
     fn get_bytes_at(&mut self, path: String) -> Option<(String, Vec<u8>)> {
@@ -2164,7 +2190,7 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data || !is_addressable_object_path(&path) {
             return None;
         }
-        self.ctx.object_get_blob(&path, &self.principal)
+        self.read_blob(&path)
     }
 
     fn query(
@@ -2991,6 +3017,7 @@ fn invoke_core(
                 fan_out: 0,
                 data,
                 request,
+                script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
             };
             // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
             // synchronous `set-at`, the commit of its buffered writes, the hooks they
@@ -3165,6 +3192,7 @@ fn invoke_native(
         fan_out: 0,
         data,
         request,
+        script_heap: frame::script_heap_for(dv.source_sha256.as_deref()),
     };
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
@@ -3895,6 +3923,7 @@ mod llm_call_site_tests {
             fan_out: 0,
             data: None,
             request: None,
+            script_heap: None,
         }
     }
 
@@ -3989,5 +4018,224 @@ mod llm_call_site_tests {
             .expect("an admitted frame must complete");
         assert_eq!(listener.connections(), 1, "the admitted call must reach the stub");
         assert_eq!(state.llm_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// ADR-0126 (restact#559): a script frame's `get-bytes`/`get-bytes-at` refuse a value over a
+/// quarter of the script heap, BEFORE reading it, with a tagged `some` that the runners raise as a
+/// catchable `memory-limit` error. A compiled frame is unchanged. `HostState` is built directly
+/// (the `llm_call_site_tests` pattern) over a store that counts `get_blob` calls.
+#[cfg(test)]
+mod script_blob_read_tests {
+    use super::*;
+    use crate::fault_store_tests::FaultStore;
+    use crate::store::{MemStore, Store};
+    use rest_act::plugin::object::Host as _;
+
+    /// A quarter of the 24 MiB script heap (ADR-0126 D4), written out so a wrong constant fails.
+    const CAP: usize = 6_291_456;
+    const TAG: &str = "\u{1}restact-host-error\u{1}";
+    const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
+        (a quarter of the 24 MiB script heap); read it from a compiled verb";
+
+    fn principal(s: &str) -> Principal {
+        Principal { subject: Some(s.into()), ..Default::default() }
+    }
+
+    fn setup() -> (Arc<FaultStore>, Arc<WasmtimeExecutor>) {
+        let store = FaultStore::new(Arc::new(MemStore::new()));
+        let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("build executor"));
+        (store, exec)
+    }
+
+    fn put(exec: &WasmtimeExecutor, path: &str, len: usize) {
+        exec.object_put_blob(path, &principal("alice"), "image/png", vec![0xAB; len], None).expect("put blob");
+    }
+
+    /// A frame for `who`; `script_heap` is `Some` for a script frame, `None` for a compiled one.
+    /// `bound` is the object a bare `get-bytes` reads.
+    fn frame(
+        exec: &Arc<WasmtimeExecutor>,
+        script_heap: Option<usize>,
+        kind: VerbKind,
+        who: &str,
+        object_grant: bool,
+        bound: Option<&str>,
+    ) -> HostState {
+        HostState {
+            wasi: WasiCtxBuilder::new().build(),
+            table: ResourceTable::new(),
+            max_memory: 64 * 1024 * 1024,
+            oom: false,
+            ctx: exec.ctx().clone(),
+            pool: Arc::new(AtomicU64::new(1_000_000)),
+            llm_calls: Arc::new(AtomicU32::new(0)),
+            delegation_refusal: Arc::new(Mutex::new(None)),
+            call_stack: Arc::new(Mutex::new(Vec::new())),
+            allowed_calls: HashSet::new(),
+            verb: "ws/1/verbs/reader".to_string(),
+            route_pattern: "ws/1/verbs/reader".to_string(),
+            kind,
+            principal: principal(who),
+            invoker: principal(who),
+            actor: None,
+            invoker_granted: false,
+            effective: CapSet { compose: false, data: object_grant, event: false, llm: false },
+            fan_out: 0,
+            data: bound.map(|p| ObjData {
+                object_path: p.to_string(),
+                def_path: p.to_string(),
+                instance_attrs: BTreeMap::new(),
+                shared_attrs: BTreeMap::new(),
+                wrote_instance: HashSet::new(),
+                wrote_shared: HashSet::new(),
+                foreign: BTreeMap::new(),
+                pending_create: false,
+                inherited: BTreeMap::new(),
+            }),
+            request: None,
+            script_heap,
+        }
+    }
+
+    fn script(exec: &Arc<WasmtimeExecutor>, who: &str, bound: Option<&str>) -> HostState {
+        frame(exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Action, who, true, bound)
+    }
+
+    fn refusal() -> (String, Vec<u8>) {
+        (format!("{TAG}memory-limit\u{1}{DETAIL}"), Vec::new())
+    }
+
+    #[test]
+    fn the_cap_is_a_quarter_of_the_script_heap() {
+        assert_eq!(frame::SCRIPT_HEAP_BYTES, 24 * 1024 * 1024);
+        assert_eq!(frame::SCRIPT_HEAP_BYTES / 4, CAP);
+    }
+
+    #[test]
+    fn a_script_frame_reads_a_value_of_exactly_the_cap_whole() {
+        let (_s, exec) = setup();
+        put(&exec, "media/at-cap", CAP);
+        let mut st = script(&exec, "alice", Some("media/at-cap"));
+        let (ct, bytes) = st.get_bytes().expect("bound read at the cap");
+        assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
+        let (ct, bytes) = st.get_bytes_at("media/at-cap".into()).expect("at-read at the cap");
+        assert_eq!((ct.as_str(), bytes.len()), ("image/png", CAP));
+    }
+
+    /// One byte over: the exact refusal form on both reads, and NO blob read at all (the size
+    /// comes from `$blob-size`, so the over-cap bytes never leave the store).
+    #[test]
+    fn one_byte_over_the_cap_is_refused_in_the_exact_form_without_a_blob_read() {
+        let (store, exec) = setup();
+        put(&exec, "media/over", CAP + 1);
+        let before = store.blob_reads();
+        let mut st = script(&exec, "alice", Some("media/over"));
+        assert_eq!(st.get_bytes(), Some(refusal()), "bound read");
+        assert_eq!(st.get_bytes_at("media/over".into()), Some(refusal()), "at-read");
+        assert_eq!(store.blob_reads(), before, "a refused read must make no get_blob call");
+    }
+
+    /// A missing or understated `$blob-size` cannot smuggle a large value past the check: the
+    /// real length is checked after the read, and the bytes are not handed back.
+    #[test]
+    fn a_missing_or_understated_blob_size_is_refused_by_the_real_length() {
+        let (store, exec) = setup();
+        for (path, size) in [("media/nosize", None), ("media/lowsize", Some("10"))] {
+            put(&exec, path, CAP + 1);
+            let mut attrs = store.get_attrs(path).unwrap();
+            match size {
+                Some(v) => attrs.insert("$blob-size".into(), v.into()),
+                None => attrs.remove("$blob-size"),
+            };
+            store.put_attrs(path, &attrs).unwrap();
+            let mut st = script(&exec, "alice", Some(path));
+            assert_eq!(st.get_bytes(), Some(refusal()), "{path}: bound read");
+            assert_eq!(st.get_bytes_at(path.into()), Some(refusal()), "{path}: at-read");
+        }
+    }
+
+    /// The refusal is no existence oracle: absent, non-binary and unreadable stay `none` at any
+    /// size, decided before the size is looked at.
+    #[test]
+    fn absent_non_binary_and_unreadable_stay_none_over_the_cap() {
+        let (store, exec) = setup();
+        // Non-binary: a JSON object.
+        let mut json = BTreeMap::new();
+        json.insert("name".to_string(), "alice".to_string());
+        store.put_attrs("users/alice", &json).unwrap();
+        // Unreadable: alice-only read policy on a over-cap blob, with the size recorded.
+        let mut seed = BTreeMap::new();
+        seed.insert("$owner".to_string(), "alice".to_string());
+        seed.insert("$policy".to_string(), r#"{"read":["sub:alice"]}"#.to_string());
+        store.put_attrs("media/private", &seed).unwrap();
+        put(&exec, "media/private", CAP + 1);
+        // An over-cap size recorded on an object with no blob at all.
+        let mut sized = BTreeMap::new();
+        sized.insert("$blob-size".to_string(), (CAP + 1).to_string());
+        store.put_attrs("media/sizeonly", &sized).unwrap();
+
+        let mut st = script(&exec, "bob", Some("media/private"));
+        assert_eq!(st.get_bytes(), None, "unreadable, bound");
+        assert_eq!(st.get_bytes_at("media/private".into()), None, "unreadable, at");
+        for p in ["media/absent", "users/alice", "media/sizeonly", "@reserved/x", ""] {
+            assert_eq!(st.get_bytes_at(p.into()), None, "{p:?}");
+        }
+        let mut st = script(&exec, "alice", Some("users/alice"));
+        assert_eq!(st.get_bytes(), None, "non-binary, bound");
+    }
+
+    /// No `object` grant: `none` at any size, never the refusal (which would confirm a value).
+    #[test]
+    fn without_the_object_grant_a_big_value_is_none_not_a_refusal() {
+        let (_s, exec) = setup();
+        put(&exec, "media/over", CAP + 1);
+        let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Action, "alice", false, None);
+        assert_eq!(st.get_bytes_at("media/over".into()), None);
+    }
+
+    /// A compiled frame keeps the full `RESTACT_MAX_BLOB_BYTES` (8 MiB by default).
+    #[test]
+    fn a_compiled_frame_reads_past_the_cap() {
+        let (_s, exec) = setup();
+        put(&exec, "media/big", CAP + 1);
+        put(&exec, "media/bigger", 7 * 1024 * 1024);
+        let mut st = frame(&exec, None, VerbKind::Action, "alice", true, Some("media/big"));
+        assert_eq!(st.get_bytes().expect("bound").1.len(), CAP + 1);
+        assert_eq!(st.get_bytes_at("media/bigger".into()).expect("at").1.len(), 7 * 1024 * 1024);
+    }
+
+    /// A `function` frame may read (a pure read), at the cap, and gets the refusal over it.
+    #[test]
+    fn a_function_frame_may_read_and_gets_the_same_refusal() {
+        let (_s, exec) = setup();
+        put(&exec, "media/at-cap", CAP);
+        put(&exec, "media/over", CAP + 1);
+        let mut st = frame(&exec, Some(frame::SCRIPT_HEAP_BYTES), VerbKind::Function, "alice", true, None);
+        assert_eq!(st.get_bytes_at("media/at-cap".into()).expect("function read").1.len(), CAP);
+        assert_eq!(st.get_bytes_at("media/over".into()), Some(refusal()));
+    }
+
+    /// The tag names a code a runner turns into an error; stored data must never be able to carry
+    /// it, so the one funnel for blob writes refuses a control character in a content type.
+    #[test]
+    fn a_content_type_with_a_control_character_is_refused_at_write() {
+        let (_s, exec) = setup();
+        let alice = principal("alice");
+        for ct in [
+            format!("{TAG}memory-limit\u{1}forged"),
+            "image/png\u{1}".to_string(),
+            "image/png\r\nX-Evil: 1".to_string(),
+            "image/\0png".to_string(),
+            "image/png\u{7f}".to_string(),
+        ] {
+            match exec.object_put_blob("media/evil", &alice, &ct, vec![1, 2, 3], None) {
+                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
+                other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
+            }
+            assert!(exec.object_get_blob("media/evil", &alice).is_none(), "{ct:?}: nothing stored");
+        }
+        // An ordinary parameterised type still stores.
+        exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
     }
 }

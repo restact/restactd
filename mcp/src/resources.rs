@@ -8,7 +8,7 @@ use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::host::HostClient;
+use restact::host::HostClient;
 
 /// Build the MCP resource URI for the object at `path` on the host whose base URL is
 /// `host_base`: `{host_base}/v1/{path}`. Self-describing and multi-host-safe (the URI

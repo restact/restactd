@@ -1,4 +1,4 @@
-//! Build info for `restactd --version` (restact#478): commit, target, profile, features.
+//! Build info for the `--version` line of the restactd and restact binaries (restact#478): commit, target, profile, features.
 //! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`
 //! or a `RESTACT_RELEASE_VERSION` that is malformed or differs from the crate version does fail it
 //! (restact#523). Without the release variable the version token is `dev`.

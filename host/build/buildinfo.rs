@@ -1,4 +1,4 @@
-//! Pure logic for `host/build.rs` (restact#478). Included by the build script and by
+//! Pure logic for the build scripts of `host` and `cli` (restact#478). Included by the build script and by
 //! `host/tests/build_info_478.rs` with `#[path]`, so it must stay dependency-free.
 #![allow(dead_code)]
 
@@ -102,7 +102,7 @@ pub fn version_token(release: Option<&str>, pkg: &str) -> Result<String, String>
     }
     if rel != pkg {
         return Err(format!(
-            "RESTACT_RELEASE_VERSION is {rel} but the restactd crate version is {pkg}; bump host/Cargo.toml or fix the tag"
+            "RESTACT_RELEASE_VERSION is {rel} but the crate version is {pkg}; bump the version in the root Cargo.toml with scripts/release/bump-version.sh, or fix the tag"
         ));
     }
     Ok(rel.to_string())

@@ -52,8 +52,9 @@ one.
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
-  **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` + `mcp` — the
-  vendored restact-mcp bridge, see `mcp/CLAUDE.md`).
+  **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` +
+  `cli` (the `restact` client core, the library the bridge builds on) + `mcp` (the vendored restact-mcp bridge, see
+  `mcp/CLAUDE.md`)).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -132,6 +133,10 @@ below are the ones a session can break by not knowing them:
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal.
+- **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
+  `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
+  with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
+  the port to free.
 - **PostgreSQL is fail-safe on TLS.** `RESTACT_DATABASE_URL` defaults to `sslmode=require`; the
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out. `RESTACT_DATABASE_URL` on a binary built

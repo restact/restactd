@@ -38,6 +38,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 |---|---|
 | `spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, and the declared data-properties. |
 | `conformance-test.sh` | The full black-box [conformance suite](../conformance/) (47 checks) run against **both** the in-process and process-isolation backends. |
+| `cli-test.sh` | The `restact` command line ([#486](https://github.com/stackumi/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |
 | `auth-test.sh` | Authentication + authorization: HS256 bearer tokens, MOO `public`/`owner` policy, runs-as-caller ([ADR-0017](../spec/decisions/0017-auth-depth-reference-host.md)). |
 | `persistence-test.sh` | Durable content-addressed store: an uploaded verb + its module survive a host restart ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |

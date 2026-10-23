@@ -52,6 +52,12 @@ process, delete the durable state, start the process"** — without restarting:
   quiesce then holds the whole `RESTACT_MAX_WASM_INFLIGHT` permit budget (bounded, ~10 s) so
   running wasm drains before the wipe. Live SSE streams end when their topic senders drop;
   `EventSource` clients auto-reconnect with `Last-Event-ID` and replay only post-reset events.
+- **Beside a checkpoint** ([ADR-0125](0125-data-directory-lock-checkpoint-restore.md) D5,
+  proposed). A reset and every checkpoint share one admin-operation lock. A reset that finds a
+  checkpoint or another reset running is refused 409 (`conflict`, naming the operation in
+  progress) and never queued, so a reset never deletes blobs under a live copy (restact#551). The
+  reset takes the lock before its quiesce, so a refused reset drains no permits, and holds it in
+  the blocking task that wipes and reseeds, so a dropped request cannot release it mid-wipe.
 
 ## Consequences
 

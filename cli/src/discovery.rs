@@ -7,7 +7,7 @@
 //!
 //! Every field is `Option` (serde's automatic behavior for missing keys) or carries
 //! `#[serde(default)]` (for `Vec`s, which serde does NOT default automatically) — the
-//! host is the authority on this shape and may add fields restact-mcp doesn't know about
+//! host is the authority on this shape and may add fields this client doesn't know about
 //! yet, so we deliberately do NOT add `#[serde(deny_unknown_fields)]` anywhere here.
 //! Unknown fields are silently ignored, matching the conformance suite's "small core +
 //! advertised optional features" model: a client must not choke on advertisement of a
@@ -19,22 +19,18 @@ use serde_json::Value;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryDoc {
-    // M0's tool-catalog builder only walks `verbs`, but M1's resources layer reads
-    // `service.has_feature` to gate `object-listing`/`data-plane` (bridge.rs) — kept
-    // modeling the whole discovery document, not just whatever slice the current
-    // milestone happens to need.
+    // Models the whole discovery document, not just the slice a given caller reads.
+    // Callers gate optional features through `service.has_feature`.
     #[serde(default)]
     pub service: ServiceInfo,
     #[serde(default)]
     pub verbs: Vec<RouteEntry>,
 }
 
-// `features` is read by `has_feature` (M1's object-listing/data-plane gating); the
-// other fields (consistency, object binding, accessor dispatch, accepted source
-// languages, ...) aren't read by anything yet. Modeled fully against the OpenAPI
-// schema anyway (see module doc) so a later milestone that DOES need them doesn't
-// have to touch the parser again.
-#[allow(dead_code)]
+// `features` is read by `has_feature`; the other fields (consistency, object binding,
+// accessor dispatch, accepted source languages, ...) aren't read by anything yet. They
+// are modeled fully against the OpenAPI schema anyway (see module doc) so a caller that
+// needs them doesn't have to touch the parser again.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
@@ -51,9 +47,9 @@ pub struct ServiceInfo {
     // ADR-0054: a server MAY advertise the location of its live, generated OpenAPI
     // document here — a URI reference resolved against the discovery document's OWN
     // URL (so it survives reverse proxies), e.g. `/openapi.json`. Read by
-    // `openapi::resolve`/`resolve_from_discovery` (the M3 bridge resolution chain's
-    // step 2, "discovery-advertised") — absent when the host doesn't publish one, in
-    // which case the chain falls through to conventional probing.
+    // A caller resolving the document uses it as the "discovery-advertised" step; absent
+    // when the host doesn't publish one, in which case it falls through to conventional
+    // probing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub openapi: Option<String>,
     #[serde(default)]
@@ -62,12 +58,12 @@ pub struct ServiceInfo {
     pub accepted_source_languages: Vec<String>,
     // The OpenAPI schema is authoritative for this field's name (`defaultCapabilities`);
     // the draft's prose calls the equivalent concept `limits` — a spec-gap tracked in
-    // SPEC-GAPS.md (b). The bridge only ever summarizes this in a tool description,
-    // never interprets it, so it stays opaque JSON rather than a typed struct.
+    // SPEC-GAPS.md (b). Callers only summarize this and never interpret it, so it
+    // stays opaque JSON rather than a typed struct.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_capabilities: Option<Value>,
-    // Everything else the host put in `service` (M9, `host_features`): kept so the
-    // `serviceConfig` that tool echoes is the host's own object, not just the slice this
+    // Everything else the host put in `service`, kept so a caller that echoes
+    // the service config returns the host's own object, not just the slice this
     // parser happens to model. Flattened, so an unknown key round-trips under its own name.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -77,8 +73,6 @@ impl ServiceInfo {
     /// Whether the service advertises the given optional feature token (draft
     /// §Conformance). Callers must treat an unadvertised feature as absent — never
     /// assume it works just because the host happens to support it in practice.
-    /// Used by `bridge::BridgeServer` to gate `object-listing` (`list_resources`)
-    /// and `data-plane` (`read_resource`); also exercised by its own unit tests below.
     pub fn has_feature(&self, tok: &str) -> bool {
         self.features.iter().any(|f| f == tok)
     }
@@ -93,14 +87,12 @@ pub struct RouteEntry {
 }
 
 // `name`, `binding`, `role`, `capabilities`, `call_graph`, and `source_media_type`
-// aren't read by M0's catalog builder (only `kind`, `description`, `produces`, and
-// `data_properties`/`runs_as` are, for tool descriptions/tests) — modeled fully here
-// per the OpenAPI schema so M1+ (deploy/delete, resource summaries) don't need to
-// extend the parser. `capabilities`/`callGraph` stay opaque `Value` on purpose (per
-// M0-A brief): the bridge only ever summarizes them, never enforces or interprets them
-// — that's the host's job — and keeping them raw means an upstream shape change can't
-// break discovery parsing here.
-#[allow(dead_code)]
+// aren't read by every caller (`kind`, `description`, `produces`, and
+// `data_properties`/`runs_as` are the common ones); they are modeled fully here per the
+// OpenAPI schema so a new caller doesn't need to extend the parser.
+// `capabilities`/`callGraph` stay opaque `Value` on purpose: callers only summarize them,
+// never enforce or interpret them (that's the host's job), and keeping them raw means an
+// upstream shape change can't break discovery parsing here.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerbDescriptor {
@@ -117,7 +109,7 @@ pub struct VerbDescriptor {
     pub data_properties: Option<Value>,
 }
 
-// `Hash` (M5): `openapi::SchemaIndex` keys its route table by `(String, VerbKind)`, so
+// `Hash`: a route table keyed by `(String, VerbKind)` needs it, so
 // discovered-route schemas for a function and an action sharing the same route text
 // (never happens in practice, but the type must allow it) don't collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -245,7 +237,7 @@ mod tests {
     }
 
     // Captured from the reference host 2026-07-05 (`GET /.well-known/restact` against
-    // `restactd`, seeded with the m0-bridge.sh demo verbs). A regression guard that the
+    // `restactd`, seeded with demo verbs). A regression guard that the
     // serde model above matches what the real host actually emits, not just the hand-written
     // FULL_FIXTURE above — a hand-written fixture can silently drift from reality (e.g. field
     // renamed, nesting changed) while still round-tripping through the same hand-written

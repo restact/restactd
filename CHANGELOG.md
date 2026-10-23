@@ -5,4 +5,16 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- A filesystem host takes an exclusive lock on `<data-dir>/locks/data-dir.lock` and refuses to start when another process holds the directory. A directory with a `RESTORE-IN-PROGRESS.json` marker also refuses to start.
+- `restactd healthcheck [--ready] [--timeout D]` probes `/healthz` or `/readyz` on the `RESTACT_BIND` address. The container `HEALTHCHECK` uses it and the runtime image no longer installs `curl`.
+- `restactd token mint --sub S [--role R] [--group G] [--scope S] [--claim K=V] [--ttl D] [--json]` signs an HS256 bearer token with the `RESTACT_JWT_SECRET` in the environment.
+- Script verbs: Python gains `llm.complete`, and both script tiers read stored binary values with `obj.getBytes()`/`obj.get_bytes()` (capped at 6 MiB, ADR-0126); a JavaScript verb can return a `Uint8Array` or `ArrayBuffer` as the response bytes (#558, #559, #561).
 - Editor types for script verbs: `sdk/js/restact.d.ts` and `sdk/python/restact.pyi`, checked against `wit/` and the runners by `make check-verb-types` (#483).
+- The `restact` command line: a skeleton with `context add|use|ls|rm|show` and `discover`, exit codes by failure class, `--json` output, and a config and credentials file that refuses unsafe permissions. The HTTP client core it shares with the MCP bridge now lives in the `restact` library crate (#486).
+
+### Changed
+
+- Requests to an `http://` server no longer go through `HTTP_PROXY`, `http_proxy`, `ALL_PROXY` or `all_proxy`, for both the `restact` command and the MCP bridge, so a proxy never sees the bearer token in the clear. An `https://` server keeps the proxy settings.
+- `PUT` with `If-None-Match: *` is a create-only write on objects (JSON, binary and the secrets mount), atomic under the object lock: an existing object returns `412` (#182). `If-Match` and `If-None-Match` on the data plane share one parser (`400` when malformed, repeated lines combined), apply to `GET`, `PUT` and `DELETE`, and are evaluated after the authority check, so a caller who may not write or delete gets `403`, never `412` or `400`. A `GET` or `DELETE` precondition on an absent object is the plain `404`, the secrets mount refuses an unsupported or malformed precondition on `PUT` and `DELETE` only after the authority check and leaves the secret in place, a coupled-mode `DELETE` checks bound-verb authority before the precondition, and `If-Match: *` means a current representation exists, so a write-only caller can use it. Every `405` carries an `Allow` header matching `OPTIONS` for the path, and a method on an undeployed verb is `404` (#245).

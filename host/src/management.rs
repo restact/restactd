@@ -1946,19 +1946,11 @@ fn deny(
 /// OPTIONS: report the methods supported at a verb or verb-property path.
 pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&str>) -> Response {
     match property {
-        Some("code") => options_response(&["GET", "PUT", "DELETE", "OPTIONS"]),
-        Some("policy") => options_response(&["GET", "PUT", "OPTIONS"]),
-        Some("meta") => options_response(&["GET", "OPTIONS"]),
-        // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
-        // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
-        Some("props") => options_response(&["GET", "PUT", "OPTIONS"]),
-        // ADR-0089: `history` is read-only; `rollback` is POST-only (an action,
-        // not a representation with GET/PUT/DELETE verbs).
-        Some("history") => options_response(&["GET", "OPTIONS"]),
-        Some("rollback") => options_response(&["POST", "OPTIONS"]),
-        Some(_) => problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route),
-        None => match state.exec.resolve_kind(route) {
-            Some(kind) => options_response(&[kind.method(), "OPTIONS"]),
+        Some(p) if verb_property_methods(p).is_none() => {
+            problem(StatusCode::NOT_FOUND, "not-found", "no such verb property".into(), route)
+        }
+        _ => match verb_allowed_methods(state, route, property) {
+            Some(methods) => options_response(&methods),
             None => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -1967,6 +1959,63 @@ pub(crate) fn options_for(state: &Arc<AppState>, route: &str, property: Option<&
             ),
         },
     }
+}
+
+/// The methods a verb-property path supports; `None` for an unknown property.
+fn verb_property_methods(property: &str) -> Option<Vec<&'static str>> {
+    Some(match property {
+        "code" => vec!["GET", "PUT", "DELETE", "OPTIONS"],
+        "policy" => vec!["GET", "PUT", "OPTIONS"],
+        "meta" => vec!["GET", "OPTIONS"],
+        // MOD-E4: `props` (declared data properties) is a GET/PUT property like the
+        // others; OPTIONS must discover it rather than 404 while PUT/GET succeed.
+        "props" => vec!["GET", "PUT", "OPTIONS"],
+        // ADR-0089: `history` is read-only; `rollback` is POST-only (an action,
+        // not a representation with GET/PUT/DELETE verbs).
+        "history" => vec!["GET", "OPTIONS"],
+        "rollback" => vec!["POST", "OPTIONS"],
+        _ => return None,
+    })
+}
+
+/// The single source of the methods a verb path (`property` `None`) or verb-property
+/// path supports: `OPTIONS` reports it and every `405` there carries it as `Allow`
+/// (RFC 9110 15.5.6). `None` when the property is unknown or the verb is not deployed.
+pub(crate) fn verb_allowed_methods(
+    state: &Arc<AppState>,
+    route: &str,
+    property: Option<&str>,
+) -> Option<Vec<&'static str>> {
+    match property {
+        Some(p) => verb_property_methods(p),
+        None => state.exec.resolve_kind(route).map(|kind| vec![kind.method(), "OPTIONS"]),
+    }
+}
+
+/// Attach `Allow` to a `405` that lacks one, from [`verb_allowed_methods`], so the
+/// header on the error is exactly what `OPTIONS` reports for the same path. A
+/// method on a verb that is not deployed is a `404`, the answer `OPTIONS` gives
+/// for it: there is no resource to list methods for.
+pub(crate) fn with_allow_on_405(
+    state: &Arc<AppState>,
+    route: &str,
+    property: Option<&str>,
+    mut resp: Response,
+) -> Response {
+    if resp.status() == StatusCode::METHOD_NOT_ALLOWED && !resp.headers().contains_key(axum::http::header::ALLOW) {
+        match verb_allowed_methods(state, route, property) {
+            Some(methods) => {
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&methods.join(", ")) {
+                    resp.headers_mut().insert(axum::http::header::ALLOW, hv);
+                }
+            }
+            None if property.is_none() => {
+                return problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route);
+            }
+            None => {}
+        }
+    }
+    resp
 }
 
 /// Render one policy action's matcher list: a single matcher as a bare string

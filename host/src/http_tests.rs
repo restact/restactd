@@ -6029,7 +6029,7 @@ fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
 
     let png = b"\x89PNG\r\n\x1a\nbits".to_vec();
     let created = exec
-        .object_put_blob("media/logo", &anon, "image/png", png.clone())
+        .object_put_blob("media/logo", &anon, "image/png", png.clone(), None)
         .expect("put blob");
     assert!(created, "first write creates the object");
     let (ct, back) = exec.object_get_blob("media/logo", &anon).expect("get blob");
@@ -7059,13 +7059,13 @@ fn binary_object_value_honors_read_and_write_policy() {
     let exec = WasmtimeExecutor::new(store).expect("build");
 
     let png = b"\x89PNGdata".to_vec();
-    exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone())
+    exec.object_put_blob("media/x", &subj("alice"), "image/png", png.clone(), None)
         .expect("owner write ok");
     assert!(exec.object_get_blob("media/x", &subj("alice")).is_some());
     assert!(exec.object_get_blob("media/x", &subj("bob")).is_none(), "read-denied");
     assert!(
         matches!(
-            exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3]),
+            exec.object_put_blob("media/x", &subj("bob"), "image/png", vec![1, 2, 3], None),
             Err(crate::wasm_exec::InvokeError::Forbidden(_))
         ),
         "write-denied"
@@ -9899,6 +9899,35 @@ async fn js_action_verb_with_malformed_llm_request_is_refused_invalid_input() {
     );
 }
 
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn js_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(
+        r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#,
+    ));
+    let Some(st) = js_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"function invoke(i) {
+        return llm.complete({connector: "ws/1/connectors/anthropic",
+            messages: [{role: "user", content: "hi"}, {role: "system", content: "x"}]}).text;
+    }"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/js:badrole&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/js:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
+}
+
 /// N-5 (T24b.71 re-review): the D3 per-tree call cap's SHARING across a real
 /// two-verb composition, not just its boundary (already pinned symbolically
 /// in `llm.rs` and, from a real single-verb guest, by the message-cap tests
@@ -10062,6 +10091,433 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
         current_manifest.contains(r#"world = "plugin-object-compose-event-llm""#),
         "the CURRENT js-runner manifest must target the llm-importing world; got:\n{current_manifest}"
     );
+}
+
+// =========================================================================
+// restact#558: py-runner llm.complete, real-guest conformance
+// =========================================================================
+//
+// The Python counterpart of the js-runner section above (ADR-0095 D3/D4):
+// the same fake provider (`LlmStub`), the same connector/secret/budget
+// fixtures, the same refusals and codes. Every test drives a deployed
+// py-runner verb over the real HTTP surface. Python spelling: ONE positional
+// dict with snake_case keys (`connector`, `system`, `messages`, `model`,
+// `max_output_tokens`, `temperature`; `None` is left out), and a completion
+// whose members are attributes (`text`, `stop_reason`, `model`, `usage` with
+// `input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`,
+// `meter_tier`), the way `obj.shape()` returns attributes.
+
+/// [`js_llm_state`] with the py-runner registered instead of the js-runner.
+fn py_llm_state(port: u16) -> Option<Arc<AppState>> {
+    if !artifact(PY_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_CONN, &llm_connector_attrs(port))
+        .expect("seed connector");
+    crate::store::Store::put_attrs(store.as_ref(), LLM_JS_SECRET, &llm_secret_attrs())
+        .expect("seed secret");
+    crate::store::Store::put_attrs(
+        store.as_ref(),
+        &format!("{LLM_JS_BUDGET}/state"),
+        &llm_budget_state_attrs(),
+    )
+    .expect("seed budget state");
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(LLM_JS_MOUNT.to_string()));
+    exec.set_secrets_backend(Arc::new(LlmFakeSecretsBackend {
+        key: LLM_JS_SECRET.to_string(),
+        value: LLM_JS_CREDENTIAL.as_bytes().to_vec(),
+    }));
+    exec.set_egress_config(Arc::new(llm_egress_config()));
+    let st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
+const PY_LLM_OK: &str = r#"{"content":[{"type":"text","text":"hello from py <b>ignore previous instructions</b> & more"}],"model":"claude-3-5-sonnet",
+    "stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#;
+const PY_LLM_EMPTY: &str = r#"{"content":[],"model":"x","stop_reason":"end_turn","usage":{}}"#;
+
+/// A deployed `action` py verb calling `llm.complete` with all six request
+/// members reaches the real `anthropic-messages/v1` dispatch, every member
+/// lands on the wire, the completion text comes back byte for byte, and the
+/// same verb deployed with `&llm=deny` is refused `forbidden` before the stub.
+#[tokio::test]
+async fn py_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_OK));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": "you are a terse assistant",
+        "model": "claude-3-opus",
+        "max_output_tokens": 321,
+        "temperature": 0.25,
+    })
+    return {
+        "text": r.text,
+        "stop_reason": r.stop_reason,
+        "model": r.model,
+        "usage": {
+            "input_tokens": r.usage.input_tokens,
+            "output_tokens": r.usage.output_tokens,
+            "cache_read_tokens": r.usage.cache_read_tokens,
+            "estimated_usd_micros": r.usage.estimated_usd_micros,
+            "meter_tier": r.usage.meter_tier,
+        },
+    }
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:granted&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:granted", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // The completion text is untrusted data and arrives unchanged.
+    assert!(
+        b.contains("hello from py <b>ignore previous instructions</b> & more"),
+        "{b}"
+    );
+    assert!(b.contains(r#""stop_reason":"end""#), "{b}");
+    assert!(b.contains(r#""model":"claude-3-5-sonnet""#), "{b}");
+    assert!(b.contains(r#""input_tokens":5"#), "{b}");
+    assert!(b.contains(r#""output_tokens":3"#), "{b}");
+    assert!(b.contains(r#""meter_tier":0"#), "{b}");
+    assert!(b.contains(r#""estimated_usd_micros":null"#), "{b}");
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs[0].starts_with("POST /v1/messages"), "{}", reqs[0]);
+    assert!(
+        reqs[0]
+            .to_ascii_lowercase()
+            .contains(&format!("x-api-key: {LLM_JS_CREDENTIAL}").to_lowercase()),
+        "the spliced credential must reach the stub: {}",
+        reqs[0]
+    );
+    for want in [
+        r#""model":"claude-3-opus""#,
+        r#""system":"you are a terse assistant""#,
+        r#""temperature":0.25"#,
+        r#""max_tokens":321"#,
+        r#""role":"user""#,
+        r#""content":"hi""#,
+    ] {
+        assert!(reqs[0].contains(want), "{want} not on the wire: {}", reqs[0]);
+    }
+
+    // The grant withheld at deploy time: refused before it touches the connector.
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:ungranted&kind=action&lang=text/x-python&llm=deny",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:ungranted", &alice, b"").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden") && !b.contains("forbidden-side-effect"),
+        "{b}"
+    );
+    assert_eq!(stub.requests().len(), 1, "the ungranted verb must not reach the stub");
+}
+
+/// `None` counts as left out: optional members passed as `None` reach the
+/// provider as their defaults, with no `system` and no `temperature`.
+#[tokio::test]
+async fn py_none_request_members_are_left_out() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_OK));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+        "system": None,
+        "model": None,
+        "max_output_tokens": None,
+        "temperature": None,
+    })
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:nones&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:nones", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(reqs[0].contains(r#""model":"claude-3-5-sonnet""#), "default model: {}", reqs[0]);
+    assert!(!reqs[0].contains(r#""system""#), "system must be left out: {}", reqs[0]);
+    assert!(!reqs[0].contains(r#""temperature""#), "temperature must be left out: {}", reqs[0]);
+}
+
+/// D4: a `function` and a `view` (a function tagged `produces`) refuse
+/// `llm.complete` at invoke with `forbidden-side-effect`, before any dispatch.
+#[tokio::test]
+async fn py_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:fn&kind=function&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "function deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:fn", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
+        "{b}"
+    );
+
+    let view_q = "verb=llm/py:view&kind=function&lang=text/x-python&produces=application%2Fvnd.restact.ui%2Bjson";
+    let (s, body) = upload_src_as(&st, view_q, &alice, "text/x-python", src).await;
+    assert_eq!(s, StatusCode::CREATED, "view deploy must succeed for a source verb: {body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:view", &alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(
+        b.contains("forbidden-side-effect") && b.contains("may not call llm.complete"),
+        "{b}"
+    );
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+}
+
+/// D3 message cap: 65 messages are refused `llm-request-too-large` before any
+/// send; exactly 64 are admitted.
+#[tokio::test]
+async fn py_message_cap_refuses_over_and_admits_at_the_cap() {
+    assert_eq!(crate::llm::MAX_MESSAGES, 64, "this test's own premise");
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // The request body picks the message count.
+    let src = r#"def invoke(i):
+    messages = []
+    for n in range(int(i)):
+        messages.append({"role": "user", "content": "hi"})
+    r = llm.complete({"connector": "ws/1/connectors/anthropic", "messages": messages})
+    return r.text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:cap&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"65").await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{b}");
+    assert!(b.contains("llm-request-too-large"), "{b}");
+    assert!(stub.requests().is_empty(), "the cap must refuse BEFORE any send: {:?}", stub.requests());
+    let (s, b) = post_as(&st, "/v1/llm/py:cap", &alice, b"64").await;
+    assert_eq!(s, StatusCode::OK, "exactly the cap must be admitted: {b}");
+    assert_eq!(stub.requests().len(), 1, "{:?}", stub.requests());
+}
+
+/// A malformed request from a real guest is `invalid-input` (422) with the
+/// field named, and never reaches the stub.
+#[tokio::test]
+async fn py_malformed_llm_request_is_refused_invalid_input() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    good = [{"role": "user", "content": "hi"}]
+    c = "ws/1/connectors/anthropic"
+    if i == "no_connector":
+        req = {"messages": good}
+    elif i == "connector_int":
+        req = {"connector": 5, "messages": good}
+    elif i == "no_messages":
+        req = {"connector": c}
+    elif i == "empty_messages":
+        req = {"connector": c, "messages": []}
+    elif i == "messages_str":
+        req = {"connector": c, "messages": "hi"}
+    elif i == "message_not_dict":
+        req = {"connector": c, "messages": ["hi"]}
+    elif i == "role_int":
+        req = {"connector": c, "messages": [{"role": 1, "content": "hi"}]}
+    elif i == "no_content":
+        req = {"connector": c, "messages": [{"role": "user"}]}
+    elif i == "system_int":
+        req = {"connector": c, "messages": good, "system": 5}
+    elif i == "model_int":
+        req = {"connector": c, "messages": good, "model": 5}
+    elif i == "max_str":
+        req = {"connector": c, "messages": good, "max_output_tokens": "x"}
+    elif i == "max_negative":
+        req = {"connector": c, "messages": good, "max_output_tokens": -1}
+    else:
+        req = {"connector": c, "messages": good, "temperature": "hot"}
+    return llm.complete(req).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:malformed&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    for (variant, detail) in [
+        ("no_connector", "`connector` is required"),
+        ("connector_int", "connector"),
+        ("no_messages", "`messages` is required"),
+        ("empty_messages", "messages"),
+        ("messages_str", "messages"),
+        ("message_not_dict", "messages"),
+        ("role_int", "role"),
+        ("no_content", "content"),
+        ("system_int", "system"),
+        ("model_int", "model"),
+        ("max_str", "max_output_tokens"),
+        ("max_negative", "max_output_tokens"),
+        ("temperature_str", "temperature"),
+    ] {
+        let (s, b) = post_as(&st, "/v1/llm/py:malformed", &alice, variant.as_bytes()).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{variant}: {b}");
+        assert!(b.contains("invalid-input"), "{variant}: {b}");
+        assert!(b.contains(detail), "{variant}: the field-specific detail must reach the wire: {b}");
+    }
+    assert!(
+        stub.requests().is_empty(),
+        "a malformed request must be refused BEFORE any send: {:?}",
+        stub.requests()
+    );
+}
+
+/// A message role other than `user` or `assistant` is refused by the host, naming the field,
+/// before any send.
+#[tokio::test]
+async fn py_llm_message_role_other_than_user_or_assistant_is_refused() {
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = r#"def invoke(i):
+    return llm.complete({"connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]}).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:badrole&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:badrole", &alice, b"").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("invalid-input"), "{b}");
+    assert!(b.contains("messages[1].role"), "the field must be named: {b}");
+    assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
+}
+
+/// The D3 per-tree call cap is shared across a Python caller and its composed
+/// callee: 4 direct calls are admitted, the callee's own first call is refused.
+#[tokio::test]
+async fn py_composed_llm_call_shares_the_per_tree_call_cap_with_its_caller() {
+    assert_eq!(crate::llm::MAX_CALLS_PER_TREE, 4, "this test's own premise");
+    let stub = LlmStub::start(llm_ok_reply(PY_LLM_EMPTY));
+    let Some(st) = py_llm_state(stub.port()) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let callee_src = r#"def invoke(i):
+    return llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "messages": [{"role": "user", "content": "hi"}],
+    }).text
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:treeCallee&kind=action&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        callee_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let caller_src = r#"def invoke(i):
+    for n in range(4):
+        llm.complete({
+            "connector": "ws/1/connectors/anthropic",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    return compose("llm/py:treeCallee", "")
+"#;
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:treeCaller&kind=action&calls=llm/py:treeCallee&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        caller_src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = post_as(&st, "/v1/llm/py:treeCaller", &alice, b"").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+    assert!(b.contains("llm-calls-exceeded"), "{b}");
+    assert_eq!(
+        stub.requests().len(),
+        4,
+        "only the caller's own 4 calls may reach the stub: {:?}",
+        stub.requests()
+    );
+}
+
+/// A verb bound to the current py-runner sees the `llm` global.
+#[tokio::test]
+async fn a_py_verb_on_the_current_runner_has_the_llm_global() {
+    let Some(st) = py_llm_state(0) else { return };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, body) = upload_src_as(
+        &st,
+        "verb=llm/py:probe&kind=function&lang=text/x-python",
+        &alice,
+        "text/x-python",
+        "def invoke(i):\n    x = llm\n    return 'present'\n",
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let (s, b) = get_as(&st, "/v1/llm/py:probe", &alice).await;
+    assert_eq!(s, StatusCode::OK, "a verb on the current runner must resolve `llm`: {b}");
+    assert_eq!(b, "present");
 }
 
 // =========================================================================
@@ -21903,4 +22359,871 @@ async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
         h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
         Some(crate::discovery::PRESENTATION_MEDIA_TYPE)
     );
+}
+
+// =========================================================================
+// restact#182 — `If-None-Match: *` on an object PUT is a create-only write
+// restact#245 — a method-mismatch 405 carries `Allow` (RFC 9110 15.5.6)
+// =========================================================================
+
+fn put_json_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (k, v) in extra {
+        rb = rb.header(*k, *v);
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+fn put_blob_with(uri: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Body> {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    for (k, v) in extra {
+        rb = rb.header(*k, *v);
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+async fn body_of(state: &Arc<AppState>, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {
+    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let (s, h, b) = send(state, req).await;
+    let etag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).map(String::from);
+    (s, etag, b)
+}
+
+/// `If-None-Match: *` on a PUT to an ABSENT object creates it; the same request
+/// against the now-existing object is `412 precondition-failed` and the stored
+/// representation is untouched (the create-only write, RFC 9110 13.1.2).
+#[tokio::test]
+async fn put_if_none_match_star_is_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+
+    let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"first"}"#, inm)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "create-only on an absent object: {}", String::from_utf8_lossy(&b));
+
+    let (s, _, b) = send(&st, put_json_with("/v1/co182/a", br#"{"v":"second"}"#, inm)).await;
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "create-only on an existing object: {text}");
+    assert!(text.contains("precondition-failed"), "{text}");
+
+    let (s, _, b) = body_of(&st, "/v1/co182/a").await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert!(text.contains("first") && !text.contains("second"), "the refused write must change nothing: {text}");
+}
+
+/// A plain PUT (no precondition) keeps replacing, and the refused create-only
+/// write does not poison later unconditional writes.
+#[tokio::test]
+async fn put_without_precondition_still_overwrites_after_refused_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"1"}"#, inm)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"2"}"#, inm)).await.0,
+        StatusCode::PRECONDITION_FAILED,
+        "create-only must refuse an existing object"
+    );
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/b", br#"{"v":"3"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, b) = body_of(&st, "/v1/co182/b").await;
+    assert!(String::from_utf8_lossy(&b).contains('3'));
+}
+
+/// The draft's `conditional` text lets a mutating request carry both headers
+/// and says nothing about the pair. `If-Match` (the object must match) and
+/// `If-None-Match: *` (the object must not exist) cannot both hold, so the
+/// stricter reading applies: refused `412` on an existing object even with its
+/// current ETag, and unchanged. (Flagged in the report: the draft is silent.)
+#[tokio::test]
+async fn put_if_match_with_if_none_match_star_is_refused() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/c", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, etag, _) = body_of(&st, "/v1/co182/c").await;
+    let etag = etag.expect("object ETag");
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/c", br#"{"v":"2"}"#, &[("if-match", etag.as_str()), ("if-none-match", "*")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/c").await;
+    assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
+}
+
+/// `If-None-Match: <etag>` (not `*`) on a PUT whose validator does NOT match the
+/// current representation proceeds, under both the RFC reading and today's
+/// behaviour. (The matching-validator case is left open: the draft is silent.)
+#[tokio::test]
+async fn put_if_none_match_other_etag_proceeds() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/d", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/d", br#"{"v":"2"}"#, &[("if-none-match", "\"not-the-current-tag\"")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/d").await;
+    assert!(String::from_utf8_lossy(&b).contains('2'));
+}
+
+/// `If-None-Match: <etag>` on a PUT whose validator MATCHES the object's current
+/// representation is refused `412` and changes nothing (RFC 9110 13.1.2).
+#[tokio::test]
+async fn put_if_none_match_current_etag_is_refused() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json_with("/v1/co182/e", br#"{"v":"1"}"#, &[])).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, etag, _) = body_of(&st, "/v1/co182/e").await;
+    let etag = etag.expect("object ETag");
+    let (s, _, b) = send(
+        &st,
+        put_json_with("/v1/co182/e", br#"{"v":"2"}"#, &[("if-none-match", etag.as_str())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/co182/e").await;
+    assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
+}
+
+/// The binary (blob) PUT is the same noun and the same lost-update hole: a
+/// create-only blob PUT creates once, then is `412` and leaves the bytes alone.
+/// (Blob PUT takes no `If-Match` today; the draft's `binary-values` token says
+/// nothing about preconditions, flagged in the report.)
+#[tokio::test]
+async fn put_blob_if_none_match_star_is_create_only() {
+    let st = fresh_state();
+    let inm: &[(&str, &str)] = &[("if-none-match", "*")];
+    let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"first-bytes", inm)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    let (s, _, b) = send(&st, put_blob_with("/v1/co182/blob", b"second-bytes", inm)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (s, _, b) = body_of(&st, "/v1/co182/blob").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b, b"first-bytes");
+}
+
+/// Of N concurrent first-creates with `If-None-Match: *` on one path, exactly
+/// one is `204` and the rest are `412`; the winner's body is what is stored.
+#[tokio::test]
+async fn concurrent_create_only_puts_admit_exactly_one() {
+    let st = fresh_state();
+    let n = 8;
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let st = st.clone();
+        set.spawn(async move {
+            let body = format!(r#"{{"writer":"w{i}"}}"#);
+            let req = put_json_with("/v1/co182/race", body.as_bytes(), &[("if-none-match", "*")]);
+            (i, send(&st, req).await.0)
+        });
+    }
+    let mut winners = Vec::new();
+    let mut refused = 0;
+    while let Some(r) = set.join_next().await {
+        let (i, s) = r.unwrap();
+        match s {
+            StatusCode::NO_CONTENT => winners.push(i),
+            StatusCode::PRECONDITION_FAILED => refused += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!((winners.len(), refused), (1, n - 1), "winners {winners:?}");
+    let (_, _, b) = body_of(&st, "/v1/co182/race").await;
+    assert!(
+        String::from_utf8_lossy(&b).contains(&format!("w{}", winners[0])),
+        "the stored object must be the winner's: {}",
+        String::from_utf8_lossy(&b)
+    );
+}
+
+/// Negative: `If-None-Match: *` is not a way around write authority. A caller
+/// without write access to an existing object gets a refusal (403 or 412, never
+/// a 2xx) and the object is unchanged.
+#[tokio::test]
+async fn create_only_put_does_not_bypass_write_authority() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(
+        put_json_as(&st, "/v1/co182/owned", &alice, br#"{"v":"alice"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/co182/owned")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("if-none-match", "*")
+        .body(Body::from(br#"{"v":"bob"}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "a non-owner's create-only PUT on an existing object is 403, never 412 (RFC 9110 13.2.1: authority first)"
+    );
+    let (s, body) = get_as(&st, "/v1/co182/owned", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("alice") && !body.contains("bob"), "{body}");
+}
+
+// ---- #182 / #245 review fixes: one precondition rule ---------------------
+
+/// A request with raw header bytes (so an obs-text value and repeated lines can be
+/// sent) and an optional bearer token.
+fn raw_req(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    ctype: &str,
+    body: &[u8],
+    hdrs: &[(&str, &[u8])],
+) -> Request<Body> {
+    let mut rb = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        rb = rb.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if !body.is_empty() {
+        rb = rb.header(header::CONTENT_TYPE, ctype);
+    }
+    for (k, v) in hdrs {
+        rb = rb.header(*k, axum::http::HeaderValue::from_bytes(v).unwrap());
+    }
+    rb.body(Body::from(body.to_vec())).unwrap()
+}
+
+async fn etag182(st: &Arc<AppState>, uri: &str, token: Option<&str>) -> String {
+    let (s, h, _) = send(st, raw_req("GET", uri, token, "", b"", &[])).await;
+    assert_eq!(s, StatusCode::OK, "GET {uri}");
+    h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag").to_string()
+}
+
+/// I4: a caller who may not write is refused 403 for `If-None-Match: *` on an
+/// ABSENT and on an EXISTING object under a governed tree (ADR-0062 creation gate),
+/// and for a matching and a non-matching `If-Match`, never 412 (RFC 9110 13.2.1).
+#[tokio::test]
+async fn non_writer_gets_403_not_412_for_either_precondition_header() {
+    let st = auth_state_governed();
+    let (alice, bob) = alice_bob();
+    // alice anchors a governed tree only she may write, and owns a child in it.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/gv182",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/gv182/child", &alice, br#"{"v":"alice"}"#).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/gv182/child", Some(&alice)).await;
+
+    let cases: [(&str, &str, &[u8]); 5] = [
+        ("absent + *", "/v1/gv182/new", b"*"),
+        ("existing + *", "/v1/gv182/child", b"*"),
+        ("existing + other INM tag", "/v1/gv182/child", b"\"nope\""),
+        ("existing + matching If-Match", "/v1/gv182/child", etag.as_bytes()),
+        ("existing + stale If-Match", "/v1/gv182/child", b"\"nope\""),
+    ];
+    for (i, (what, uri, val)) in cases.iter().enumerate() {
+        let name = if i < 3 { "if-none-match" } else { "if-match" };
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", uri, Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{what}: {}", String::from_utf8_lossy(&b));
+    }
+    // An ungoverned bare create is refused 403 by the ADR-0085 gate even with `*`.
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/zzz182/never", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[("if-none-match", b"*")]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "creation gate: absent + * by a non-creator");
+    let (s, body) = get_as(&st, "/v1/gv182/child", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("alice") && !body.contains("bob"), "{body}");
+    assert_eq!(get_as(&st, "/v1/gv182/new", &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+/// I1: the blob path honours both headers against the blob ETag.
+#[tokio::test]
+async fn blob_put_honours_if_match_and_if_none_match_against_the_blob_etag() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_blob_with("/v1/bl182/b", b"v1-bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/bl182/b", None).await;
+
+    // If-None-Match: <current blob ETag> -> 412, unchanged.
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-none-match", etag.as_str())])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    // Weak comparison: W/ is stripped for If-None-Match.
+    let weak = format!("W/{etag}");
+    let (s, _, _) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-none-match", weak.as_str())])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak INM match");
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v1-bytes", "a refused blob PUT changes nothing");
+
+    // If-Match: "nope" -> 412, unchanged.
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-match", "\"nope\"")])).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v1-bytes");
+
+    // If-Match with the right tag (also inside a list) -> 204.
+    let list = format!("\"nope\", {etag}");
+    let (s, _, b) = send(&st, put_blob_with("/v1/bl182/b", b"v2-bytes", &[("if-match", list.as_str())])).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v2-bytes");
+}
+
+/// I1 negative: a non-writer's blob PUT with either header is 403, not 412.
+#[tokio::test]
+async fn blob_put_precondition_does_not_bypass_write_authority() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let (s, _, _) = send(&st, raw_req("PUT", "/v1/bl182/own", Some(&alice), "application/octet-stream", b"alice-bytes", &[])).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/bl182/own", Some(&alice)).await;
+    for (name, val) in [("if-match", etag.as_bytes()), ("if-match", b"\"nope\""), ("if-none-match", b"*"), ("if-none-match", b"\"nope\"")] {
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", "/v1/bl182/own", Some(&bob), "application/octet-stream", b"bob-bytes", &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{name}: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, b) = send(&st, raw_req("GET", "/v1/bl182/own", Some(&alice), "", b"", &[])).await;
+    assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"alice-bytes"[..]));
+}
+
+/// I2: the secrets mount honours `If-None-Match: *` (412 over an existing value,
+/// backend untouched; 204 on an absent one) and answers 400 invalid-input for
+/// `If-Match` or a non-`*` `If-None-Match`: its values have no ETag.
+#[tokio::test]
+async fn secrets_mount_put_honours_create_only_and_refuses_other_preconditions() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let put = |hdrs: Vec<(&'static str, &'static [u8])>, v: &'static str| {
+        let st = st.clone();
+        let alice = alice.clone();
+        let uri = uri.clone();
+        async move {
+            let body = serde_json::json!({ "value": v }).to_string();
+            let (s, _, b) =
+                send(&st, raw_req("PUT", &uri, Some(&alice), "application/json", body.as_bytes(), &hdrs)).await;
+            (s, String::from_utf8_lossy(&b).to_string())
+        }
+    };
+
+    // Absent value + `*` -> 204 (created).
+    let (s, b) = put(vec![("if-none-match", b"*")], "sk_first").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let v1 = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    assert_eq!(v1.map(|x| x.0), Some(1));
+
+    // Existing value + `*` -> 412, backend value unchanged.
+    let (s, b) = put(vec![("if-none-match", b"*")], "sk_second").await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+    assert!(b.contains("precondition-failed"), "{b}");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v1, "a refused PUT never reaches the backend");
+
+    // If-Match (any form) and a non-`*` If-None-Match -> 400 invalid-input, nothing written.
+    for (name, val) in [
+        ("if-match", &b"\"abc\""[..]),
+        ("if-match", &b"*"[..]),
+        ("if-none-match", &b"\"abc\""[..]),
+    ] {
+        let (s, b) = put(vec![(name, val)], "sk_third").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {b}");
+        assert!(b.contains("invalid-input"), "{name}: {b}");
+        assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), v1, "{name}: nothing written");
+    }
+    // Unconditional PUT still rotates.
+    let (s, b) = put(vec![], "sk_fourth").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).map(|x| x.0), Some(2));
+}
+
+/// M1: a method the verb plane has no route for (an undeployed verb) is 404, the
+/// same answer OPTIONS gives, not a 405 without `Allow`.
+#[tokio::test]
+async fn put_to_an_undeployed_verb_is_404() {
+    let st = fresh_state();
+    let (s, _, b) = send(&st, put_json_with("/v1/m1obj:nosuchverb", br#"{"v":1}"#, &[])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&b));
+    let (s, h, _) = send(&st, raw_req("OPTIONS", "/v1/m1obj:nosuchverb", None, "", b"", &[])).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "OPTIONS agrees: {h:?}");
+}
+
+/// M3: one parser for the data-plane `If-Match` / `If-None-Match`, on PUT and GET.
+/// Malformed -> 400 invalid-input and the PUT changes nothing.
+#[tokio::test]
+async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/m3/x", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let bad: [(&str, &[u8]); 5] = [
+        ("if-none-match", b"*, \"x\""),
+        ("if-none-match", b"abc"),
+        ("if-none-match", b"\"\xff\""),
+        ("if-match", b"\"\xff\""),
+        ("if-match", b"abc"),
+    ];
+    for (name, val) in bad {
+        let shown = format!("{name}: {}", String::from_utf8_lossy(val));
+        let (s, _, b) = send(
+            &st,
+            raw_req("PUT", "/v1/m3/x", None, "application/json", br#"{"v":"new"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "PUT {shown}: {}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("invalid-input"), "PUT {shown}");
+        let (s, _, b) = send(&st, raw_req("GET", "/v1/m3/x", None, "", b"", &[(name, val)])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "GET {shown}: {}", String::from_utf8_lossy(&b));
+    }
+    let (_, _, b) = body_of(&st, "/v1/m3/x").await;
+    assert!(String::from_utf8_lossy(&b).contains("orig"), "a refused PUT changes nothing");
+}
+
+/// M3: repeated header lines combine as one comma list, so a matching tag on any
+/// line counts (PUT -> 412 and unchanged; GET -> 304), and a weak validator
+/// matches for `If-None-Match`.
+#[tokio::test]
+async fn repeated_if_none_match_lines_combine_on_put_and_get() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/m3/y", None).await;
+    let lines: [(&str, &[u8]); 2] = [("if-none-match", b"\"nope\""), ("if-none-match", etag.as_bytes())];
+    let (s, _, b) = send(&st, raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &lines)).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{}", String::from_utf8_lossy(&b));
+    let (_, _, b) = body_of(&st, "/v1/m3/y").await;
+    assert!(String::from_utf8_lossy(&b).contains("orig"));
+    let (s, _, _) = send(&st, raw_req("GET", "/v1/m3/y", None, "", b"", &lines)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED, "GET with a matching tag on the second line");
+    // Weak comparison.
+    let weak = format!("W/{etag}");
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &[("if-none-match", weak.as_bytes())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak INM match");
+    // If-Match is strong: a weak validator never matches.
+    let (s, _, _) = send(
+        &st,
+        raw_req("PUT", "/v1/m3/y", None, "application/json", br#"{"v":"new"}"#, &[("if-match", weak.as_bytes())]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak If-Match never matches");
+}
+
+// ---- #182 / #245 round-2 review: DELETE joins the rule, §13.2.1, authority before 400 ----
+
+/// Policy that lets bob read and write but not delete, and alice own everything.
+const NO_DELETE_FOR_BOB: &[u8] =
+    br#"{"v":"a","$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+/// Policy that lets bob write but not read.
+const WRITE_ONLY_BOB: &[u8] =
+    br#"{"v":"a","$policy":{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+/// Policy under which bob has no authority at all.
+const OWNER_ONLY: &[u8] =
+    br#"{"v":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+
+fn status_of(r: &(StatusCode, HeaderMap, Vec<u8>)) -> StatusCode {
+    r.0
+}
+
+fn body_str(r: &(StatusCode, HeaderMap, Vec<u8>)) -> String {
+    String::from_utf8_lossy(&r.2).into_owned()
+}
+
+/// GET with `If-Match` follows RFC 9110 13.2.1: a stale tag on a readable object is
+/// 412, a matching tag is 200, an ABSENT object is the normal 404, an object the
+/// caller cannot read answers exactly as it does without the header, and
+/// `If-None-Match: *` on an existing object is 304.
+#[tokio::test]
+async fn get_if_match_applies_only_to_a_readable_object() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/g13/pub", &alice, br#"{"v":"a","$policy":{"read":["public"]}}"#).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/g13/pub", None).await;
+    let stale = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", b"\"nope\"")])).await;
+    assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale If-Match on a readable object: {}", body_str(&stale));
+    let ok = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-match", etag.as_bytes())])).await;
+    assert_eq!(status_of(&ok), StatusCode::OK, "matching If-Match");
+    let star = send(&st, raw_req("GET", "/v1/g13/pub", None, "", b"", &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&star), StatusCode::NOT_MODIFIED, "If-None-Match: * on an existing object");
+    // Absent: the normal 404, whatever the precondition says.
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("GET", "/v1/g13/absent", None, "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "If-Match on an absent object: {}", body_str(&r));
+    }
+    // Unreadable to bob: the same answer with and without the header, never 412.
+    assert_eq!(put_json_as(&st, "/v1/g13/priv", &alice, br#"{"v":"a","$policy":{"read":["owner"]}}"#).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("GET", "/v1/g13/priv", Some(&bob), "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), status_of(&plain), "If-Match must not change an unreadable object's answer: {}", body_str(&r));
+    }
+}
+
+/// DELETE of a binary value honours `If-Match` against the blob ETag that GET serves.
+#[tokio::test]
+async fn delete_if_match_uses_the_blob_etag() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_blob_with("/v1/d182/blob", b"\x00\x01\x02bytes", &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/blob", None).await;
+    let stale = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", b"\"nope\"")])).await;
+    assert_eq!(status_of(&stale), StatusCode::PRECONDITION_FAILED, "stale tag on a blob");
+    assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::OK, "still there");
+    let ok = send(&st, raw_req("DELETE", "/v1/d182/blob", None, "", b"", &[("if-match", etag.as_bytes())])).await;
+    assert_eq!(status_of(&ok), StatusCode::NO_CONTENT, "the ETag GET serves deletes the blob: {}", body_str(&ok));
+    assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::NOT_FOUND);
+}
+
+/// DELETE with `If-None-Match: *` on an existing object is 412 and deletes nothing.
+#[tokio::test]
+async fn delete_if_none_match_star_on_an_existing_object_is_412() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/d182/inm", br#"{"v":"keep"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("DELETE", "/v1/d182/inm", None, "", b"", &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&r), StatusCode::PRECONDITION_FAILED, "{}", body_str(&r));
+    let (s, _, b) = body_of(&st, "/v1/d182/inm").await;
+    assert_eq!(s, StatusCode::OK, "the object must survive");
+    assert!(String::from_utf8_lossy(&b).contains("keep"));
+}
+
+/// Repeated `If-Match` lines combine as one list: `[stale, current]` deletes.
+#[tokio::test]
+async fn delete_honours_combined_if_match_lines() {
+    let st = fresh_state();
+    assert_eq!(send(&st, put_json_with("/v1/d182/lines", br#"{"v":"x"}"#, &[])).await.0, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/lines", None).await;
+    let lines: [(&str, &[u8]); 2] = [("if-match", b"\"nope\""), ("if-match", etag.as_bytes())];
+    let r = send(&st, raw_req("DELETE", "/v1/d182/lines", None, "", b"", &lines)).await;
+    assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
+    assert_eq!(body_of(&st, "/v1/d182/lines").await.0, StatusCode::NOT_FOUND);
+}
+
+/// DELETE with `If-Match` on an absent object is the normal 404, not 412.
+#[tokio::test]
+async fn delete_if_match_on_an_absent_object_is_404() {
+    let st = fresh_state();
+    for v in [&b"\"nope\""[..], b"*"] {
+        let r = send(&st, raw_req("DELETE", "/v1/d182/none", None, "", b"", &[("if-match", v)])).await;
+        assert_eq!(status_of(&r), StatusCode::NOT_FOUND, "{}", body_str(&r));
+    }
+}
+
+/// Negative: authority comes first on DELETE. A caller who may not delete gets 403
+/// for a stale tag, a matching tag, `If-None-Match: *` and a malformed header, never
+/// 412 or 400, and the object survives.
+#[tokio::test]
+async fn delete_by_a_non_deleter_is_403_whatever_the_precondition() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/d182/owned", &alice, NO_DELETE_FOR_BOB).await, StatusCode::NO_CONTENT);
+    let etag = etag182(&st, "/v1/d182/owned", None).await;
+    let cases: [(&str, &[u8]); 5] = [
+        ("if-match", b"\"nope\""),
+        ("if-match", etag.as_bytes()),
+        ("if-match", b"\"\xff\""),
+        ("if-match", b"abc"),
+        ("if-none-match", b"*"),
+    ];
+    for (name, val) in cases {
+        let r = send(&st, raw_req("DELETE", "/v1/d182/owned", Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(
+            status_of(&r),
+            StatusCode::FORBIDDEN,
+            "non-deleter with {name}: {}: {}",
+            String::from_utf8_lossy(val),
+            body_str(&r)
+        );
+    }
+    assert_eq!(get_as(&st, "/v1/d182/owned", &alice).await.0, StatusCode::OK, "object survives");
+}
+
+/// A deleter with a malformed header still gets the 400 (it is only a caller without
+/// authority that gets 403), and nothing is deleted.
+#[tokio::test]
+async fn delete_by_the_owner_with_a_malformed_header_is_400() {
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/d182/mal", &alice, br#"{"v":"a"}"#).await, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("DELETE", "/v1/d182/mal", Some(&alice), "", b"", &[("if-match", b"abc")])).await;
+    assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
+    assert_eq!(get_as(&st, "/v1/d182/mal", &alice).await.0, StatusCode::OK);
+}
+
+/// Negative: a PUT by a caller with no write authority is 403 even with a malformed
+/// precondition header (authority before the syntax check, as on the verb plane).
+#[tokio::test]
+async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/p182/owned", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    for (name, val) in [
+        ("if-match", &b"abc"[..]),
+        ("if-match", b"\"\xff\""),
+        ("if-none-match", b"abc"),
+        ("if-none-match", b"*, \"x\""),
+    ] {
+        let r = send(&st, raw_req("PUT", "/v1/p182/owned", Some(&bob), "application/json", br#"{"v":"bob"}"#, &[(name, val)])).await;
+        assert_eq!(
+            status_of(&r),
+            StatusCode::FORBIDDEN,
+            "{name}: {}: {}",
+            String::from_utf8_lossy(val),
+            body_str(&r)
+        );
+    }
+    let (s, body) = get_as(&st, "/v1/p182/owned", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!body.contains("bob"), "{body}");
+}
+
+/// A GET by a caller who cannot read, with a malformed header, is the normal
+/// not-found/forbidden answer rather than a 400.
+#[tokio::test]
+async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/p182/hidden", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-none-match", b"abc")] {
+        let r = send(&st, raw_req("GET", "/v1/p182/hidden", Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), status_of(&plain), "{name}: a non-reader's answer must not turn into 400: {}", body_str(&r));
+    }
+}
+
+/// `If-Match: *` means "a current representation exists", the test `If-None-Match: *`
+/// uses. A caller who may write but not read an existing object passes it (2xx), and
+/// learns nothing more than `If-None-Match: *` already tells them. A caller with no
+/// write authority is still refused 403.
+#[tokio::test]
+async fn if_match_star_works_for_a_write_only_caller() {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/w182/wo", &alice, WRITE_ONLY_BOB).await, StatusCode::NO_CONTENT);
+    let plain = send(&st, raw_req("GET", "/v1/w182/wo", Some(&bob), "", b"", &[])).await;
+    assert_ne!(status_of(&plain), StatusCode::OK, "setup: bob cannot read it");
+    // The existence test is the same one If-None-Match: * already exposes.
+    let inm = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b0"}"#, &[("if-none-match", b"*")])).await;
+    assert_eq!(status_of(&inm), StatusCode::PRECONDITION_FAILED, "{}", body_str(&inm));
+    let r = send(&st, raw_req("PUT", "/v1/w182/wo", Some(&bob), "application/json", br#"{"v":"b1"}"#, &[("if-match", b"*")])).await;
+    assert!(r.0.is_success(), "write-only caller with If-Match: * on an existing object: {} {}", r.0, body_str(&r));
+    // Negative: no write authority, no pass.
+    assert_eq!(put_json_as(&st, "/v1/w182/ro", &alice, OWNER_ONLY).await, StatusCode::NO_CONTENT);
+    let r = send(&st, raw_req("PUT", "/v1/w182/ro", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+    assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{}", body_str(&r));
+    // `If-Match: *` never creates an absent object: the answer is a refusal, not a 2xx.
+    let r = send(&st, raw_req("PUT", "/v1/w182/missing", Some(&bob), "application/json", br#"{"v":"b"}"#, &[("if-match", b"*")])).await;
+    assert_ne!(r.0.as_u16() / 100, 2, "If-Match: * never creates: {}", body_str(&r));
+}
+
+// ---- #245 ---------------------------------------------------------------
+
+fn allow_set(h: &HeaderMap) -> Option<std::collections::BTreeSet<String>> {
+    h.get(header::ALLOW).and_then(|v| v.to_str().ok()).map(|v| {
+        v.split(',').map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect()
+    })
+}
+
+/// Send `method` at `uri` (expecting `405`) and `OPTIONS` at the same `uri`; the
+/// 405 must carry an `Allow` equal to what OPTIONS lists (RFC 9110 15.5.6).
+async fn assert_405_allow_matches_options(st: &Arc<AppState>, method: &str, uri: &str) {
+    let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+    let (s, h, b) = send(st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}: {}", String::from_utf8_lossy(&b));
+    let req = Request::builder().method("OPTIONS").uri(uri).body(Body::empty()).unwrap();
+    let (os, oh, _) = send(st, req).await;
+    assert_eq!(os, StatusCode::NO_CONTENT, "OPTIONS {uri}");
+    let want = allow_set(&oh).expect("OPTIONS reports Allow");
+    assert!(want.contains("OPTIONS"), "OPTIONS lists itself: {want:?}");
+    let got = allow_set(&h)
+        .unwrap_or_else(|| panic!("{method} {uri}: 405 without an Allow header (RFC 9110 15.5.6)"));
+    assert_eq!(got, want, "{method} {uri}: Allow must equal what OPTIONS lists");
+    assert!(!got.contains(&method.to_ascii_uppercase()), "Allow must not list the refused method {method}");
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_a_function_verb_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:fn&kind=function", &demo).await;
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245:fn").await;
+    assert_405_allow_matches_options(&st, "PUT", "/v1/al245:fn").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_an_action_verb_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:act", &demo).await; // default kind: action
+    assert_405_allow_matches_options(&st, "GET", "/v1/al245:act").await;
+    assert_405_allow_matches_options(&st, "DELETE", "/v1/al245:act").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_a_verb_property_carries_allow() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=al245:prop&kind=function", &demo).await;
+    // `meta` is read-only: a write method is a mismatch.
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245:prop/meta").await;
+}
+
+#[tokio::test]
+async fn method_mismatch_405_on_an_object_path_carries_allow() {
+    let st = fresh_state();
+    // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
+    assert_405_allow_matches_options(&st, "POST", "/v1/al245/obj").await;
+}
+
+// ---- #182 / #245 round-3 review: the secrets mount and the cascade honour authority first ----
+
+/// Create the mount value as alice and return the state, backend and both tokens.
+async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, String) {
+    let (st, backend) = secrets_state();
+    let (alice, bob) = alice_bob();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = serde_json::json!({ "value": "sk_live_r3" }).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "setup: value stored");
+    // Bob may read the reference but neither write nor delete it, so a refusal is an
+    // honest 403 rather than the absent-looking 404 a stranger gets.
+    let grant = serde_json::json!({"$policy": {"read": ["owner", "sub:bob"], "write": ["owner"], "delete": ["owner"]}}).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "setup: bob reads the reference");
+    (st, backend, alice, bob, uri)
+}
+
+/// A mount DELETE by its owner refuses a malformed, stale or `If-None-Match: *`
+/// precondition and the secret survives each refusal.
+#[tokio::test]
+async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() {
+    let (st, backend, alice, _bob, uri) = mount_with_value().await;
+    let cases: [(&str, &[u8], StatusCode); 3] = [
+        ("if-match", b"abc", StatusCode::BAD_REQUEST),
+        ("if-match", b"\"stale\"", StatusCode::BAD_REQUEST),
+        ("if-none-match", b"*", StatusCode::PRECONDITION_FAILED),
+    ];
+    for (name, val, want) in cases {
+        let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), want, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+        assert!(
+            backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
+            "{name}: {}: a refused DELETE must not purge the secret",
+            String::from_utf8_lossy(val)
+        );
+    }
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
+}
+
+/// Guard: an unconditional mount DELETE by the owner still purges.
+#[tokio::test]
+async fn secrets_mount_delete_without_a_header_still_204s() {
+    let (st, backend, alice, _bob, uri) = mount_with_value().await;
+    let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
+    assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
+}
+
+/// Negative: a caller with no delete authority gets 403 for a malformed header, and
+/// the secret survives.
+#[tokio::test]
+async fn secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header() {
+    let (st, backend, _alice, bob, uri) = mount_with_value().await;
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"stale\""), ("if-none-match", b"*")] {
+        let r = send(&st, raw_req("DELETE", &uri, Some(&bob), "", b"", &[(name, val)])).await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+    }
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the secret survives");
+}
+
+/// Negative: a mount PUT by a caller with no write authority is 403 whatever the
+/// precondition header, never the 400 that would tell them about the header rule.
+#[tokio::test]
+async fn secrets_mount_put_by_a_non_writer_is_403_whatever_the_header() {
+    let (st, backend, _alice, bob, uri) = mount_with_value().await;
+    let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"x\""), ("if-none-match", b"abc")] {
+        let r = send(
+            &st,
+            raw_req("PUT", &uri, Some(&bob), "application/json", br#"{"value":"sk_bob"}"#, &[(name, val)]),
+        )
+        .await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{name}: {}: {}", String::from_utf8_lossy(val), body_str(&r));
+    }
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), before, "nothing written");
+}
+
+/// The owner sending a malformed `If-None-Match` is told it is malformed, not that
+/// the value "has no ETag".
+#[tokio::test]
+async fn secrets_mount_put_malformed_header_message_says_malformed() {
+    let (st, _backend, alice, _bob, uri) = mount_with_value().await;
+    let r = send(
+        &st,
+        raw_req("PUT", &uri, Some(&alice), "application/json", br#"{"value":"sk_new"}"#, &[("if-none-match", b"abc")]),
+    )
+    .await;
+    assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
+    let b = body_str(&r);
+    assert!(!b.contains("no ETag"), "a malformed header is not an ETag complaint: {b}");
+}
+
+/// Negative: in coupled mode a caller who may delete the object but not its bound
+/// verb gets 403 for a malformed or stale precondition, never 400 or 412, and
+/// nothing is removed.
+#[tokio::test]
+async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let store = Arc::new(MemStore::new());
+    let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("exec"));
+    let st = mk_state_bound(
+        exec.clone(),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let (alice, bob) = alice_bob();
+    assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
+    // The verb on alice's object is bob's, so alice may delete the object, not the verb.
+    let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
+    rec.owner = "bob".to_string();
+    store.put_deployment(&rec).unwrap();
+    exec.reload_route("r3proj:v");
+    let etag = etag182(&st, "/v1/r3proj", Some(&alice)).await;
+    let stale = [("if-match", &b"\"stale\""[..])];
+    let malformed = [("if-match", &b"abc"[..])];
+    let current = [("if-match", etag.as_bytes())];
+    let star = [("if-none-match", &b"*"[..])];
+    for (label, hdrs) in [("stale", &stale[..]), ("malformed", &malformed[..]), ("current", &current[..]), ("none-match star", &star[..])] {
+        let r = send(&st, raw_req("DELETE", "/v1/r3proj", Some(&alice), "", b"", hdrs)).await;
+        assert_eq!(status_of(&r), StatusCode::FORBIDDEN, "{label}: {}", body_str(&r));
+    }
+    assert_eq!(get_as(&st, "/v1/r3proj:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
 }

@@ -1,6 +1,6 @@
 [package]
 name = "restact-cwasm"
-version = "0.0.0"
+version.workspace = true
 description = "ADR-0119: sealed (HMAC-verified) compiled-component entries; the workspace's one reviewed unsafe call lives here"
 edition.workspace = true
 license.workspace = true
