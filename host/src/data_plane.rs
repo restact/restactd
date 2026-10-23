@@ -585,7 +585,7 @@ pub(crate) fn data_plane_op(
             // not just `object_delete` with an extra step, so it is dispatched
             // here instead of falling through.
             if mount_match {
-                return match state.exec.secret_mount_delete(object_path, principal, &pre) {
+                return match state.exec.secret_mount_delete(object_path, principal, &pre, state.object_binding.is_coupled()) {
                     Ok(()) => empty_response(StatusCode::NO_CONTENT),
                     Err(e) => write_error_to_problem(object_path, e),
                 };

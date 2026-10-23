@@ -153,7 +153,7 @@ fn a_rotate_during_a_mount_delete_never_leaves_an_unreferenced_backend_value() {
     let rotate_out = rotate.clone();
     let del = interleave(
         &backend,
-        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default()),
+        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default(), false),
         move || {
             *rotate_out.lock().unwrap() = Some(put_value(&e2, &who("alice"), b"v2"));
         },
@@ -187,7 +187,7 @@ fn a_recreate_during_a_mount_delete_keeps_the_new_slots_value() {
     let recreate_out = recreate.clone();
     let del = interleave(
         &backend,
-        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default()),
+        move || e1.secret_mount_delete(PATH, &who("alice"), &crate::Preconditions::default(), false),
         move || {
             // The slot is removed and re-created by someone else while the first delete is in flight.
             let _ = e2.object_delete(PATH, &who("alice"), false, None);

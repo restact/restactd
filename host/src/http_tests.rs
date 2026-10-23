@@ -25258,7 +25258,7 @@ async fn r3p_secret_mount_put_if_match_by_a_non_reader_equals_the_absent_sibling
 /// with "there is nothing to write" (404), never with the creation gate's 403: a mediated
 /// creation carries its own `$policy`, so the free path clears that gate.
 #[tokio::test]
-async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_equals_the_absent_sibling() {
+async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
     let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
     let body = br#"{"value":"sk_bob"}"#;
     let hidden = answer(&st, req_as("PUT", MOUNT_PATH, &bob, "application/json", body), MOUNT_PATH).await;

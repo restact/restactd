@@ -54,7 +54,7 @@ mod types;
 mod clocks;
 mod data;
 mod deploy;
-pub use deploy::PreparedDeploy;
+pub use deploy::{PreparedDeploy, PreparedReplace};
 mod executor_impl;
 mod lifecycle;
 pub use lifecycle::StoreRole;

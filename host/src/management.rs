@@ -1299,7 +1299,7 @@ fn property_op_inner(
             | ("rollback", &Method::POST)
     );
     if !mutates {
-        return property_op_locked(state, route, prop, method, principal, deleg, headers, body);
+        return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None);
     }
     // A definition never outlives the object it is anchored at. Under a coupled
     // object-binding mode the write takes that object's lock first (the one a DELETE of
@@ -1308,9 +1308,13 @@ fn property_op_inner(
     // inside both, so a write that loses to the DELETE finds the verb gone and is
     // answered as for an absent one.
     let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
+    // The compile of a code replacement runs here, before any lock: it depends only on the
+    // uploaded bytes and the registration, and must not hold the object lock (or a pooled
+    // connection). The locked half uses it only if the registration is unchanged.
+    let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
     let run = || {
         with_verb_key(route, || {
-            property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone())
+            property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
         })
     };
     let Some(anchor) = anchor else { return run() };
@@ -1324,18 +1328,70 @@ fn property_op_inner(
     });
     match (locked, resp) {
         (Ok(()), Some(r)) => r,
-        (Err(e), _) => problem(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            format!("object lock unavailable: {e:?}"),
-            route,
-        ),
+        (Err(e), _) => {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_MGMT,
+                "verb property write: the anchor's object lock could not be taken: {e:?}"
+            );
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the object lock is unavailable; retry".to_string(),
+                route,
+            )
+        }
         (Ok(()), None) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "write did not run".to_string(),
             route,
         ),
+    }
+}
+
+/// The lock-free half of a code replacement (`PUT :verb/code`, `POST :verb/rollback`): compile
+/// the new code before the caller's locks are taken. Computed only for a caller who clears the
+/// cheap gates (root scope, write authority, quota), so a refused caller cannot make the host
+/// compile; the locked half runs every gate again and uses the result only if the verb's
+/// registration still matches.
+#[allow(clippy::too_many_arguments)]
+fn replace_hint(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    delegated: bool,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<crate::wasm_exec::PreparedReplace> {
+    let put_code = matches!((prop, method), ("code", &Method::PUT));
+    if !put_code && !matches!((prop, method), ("rollback", &Method::POST)) {
+        return None;
+    }
+    if non_canonical_object_path(route)
+        || root_scope_gate(state, principal, delegated, route).is_some()
+        || state.exec.quota_exceeded(principal.label()).is_some()
+    {
+        return None;
+    }
+    let policy = state.exec.verb_policy(route)?;
+    if deny(state, &policy, policy::Action::Write, principal, route).is_some() {
+        return None;
+    }
+    if put_code {
+        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+        let media = ct.split(';').next().unwrap_or(ct).trim();
+        let is_wasm = media.is_empty() || media == "application/wasm";
+        state.exec.prepare_replace(route, body, if is_wasm { None } else { Some(media) })
+    } else {
+        let target = parse_rollback_body(body).ok()?;
+        state.exec.prepare_rollback(
+            route,
+            &target.sha256,
+            target.source_sha256.as_deref(),
+            target.source_media_type.as_deref(),
+        )
     }
 }
 
@@ -1349,6 +1405,7 @@ fn property_op_locked(
     deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
+    hint: Option<crate::wasm_exec::PreparedReplace>,
 ) -> Response {
     // restact#279 review C1: a non-canonical object path is refused for everyone,
     // before any lookup, so no spelling can alias another's registration.
@@ -1441,6 +1498,20 @@ fn property_op_locked(
             enforce_ancestor_ownership,
         ) {
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+            // The host operator may enumerate every object, and a verb's existence is public
+            // (discovery lists it), so an operator's refusal for a verb that exists is the
+            // plain 403 in every binding mode, never an answer claiming the object is absent.
+            GateDecision::Hidden(_)
+                if is_operator(state.reset_policy.as_deref(), principal, deleg.is_some())
+                    && state.exec.verb_policy(route).is_some() =>
+            {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{}' may not define or modify a verb on this object", principal.label()),
+                    route,
+                )
+            }
             GateDecision::Hidden(inner) => match *inner {
                 GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
                 GateDecision::AutoCreate(obj) => {
@@ -1610,9 +1681,9 @@ fn property_op_locked(
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
             let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
+                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
             } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
+                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
             };
             if matches!(put_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -1926,6 +1997,7 @@ fn property_op_locked(
                 target.source_media_type.as_deref(),
                 deployed_by.clone(),
                 via.clone(),
+                hint,
             );
             if matches!(rollback_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);

@@ -732,6 +732,16 @@ impl WasmtimeExecutor {
             if stamp_policy {
                 probe.insert("$policy".to_string(), String::new());
             }
+            // What the same mediated PUT presents at an absent path: a creation always
+            // establishes its own `$policy`, whether or not this write does.
+            // Under a marked anchor the creation is a manage act that the slot's non-readers are
+            // not told about, so only an anchor-free path takes the self-anchoring probe.
+            let mut hide_probe = probe.clone();
+            if matches!(self.ctx.nearest_marked_anchor(object_path), Ok(None)) {
+                hide_probe.insert("$policy".to_string(), String::new());
+            }
+            let free_check = |_: &BTreeMap<String, String>| check_mount_preconditions(object_path, pre, false);
+            let free_pre: FreePre<'_> = Some(&free_check);
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
@@ -753,11 +763,11 @@ impl WasmtimeExecutor {
                 let governed_descendant = self
                     .ctx
                     .authorize_governed_policy_write(object_path, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
                 let marked_self = self
                     .ctx
                     .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
+                    .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
                 governed_descendant || marked_self
             } else {
                 false
@@ -772,7 +782,7 @@ impl WasmtimeExecutor {
                 &effective,
                 WriteFlags { policy_write_authorized, pending_create: false },
             )
-            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &probe, e))?;
+            .map_err(|e| self.ctx.hide_unreadable(object_path, &effective, principal, &fresh, &hide_probe, free_pre, e))?;
             drop(effective);
 
             // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
@@ -875,12 +885,14 @@ filled: delete and recreate the slot as the anchor owner"
     /// authorized: a caller who may not read the slot gets `NotFound` (as for an
     /// absent one), a reader who may not delete it gets `Forbidden`, and a failed
     /// precondition leaves the secret intact. The `onDelete` hook (R6) fires after
-    /// the lock is released, exactly as for an ordinary object `DELETE`.
+    /// the lock is released, exactly as for an ordinary object `DELETE`. `cascade` (a coupled
+    /// binding mode) also removes every verb anchored at the slot, under the same lock.
     pub fn secret_mount_delete(
         &self,
         object_path: &str,
         principal: &Principal,
         pre: &crate::Preconditions,
+        cascade: bool,
     ) -> std::result::Result<(), InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
@@ -890,7 +902,7 @@ filled: delete and recreate the slot as the anchor owner"
         let backend = self.ctx.secrets_backend.clone().ok_or_else(|| {
             InvokeError::Trap("secrets mount is not configured on this host".into())
         })?;
-        let result = self.object_delete_locked(object_path, principal, false, None, &mut |_attrs| {
+        let result = self.object_delete_locked(object_path, principal, cascade, None, &mut |_attrs| {
             if *pre != crate::Preconditions::default() {
                 check_mount_preconditions(object_path, pre, true)?;
             }
@@ -1495,6 +1507,12 @@ impl ExecCtx {
             .get_attrs(object_path)
             .map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
+        // What the same request's precondition answers at a path with nothing stored.
+        let free_check = |empty: &BTreeMap<String, String>| match precondition {
+            Some(pre) => self.check_write_precondition(object_path, principal, empty, pre),
+            None => Ok(()),
+        };
+        let free_pre: FreePre<'_> = Some(&free_check);
         // ADR-0087 / spec secrets: a NEW object under the secrets mount is
         // born owner-only in its creating write, whatever the body — a
         // value-less `PUT {}` included, which would otherwise leave an
@@ -1542,10 +1560,10 @@ impl ExecCtx {
         let policy_write_authorized = if incoming.contains_key("$policy") {
             let governed_descendant = self
                 .authorize_governed_policy_write(object_path, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
             let marked_self = self
                 .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
             governed_descendant || marked_self
         } else {
             false
@@ -1559,7 +1577,7 @@ impl ExecCtx {
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
-        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, e))?;
+        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &incoming, free_pre, e))?;
         drop(effective);
         // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
         // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
@@ -1568,13 +1586,7 @@ impl ExecCtx {
         // even read) the object is answered by the gates above, never by a
         // comparison that would tell them whether the stored value matched.
         if let Some(pre) = precondition {
-            self.check_precondition(object_path, principal, &fresh, pre)?;
-        }
-        // Data-plane `If-Match` / `If-None-Match`: evaluated after the write
-        // authorization gates, so an unauthorized caller never learns whether the
-        // object exists.
-        if let Some(WritePrecondition::Http(pre)) = precondition {
-            self.check_http_preconditions(object_path, principal, &fresh, pre)?;
+            self.check_write_precondition(object_path, principal, &fresh, pre)?;
         }
         // ADR-0094 amendment item 6: an object CREATED under the declared
         // connector prefix must be born governed — its creating write
@@ -1790,7 +1802,11 @@ impl ExecCtx {
             if !blob_write_allowed {
                 if unreadable {
                     // As the same binary PUT is at a path with nothing stored.
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), false));
+                    let http_pre = |empty: &BTreeMap<String, String>| match &pre {
+                        Some(p) => self.check_http_preconditions(path, principal, empty, p),
+                        None => Ok(()),
+                    };
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), false));
                 }
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
@@ -2698,6 +2714,23 @@ impl ExecCtx {
         }
     }
 
+    /// A write's whole precondition (the atomic compare and the data-plane `If-Match` /
+    /// `If-None-Match` pair) against `current`. Run after the authorization gates, so a
+    /// caller refused by them never learns whether the stored value matched.
+    pub(crate) fn check_write_precondition(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        current: &BTreeMap<String, String>,
+        pre: &WritePrecondition,
+    ) -> std::result::Result<(), InvokeError> {
+        self.check_precondition(object_path, principal, current, pre)?;
+        if let WritePrecondition::Http(h) = pre {
+            self.check_http_preconditions(object_path, principal, current, h)?;
+        }
+        Ok(())
+    }
+
     /// The caller-visible ETag of the object's current representation, or `None`
     /// when it is absent or not readable by `principal`. A binary value's ETag is
     /// its content hash (what `GET` serves); a JSON object's is over the
@@ -3033,6 +3066,7 @@ impl ExecCtx {
     /// creation rules' refusal where they refuse, else `NotFound` (never a success, so nothing
     /// is created or changed). A reader who may not write keeps the honest `Forbidden`.
     /// Decided inside the check that refuses, so the body and timing of the cases do not differ.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable(
         &self,
         object_path: &str,
@@ -3040,10 +3074,11 @@ impl ExecCtx {
         principal: &Principal,
         current: &BTreeMap<String, String>,
         incoming: &BTreeMap<String, String>,
+        pre: FreePre<'_>,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, false)
+            self.free_path_answer(object_path, principal, incoming, pre, false)
         } else {
             err
         }
@@ -3061,20 +3096,22 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, true)
+            self.free_path_answer(object_path, principal, incoming, None, true)
         } else {
             err
         }
     }
 
     /// The answer a write of `incoming` gets at `object_path` with nothing stored there: the
-    /// first refusal of the creation rules and write gates, else `NotFound` (the free path would
-    /// succeed, so the caller is told only that there is nothing to write).
+    /// first refusal of the creation rules and write gates, then the outcome of the request's
+    /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
+    /// would succeed, so the caller is told only that there is nothing to write).
     fn free_path_answer(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: &BTreeMap<String, String>,
+        pre: FreePre<'_>,
         buffered_mount_birth: bool,
     ) -> InvokeError {
         let empty = BTreeMap::new();
@@ -3098,6 +3135,9 @@ impl ExecCtx {
                 return Err(InvokeError::Forbidden(format!(
                     "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
                 )));
+            }
+            if let Some(check) = pre {
+                check(&empty)?;
             }
             match crate::egress::connector_birth_refusal(
                 self.egress_connector_prefix.as_deref(),
@@ -3293,6 +3333,10 @@ fn check_mount_preconditions(
     Ok(())
 }
 
+/// A request's precondition, as the check the same request would run against an object with
+/// nothing stored (the answer a hidden object is given instead of its own outcome).
+pub(crate) type FreePre<'a> = Option<&'a dyn Fn(&BTreeMap<String, String>) -> std::result::Result<(), InvokeError>>;
+
 /// An atomic write precondition (ADR-0061 CAS), evaluated inside the object's write
 /// lock so the check and the write it guards are one compare-and-swap.
 pub(crate) enum WritePrecondition {
@@ -3306,8 +3350,11 @@ pub(crate) enum WritePrecondition {
     /// The data-plane `If-Match` / `If-None-Match` pair on a write (RFC 9110
     /// 13.1.1, 13.1.2). Unlike `IfMatch` above it is evaluated
     /// AFTER the write authorization gates (RFC 9110 13.2.1), so a caller who may
-    /// not write the object gets `403`, never a `412` that would reveal whether it
-    /// exists. `If-Match` runs first, then `If-None-Match`.
+    /// read an object but not write it gets `403`, never a `412` that would reveal
+    /// whether its state matched. A caller who may not read an existing object gets
+    /// what a path with nothing stored gives, this precondition's outcome against
+    /// nothing included.
+    /// `If-Match` runs first, then `If-None-Match`.
     Http(crate::Preconditions),
     /// Verb-tier `set-at-if` compare-and-swap: property `name`'s current committed
     /// value (as `get-at` returns) must equal `expected` (`None` = the property is
@@ -4470,7 +4517,7 @@ mod tests {
         // A rolls back to v1 (demo) — this MUST persist + notify exactly like a
         // redeploy, or B would never converge on it below.
         let result = node_a
-            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()), None)
+            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()), None, None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds: the target is a valid history entry");
         assert_eq!(result.sha256, demo_sha);
@@ -4547,7 +4594,7 @@ mod tests {
         // carries — if the source branch ever called
         // get_blob(target.sha256), this panics via .expect() below.
         let info = exec
-            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None, None)
+            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None, None, None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds without ever reading the entry's (bogus) runner sha256");
         // deploy_source reports the SOURCE hash (v1's), confirming the rebind
@@ -4613,7 +4660,7 @@ mod tests {
 
         // Roll back to v1 (wasm) — the CURRENT live registration is source-backed
         // (source_media_type "text/javascript") right up until this call.
-        exec.rollback("rb:mixed", &demo_sha, None, None, None, None)
+        exec.rollback("rb:mixed", &demo_sha, None, None, None, None, None)
             .expect("rollback finds the verb")
             .expect("rollback to the wasm entry succeeds");
 
@@ -6550,7 +6597,7 @@ mod tests {
         exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
-        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).expect("owner may delete");
+        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false).expect("owner may delete");
         assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend purged");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_none(), "reference removed");
     }
@@ -6566,7 +6613,7 @@ mod tests {
         // Simulate the crash: the backend was already purged directly, but the
         // reference is still present (the half-delete this method must complete).
         backend.versions.lock().unwrap().remove(MOUNT_PATH);
-        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default())
+        exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false)
             .expect("idempotent purge lets the crashed half-delete complete");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_none());
     }
@@ -6577,7 +6624,7 @@ mod tests {
         exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
         backend.set_fail(true);
-        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false).unwrap_err();
         assert!(matches!(err, InvokeError::Unavailable(_)), "got {err:?}");
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_some(), "R5: a failed purge leaves the reference");
     }
@@ -6590,7 +6637,7 @@ mod tests {
         let (exec, _backend) = exec_secrets();
         exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new(), &crate::Preconditions::default())
             .expect("create");
-        let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default(), false).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
         // The reference is untouched.
         assert!(exec.object_get(MOUNT_PATH, &alice()).is_some());
@@ -6599,7 +6646,7 @@ mod tests {
     #[test]
     fn secret_mount_delete_of_a_never_created_reference_is_not_found() {
         let (exec, _backend) = exec_secrets();
-        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default()).unwrap_err();
+        let err = exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false).unwrap_err();
         assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
     }
 
@@ -6630,7 +6677,7 @@ mod tests {
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
-            let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default()).unwrap_err();
+            let err = exec.secret_mount_delete(MOUNT_PATH, &bob(), &crate::Preconditions::default(), false).unwrap_err();
             assert!(matches!(err, InvokeError::NotFound), "got {err:?}");
         });
         assert_eq!(
@@ -6714,7 +6761,7 @@ mod tests {
         )
         .expect("create");
         let policies = capture_policy_spans(|| {
-            exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default())
+            exec.secret_mount_delete(MOUNT_PATH, &alice(), &crate::Preconditions::default(), false)
                 .expect("owner delete should succeed");
         });
         println!(
