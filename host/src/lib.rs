@@ -84,6 +84,8 @@ mod page_token;
 mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
+#[cfg(test)]
+mod store_checkpoint_tests;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]
