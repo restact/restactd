@@ -666,10 +666,10 @@ pub(crate) async fn subscription_item(
 /// schedule loop (`fire_due_schedules`) AND subscription delivery
 /// (`deliver_event`), and D5's row is schedule fires ONLY. The caller
 /// records: `fire_due_schedules` does, `deliver_event` discards it. `None`
-/// when the quota gate refused the call before any invocation was attempted
-/// — not itself a schedule/subscription OUTCOME (the target never ran), so
-/// no metric point at all, matching the pre-existing behavior of recording
-/// nothing on that early return.
+/// when the target never ran: the registration's grant is dead or read-only,
+/// the quota gate refused the call, or a schedule was removed while this
+/// firing waited for its permit. None of those is a schedule/subscription
+/// OUTCOME, so no metric point at all.
 async fn fire(
     state: &Arc<AppState>,
     rec: &RegistrationRecord,
