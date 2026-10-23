@@ -24901,8 +24901,21 @@ async fn anchor_fx(binding: crate::policy::ObjectBinding, pattern: bool) -> Opti
     let wc = read_artifact(WC)?;
     let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn crate::store::Store> = fs.clone();
-    let exec = WasmtimeExecutor::new(store).expect("exec");
+    // The executor and the state share ONE coordinator, as the running host wires them, so a
+    // verb-property write and a DELETE of its anchor contend on the same object lock.
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
+    let exec = WasmtimeExecutor::with_backends(
+        store,
+        coord.clone(),
+        Arc::new(crate::quota::Quotas::from_env()),
+        crate::wasm_exec::StoreRole::Server,
+    )
+    .expect("exec");
     let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.coordinator = coord;
+    let st = Arc::new(st);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     assert_eq!(put_json_as(&st, "/v1/o1", &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
     let (route, url_route, q) = if pattern {

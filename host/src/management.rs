@@ -1301,9 +1301,42 @@ fn property_op_inner(
     if !mutates {
         return property_op_locked(state, route, prop, method, principal, deleg, headers, body);
     }
-    with_verb_key(route, || {
-        property_op_locked(state, route, prop, method, principal, deleg, headers, body)
-    })
+    // A definition never outlives the object it is anchored at. Under a coupled
+    // object-binding mode the write takes that object's lock first (the one a DELETE of
+    // the object holds while it removes the definitions anchored there), then the verb
+    // key: the same order as a deploy, so the two cannot deadlock. The verb is resolved
+    // inside both, so a write that loses to the DELETE finds the verb gone and is
+    // answered as for an absent one.
+    let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
+    let run = || {
+        with_verb_key(route, || {
+            property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone())
+        })
+    };
+    let Some(anchor) = anchor else { return run() };
+    let mut run = Some(run);
+    let mut resp = None;
+    let locked = state.coordinator.with_locks(&[anchor.as_str()], &mut || {
+        if let Some(r) = run.take() {
+            resp = Some(r());
+        }
+        Ok(())
+    });
+    match (locked, resp) {
+        (Ok(()), Some(r)) => r,
+        (Err(e), _) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            format!("object lock unavailable: {e:?}"),
+            route,
+        ),
+        (Ok(()), None) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "write did not run".to_string(),
+            route,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
