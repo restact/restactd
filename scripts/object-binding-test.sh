@@ -20,6 +20,8 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
+WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
@@ -45,6 +47,21 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+
+
+# code_not2xx <desc> <curl args...> — the request must not succeed (any non-2xx answer).
+code_not2xx() { local d="$1"; shift; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; case "$c" in 2??) bad "$d — wanted a refusal, got $c";; *) ok "$d (HTTP $c)";; esac; }
+# log_has / log_hasnt <desc> <fixed string> — the host's log (operator log) carries / lacks the text.
+log_has()   { if grep -qF -- "$2" "$LOG"; then ok "$1"; else bad "$1 — '$2' missing from the host log ($LOG)"; fi; }
+# log_has2 <desc> <frag> <frag> <frag> — ONE log line carries all three fragments.
+log_has2()  { if grep -F -- "$2" "$LOG" | grep -F -- "$3" | grep -qF -- "$4"; then ok "$1"; else bad "$1 — no single log line with '$2', '$3' and '$4' ($LOG)"; fi; }
+log_hasnt() { if grep -qF -- "$2" "$LOG"; then bad "$1 — '$2' unexpectedly in the host log"; else ok "$1"; fi; }
+# need_js <label> — 0 when the JS tier is up; otherwise skip, or fail under RESTACT_REQUIRE_JS=1.
+need_js() {
+  curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' && return 0
+  if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "$1: JS required but the runner is unavailable"; else echo "  (skip) $1: JS runner unavailable"; fi
+  return 1
 }
 
 # same <desc> <objA> <urlA> <objB> <urlB> <curl args...> — the two requests (differing only in
@@ -337,6 +354,208 @@ anchored_definitions() {
   stop_host
 }
 
+
+# ancestry_guard <label> [extra KEY=VAL env...] — a write by P that would CREATE object X is refused
+# `409 ancestor-claim` when anything below X belongs to someone else (an ownerless object belongs to
+# no one P can be), on every creating path. Runs on a strict host with HS256 auth and an operator
+# subject (`sub:op`); a restart over a store written without auth gives the ownerless legacy data.
+ancestry_guard() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] the ancestor guard needs openssl to mint JWTs"; return 0; }
+  local AH BH CH OH SIG="X-Restact-Operator-Exempt: ancestor-claim" CLAIM='"restact_code":"ancestor-claim"'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  CH="Authorization: Bearer $(mint carol)"; OH="Authorization: Bearer $(mint op)"
+  # --- legacy data written on an open host: no owner ------------------------------------------
+  start_host implicit "$@" || return 0
+  code "[$L] open host: legacy leg/doc written without a credential" 204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg/doc"
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  log_has "[$L] the boot posture line says the guard is on" "ancestor-creation guard: on ("
+  log_has "[$L] ... and names the operator exemption" "operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
+  body "[$L] discovery advertises ancestor-creation-guard" '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  code "[$L] ownerless descendant: bob may not create above it" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg"
+  code "[$L] ownerless descendant: nor may alice"              409 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg"
+  code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/leg"
+
+  # --- the rule and its fixed refusal ----------------------------------------------------------
+  code "[$L] alice creates ag/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a/b"
+  code "[$L] bob creating ag/a above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  body "[$L] ... and the fixed detail"                         "cannot create 'ag/a': objects or verb definitions at or below it might belong to another principal" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  body "[$L] ... that says it is not retryable"                "This is not retryable" -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  nbody "[$L] ... never naming the owner"                      'alice' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  nbody "[$L] ... nor the foreign object"                      'ag/a/b' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/ag/a"
+  code "[$L] a non-JSON create is refused alike"               409 -H "$BH" -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'raw' "$B/v1/ag/a"
+  code "[$L] the descendant's owner creates the ancestor"      204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/a"
+  code "[$L] control: bob creates where nothing lies below"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/free"
+  code "[$L] bob's own descendant"                             204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m/n"
+  code "[$L] bob creates above his own descendant"             204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ag/m"
+  log_has "[$L] the operator log names the refusal"            "ancestor-claim: refused create of 'ag/a' by bob at"
+  log_has "[$L] ... and the first foreign object and owner"    "first foreign object 'ag/a/b' owned by alice"
+
+  # --- wildcard characters in a path are literal -----------------------------------------------
+  code "[$L] alice creates wx/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/wx/doc"
+  code "[$L] bob creates 'w_' (no object below it)"            204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/w_"
+  code "[$L] alice creates u_/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/u_/doc"
+  code "[$L] bob creating 'u_' above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/u_"
+  code "[$L] alice creates pz/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/pz/doc"
+  code "[$L] bob creates 'p%' (no object below it)"            204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/p%25"
+  code "[$L] alice creates q%/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/q%25/doc"
+  code "[$L] bob creating 'q%' above it -> 409"                409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/q%25"
+
+  # --- an accessor, hook or declaration cannot be planted on an ancestor someone else's data lies under
+  local k kind
+  for k in get update set delete; do
+    kind=action; [ "$k" = get ] && kind=function
+    code "[$L] alice creates acc$k/doc"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/acc$k/doc"
+    code "[$L] bob cannot create the anchor acc$k above it"    409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/acc$k"
+    code "[$L] bob's :$k accessor has no anchor to hang from"  409 -H "$BH" -X POST --data-binary @"$([ "$k" = get ] && echo "$WC" || echo "$OP")" "$B/v1/modules?verb=acc$k/{id}:$k&kind=$kind&$WALL"
+    code "[$L] alice's acc$k/doc is untouched"                 200 -H "$AH" -X GET "$B/v1/acc$k/doc"
+  done
+  code "[$L] alice creates hk/doc"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk/doc"
+  code "[$L] bob cannot create the anchor hk"                  409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/hk"
+  code "[$L] bob's onCreate hook has no anchor"                409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hk/{id}:onCreate&kind=action&$WALL"
+  code "[$L] no hook was registered"                           404 -H "$AH" -X GET "$B/v1/hk/{id}:onCreate/code"
+  code_not2xx "[$L] a declaration on the claimed ancestor"         -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/hk/{id}:onCreate/props"
+
+  # --- the operator exemption: direct request, explicit signal ---------------------------------
+  code "[$L] alice creates ex/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a/b"
+  code "[$L] the operator without the signal -> 409"           409 -H "$OH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
+  code "[$L] the operator with another value -> 409"           409 -H "$OH" -H "X-Restact-Operator-Exempt: yes" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
+  code "[$L] a non-operator with the signal -> 409"            409 -H "$BH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
+  code "[$L] nothing was stored by a refused attempt"          404 -H "$AH" -X GET "$B/v1/ex/a"
+  log_has2 "[$L] the log says the signal was absent"           "ancestor-claim: " "'ex/a'" "signal"
+  code "[$L] the operator with the signal is admitted"         204 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ex/a"
+  log_has "[$L] the exempt create is logged"                   "ancestor-claim: exempt create of 'ex/a' by sub:op"
+  body "[$L] the exempt object is the operator's own"          '"subject":"op"' -H "$AH" -X GET "$B/v1/ex/a?meta=provenance"
+  code "[$L] the exemption covers ownerless legacy data too"   204 -H "$OH" -H "$SIG" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/leg"
+  stop_host
+}
+
+# ancestry_guard_verbs <label> <binding|-> [extra KEY=VAL env...] — the verb tier. A bound set that
+# would create the bound object, and a foreign set-at, are refused AT THE CALL: uncaught, the caller
+# sees `409 ancestor-claim`; caught, the verb sees the code. The same through accessor dispatch, and an
+# operator's verb frame gets no exemption. `-` leaves the binding mode unset (an authenticated host
+# then defaults to strict), which is the switch cell: the worker is spawned without the JWT secret and
+# must still enforce. The commit-time backstop runs at the default consistency level.
+ancestry_guard_verbs() {
+  local L="$1" mode="$2"; shift 2
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host "$mode" RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  need_js "$L" || { stop_host; return 0; }
+  local AH BH OH SIG="X-Restact-Operator-Exempt: ancestor-claim" CLAIM='"restact_code":"ancestor-claim"' JS='Content-Type: text/javascript' Q='&kind=action&exec=public&lang=text/javascript'
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"; OH="Authorization: Bearer $(mint op)"
+  local DEP="$B/v1/modules"
+  local SET='function invoke(i){ obj.set("k","v"); return "ok"; }'
+  local SETTRY='function invoke(i){ try { obj.set("k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("ancestor-claim") >= 0 ? "ancestor-claim" : String(e && e.message)); } }'
+  local AT='function invoke(i){ obj.setAt("vtx/shared","k","v"); return "ok"; }'
+  local ATTRY='function invoke(i){ try { obj.setAt("vtx/shared","k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("ancestor-claim") >= 0 ? "ancestor-claim" : String(e && e.message)); } }'
+  code "[$L] alice creates the anchor vt"                      204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt"
+  code "[$L] deploy vt/{id}:mk"                                201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}:mk$Q&$WALL"
+  code "[$L] deploy vt/{id}:try"                               201 -H "$AH" -X POST -H "$JS" --data-binary "$SETTRY" "$DEP?verb=vt/{id}:try$Q&$WALL"
+  code "[$L] deploy vt/{id}:at"                                201 -H "$AH" -X POST -H "$JS" --data-binary "$AT" "$DEP?verb=vt/{id}:at$Q&$WALL"
+  code "[$L] deploy vt/{id}:atry"                              201 -H "$AH" -X POST -H "$JS" --data-binary "$ATTRY" "$DEP?verb=vt/{id}:atry$Q&$WALL"
+  code "[$L] alice's object below the bound instance"          204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/7/c"
+  code "[$L] alice's object below the set-at target"           204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vtx/shared/c"
+  # controls: the same verbs where nothing foreign lies below
+  body "[$L] control: bob's bound set creates vt/9"            "ok" -H "$BH" -X POST "$B/v1/vt/9:mk"
+  body "[$L] control: the caller owns what it created"         '"subject":"bob"' -H "$AH" -X GET "$B/v1/vt/9?meta=provenance"
+  code "[$L] bob's bound set creating vt/7 above alice's -> 409" 409 -H "$BH" -X POST "$B/v1/vt/7:mk"
+  body "[$L] ... uncaught, with the ancestor-claim code"       "$CLAIM" -H "$BH" -X POST "$B/v1/vt/7:mk"
+  code "[$L] the refused bound create stored nothing"          404 -H "$AH" -X GET "$B/v1/vt/7"
+  body "[$L] a verb that catches sees the code"                "caught:ancestor-claim" -H "$BH" -X POST "$B/v1/vt/7:try"
+  code "[$L] bob's set-at above alice's -> 409"                409 -H "$BH" -X POST "$B/v1/vt/8:at"
+  body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X POST "$B/v1/vt/8:at"
+  body "[$L] set-at: a verb that catches sees the code"        "caught:ancestor-claim" -H "$BH" -X POST "$B/v1/vt/8:atry"
+  code "[$L] the refused set-at stored nothing"                404 -H "$AH" -X GET "$B/v1/vtx/shared"
+  body "[$L] the descendant's owner may create above it"       "ok" -H "$AH" -X POST "$B/v1/vt/7:mk"
+  # the same refusal through accessor dispatch: a PATCH is turned into a :set verb call
+  code "[$L] deploy the :set accessor"                         201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}:set$Q&$WALL"
+  code "[$L] alice's object below vt/5"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5/c"
+  code "[$L] accessor dispatch: bob's PATCH vt/5 -> 409"       409 -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5"
+  body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/5"
+  code "[$L] control: the accessor creates vt/6"               200 -H "$BH" -X PATCH -H "$JA" -d '{"k":"v"}' "$B/v1/vt/6"
+  # a verb frame is never the operator
+  code "[$L] alice's object below vt/3"                        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/vt/3/c"
+  code "[$L] the operator invoking a creating verb is refused" 409 -H "$OH" -H "$SIG" -X POST "$B/v1/vt/3:mk"
+  body "[$L] ... with the ancestor-claim code"                 "$CLAIM" -H "$OH" -H "$SIG" -X POST "$B/v1/vt/3:mk"
+  log_hasnt "[$L] no exempt create was logged for the verb"    "exempt create of 'vt/3'"
+  # the commit-time backstop (default consistency only): the bound create passes its call-time check,
+  # then a composed run-as-owner callee commits an object of alice's below it before the commit.
+  case "$*" in
+    *RESTACT_CONSISTENCY=atomic-invocation*) : ;;
+    *)
+      code "[$L] deploy the run-as-owner callee"               201 -H "$AH" -X POST -H "$JS" --data-binary "$SET" "$DEP?verb=vt/{id}/{id}:cm&runs_as=owner$Q&$WALL"
+      code "[$L] deploy the outer verb"                        201 -H "$AH" -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("k","v"); compose("vt/12/c:cm",""); return "ok"; }' "$DEP?verb=vt/{id}:bk&calls=*:cm$Q&$WALL"
+      code "[$L] the outer create is refused at commit"        409 -H "$BH" -X POST "$B/v1/vt/12:bk"
+      body "[$L] ... with the ancestor-claim code"             "$CLAIM" -H "$BH" -X POST "$B/v1/vt/12:bk"
+      code "[$L] control: the callee ran and created vt/12/c"  200 -H "$AH" -X GET "$B/v1/vt/12/c"
+      code "[$L] the refused commit left no vt/12"             404 -H "$AH" -X GET "$B/v1/vt/12"
+      log_has "[$L] the discard is logged"                     "warning: ancestry guard discarded"
+      ;;
+  esac
+  stop_host
+}
+
+# ancestry_guard_defs <label> [extra KEY=VAL env...] — verb definitions count as claims under a
+# coupled mode only. A definition whose anchor object was never created (it predates the mode) is
+# foreign to everyone but its owner; under implicit binding with policy inheritance a pattern is not.
+ancestry_guard_defs() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  local AH BH
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  code "[$L] implicit host: alice's pattern with no anchor object" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=or/p/{id}:v&kind=action&exec=public&$WALL"
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  code "[$L] strict: bob creating the anchor of alice's definition -> 409" 409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
+  body "[$L] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
+  code "[$L] the refused create stored nothing"                404 -H "$AH" -X GET "$B/v1/or/p"
+  code "[$L] the definition's owner creates its anchor"        204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or/p"
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 "$@" || return 0
+  code "[$L] implicit+inheritance: alice's pattern"            201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=or2/p/{id}:v&kind=action&exec=public&$WALL"
+  code "[$L] a foreign pattern does not refuse the create"     204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/or2/p"
+  stop_host
+}
+
+# ancestry_guard_switch <label> [extra KEY=VAL env...] — the guard follows its premise and nothing
+# else, and discovery says so.
+ancestry_guard_switch() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  local AH BH
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  # off: authenticated, explicitly implicit, inheritance off
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  nbody "[$L] implicit, inheritance off: the token is not advertised" '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  log_has "[$L] the boot line says why" "ancestor-creation guard: off (implicit binding, policy inheritance off)"
+  code "[$L] alice creates sw/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
+  code "[$L] bob creates sw/a: the guard is off"               204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a"
+  # off: no authentication
+  start_host strict "$@" || return 0
+  nbody "[$L] no authentication: the token is not advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  log_has "[$L] the boot line says why" "ancestor-creation guard: off (no authentication configured)"
+  # on through inheritance alone
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  body "[$L] implicit + inheritance: the token is advertised"  '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  log_has "[$L] the boot line names the operator exemption" "ancestor-creation guard: on (implicit binding, policy inheritance on); operator exemption: [sub:op] (RESTACT_ADMIN_REOWN)"
+  code "[$L] alice creates sw/a/b"                             204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a/b"
+  code "[$L] bob creating sw/a -> 409"                         409 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sw/a"
+  # on without an operator
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  log_has "[$L] no operator: the boot line says none" "operator exemption: none (RESTACT_ADMIN_REOWN unset)"
+  # auto-create: the guard is checked before the deploy, and nothing is registered or created
+  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  body "[$L] auto-create: the token is advertised"             '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
+  code "[$L] bob creates ac1/b"                                204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ac1/b"
+  CH="Authorization: Bearer $(mint carol)"
+  code "[$L] carol's deploy whose object would sit above it -> 409" 409 -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
+  body "[$L] ... with the ancestor-claim code"                 '"restact_code":"ancestor-claim"' -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
+  code "[$L] no verb was registered"                           404 -H "$CH" -X GET "$B/v1/ac1:act/code"
+  code "[$L] and no object was created"                        404 -H "$BH" -X GET "$B/v1/ac1"
+  stop_host
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -358,6 +577,18 @@ say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
 say "An empty-body write needs write authority (restact#612)"
 empty_write_authority "strict/auth"
+
+say "The ancestor-creation guard: data plane, accessors, exemption (restact#292)"
+ancestry_guard "guard/strict"
+say "... the verb tier, binding unset (an authenticated host defaults to strict)"
+ancestry_guard_verbs "guard/verbs/default" -
+ancestry_guard_verbs "guard/verbs/default/atomic" - RESTACT_CONSISTENCY=atomic-invocation
+say "... the verb tier, implicit binding with policy inheritance"
+ancestry_guard_verbs "guard/verbs/inherit" implicit RESTACT_POLICY_INHERITANCE=1
+say "... definitions as claims"
+ancestry_guard_defs "guard/defs"
+say "... the switch and discovery"
+ancestry_guard_switch "guard/switch"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -425,6 +656,14 @@ say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"
 empty_write_authority "strict/auth/iso" RESTACT_ISOLATION=process
+
+say "The ancestor-creation guard under process isolation (restact#292)"
+ancestry_guard "guard/strict/iso" RESTACT_ISOLATION=process
+ancestry_guard_verbs "guard/verbs/default/iso" - RESTACT_ISOLATION=process
+ancestry_guard_verbs "guard/verbs/default/atomic/iso" - RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
+ancestry_guard_verbs "guard/verbs/inherit/iso" implicit RESTACT_ISOLATION=process RESTACT_POLICY_INHERITANCE=1
+ancestry_guard_defs "guard/defs/iso" RESTACT_ISOLATION=process
+ancestry_guard_switch "guard/switch/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"
