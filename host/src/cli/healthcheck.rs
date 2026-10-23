@@ -280,4 +280,38 @@ mod tests {
         );
         assert_eq!(r.err().unwrap().code, 2);
     }
+
+    /// Any failure to connect to one resolved address moves on to the next; the kernel errors a
+    /// host-name bind meets in practice (IPv6 disabled, a sandbox that refuses a family, a down
+    /// interface) are connect failures, not answers.
+    #[test]
+    fn every_connect_errno_moves_on_to_the_next_address() {
+        for (name, errno) in [("EPERM", 1), ("EACCES", 13), ("EAFNOSUPPORT", 97), ("ENETDOWN", 100)] {
+            let e = ureq::Error::Io(std::io::Error::from_raw_os_error(errno));
+            assert!(super::no_connection(&e), "{name} (os error {errno}) on the first address must move on: {e}");
+        }
+    }
+
+    /// The same, through the walk: a connect failure on [::1] reaches 127.0.0.1.
+    #[test]
+    fn a_connect_errno_on_the_first_address_reaches_the_second() {
+        for errno in [1, 13, 97, 100] {
+            let mut seen = 0;
+            let r = first_connection(two(), T, |a, _| {
+                seen += 1;
+                if a.is_ipv6() {
+                    let e = ureq::Error::Io(std::io::Error::from_raw_os_error(errno));
+                    if super::no_connection(&e) {
+                        Probe::NoConnection(Failure { code: 1, msg: e.to_string() })
+                    } else {
+                        Probe::Decided(Err(Failure { code: 1, msg: e.to_string() }))
+                    }
+                } else {
+                    Probe::Decided(Ok(()))
+                }
+            });
+            assert!(r.is_ok(), "os error {errno}: {:?}", r.err().map(|f| f.msg));
+            assert_eq!(seen, 2, "os error {errno}");
+        }
+    }
 }
