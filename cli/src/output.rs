@@ -54,9 +54,22 @@ pub fn sanitize_text(s: &str) -> String {
         .join("\n  ")
 }
 
+fn is_bidi(c: char) -> bool {
+    ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')
+}
+
 /// `v` as JSON text that is safe to print: serde_json already escapes the C0 range, and DEL and
-/// the C1 range are escaped here, so the text round-trips to the same value.
+/// the C1 range are escaped here, so the text round-trips to the same value. When stdout is a
+/// terminal the bidi controls are escaped as well, since they would reorder the text on screen.
 pub fn json_text(v: &Value, pretty: bool) -> String {
+    use std::io::IsTerminal as _;
+    json_text_for(v, pretty, std::io::stdout().is_terminal())
+}
+
+/// [`json_text`] with the terminal decision made by the caller.
+pub(crate) fn json_text_for(v: &Value, pretty: bool, tty: bool) -> String {
     let raw = if pretty {
         serde_json::to_string_pretty(v)
     } else {
@@ -65,7 +78,7 @@ pub fn json_text(v: &Value, pretty: bool) -> String {
     .unwrap_or_else(|_| "null".to_string());
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
-        if ('\u{7f}'..='\u{9f}').contains(&c) {
+        if ('\u{7f}'..='\u{9f}').contains(&c) || (tty && is_bidi(c)) {
             out.push_str(&format!("\\u{:04x}", c as u32));
         } else {
             out.push(c);
@@ -84,5 +97,15 @@ mod tests {
         let t = json_text(&v, false);
         assert!(!t.chars().any(is_unsafe), "{t:?}");
         assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), v);
+    }
+
+    #[test]
+    fn json_text_escapes_bidi_only_on_a_terminal() {
+        let v = serde_json::json!({"a": "x\u{202e}y\u{2066}z\u{200f}\u{61c}"});
+        let on = json_text_for(&v, false, true);
+        assert!(!on.chars().any(is_bidi), "{on:?}");
+        assert_eq!(serde_json::from_str::<Value>(&on).unwrap(), v);
+        let off = json_text_for(&v, false, false);
+        assert!(off.contains('\u{202e}'));
     }
 }

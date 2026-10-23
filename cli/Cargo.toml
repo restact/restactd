@@ -21,7 +21,7 @@ required-features = ["cli"]
 [features]
 default = ["cli"]
 # The command line: argument parsing, the config and credentials files, the binary itself.
-cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio"]
+cli = ["dep:clap", "dep:toml", "dep:rustix", "dep:tokio", "tokio/macros", "tokio/signal"]
 # The request-capturing mock host (`restact::testing`). Off by default so the library carries
 # no test-server code; the bridge and this crate's own tests turn it on.
 testing = ["dep:tokio"]

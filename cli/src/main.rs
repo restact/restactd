@@ -1,4 +1,5 @@
-//! `restact`, the REST:ACT command line: context commands, `discover`, and the deploy, call, ls, get, put and rm commands;
+//! `restact`, the REST:ACT command line: context commands, `discover`, the deploy, call, ls, get, put and rm commands,
+//! and history, rollback, events tail and admin;
 //! the grammar is in oss-readiness cli.md 3.1.
 //!
 //! clap never prints or exits by itself here: help, version and usage errors are rendered
@@ -7,6 +8,7 @@
 mod client;
 mod commands;
 mod context;
+mod ops;
 
 use clap::{Parser, Subcommand};
 use client::{CliError, Client};
@@ -59,7 +61,7 @@ struct Cli {
     /// Log each request line and response status on stderr (never a token)
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
-    /// Whole-request timeout in seconds
+    /// Whole-request timeout in seconds (the idle timeout for events tail)
     #[arg(long, global = true, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
     /// Largest body in bytes; caps request and response bodies, and the total of a listing
@@ -97,6 +99,20 @@ enum Cmd {
     Put(commands::PutArgs),
     /// Remove an object, or a verb (ROUTE:VERB)
     Rm(commands::RmArgs),
+    /// List a verb's superseded versions
+    History(ops::HistoryArgs),
+    /// Restore a verb's earlier code
+    Rollback(ops::RollbackArgs),
+    /// Follow object events
+    Events {
+        #[command(subcommand)]
+        what: ops::EventsCmd,
+    },
+    /// Operator commands: reset, checkpoint, reown
+    Admin {
+        #[command(subcommand)]
+        what: ops::AdminCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,8 +220,12 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::from(exit::OK),
         Err(e) => {
-            if json {
-                out(&format!("{}\n", json_text(&e.envelope(), true)));
+            if e.exit == exit::INTERRUPTED {
+                // Ctrl-C is the user's own doing: no message, and no envelope in the output.
+            } else if json {
+                if !e.reported {
+                    out(&format!("{}\n", json_text(&e.envelope(), true)));
+                }
             } else {
                 eprintln!("restact: {}", sanitize(&e.message));
             }
@@ -246,6 +266,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 client: &client,
                 json: cli.json,
                 max_bytes: cli.max_bytes,
+                timeout_secs: cli.timeout,
             };
             let rt = runtime()?;
             match cmd {
@@ -255,6 +276,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Cmd::Get(a) => rt.block_on(commands::get(&cx, a)),
                 Cmd::Put(a) => rt.block_on(commands::put(&cx, a)),
                 Cmd::Rm(a) => rt.block_on(commands::rm(&cx, a)),
+                Cmd::History(a) => rt.block_on(ops::history(&cx, a)),
+                Cmd::Rollback(a) => rt.block_on(ops::rollback(&cx, a)),
+                Cmd::Events { what } => match what {
+                    ops::EventsCmd::Tail(a) => rt.block_on(ops::events_tail(&cx, a)),
+                },
+                Cmd::Admin { what } => rt.block_on(ops::admin(&cx, what)),
                 Cmd::Context { .. } | Cmd::Discover { .. } => {
                     unreachable!("context and discover are handled in the outer match")
                 }
