@@ -44,6 +44,8 @@
 
 #[path = "bound_port.rs"]
 mod bound_port;
+#[allow(unused_imports)]
+pub use bound_port::{closed_port, ClosedPort};
 
 use std::io::Read;
 use std::net::TcpListener;

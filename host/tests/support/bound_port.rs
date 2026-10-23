@@ -75,6 +75,32 @@ pub fn free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+/// A loopback port that refuses connections and STAYS reserved while the guard
+/// lives (restact#605). `free_port()` releases its port, so a parallel test's
+/// local server can take it before the dial and answer where the test expects
+/// a refusal. This socket is bound but never `listen()`ed: Linux refuses the
+/// connect and no other bind can take the port. Keep the guard in a named
+/// binding across the host run; it formats as the port number.
+pub struct ClosedPort {
+    port: u16,
+    _socket: socket2::Socket,
+}
+
+impl std::fmt::Display for ClosedPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.port.fmt(f)
+    }
+}
+
+pub fn closed_port() -> ClosedPort {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+    socket.bind(&addr.into()).expect("bind ephemeral port to hold it closed");
+    let port = socket.local_addr().expect("local_addr").as_socket().expect("inet addr").port();
+    ClosedPort { port, _socket: socket }
+}
+
 /// Poll a live-growing stdout buffer (from a child spawned with
 /// `RESTACT_BIND=127.0.0.1:0` and piped stdout) for the
 /// `"REST:ACT host on http://..."` boot line, and return the REAL

@@ -217,6 +217,8 @@ fn free_port() -> u16 {
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
+#[cfg(feature = "openbao")]
+use bound_port::closed_port;
 
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
@@ -1308,7 +1310,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 #[test]
 fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (code, stderr) = run_to_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/secret")),
