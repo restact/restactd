@@ -10,7 +10,13 @@
 # "not sent" rows also run against a sink that records every request header, and assert the
 # sink was hit at all (an unreached sink would pass vacuously).
 #
-# Ports: RESTACT_TEST_PORT (restactd), +1 (the recording sink), +2 (nothing listens).
+# Review round 1 (restact#486) rows: RESTACT_TOKEN follows the same trusted-config rule as a stored
+# token; with RESTACT_MCP_LISTEN set the context supplies the URL only, never a token (only an
+# explicit RESTACT_MCP_BEARER is lent to header-less HTTP clients); --json never puts a startup
+# error on the MCP wire (stdout).
+#
+# Ports: RESTACT_TEST_PORT (restactd), +1 (the recording sink), +2 (nothing listens), +3 (the
+# bridge's own HTTP listener, RESTACT_MCP_LISTEN rows).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -28,19 +34,21 @@ SINK_PORT=$((RESTACT_TEST_PORT + 1))
 DEAD_PORT=$((RESTACT_TEST_PORT + 2))
 SINK_URL="http://127.0.0.1:$SINK_PORT"
 DEAD_URL="http://127.0.0.1:$DEAD_PORT"
-for pp in "$SINK_PORT" "$DEAD_PORT"; do
+LISTEN_PORT=$((RESTACT_TEST_PORT + 3))
+for pp in "$SINK_PORT" "$DEAD_PORT" "$LISTEN_PORT"; do
   if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$pp"; then
-    echo "m11: port $pp is in use; pick a RESTACT_TEST_PORT whose next two ports are free"; exit 2
+    echo "m11: port $pp is in use; pick a RESTACT_TEST_PORT whose next three ports are free"; exit 2
   fi
 done
 
 CLI_BIN="${RESTACT_BIN:-$REPO_ROOT/target/debug/restact}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-m11.XXXXXX")"
 CFGDIR="$WORK/cfg"; CFG="$CFGDIR/config.toml"; CRED="$CFGDIR/credentials.toml"; HOMED="$WORK/home"
-SINK_LOG="$WORK/sink.log"; SINK_PID=""
+SINK_LOG="$WORK/sink.log"; SINK_PID=""; BR_PID=""
 mkdir -p "$HOMED"
 
 cleanup_m11() {
+  [ -n "$BR_PID" ] && { kill "$BR_PID" 2>/dev/null; wait "$BR_PID" 2>/dev/null; }
   [ -n "$SINK_PID" ] && { kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; }
   rm -rf "$WORK"
 }
@@ -153,14 +161,26 @@ mcp_stop
 cli context use alice
 
 # -- 4. --url overrides the context, and the context's token does not follow it --------------------
-# The ad hoc target is the real host; the current context (alice) names the same host, but a --url
-# target never gets a stored token, so the caller is anonymous.
-MCP_ARGS=(--url "$BASE")
+# The ad hoc target is the real host under a DIFFERENT url than alice's context names (localhost, not
+# 127.0.0.1), so a pass proves the --url was the one chosen (the context url would be 127.0.0.1) and
+# that its stored token stayed home: the caller is anonymous.
+ALT_URL="http://localhost:$RESTACT_TEST_PORT"
+MCP_ARGS=(--url "$ALT_URL")
 mcp_start "${CLEAN[@]}" "${BASE_ENV[@]}"
 got=$(whoami_subject)
-if [ "$got" = anonymous ]; then ok "--url: the URL wins and no context token is sent (ctx:whoami answers anonymous)"
+if [ "$got" = anonymous ]; then ok "--url $ALT_URL: the URL wins and no context token is sent (ctx:whoami answers anonymous)"
 else bad "--url: ctx:whoami answered '$got', wanted anonymous ($BODY)"; fi
 mcp_stop
+
+# RESTACT_URL is the same ad hoc target one rung down: with current-context dead, only RESTACT_URL
+# can have reached the host; and it gets no stored token either.
+cli context use dead
+mcp_start "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_URL="$BASE"
+got=$(whoami_subject)
+if [ "$got" = anonymous ]; then ok "RESTACT_URL beats current-context dead and carries no stored token (ctx:whoami answers anonymous)"
+else bad "RESTACT_URL: ctx:whoami answered '$got', wanted anonymous ($BODY)"; fi
+mcp_stop
+cli context use alice
 
 # -- 5. a context token never reaches a different origin (recording sink) --------------------------
 start_sink && ok "sink listening on :$SINK_PORT" || bad "sink did not start"
@@ -219,6 +239,164 @@ else bad "group-writable config: wanted exit 2, got $rc; stderr: $(head -c 300 "
 grep -q 'chmod' "$out_err" && ok "the refusal names the fix (chmod)" || bad "the refusal does not name chmod: $(head -c 300 "$out_err")"
 [ ! -s "$WORK/untrusted.out" ] && ok "nothing was written to stdout on the refusal" || bad "stdout not empty on refusal: $(head -c 200 "$WORK/untrusted.out")"
 chmod 600 "$CFG"
+
+
+# -- 8. --url / --context with RESTACT_MCP_HOST_URL / RESTACT_MCP_HOSTS: a usage error ---------------
+# The explicit variables and the flags name two targets; the bridge refuses (exit 2) and, being on the
+# MCP wire, writes nothing to stdout. The --json rows are the review-round-1 gap: a startup usage error
+# under `restact --json mcp` must not put the JSON error envelope on stdout (it is the MCP wire).
+usage_row() { # <label> <expected-stdout: empty|any> <env...> -- <restact args...>
+  local label="$1" envs=() args=()
+  shift
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift; args=("$@")
+  timeout 20 env "${CLEAN[@]}" "${BASE_ENV[@]}" ${envs[@]+"${envs[@]}"} "$VBIN" ${args[@]+"${args[@]}"} </dev/null >"$WORK/u.out" 2>"$WORK/u.err"
+  U_RC=$?
+  U_LABEL="$label"
+}
+usage_row "--url + RESTACT_MCP_HOST_URL" RESTACT_MCP_HOST_URL="$BASE" -- mcp --url "$BASE"
+[ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC ($(head -c 200 "$WORK/u.err"))"
+[ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout" || bad "$U_LABEL: stdout not empty: $(head -c 200 "$WORK/u.out")"
+grep -q 'RESTACT_MCP_HOST_URL' "$WORK/u.err" && ok "$U_LABEL: stderr names the variable" || bad "$U_LABEL: stderr does not name RESTACT_MCP_HOST_URL: $(head -c 200 "$WORK/u.err")"
+usage_row "--context + RESTACT_MCP_HOSTS" RESTACT_MCP_HOSTS="a=$BASE" -- mcp --context alice
+[ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC ($(head -c 200 "$WORK/u.err"))"
+[ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout" || bad "$U_LABEL: stdout not empty: $(head -c 200 "$WORK/u.out")"
+usage_row "--json mcp --url + RESTACT_MCP_HOST_URL" RESTACT_MCP_HOST_URL="$BASE" -- --json mcp --url "$BASE"
+[ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC"
+[ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout (the MCP wire stays clean)" || bad "$U_LABEL: the usage error went to stdout: $(head -c 200 "$WORK/u.out")"
+grep -q 'RESTACT_MCP_HOST_URL' "$WORK/u.err" && ok "$U_LABEL: the message is on stderr" || bad "$U_LABEL: stderr empty or unnamed: $(head -c 200 "$WORK/u.err")"
+usage_row "--json mcp --bogus (clap parse error)" -- --json mcp --bogus-flag
+[ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC"
+[ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout" || bad "$U_LABEL: the parse error went to stdout: $(head -c 200 "$WORK/u.out")"
+# Control: other subcommands keep the --json contract (one envelope on stdout).
+usage_row "--json get --bogus (not mcp)" -- --json get --bogus-flag
+if [ "$U_RC" = 2 ] && [ -s "$WORK/u.out" ]; then ok "$U_LABEL: other subcommands still print the --json envelope on stdout"
+else bad "$U_LABEL: wanted exit 2 and an envelope on stdout, got rc=$U_RC out='$(head -c 100 "$WORK/u.out")'"; fi
+
+# -- 9. RESTACT_TOKEN: reaches an ad hoc --url, not RESTACT_MCP_HOST_URL's target ---------------------
+sink_rows() { # <label> -> 1+ sink hit count in $SINK_HITS
+  sleep 0.3
+  SINK_HITS=$(grep -c '^[A-Z]* ' "$SINK_LOG" 2>/dev/null || true)
+}
+: >"$SINK_LOG"
+MCP_ARGS=(--url "$SINK_URL")
+mcp_start "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_TOKEN="$BOB"
+[ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
+mcp_stop; sink_rows
+[ "${SINK_HITS:-0}" -ge 1 ] && ok "sink: --url with RESTACT_TOKEN reached the sink ($SINK_HITS request(s)); the intercept fired" || bad "sink: --url + RESTACT_TOKEN never contacted the sink"
+if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "RESTACT_TOKEN reaches an ad hoc --url target (the CLI's own rule)"
+else bad "RESTACT_TOKEN did not reach the --url target: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
+
+: >"$SINK_LOG"
+mcp_start "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_MCP_HOST_URL="$SINK_URL" RESTACT_TOKEN="$BOB"
+[ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
+mcp_stop; sink_rows
+[ "${SINK_HITS:-0}" -ge 1 ] && ok "sink: RESTACT_MCP_HOST_URL reached the sink with RESTACT_TOKEN set ($SINK_HITS request(s))" || bad "sink: RESTACT_MCP_HOST_URL + RESTACT_TOKEN never contacted the sink"
+if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "RESTACT_TOKEN was sent although RESTACT_MCP_HOST_URL names the target: $(grep -i authorization "$SINK_LOG" | head -2)"
+else ok "RESTACT_TOKEN is NOT sent when RESTACT_MCP_HOST_URL is set"; fi
+
+# -- 10. RESTACT_TOKEN to a context URL needs a trusted config (B2) --------------------------------
+# A group-writable config can name any URL: any token sent to it, RESTACT_TOKEN included, is refused.
+chmod 664 "$CFG"
+for v in RESTACT_TOKEN RESTACT_MCP_BEARER; do
+  timeout 20 env "${CLEAN[@]}" "${BASE_ENV[@]}" "$v=$BOB" "$VBIN" mcp </dev/null >"$WORK/t.out" 2>"$WORK/t.err"
+  rc=$?
+  if [ "$rc" = 2 ]; then ok "group-writable config.toml + $v + a context URL: restact mcp refuses (exit 2)"
+  else bad "group-writable config + $v: wanted exit 2, got $rc; stderr: $(head -c 300 "$WORK/t.err")"; fi
+  grep -q 'chmod' "$WORK/t.err" && ok "$v refusal names the fix (chmod)" || bad "$v refusal does not name chmod: $(head -c 300 "$WORK/t.err")"
+  [ ! -s "$WORK/t.out" ] && ok "$v refusal: nothing on stdout" || bad "$v refusal: stdout not empty"
+done
+# Control: the same config with RESTACT_TOKEN but an ad hoc --url sends no config-derived URL, so no refusal.
+timeout 20 env "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_TOKEN="$BOB" "$VBIN" mcp --url "$BASE" </dev/null >"$WORK/t.out" 2>"$WORK/t.err"
+rc=$?
+[ "$rc" != 2 ] && ok "group-writable config + RESTACT_TOKEN + an ad hoc --url: no config refusal (exit $rc)" || bad "ad hoc --url was refused (exit 2): $(head -c 300 "$WORK/t.err")"
+chmod 600 "$CFG"
+
+# -- 11. RESTACT_MCP_LISTEN: the context supplies the URL only, never a token (B3) --------------------
+# On the HTTP transport the configured bearer answers any request without an Authorization header.
+# Lending a stored context token (or RESTACT_TOKEN) to every unauthenticated client would widen the
+# exposure; only an explicit RESTACT_MCP_BEARER is lent, as before.
+LURL="http://127.0.0.1:$LISTEN_PORT/mcp"
+h_post() { # <json> [bearer] [sid] -> RC, BODY, HDRS
+  local hdr args out
+  hdr=$(mktemp)
+  args=(-sS -D "$hdr" -X POST "$LURL" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -w $'\n%{http_code}' --data-binary "$1")
+  [ -n "${2:-}" ] && args+=(-H "Authorization: Bearer $2")
+  [ -n "${3:-}" ] && args+=(-H "mcp-session-id: $3")
+  out=$(curl "${args[@]}"); RC="${out##*$'\n'}"; BODY="${out%$'\n'*}"
+  HDRS=$(tr -d '\r' <"$hdr"); rm -f "$hdr"
+}
+h_json() { case "$BODY" in "{"*) printf '%s' "$BODY";; *) printf '%s\n' "$BODY" | grep '^data: {' | tail -1 | sed 's/^data: //';; esac; }
+# h_session [bearer] -> HSID after initialize + initialized (no Authorization unless given).
+h_session() {
+  h_post '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}' "${1:-}"
+  HSID=$(printf '%s\n' "$HDRS" | grep -i '^mcp-session-id:' | tail -1 | cut -d: -f2- | sed 's/^[[:space:]]*//')
+  [ -n "$HSID" ] || return 1
+  h_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' "${1:-}" "$HSID"
+}
+start_listener() { # <env...> -- <restact mcp args...>
+  local envs=()
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  env "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_MCP_LISTEN="127.0.0.1:$LISTEN_PORT" ${envs[@]+"${envs[@]}"} "$VBIN" mcp "$@" >"$WORK/br.out" 2>"$WORK/br.err" </dev/null &
+  BR_PID=$!
+  for _ in $(seq 1 150); do
+    curl -sS -o /dev/null "$LURL" >/dev/null 2>&1; [ $? -ne 7 ] && return 0
+    kill -0 "$BR_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "listener did not come up: $(head -c 300 "$WORK/br.err")"; return 1
+}
+stop_listener() {
+  [ -n "$BR_PID" ] && { kill "$BR_PID" 2>/dev/null; wait "$BR_PID" 2>/dev/null; }
+  BR_PID=""
+  for _ in $(seq 1 50); do curl -sS -o /dev/null "$LURL" >/dev/null 2>&1; [ $? -eq 7 ] && break; sleep 0.1; done
+}
+# sinkctx: a context whose URL is the sink, with a stored token.
+STDIN_DATA="$ALICE"$'\n' cli context add sinkctx --url "$SINK_URL" --token-stdin
+[ $? -eq 0 ] && ok "context sinkctx added (stored token alice, url = the sink)" || bad "context add sinkctx: $(cat "$WORK/cli.err")"
+STDIN_DATA=""; chmod 600 "$CFG" "$CRED" 2>/dev/null
+
+# listen_sink_row <label> <env...> -- <args...> : header-less initialize + tools/list; leaves the sink log.
+listen_sink_run() {
+  : >"$SINK_LOG"
+  start_listener "$@" || { bad "listener failed to start"; return 1; }
+  if h_session; then h_post '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "" "$HSID"; else bad "HTTP initialize failed ($RC): $BODY"; fi
+  stop_listener
+  sleep 0.3
+  SINK_HITS=$(grep -c '^[A-Z]* ' "$SINK_LOG" 2>/dev/null || true)
+}
+listen_sink_run -- --context sinkctx
+[ "${SINK_HITS:-0}" -ge 1 ] && ok "LISTEN + stored context token: the bridge talked to the sink ($SINK_HITS request(s)); the intercept fired" || bad "LISTEN + stored context token: the sink was never contacted ($(head -c 200 "$WORK/br.err"))"
+if grep -qiE "authorization|$ALICE" "$SINK_LOG"; then bad "LISTEN: the stored context token was lent to a header-less HTTP client: $(grep -i authorization "$SINK_LOG" | head -2)"
+else ok "LISTEN: a header-less client's request carries no Authorization (the context supplies the URL only)"; fi
+
+listen_sink_run RESTACT_TOKEN="$BOB" -- --url "$SINK_URL"
+[ "${SINK_HITS:-0}" -ge 1 ] && ok "LISTEN + RESTACT_TOKEN: the bridge talked to the sink ($SINK_HITS request(s))" || bad "LISTEN + RESTACT_TOKEN: the sink was never contacted"
+if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "LISTEN: RESTACT_TOKEN was lent to a header-less HTTP client: $(grep -i authorization "$SINK_LOG" | head -2)"
+else ok "LISTEN: RESTACT_TOKEN is not lent to header-less HTTP clients"; fi
+
+# Companion: an explicit RESTACT_MCP_BEARER is still the fallback identity, exactly as before.
+listen_sink_run RESTACT_MCP_BEARER="$BOB" -- --context sinkctx
+[ "${SINK_HITS:-0}" -ge 1 ] && ok "LISTEN + RESTACT_MCP_BEARER: the bridge talked to the sink ($SINK_HITS request(s))" || bad "LISTEN + RESTACT_MCP_BEARER: the sink was never contacted"
+if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "LISTEN: an explicit RESTACT_MCP_BEARER is lent to a header-less client (unchanged)"
+else bad "LISTEN: explicit RESTACT_MCP_BEARER not sent: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
+if grep -qi "$ALICE" "$SINK_LOG"; then bad "LISTEN: the stored token leaked next to the explicit bearer"; else ok "LISTEN: the explicit bearer, not the stored token, is what was sent"; fi
+
+# End to end against the real host: context alice, LISTEN set, header-less call is anonymous; a call
+# that brings its own Authorization is that caller.
+start_listener -- || bad "listener failed to start (real host)"
+if h_session; then
+  h_post '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"ctx:whoami"}}}' "" "$HSID"
+  got=$(h_json | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null)
+  if [ "$got" = anonymous ]; then ok "LISTEN + context alice: a header-less call runs as anonymous, not alice"
+  else bad "LISTEN + context alice: header-less ctx:whoami answered '$got', wanted anonymous"; fi
+  h_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"ctx:whoami"}}}' "$BOB" "$HSID"
+  got=$(h_json | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null)
+  if [ "$got" = bob ]; then ok "LISTEN: a client's own Authorization still decides the caller (bob)"
+  else bad "LISTEN: per-request bearer ctx:whoami answered '$got', wanted bob"; fi
+else bad "HTTP initialize against the real host failed ($RC): $BODY"; fi
+stop_listener
 
 stop_host
 summary

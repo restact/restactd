@@ -1,0 +1,412 @@
+//! restact#486, T9 review round 1: which token `restact mcp` takes from the environment and the
+//! selected context.
+//!
+//! - B2: a token sent to a URL that came from the config file needs a trusted config file, whatever
+//!   the token's source (`RESTACT_TOKEN` as much as the stored one), as `restact get` does.
+//! - B3: with `RESTACT_MCP_LISTEN` set the context default supplies the URL only. Neither the stored
+//!   context token nor `RESTACT_TOKEN` becomes the fallback identity of header-less HTTP clients;
+//!   an explicit `RESTACT_MCP_BEARER` still does, as before.
+//!
+//! Drives the real binary: the target resolution is process-global (environment and config file).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use restact::testing::{bounded, json_reply, mock_router, MockHost};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const DISCOVERY: &str = include_str!("fixtures/discovery-real.json");
+const STORED: &str = "stored-context-token";
+const ENV_TOKEN: &str = "restact-token-from-env";
+const EXPLICIT: &str = "explicit-mcp-bearer";
+
+struct Work(PathBuf);
+impl Work {
+    fn new(tag: &str) -> Work {
+        let dir = std::env::temp_dir().join(format!("restact-t9r1-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Work(dir)
+    }
+    fn config(&self) -> PathBuf {
+        self.0.join("config.toml")
+    }
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base_cmd(args: &[&str], config: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", config.parent().unwrap())
+        .env("RESTACT_CONFIG", config);
+    cmd
+}
+
+/// A context `c` at `url` with a stored token, selected as current.
+fn add_context(work: &Work, url: &str) {
+    let mut child = base_cmd(
+        &[
+            "context",
+            "add",
+            "c",
+            "--url",
+            url,
+            "--token-stdin",
+            "--use",
+        ],
+        &work.config(),
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{STORED}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "context add: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for f in ["config.toml", "credentials.toml"] {
+        let p = work.0.join(f);
+        if p.exists() {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+/// Run `restact mcp` with stdin closed; returns (exit code, stdout, stderr). A bridge that starts
+/// serving stdio exits on EOF, so a refusal is told apart by its code.
+fn run_stdio(work: &Work, envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut cmd = base_cmd(&["mcp"], &work.config());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+async fn host() -> MockHost {
+    mock_router(|req| {
+        if req.path.starts_with("/.well-known/restact") {
+            (
+                200,
+                "content-type: application/json\r\n".to_string(),
+                DISCOVERY.as_bytes().to_vec(),
+            )
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await
+}
+
+// ---- B2 ------------------------------------------------------------------------------------
+
+fn untrusted(work: &Work) {
+    std::fs::set_permissions(work.config(), std::fs::Permissions::from_mode(0o664)).unwrap();
+}
+
+fn assert_refused(label: &str, r: &(Option<i32>, String, String)) {
+    assert_eq!(r.0, Some(2), "{label}: wanted exit 2; stderr: {}", r.2);
+    assert!(
+        r.2.contains("chmod"),
+        "{label}: the refusal must name the fix: {}",
+        r.2
+    );
+    assert!(
+        r.1.is_empty(),
+        "{label}: nothing may reach stdout (the MCP wire): {}",
+        r.1
+    );
+}
+
+// The CLI's own rule (`connect()`): any token sent to a URL that came from the config needs a
+// trusted config file. RESTACT_TOKEN is such a token.
+#[test]
+fn restact_token_to_a_context_url_needs_a_trusted_config() {
+    let work = Work::new("b2-env");
+    add_context(&work, "http://127.0.0.1:1");
+    untrusted(&work);
+    assert_refused(
+        "RESTACT_TOKEN",
+        &run_stdio(&work, &[("RESTACT_TOKEN", ENV_TOKEN)]),
+    );
+}
+
+// Siblings that already refuse (so the red row above is told apart from a blanket refusal).
+#[test]
+fn the_stored_token_and_an_explicit_bearer_to_a_context_url_need_a_trusted_config() {
+    let work = Work::new("b2-sib");
+    add_context(&work, "http://127.0.0.1:1");
+    untrusted(&work);
+    assert_refused("stored token", &run_stdio(&work, &[]));
+    assert_refused(
+        "RESTACT_MCP_BEARER",
+        &run_stdio(&work, &[("RESTACT_MCP_BEARER", EXPLICIT)]),
+    );
+}
+
+// No config-derived URL, no refusal: an ad hoc --url carries RESTACT_TOKEN from an untrusted config.
+#[test]
+fn restact_token_to_an_ad_hoc_url_does_not_read_the_config_trust() {
+    let work = Work::new("b2-adhoc");
+    add_context(&work, "http://127.0.0.1:1");
+    untrusted(&work);
+    let mut cmd = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config());
+    let out = cmd
+        .env("RESTACT_TOKEN", ENV_TOKEN)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---- B3 ------------------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// POST one JSON-RPC message; returns (response head, response body). Reads until EOF or a quiet
+/// second, since a Streamable HTTP reply is an event stream.
+async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(sid) = sid {
+        req.push_str(&format!("mcp-session-id: {sid}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(body.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    loop {
+        let mut chunk = [0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(2), s.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.to_string(), b.to_string()),
+        None => (text, String::new()),
+    }
+}
+
+/// Start `restact mcp` listening, drive a header-less initialize + tools/list, stop it. Returns the
+/// requests the mock host saw.
+async fn listen_run(
+    work: &Work,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+    host: &MockHost,
+) -> Vec<restact::testing::CapturedRequest> {
+    let port = free_port();
+    let mut args = vec!["mcp"];
+    args.extend_from_slice(extra_args);
+    let mut cmd = base_cmd(&args, &work.config());
+    cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "the listener never came up");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the bridge exited before listening"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (head, _) = post(
+        port,
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        None,
+    )
+    .await;
+    let sid = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("mcp-session-id:")
+                .map(|v| v.trim().to_string())
+        })
+        .expect("initialize must return an mcp-session-id");
+    post(
+        port,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        Some(&sid),
+    )
+    .await;
+    post(
+        port,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        Some(&sid),
+    )
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    host.requests()
+}
+
+fn auth(reqs: &[restact::testing::CapturedRequest]) -> Vec<String> {
+    reqs.iter()
+        .filter_map(|r| r.header("authorization").map(str::to_string))
+        .collect()
+}
+
+// The stored context token must not become the fallback identity of header-less HTTP clients.
+#[tokio::test]
+async fn listen_with_a_stored_context_token_lends_no_token_to_header_less_clients() {
+    let host = host().await;
+    let work = Work::new("b3-stored");
+    add_context(&work, &host.url);
+    let reqs = bounded(listen_run(&work, &[], &[], &host)).await;
+    assert!(
+        !reqs.is_empty(),
+        "the intercept must fire: the bridge never reached the context's host"
+    );
+    assert_eq!(
+        auth(&reqs),
+        Vec::<String>::new(),
+        "the stored token was lent to an unauthenticated client"
+    );
+}
+
+#[tokio::test]
+async fn listen_with_restact_token_lends_no_token_to_header_less_clients() {
+    let host = host().await;
+    let work = Work::new("b3-env");
+    let reqs = bounded(listen_run(
+        &work,
+        &["--url", &host.url],
+        &[("RESTACT_TOKEN", ENV_TOKEN)],
+        &host,
+    ))
+    .await;
+    assert!(
+        !reqs.is_empty(),
+        "the intercept must fire: the bridge never reached the --url host"
+    );
+    assert_eq!(
+        auth(&reqs),
+        Vec::<String>::new(),
+        "RESTACT_TOKEN was lent to an unauthenticated client"
+    );
+}
+
+// Companion: an explicit RESTACT_MCP_BEARER is the fallback identity exactly as before, and the
+// stored token stays out of it.
+#[tokio::test]
+async fn listen_with_an_explicit_bearer_still_lends_it_to_header_less_clients() {
+    let host = host().await;
+    let work = Work::new("b3-explicit");
+    add_context(&work, &host.url);
+    let reqs = bounded(listen_run(
+        &work,
+        &[],
+        &[("RESTACT_MCP_BEARER", EXPLICIT)],
+        &host,
+    ))
+    .await;
+    assert!(!reqs.is_empty(), "the intercept must fire");
+    let seen = auth(&reqs);
+    assert!(!seen.is_empty(), "the explicit bearer must reach the host");
+    assert!(
+        seen.iter().all(|a| a == &format!("Bearer {EXPLICIT}")),
+        "only the explicit bearer may be sent, got {seen:?}"
+    );
+}
+
+// ---- minor 6 -------------------------------------------------------------------------------
+
+// Stdout of `restact mcp` is the MCP wire: `--json` must not put a startup usage error there.
+// (Other subcommands keep the one-envelope-on-stdout contract; the control proves it.)
+#[test]
+fn json_mcp_startup_usage_errors_stay_off_stdout() {
+    let work = Work::new("m6");
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut cmd = base_cmd(args, &work.config());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null()).output().unwrap()
+    };
+    let o = run(
+        &["--json", "mcp", "--url", "http://127.0.0.1:1"],
+        &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1")],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        o.stdout.is_empty(),
+        "runtime usage error on stdout: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(!o.stderr.is_empty(), "the message must be on stderr");
+    let o = run(&["--json", "mcp", "--bogus-flag"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        o.stdout.is_empty(),
+        "parse error on stdout: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = run(&["--json", "get", "--bogus-flag"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        !o.stdout.is_empty(),
+        "control: other subcommands keep the --json envelope on stdout"
+    );
+}

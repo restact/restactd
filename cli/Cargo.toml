@@ -35,6 +35,10 @@ required-features = ["mcp"]
 name = "mcp_openapi_no_ambient_proxy"
 required-features = ["mcp"]
 
+[[test]]
+name = "mcp_target_token"
+required-features = ["mcp"]
+
 [features]
 default = ["cli", "mcp"]
 # The command line: argument parsing, the config and credentials files, the binary itself.
