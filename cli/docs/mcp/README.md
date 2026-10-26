@@ -164,7 +164,9 @@ one-time local setup cost, not a per-push one.
   it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (any value). With the
   acknowledgement the bridge boots and prints one `warning:` line on stderr. Loopback means a
   parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
-  acknowledgement; hostnames are rejected (no resolver).
+  acknowledgement; hostnames are rejected (no resolver). With it set, the selected `restact`
+  context supplies the URL only: neither its stored token nor `RESTACT_TOKEN` becomes the
+  default identity (only an explicit `RESTACT_MCP_BEARER` does).
 
 **Host(s)**
 

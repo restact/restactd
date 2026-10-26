@@ -64,7 +64,11 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     let mcp_bearer = std::env::var("RESTACT_MCP_BEARER").ok();
     let mut bearer = mcp_bearer.clone();
     let mut source = None;
-    if mcp_bearer.is_none() {
+    // Under RESTACT_MCP_LISTEN the context supplies the URL only: a token here would become the
+    // fallback identity of every header-less HTTP client. An explicit RESTACT_MCP_BEARER is the
+    // operator's own choice and still works.
+    let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
+    if mcp_bearer.is_none() && !listening {
         let env_token = env.token.as_deref().filter(|t| !t.is_empty());
         if let Some(t) = env_token {
             check_token(t, "RESTACT_TOKEN")?;
@@ -74,14 +78,20 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             _ => Credentials::default(),
         };
         if let Some((t, s)) = resolve_token(&target, env_token, &creds) {
-            if let (TokenSource::Stored, Some(p)) = (s, &cfg_path) {
+            // The URL came from the config and a token is about to be sent to it, whatever the
+            // token's source (the rule `connect()` follows).
+            if let (Some(_), Some(p)) = (&target.context, &cfg_path) {
                 check_config_file(p, cfg_meta)?;
             }
-            check_token(&t, "the stored token")?;
+            let label = match s {
+                TokenSource::Env => "RESTACT_TOKEN",
+                TokenSource::Stored => "the stored token",
+            };
+            check_token(&t, label)?;
             bearer = Some(t);
             source = Some(s);
         }
-    } else if let (Some(_), Some(p)) = (&target.context, &cfg_path) {
+    } else if let (true, Some(_), Some(p)) = (mcp_bearer.is_some(), &target.context, &cfg_path) {
         // The URL came from the config and the bearer is about to be sent to it.
         check_config_file(p, cfg_meta)?;
     }

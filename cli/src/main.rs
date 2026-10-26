@@ -200,12 +200,31 @@ pub fn out(s: &str) {
     let _ = o.flush();
 }
 
+/// Whether the first positional argument (the subcommand) is `mcp`, for a command line clap
+/// refused to parse. The global flags that take a value are skipped over.
+fn is_mcp_invocation() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        let a = a.to_string_lossy().into_owned();
+        match a.as_str() {
+            "--url" | "--context" | "--timeout" | "--max-bytes" => {
+                args.next();
+            }
+            _ if a.starts_with('-') => {}
+            _ => return a == "mcp",
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => {
             if e.use_stderr() {
-                if std::env::args_os().any(|a| a == "--json" || a == "--json=true") {
+                if std::env::args_os().any(|a| a == "--json" || a == "--json=true")
+                    && !is_mcp_invocation()
+                {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
                     let first = msg.lines().next().unwrap_or("usage error");
@@ -220,7 +239,8 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(exit::USAGE));
         }
     };
-    let json = cli.json;
+    // stdout of `restact mcp` is the MCP wire: its startup errors never print the envelope there.
+    let json = cli.json && !matches!(cli.command, Cmd::Mcp);
     match run(cli) {
         Ok(()) => ExitCode::from(exit::OK),
         Err(e) => {

@@ -1,7 +1,7 @@
 //! The public surface of the `restact` library crate's client core: what the MCP bridge
-//! (`restact-mcp`) imports once the code moves out of `mcp/` (#486, design cli.md 2.1 and T5).
+//! (`restact mcp`) imports once the code moved out of `mcp/` (#486, design cli.md 2.1 and T5).
 //!
-//! The tests are behaviour-neutral against `mcp/src`: they pin what `host.rs`, `discovery.rs`,
+//! The tests are behaviour-neutral against `cli/src/mcp`: they pin what `host.rs`, `discovery.rs`,
 //! `problem.rs`, the protocol half of `route.rs` and `Catalog::kind_for_route` do today.
 //!
 //! Items imported from `restact` (the implementer creates them; none of this may need rmcp):
@@ -11,7 +11,7 @@
 //!   restact::problem::Problem            (from_http, summary, public fields; no into_tool_error)
 //!   restact::route::{CatalogEntry, kind_for_route, route_matches_template, check_route}
 //!   restact::testing::{MockHost, mock_router, json_reply, problem_reply, Reply, CapturedRequest}
-//!       the bridge's `#[cfg(test)]` mock host from `mcp/src/host.rs`, moved into a plain
+//!       the bridge's `#[cfg(test)]` mock host from `cli/src/host.rs`, moved into a plain
 //!       `#[doc(hidden)] pub mod testing` so integration tests and the bridge's dev-dependency use it.
 //!       `CapturedRequest` exposes `method`, `path`, `body` and `header(name)` publicly.
 //!   `kind_for_route` becomes a free function over catalog entries because `Catalog` holds rmcp `Tool`s.

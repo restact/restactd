@@ -27,7 +27,7 @@ surface, conventions) and overrides anything here that disagrees.
   optional features are absent (degrade, don't fail).
 - **Gaps go in `cli/docs/mcp/SPEC-GAPS.md`**, never silently worked around: what was needed, the recommended
   change and why, and the interim workaround.
-- **Every route or object path put in a URL goes through the one route builder** (`src/route.rs`);
+- **Every route or object path put in a URL goes through the one route builder** (`cli/src/mcp/route.rs`, over the shared `cli/src/route.rs`);
   a refused route is never encoded.
 - Gated tools are checked at call time as well as in `tools/list`; new gates default closed.
 - Not rustfmt-formatted (workspace rule) — never run `cargo fmt`.

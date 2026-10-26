@@ -191,7 +191,7 @@ BRIDGE_LOG=""
 start_http_bridge() {
   local port="$1"
   shift
-  test_host_kill_port "$port" 'restact*'   # a stale bridge would satisfy wait_http_listening
+  test_host_kill_port "$port" 'restact'   # exact comm: never restactd; a stale bridge would satisfy wait_http_listening
   BRIDGE_LOG=$(mktemp)
   env RESTACT_MCP_LISTEN="127.0.0.1:$port" "$@" "$VBIN" mcp >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!

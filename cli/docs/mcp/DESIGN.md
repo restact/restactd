@@ -421,7 +421,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 
 ## M3 — the demo (landed)
 
-M3 adds no new bridge behavior — no `src/` change lands with it. It is the README's motivating
+M3 adds no new bridge behavior — no `cli/src/mcp/` change lands with it. It is the README's motivating
 scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
@@ -941,7 +941,7 @@ surfaced three confirmed problems M5 itself didn't catch, triaged by the control
 in one follow-up track:
 
 1. **The authoring guide's own aggregate example was wrong**, and cost the field agent a real
-   deploy-call-redeploy round trip. `src/guide/authoring-js.md`'s `shapeAt` aggregate example
+   deploy-call-redeploy round trip. `cli/src/mcp/guide/authoring-js.md`'s `shapeAt` aggregate example
    concatenated the parent path onto each child (``${parent}/${child}``) as though `shapeAt`'s
    `children` were bare segment names — they are FULL object paths. Confirmed against the
    reference host's own source, `host/src/wasm_exec/data.rs`'s `object_shape`
@@ -971,7 +971,7 @@ in one follow-up track:
    and read `restact-mcp:spec/openapi` when present, (2) read `restact-mcp:guide/authoring` before
    writing source, (3) deploy/wait-for-`tools/list_changed`/re-list/call (still gated on
    `allow_deploy`, exactly as D7's own forge paragraph always was). The guide's own new "Finding
-   your data" section (`src/guide/authoring-core.md`) spells out WHY the ordering matters: some
+   your data" section (`cli/src/mcp/guide/authoring-core.md`) spells out WHY the ordering matters: some
    path segments are intermediate (no stored data of their own, invisible to any shape listing),
    so a verb cannot discover the landscape by walking the tree from the root — it has to be told
    from outside, before deploy.
@@ -992,7 +992,7 @@ a perfectly good OpenAPI document still had to separately tell the bridge where 
 REST:ACT host now closes that gap upstream: ADR-0054 adds an optional `service.openapi` discovery
 advert (a URI reference resolved against the discovery document's own URL) plus a generated,
 registry-derived document served at `GET /openapi.json` unconditionally. M6 is the bridge-side
-consumer of that advert: `openapi::resolve` (`src/openapi.rs`) replaces the M5 startup-only `load`
+consumer of that advert: `openapi::resolve` (`cli/src/mcp/openapi.rs`) replaces the M5 startup-only `load`
 call with a per-host resolution CHAIN, so a bridge with no `RESTACT_MCP_OPENAPI` configured at all
 now gets real enrichment anyway, sourced straight from whatever the host itself is willing to
 advertise or serve at the conventional path.
@@ -1486,7 +1486,7 @@ changes what a create grants rather than what the echo says, and goes to the orc
 **Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
 `{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
 `things/{wsid}` name the verbs `demo:..` and `things/{id}:..`. The bridge compares canonical forms
-(`forge::canonical_route`, a copy of the host's rules: `mcp/` does not depend on `restactd`)
+(`forge::canonical_route`, a copy of the host's rules: the bridge does not depend on `restactd`)
 and addresses the verb by the route discovery names. A raw string compare let an alias reach the
 create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
 
@@ -1511,7 +1511,7 @@ verbs whose segments hold a space, `@`, `+`, `'`, `!`, `$`, `&`, non-ASCII or a 
 reachable by a per-segment percent-encoded URL. The refusal is a recorded NARROWING, kept because no
 consumer needs those characters and it is the smaller trusted surface; stackumi's own routes and the
 web UI's `ROUTE_RE` are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
-must stay refused whatever is widened: no encoding reaches them.) `cli/src/route.rs` is the one builder (`mcp/src/route.rs` wraps it in MCP errors):
+must stay refused whatever is widened: no encoding reaches them.) `cli/src/route.rs` is the one builder (`cli/src/mcp/route.rs` wraps it in MCP errors):
 
 - `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
   `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
@@ -1594,7 +1594,7 @@ saves one (`GET /v1/<path>`) and returns `{bytes, contentType, etag}`. Both need
 discovery fetch at call time); `put_blob` also needs `RESTACT_MCP_ALLOW_DATA_WRITES`. Neither takes
 `if_match`.
 
-**The resolver (`blobs.rs`) answers on the whole path, never a prefix** (validators that checked
+**The resolver (`cli/src/mcp/blobs.rs`) answers on the whole path, never a prefix** (validators that checked
 only the prefix shipped twice before). The shape is refused first: an absolute path (even one
 inside the root), ANY `..` (so `a/../../x` and `../root/a` alike), a NUL, a trailing `/`, no named
 component (`""`, `.`). Then the disk is consulted:

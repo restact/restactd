@@ -222,9 +222,9 @@ else
   fail "empty-tag cargo fallback: expected a --tag-less cargo invocation, got: $(cat "$CARGO_LOG2" 2>/dev/null)"
 fi
 # The package installed is `restact` (the CLI with its default features, which carry the bridge), the
-# last argument before the log's trailing marker, and never the retired `restact-mcp` package.
+# last argument before the log's trailing marker, and never the retired bridge package.
 if [ -f "$CARGO_LOG2" ] && grep -qE '^cargo install .* restact \[CARGO_NET' "$CARGO_LOG2" \
-  && ! grep -q 'restact-mcp' "$CARGO_LOG2" && ! grep -q -- '--no-default-features' "$CARGO_LOG2"; then
+  && ! grep -q 'restact''-mcp' "$CARGO_LOG2" && ! grep -q -- '--no-default-features' "$CARGO_LOG2"; then
   pass "empty-tag cargo fallback: installs the package restact with its default features"
 else
   fail "empty-tag cargo fallback: expected 'cargo install ... restact' (default features), got: $(cat "$CARGO_LOG2" 2>/dev/null)"

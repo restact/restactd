@@ -202,6 +202,8 @@ srv = json.load(open(sys.argv[1]))["mcpServers"]["restact"]
 ok = srv.get("command") == "${CLAUDE_PLUGIN_ROOT}/mcp/restact-bootstrap.sh" and srv.get("args") == ["mcp"]
 sys.exit(0 if ok else 1)
 PY
+else
+  echo "warn: python3 not found — skipping the .mcp.json check" >&2
 fi
 
 # --- shellcheck ----------------------------------------------------------------
