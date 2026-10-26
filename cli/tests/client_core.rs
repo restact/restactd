@@ -11,7 +11,7 @@
 //!   restact::problem::Problem            (from_http, summary, public fields; no into_tool_error)
 //!   restact::route::{CatalogEntry, kind_for_route, route_matches_template, check_route}
 //!   restact::testing::{MockHost, mock_router, json_reply, problem_reply, Reply, CapturedRequest}
-//!       the bridge's `#[cfg(test)]` mock host from `cli/src/host.rs`, moved into a plain
+//!       the bridge's `#[cfg(test)]` mock host from the old `mcp/src/host.rs`, moved into a plain
 //!       `#[doc(hidden)] pub mod testing` so integration tests and the bridge's dev-dependency use it.
 //!       `CapturedRequest` exposes `method`, `path`, `body` and `header(name)` publicly.
 //!   `kind_for_route` becomes a free function over catalog entries because `Catalog` holds rmcp `Tool`s.

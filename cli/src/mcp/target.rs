@@ -94,6 +94,9 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     } else if let (true, Some(_), Some(p)) = (mcp_bearer.is_some(), &target.context, &cfg_path) {
         // The URL came from the config and the bearer is about to be sent to it.
         check_config_file(p, cfg_meta)?;
+    } else if let (true, Some(_), Some(p)) = (listening, &target.context, &cfg_path) {
+        // No token of ours, but each client's own bearer is forwarded to this URL.
+        check_config_file(p, cfg_meta)?;
     }
     check_plaintext(&target.url, bearer.is_some(), target.allow_plaintext)?;
     if verbose {
