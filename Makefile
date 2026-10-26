@@ -34,8 +34,8 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 
 ##@ Build
 .PHONY: build
-build: ## Build the host binary (debug)
-	cargo build -p restactd
+build: ## Build the host binary and the restact client (debug)
+	cargo build -p restactd -p restact
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
@@ -216,7 +216,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -239,6 +239,14 @@ smoke: ## spike-smoke: ~290-assertion security spine (set RESTACT_REQUIRE_JS=1 R
 .PHONY: conformance
 conformance: ## Full conformance suite, both executor backends (in-process + process-isolation)
 	./scripts/conformance-test.sh
+
+.PHONY: cli-test
+cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
+	./scripts/cli-test.sh
+
+.PHONY: check-cli-buildinfo
+check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
+	./scripts/check-cli-buildinfo.sh
 
 .PHONY: auth-test
 auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, runs-as-caller)
@@ -276,6 +284,10 @@ policy-inheritance-test: build ## Prefix-inherited object policy (marked anchors
 governed-creation-test: build ## Governed creation gate (an ungoverned create needs a $policy of its own), both backends + gate-off parity + the boot interlock (ADR-0085)
 	./scripts/governed-creation-test.sh
 
+.PHONY: source-validate-test
+source-validate-test: build ## Deploy-time source validation budget: a ~250 KiB valid JS/Python source deploys, a timeout is 503 + Retry-After, a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot, both backends (restact#491)
+	./scripts/source-validate-test.sh
+
 .PHONY: lifecycle-test
 lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PUT/DELETE, both backends (ADR-0035)
 	./scripts/lifecycle-test.sh
@@ -304,6 +316,13 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: object-parity-test
+object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
+	./scripts/object-parity-test.sh
+.PHONY: py-parity-test
+py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends (restact#321, #264)
+	./scripts/py-parity-test.sh
+
 .PHONY: body-deadline-test
 body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
 	./scripts/body-deadline-test.sh
@@ -325,7 +344,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/object-parity/persistence/quota/isolation/egress/cli + mcp black-box suites
 	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
@@ -335,6 +354,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
 	./scripts/governed-creation-test.sh
+	./scripts/source-validate-test.sh
 	./scripts/native-test.sh
 	./scripts/binary-test.sh
 	./scripts/lifecycle-test.sh
@@ -343,6 +363,8 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
+	./scripts/object-parity-test.sh
+	./scripts/py-parity-test.sh
 	./scripts/transport-test.sh
 	./scripts/body-deadline-test.sh
 	./scripts/reset-test.sh
@@ -351,6 +373,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/quota-test.sh
 	./scripts/isolation-test.sh
 	./scripts/egress-test.sh
+	./scripts/cli-test.sh
 	$(MAKE) mcp-black-box
 
 .PHONY: egress-test
@@ -376,7 +399,7 @@ plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.mani
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test
+plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test + sources.lock merge test
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh

@@ -189,12 +189,14 @@ pub struct CatalogEntry {
 /// 2. Otherwise, every entry whose route is a wildcard template is tried via
 ///    [`route_matches_template`] (segment-wise: a `{param}` segment matches any one
 ///    concrete segment, every other segment and the `:verb` tail must match
-///    literally). If every matching template agrees on `kind`, that's the answer —
-///    which of several structurally-identical templates "actually" owns the route is
-///    irrelevant here, since only `kind` (which decides GET vs POST) is returned; the
-///    concrete route itself, not any template's spelling, is what a caller forwards
-///    to the host. If matching templates DISAGREE on `kind`, the method to use is
-///    genuinely unresolvable — refuse (`None`) rather than guess.
+///    literally). When several match, the host's precedence picks one: compare the
+///    templates segment by segment from the left, and at the first segment where one
+///    has a literal and the other a placeholder, the literal wins (`counters/2` beats
+///    `counters/{id}`; `ws/1/{id}/{id}` beats `ws/{id}/pages/{id}`). Discovery's
+///    listing order never matters. Only that template's `kind` is returned; the
+///    concrete route itself is what a caller forwards to the host. Identically shaped
+///    top templates that disagree on `kind` leave the method unresolvable: refuse
+///    (`None`) rather than let listing order decide.
 ///
 /// A linear scan over the entries rather than a second route-keyed map: a catalog
 /// is rebuilt from scratch on every listing and holds at most a few hundred entries, so a
@@ -204,26 +206,44 @@ pub fn kind_for_route<'a>(
     host: usize,
     route: &str,
 ) -> Option<VerbKind> {
-    let mut exact = None;
-    let mut matches: Vec<VerbKind> = Vec::new();
+    let mut best: Option<&CatalogEntry> = None;
+    // An identically shaped match for `best` that disagrees on kind.
+    let mut tied = false;
     for entry in entries.into_iter().filter(|entry| entry.host == host) {
         if entry.route == route {
-            exact = Some(entry.kind);
-            break;
+            return Some(entry.kind);
         }
-        if route_matches_template(route, &entry.route) {
-            matches.push(entry.kind);
+        if !route_matches_template(route, &entry.route) {
+            continue;
+        }
+        match best {
+            Some(cur) if template_outranks(&cur.route, &entry.route) => {}
+            Some(cur) if !template_outranks(&entry.route, &cur.route) => {
+                tied |= entry.kind != cur.kind;
+            }
+            _ => {
+                best = Some(entry);
+                tied = false;
+            }
         }
     }
-    if exact.is_some() {
-        return exact;
+    if tied { None } else { best.map(|entry| entry.kind) }
+}
+
+/// Whether template `a` outranks template `b` (both already known to match one concrete
+/// route, so same length): at the first segment where exactly one is a literal, that one
+/// wins. Identical shapes do not outrank each other.
+fn template_outranks(a: &str, b: &str) -> bool {
+    let (a_segs, _) = route_segments(a);
+    let (b_segs, _) = route_segments(b);
+    for (x, y) in a_segs.iter().zip(b_segs.iter()) {
+        match (is_param_segment(x), is_param_segment(y)) {
+            (false, true) => return true,
+            (true, false) => return false,
+            _ => {}
+        }
     }
-    let first = *matches.first()?;
-    if matches.iter().all(|kind| *kind == first) {
-        Some(first)
-    } else {
-        None
-    }
+    false
 }
 
 /// Split a REST:ACT route into its object segments and verb name (draft §Addressing:

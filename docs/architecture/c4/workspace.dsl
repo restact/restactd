@@ -85,10 +85,21 @@ workspace "restactd" "Architecture of the restactd reference server." {
 
         cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
             core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
+                client = component "client" "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes." "Rust module" "Component"
+                cmdargs = component "cmdargs" "Argument helpers for deploy, call, get, put and rm: source language, call method, URL paths." "Rust module" "Component"
+                commands = component "commands" "The deploy, call, ls, get, put and rm commands: argument checks, requests and output." "Rust module" "Component"
+                config = component "config" "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals." "Rust module" "Component"
+                context = component "context" "The context commands: add, use, ls, rm and show." "Rust module" "Component"
                 discovery = component "discovery" "The model of the discovery document at GET /.well-known/restact." "Rust module" "Component"
+                exit = component "exit" "The command line's exit codes and the HTTP status mapping." "Rust module" "Component"
+                history = component "history" "A verb's deployment history (GET ROUTE:VERB/history, feature verb-history) and the rollback --to target resolver." "Rust module" "Component"
                 host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
+                main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module" "Component"
+                ops = component "ops" "The history, rollback, events tail and admin commands." "Rust module" "Component"
+                output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module" "Component"
                 problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
                 route = component "route" "The one safe route and URL builder." "Rust module" "Component"
+                sse = component "sse" "An incremental parser for a text/event-stream body (the SSE wire format), used by restact events tail." "Rust module" "Component"
             }
         }
 
@@ -150,6 +161,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
+        r_cli_checkpoint = restactd.host.cli -> restactd.host.checkpoint "uses" "" "Minor"
+        r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
+        r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
@@ -183,7 +197,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses"
         r_management_auth = restactd.host.management -> restactd.host.auth "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
-        r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_policy = restactd.host.management -> restactd.host.policy "uses"
         r_management_telemetry = restactd.host.management -> restactd.host.telemetry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -254,8 +268,14 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
+        cli.core.cmdargs -> cli.core.discovery "uses"
+        cli.core.cmdargs -> cli.core.route "uses"
+        cli.core.commands -> cli.core.client "uses"
+        cli.core.context -> cli.core.client "uses"
         cli.core.host -> cli.core.discovery "uses"
         cli.core.host -> cli.core.problem "uses"
+        cli.core.ops -> cli.core.client "uses"
+        cli.core.ops -> cli.core.commands "uses"
         cli.core.route -> cli.core.discovery "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
@@ -326,7 +346,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostComponents" {
             include restactd.host.budget
+            include restactd.host.cli
             include restactd.host.data_plane
+            include restactd.host.datadir_lock
             include restactd.host.egress
             include restactd.host.llm
             include restactd.host.management
@@ -351,6 +373,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.policy
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.telemetry
@@ -380,7 +403,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_store
             exclude r_llm_budget
             exclude r_llm_store
-            exclude r_management_policy
             exclude r_process_exec_registry
             exclude r_process_exec_store
             exclude r_registry_policy
@@ -389,10 +411,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
+            include restactd.host.cli
+            include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_management_auth
             exclude r_process_exec_auth
             exclude r_process_exec_store
             exclude r_wasm_exec_auth
@@ -432,8 +457,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.events
+            include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
+            exclude r_budget_store
+            exclude r_checkpoint_store
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {

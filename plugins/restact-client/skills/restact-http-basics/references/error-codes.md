@@ -24,7 +24,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
 | `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
-| `503` | — | at capacity (e.g. SSE stream cap) | retry with backoff |
+| `503` | `unavailable` | at capacity (e.g. SSE stream cap), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 

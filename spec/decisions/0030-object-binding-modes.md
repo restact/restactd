@@ -82,8 +82,9 @@ Design points:
   verb's writes bring the instance into existence.
 - **Symmetric teardown — `DELETE /v1/<obj>`, fail-closed.** `implicit` deletes the object's data only
   (verbs remain). A coupled mode treats the object as the owning entity: it cascades to the verbs
-  bound **exactly** to that concrete path — never an inherited `{id}`/ancestor verb
-  (`verbs_on_exact_path`) — and prunes that object's `@shared/<path>` state. Deleting the last verb
+  anchored at that concrete path (`verbs_anchored_at`: bound to it, or an `{id}` pattern whose
+  leading literals are that path) — never an inherited ancestor verb — and prunes the `@shared/<path>`
+  state of each removed definition. Deleting the last verb
   never deletes the object. Object-DELETE is **owner-gated**. The cascade is **fail-closed**: before
   removing anything, `object_delete` verifies the caller may delete *every* bound verb (the same
   `write` authority a direct `DELETE :verb/code` requires) and refuses the whole delete (`403`)
@@ -132,3 +133,12 @@ Design points:
 - **Gating against the exact binding path including the wildcard.** Rejected: `counters/{id}` is not
   itself an addressable object and could never satisfy the gate; the concrete ancestor is the deepest
   path that can exist.
+
+## Amendment (2026-10-22, restact#583): the gate's answer to a caller who may not read the object
+
+A coupled-mode deploy or verb-property write refused because the caller does not own an existing
+object is `403` only to a caller who may read that object. A caller who may not read it gets the
+answer an absent object would get at that call site: `409` `object-binding` under `strict` and on
+the verb-property plane, and `404` `not-found` for an upload under `auto-create`, which never
+creates the object or defines the verb. Existence is still tested against the registry. The rule
+and its reasoning are in [ADR-0023](0023-object-data-capability.md)'s 2026-10-22 amendment (A6).

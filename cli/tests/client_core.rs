@@ -398,7 +398,7 @@ fn kind_for_route_prefers_an_exact_entry_over_a_template() {
 }
 
 #[test]
-fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_refuse() {
+fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_follow_the_leftmost_literal() {
     let agree = [
         entry(0, "{a}/y:go", VerbKind::Action),
         entry(0, "x/{b}:go", VerbKind::Action),
@@ -410,8 +410,41 @@ fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_refuse() {
     ];
     assert_eq!(
         kind_for_route(&disagree, 0, "x/y:go"),
-        None,
-        "the HTTP method is unresolvable: refuse, do not guess"
+        Some(VerbKind::Action),
+        "the template with the earlier literal decides, as the host's precedence does"
+    );
+}
+
+#[test]
+fn kind_for_route_identically_shaped_templates_that_disagree_refuse_in_any_order() {
+    let a = entry(0, "amb/{id}:go", VerbKind::Function);
+    let b = entry(0, "amb/{a}:go", VerbKind::Action);
+    for entries in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        assert_eq!(
+            kind_for_route(&entries, 0, "amb/x:go"),
+            None,
+            "neither template outranks the other: refuse, never let listing order decide"
+        );
+    }
+    // A template that outranks the tied pair decides, wherever it is listed.
+    let f = entry(0, "s/{i}/{j}:go", VerbKind::Function);
+    let g = entry(0, "s/{a}/{b}:go", VerbKind::Action);
+    let top = entry(0, "s/x/{k}:go", VerbKind::Action);
+    for entries in [
+        [f.clone(), g.clone(), top.clone()],
+        [top.clone(), f.clone(), g.clone()],
+        [f.clone(), top.clone(), g.clone()],
+    ] {
+        assert_eq!(kind_for_route(&entries, 0, "s/x/y:go"), Some(VerbKind::Action));
+    }
+    // A tie on the new best, after it replaced a lower tied pair, refuses too.
+    let top_fn = entry(0, "s/x/{m}:go", VerbKind::Function);
+    assert_eq!(kind_for_route(&[f, g, top, top_fn], 0, "s/x/y:go"), None);
+    let agree = [entry(0, "amb/{id}:go", VerbKind::Action), entry(0, "amb/{a}:go", VerbKind::Action)];
+    assert_eq!(
+        kind_for_route(&agree, 0, "amb/x:go"),
+        Some(VerbKind::Action),
+        "identically shaped templates that agree still resolve"
     );
 }
 

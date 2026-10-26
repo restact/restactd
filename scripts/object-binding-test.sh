@@ -31,6 +31,7 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
 
 # HS256 minting for the two-principal section (ADR-0079). Skipped wholesale if
@@ -46,6 +47,16 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
 
+# same <desc> <objA> <urlA> <objB> <urlB> <curl args...> — the two requests (differing only in
+# the URL) get the same status and body, each with its own object path blanked.
+same() {
+  local d="$1" oa="$2" ua="$3" ob="$4" ub="$5"; shift 5
+  local ga gb
+  ga="$(curl -gs -w '\n%{http_code}' "$@" "$ua" | sed "s#$oa#<P>#g")"
+  gb="$(curl -gs -w '\n%{http_code}' "$@" "$ub" | sed "s#$ob#<P>#g")"
+  [ "$ga" = "$gb" ] && ok "$d" || bad "$d — '$ga' vs '$gb'"
+}
+
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
 trap cleanup EXIT
@@ -55,8 +66,11 @@ trap cleanup EXIT
 start_host() {
   local mode="$1"; shift
   stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind.XXXXXX")"
+  if [ "${KEEP_DATA:-0}" = 1 ] && [ -n "$DATA" ]; then :   # a restart over the same store
+  else
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind.XXXXXX")"
+  fi
   local bind_env="RESTACT_OBJECT_BINDING=$mode"
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
   env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -71,7 +85,12 @@ start_host() {
 gate_checks() {
   local m="$1"
   body "[$m] discovery advertises objectBinding=$m" "\"objectBinding\":\"$m\"" -X GET "$B/.well-known/restact"
-  body "[$m] discovery advertises object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  # restact#388: the token names a COUPLED mode, so only auto-create/strict advertise it.
+  if [ "$m" = implicit ]; then
+    nbody "[$m] discovery omits the object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  else
+    body "[$m] discovery advertises object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
+  fi
   case "$m" in
     implicit)
       code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"
@@ -158,6 +177,163 @@ fresh_key_gate() {
   code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
   body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/v1/ws/bobws:pageView"
   code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action&$WALL"
+
+  # --- an object the caller may not read is answered as an absent one -------
+  local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  local UP="wall_ms=30000"
+  code "[$L] alice creates hq/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/hq/priv"
+  code "[$L] alice deploys hq/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:a&kind=action&$UP"
+  code "[$L] alice creates hq/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/hq/pub"
+  code "[$L] alice deploys hq/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/pub:a&kind=action&$UP"
+  code "[$L] bob cannot read hq/priv -> 404"      404 -H "$BH" -X GET "$B/v1/hq/priv"
+  code "[$L] bob's upload onto hidden hq/priv -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:x&kind=action&$UP"
+  body "[$L] ... carries the object-binding code" '"restact_code":"object-binding"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/priv:x&kind=action&$UP"
+  same "[$L] hidden upload equals the absent-object upload" hq/priv "$B/v1/modules?verb=hq/priv:x&kind=action&$UP" hq/nope "$B/v1/modules?verb=hq/nope:x&kind=action&$UP" -H "$BH" -X POST --data-binary @"$DEMO"
+  code "[$L] nothing was registered -> 404"       404 -X GET "$B/v1/hq/priv:x/code"
+  code "[$L] alice still owns hq/priv, data intact" 200 -H "$AH" -X GET "$B/v1/hq/priv"
+  code "[$L] a reader keeps the 403 (hq/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/pub:x&kind=action&$UP"
+  # the verb-property plane: the absent baseline is a child of hq/pub that does not exist
+  # (the collection verb hq/pub:a resolves there by inheritance, so the gate decides).
+  same "[$L] hidden PUT :code equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/code" hq/pub/zz "$B/v1/hq/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  same "[$L] hidden PUT :policy equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/policy" hq/pub/zz "$B/v1/hq/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
+  same "[$L] hidden DELETE :code equals the absent-object answer" hq/priv "$B/v1/hq/priv:a/code" hq/pub/zz "$B/v1/hq/pub/zz:a/code" -H "$BH" -X DELETE
+  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/priv:a/code"
+  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/hq/pub:a/code"
+  code "[$L] hq/priv:a is unchanged (alice reads it)" 200 -H "$AH" -X GET "$B/v1/hq/priv:a/code"
+  stop_host
+}
+
+# auto_create_hidden_gate <label> [extra KEY=VAL env...] — under `auto-create` with auth, a deploy or
+# verb-property write onto an existing object the caller does not own and may not read is
+# `not-found` (the free-path answer would be a success), registers nothing and touches nothing.
+auto_create_hidden_gate() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH OWN PUBP UP="wall_ms=30000"
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates ac/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
+  code "[$L] alice deploys ac/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:a&kind=action&$UP"
+  code "[$L] alice creates ac/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
+  code "[$L] alice deploys ac/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:a&kind=action&$UP"
+  code "[$L] bob cannot read ac/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ac/priv"
+  code "[$L] bob's upload onto hidden ac/priv -> 404" 404 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
+  body "[$L] ... carries the not-found code"      '"restact_code":"not-found"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
+  code "[$L] no verb was registered -> 404"       404 -X GET "$B/v1/ac/priv:x/code"
+  local DISC; DISC="$(curl -gs "$B/.well-known/restact")"
+  case "$DISC" in *"ac/priv:x"*) bad "[$L] ac/priv:x must not be in discovery";; *) ok "[$L] ac/priv:x is not in discovery";; esac
+  code "[$L] alice still owns ac/priv, data intact" 200 -H "$AH" -X GET "$B/v1/ac/priv"
+  code "[$L] a reader keeps the 403 (ac/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:x&kind=action&$UP"
+  same "[$L] hidden PUT :code equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/code" ac/pub/zz "$B/v1/ac/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
+  same "[$L] hidden PUT :policy equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/policy" ac/pub/zz "$B/v1/ac/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
+  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/priv:a/code"
+  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/pub:a/code"
+  stop_host
+}
+
+# empty_write_authority <label> [extra KEY=VAL env...] — a data-plane write whose body carries no
+# properties is still a write: a caller without write authority over an existing object gets the
+# refusal a write with a property gets (403 for a reader, 404 for a non-reader), and the object and
+# its provenance are left as they were (restact#612).
+empty_write_authority() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH BH
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  local OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
+  local PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
+  code "[$L] alice creates ew/priv (owner-only)"  204 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ew/priv"
+  code "[$L] alice creates ew/pub (public read)"  204 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ew/pub"
+  code "[$L] bob cannot read ew/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ew/priv"
+  code "[$L] bob reads ew/pub -> 200"             200 -H "$BH" -X GET "$B/v1/ew/pub"
+  # The baselines: a write with a property.
+  code "[$L] non-reader's write with a property -> 404"  404 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ew/priv"
+  code "[$L] reader's write with a property -> 403"      403 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ew/pub"
+  # The same write with an empty body.
+  code "[$L] non-reader's EMPTY write -> 404"            404 -H "$BH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/priv"
+  code "[$L] reader's EMPTY write -> 403"                403 -H "$BH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  body "[$L] ew/priv unchanged"                          '"t":"a"' -H "$AH" -X GET "$B/v1/ew/priv"
+  body "[$L] ew/priv provenance still names alice"       '"subject":"alice"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
+  nbody "[$L] ew/priv provenance never names bob"        '"bob"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
+  nbody "[$L] ew/pub provenance never names bob"         '"bob"' -H "$AH" -X GET "$B/v1/ew/pub?meta=provenance"
+  code "[$L] the owner's empty write still proceeds"     204 -H "$AH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  stop_host
+}
+
+# anchored_definitions <label> [extra KEY=VAL env...] — a definition never outlives the object it
+# hangs from. A pattern definition (`x/{id}:v`, `x/{id}/sub/{id}:v`) is anchored at its leading
+# literal prefix `x`. In a coupled mode:
+#   * DELETE /v1/x removes every definition anchored at x (not only the verbs bound exactly to x),
+#     leaves the ones anchored at a sibling sharing the name prefix, and is all-or-nothing when
+#     one of them is not the caller's to remove;
+#   * the name created again by another principal inherits no dispatch from the old definitions
+#     (checked live, after a restart over the same store, and on the stored deployments);
+#   * a plain reown of x moves the definitions anchored at x.
+anchored_definitions() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] anchored definitions need openssl to mint JWTs"; return 0; }
+  local ALICE BOB CAROL OP AH BH CH OH
+  ALICE="$(mint alice)"; BOB="$(mint bob)"; CAROL="$(mint carol)"; OP="$(mint op)"
+  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"; CH="Authorization: Bearer $CAROL"; OH="Authorization: Bearer $OP"
+  start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  local DEP="$B/v1/modules"
+
+  # --- the sequence: bob defines under his object, deletes it, carol takes the name ----------
+  code "[$L] bob creates the anchor zzanc"                204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] bob creates the sibling zzancy"              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzancy"
+  code "[$L] bob: zzanc/{id}:x"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc/{id}/sub/{id}:y"                  201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzanc:own"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzanc:own&kind=action&exec=public&$WALL"
+  code "[$L] bob: zzancy/{id}:x (anchored at the sibling)" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zzancy/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob creates zzanc/0"                         204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/0"
+  # The control: the pattern verb dispatches under the anchor now, so a 404 below means it was removed.
+  body "[$L] control: bob's pattern verb runs for alice under zzanc" "hi" -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/0:x"
+  code "[$L] bob deletes the anchor"                      204 -H "$BH" -X DELETE "$B/v1/zzanc"
+  code "[$L] the anchor is gone"                          404 -H "$BH" -X GET "$B/v1/zzanc"
+  code "[$L] zzanc/{id}:x was removed with it"            404 -H "$BH" -X GET "$B/v1/zzanc/{id}:x/code"
+  code "[$L] zzanc/{id}/sub/{id}:y was removed with it"   404 -H "$BH" -X GET "$B/v1/zzanc/{id}/sub/{id}:y/code"
+  code "[$L] zzanc:own was removed with it"               404 -H "$BH" -X GET "$B/v1/zzanc:own/code"
+  code "[$L] the sibling's definition survives"           200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
+  code "[$L] carol takes the name"                        204 -H "$CH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc"
+  code "[$L] alice creates a child under it"              204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/1"
+  code "[$L] nothing of bob's dispatches there"           404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1:x"
+  code "[$L] nor at depth"                                404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1/sub/2:y"
+  code "[$L] carol has no stranger's definition to remove" 404 -H "$CH" -X DELETE "$B/v1/zzanc/{id}:x/code"
+  # The same after a restart over the same store.
+  KEEP_DATA=1 start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
+  code "[$L] after a restart: nothing dispatches"         404 -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/1:x"
+  code "[$L] after a restart: the definition is gone"     404 -H "$BH" -X GET "$B/v1/zzanc/{id}:x/code"
+  code "[$L] after a restart: the sibling's survives"     200 -H "$BH" -X GET "$B/v1/zzancy/{id}:x/code"
+
+  # --- all-or-nothing: one anchored definition is not the caller's -------------------------
+  code "[$L] bob creates zf"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zf"
+  code "[$L] bob: zf/{id}:mine"                           201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}:mine&kind=action&exec=public&$WALL"
+  code "[$L] bob: zf/{id}/sub/{id}:theirs"                201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zf/{id}/sub/{id}:theirs&kind=action&exec=public&$WALL"
+  # Move only the deep definition to carol: a subtree reown at zf/{id}/sub selects it and not zf/{id}:mine.
+  body "[$L] operator reowns zf/{id}/sub (subtree) bob -> carol" '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"carol","path":"zf/{id}/sub","subtree":true}' "$B/admin/reown"
+  code "[$L] bob's DELETE is refused (a definition is carol's)" 403 -H "$BH" -X DELETE "$B/v1/zf"
+  code "[$L] zf survived the refusal"                     200 -H "$BH" -X GET "$B/v1/zf"
+  code "[$L] bob's own definition survived the refusal"   200 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
+  code "[$L] carol's definition survived the refusal"     200 -H "$CH" -X GET "$B/v1/zf/{id}/sub/{id}:theirs/code"
+  body "[$L] operator hands the definition back to bob"   '"route":"zf/{id}/sub/{id}:theirs"' -H "$OH" -X POST -H "$JA" -d '{"from":"carol","to":"bob","path":"zf/{id}/sub","subtree":true}' "$B/admin/reown"
+  code "[$L] now bob's DELETE succeeds"                   204 -H "$BH" -X DELETE "$B/v1/zf"
+  code "[$L] and takes the rest with it"                  404 -H "$BH" -X GET "$B/v1/zf/{id}:mine/code"
+
+  # --- a plain reown moves the definitions anchored at the path ----------------------------
+  code "[$L] bob creates zr"                              204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr"
+  code "[$L] bob: zr/{id}:x"                              201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}:x&kind=action&exec=public&$WALL"
+  code "[$L] bob: zr/{id}/sub/{id}:y"                     201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/{id}/sub/{id}:y&kind=action&exec=public&$WALL"
+  code "[$L] bob creates zr/lit"                          204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zr/lit"
+  code "[$L] bob: zr/lit:k (anchored at zr/lit)"          201 -H "$BH" -X POST --data-binary @"$DEMO" "$DEP?verb=zr/lit:k&kind=action&exec=public&$WALL"
+  body "[$L] a plain reown lists the anchored definitions" '"route":"zr/{id}/sub/{id}:y"' -H "$OH" -X POST -H "$JA" -d '{"from":"bob","to":"alice","path":"zr","subtree":false}' "$B/admin/reown"
+  code "[$L] bob can no longer manage zr/{id}:x"          403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}:x/policy"
+  code "[$L] bob can no longer manage zr/{id}/sub/{id}:y" 403 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}/sub/{id}:y/policy"
+  code "[$L] alice manages zr/{id}:x"                     204 -H "$AH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/{id}:x/policy"
+  code "[$L] a definition anchored at zr/lit stays bob's" 204 -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/zr/lit:k/policy"
   stop_host
 }
 
@@ -175,6 +351,13 @@ done
 
 say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
+say "Hidden objects under auto-create, two principals"
+auto_create_hidden_gate "auto-create/auth"
+
+say "Definitions never outlive their anchor, three principals (restact#373)"
+anchored_definitions "strict/auth"
+say "An empty-body write needs write authority (restact#612)"
+empty_write_authority "strict/auth"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -237,6 +420,11 @@ done
 # the engine verb it authorizes still resolves + executes in a worker.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
+auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
+say "Anchored definitions under process isolation"
+anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
+say "Empty-body write authority under process isolation"
+empty_write_authority "strict/auth/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

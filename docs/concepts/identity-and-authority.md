@@ -40,6 +40,19 @@ Verbs, individual object properties and whole objects each carry an access polic
 
 A new verb defaults to `owner` for `execute`, `read` and `write`, so on a host with authentication only its deployer can run it until the policy is widened (for example `{"execute":"public"}` on `…:verb/policy`). The first writer of an object becomes its owner, and a verb's deployer owns the verb. Object-level `$policy` sets a baseline `read`, `write` and `delete` rule for an object, and property ACLs can narrow it. A property can also be declared write-once. For per-instance rules, `prop:<name>` admits the subject named by that object's own `<name>` value. The routes for editing policies are in the [HTTP API](../http-api.md).
 
+## Who owns a new object
+
+The first principal to write an object at a path where nothing exists owns it. Ownership attaches to the path being created, not to its neighbours: a principal that creates `ws/notes` beneath someone else's `ws` owns `ws/notes`, as long as the policy that applies at that path lets it write there. The default policy on a path with no governing policy admits any authenticated principal. A parent does not hand out a separate right to create beneath it, and the owner of `ws` has no say over who creates `ws/notes` unless `ws` is an anchor.
+
+On a host shared by several tenants this means a child path under another principal's object can be taken by whoever writes first. To keep that in your hands:
+
+- Create the top-level containers yourself, as the operator, before users arrive, and create each container before the objects that belong under it.
+- Turn on `RESTACT_POLICY_INHERITANCE` and mark the containers as anchors: an object whose `$policy` carries `"inherit": true` governs every path below it that has no nearer anchor. A first write under an anchor is admitted only when the anchor's `write` policy admits the writer, so an anchor with `"write": ["owner"]` lets only its owner create beneath it.
+- Turn on `RESTACT_GOVERNED_CREATION` as well. A creating write outside every anchor is then refused `403` unless it carries a `$policy` of its own, so no one can quietly take an ungoverned path. Verbs can never write `$policy`, so a verb that creates objects outside an anchor is refused too.
+- Use ids that cannot be guessed where a path would otherwise be predictable.
+
+A dedicated permission to create beneath an object, granted by the object's owner, is planned. Until it exists, the steps above are the way to control who may create where. See [Configuration](../configuration.md) for both variables.
+
 ## Anonymous callers
 
 Once any authentication is configured (a JWT secret, OIDC, or a trusted identity header), anonymous callers can read and invoke public actions but cannot mutate. Deploys, verb management writes, and data-plane `PUT`, `PATCH` and `DELETE` answer `401` for them. A verb's execute policy still decides whether an anonymous caller may invoke it.

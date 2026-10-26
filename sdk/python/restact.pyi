@@ -8,14 +8,16 @@ Property values and verb input are strings. Convert numbers and structures with 
 `json.dumps()`, and read them back with `int()` and `json.loads()`. A call the host refuses raises
 `RuntimeError`.
 
-Arguments are positional only: the runner ignores keyword arguments, so `compose("x", input="y")`
-sends an empty input. An argument that is not a string becomes "" at runtime.
+Most calls take positional arguments only: the runner ignores keyword arguments on them, so
+`compose("x", input="y")` sends an empty input, and a non-string argument becomes "". `obj.query` and
+`obj.set_at_if` also accept their arguments by keyword, and raise a catchable error (code
+`invalid-input`) for one of the wrong type.
 
 The script defines the entry point itself: `def invoke(input): ...`, returning a string, bytes,
 None, or a value that is sent as JSON.
 """
 
-from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict
+from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict, Union
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""
@@ -45,6 +47,29 @@ class BinaryValue(NamedTuple):
     content_type: str
     data: bytes
 
+class QueryRow:
+    """One object in a query page."""
+
+    path: str
+    """Full path of the object."""
+    properties: dict[str, str]
+    """The properties the caller can read."""
+    order_value: str
+    """The value the page was ordered by. It is the path when `order_by` was not given."""
+
+class QueryCursor:
+    """Where the next page starts. Pass it back as `cursor=`."""
+
+    order_value: str
+    path: str
+
+class QueryPage:
+    """One page of objects the caller can read."""
+
+    objects: list[QueryRow]
+    cursor: Optional[QueryCursor]
+    """None when there are no more pages."""
+
 class Obj:
     """The data of the object the verb is bound to, and of other objects the caller can reach.
 
@@ -72,6 +97,30 @@ class Obj:
 
     def set_at(self, path: str, name: str, value: str, /) -> None:
         """Write a property of another object. Raises if the caller may not write it."""
+        ...
+
+    def set_at_if(self, path: str, name: str, value: str, expected: Optional[str] = None) -> None:
+        """Write a property of an object only if it holds `expected` (None means it must be absent).
+
+        Raises, with `precondition-failed` in the message, when it does not."""
+        ...
+
+    def path(self, /) -> Optional[str]:
+        """The concrete path of the bound object, or None when the verb is not bound to one."""
+        ...
+
+    def query(
+        self,
+        prefix: Optional[str] = None,
+        order_by: Optional[str] = None,
+        descending: bool = False,
+        predicate: Optional[dict[str, str]] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[Union[QueryCursor, dict[str, str]]] = None,
+    ) -> QueryPage:
+        """Read one page of the objects under a path prefix that the caller can read.
+
+        `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict with `order_value` and `path`) to continue."""
         ...
 
     def shape(self, /) -> ObjShape:
@@ -103,6 +152,14 @@ class Caller:
 
     def groups(self, /) -> list[str]:
         """The caller's groups."""
+        ...
+
+    def actor(self, /) -> Optional[str]:
+        """The subject acting on behalf of the caller under delegation, or None."""
+        ...
+
+    def invoker(self, /) -> Optional[str]:
+        """The subject that invoked the verb when the verb has the invoker grant, else None."""
         ...
 
     def claim(self, name: str, /) -> Optional[str]:

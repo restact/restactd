@@ -33,13 +33,20 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
   .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
+  .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
 ```
 
 - `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
-  (`/.well-known/webfinger`, `/users/{id}`).
+  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` would
+  shadow an object, so the host refuses to start and names it. A request carrying a credential that
+  fails verification gets `401` before the handler runs.
+- `reserve_subject_prefix("agent:")` makes an OIDC or trusted-header subject that starts with the prefix
+  fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
+  authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
+  control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
 - `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
   `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves six
   top-level directories of the process's working directory read-only. Idempotent, no argument,

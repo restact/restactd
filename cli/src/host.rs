@@ -21,34 +21,81 @@ use serde_json::{json, Value};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Whole-request deadline (connect + send + first byte + read) for every outbound HTTP
-/// client this client builds.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// client this client builds, unless the caller sets its own.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Redirect ceiling for every outbound HTTP client this client builds — pinned
 /// explicitly rather than left at reqwest's own default so the ceiling is a visible,
 /// intentional choice instead of a library default that could silently change.
 const MAX_REDIRECTS: usize = 5;
 
-/// The one `reqwest::Client` constructor for the whole client: `HostClient::new` and any
-/// other fetch of a URL the host supplied go through it, so none can fall back to a bare,
+/// Whether requests to `url` must bypass the ambient proxy environment. Only a URL that parses
+/// with an `https` scheme keeps reqwest's proxy handling, since CONNECT leaves TLS end to end;
+/// anything else, including text that does not parse, bypasses it so a bearer token is never
+/// shown to a proxy. The decision is made on the parsed URL, the same parse reqwest applies, so
+/// spellings such as `http:/h`, `http:h` or a leading control character cannot slip past.
+pub fn bypasses_ambient_proxy(url: &str) -> bool {
+    !reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// Whether a redirect from `from` to `to` may be followed: never from `https` down to `http`,
+/// which would carry the request and its bearer over a cleartext hop.
+pub fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    !(from.scheme() == "https" && to.scheme() == "http")
+}
+
+/// What the redirect policy does with one hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectDecision {
+    Follow,
+    Stop,
+    Error(String),
+}
+
+/// The policy for one redirect. `previous` is every URL visited so far, the original first;
+/// `next` is the redirect target. More than [`MAX_REDIRECTS`] hops is an error; a hop from
+/// `https` down to `http` stops; anything else follows.
+pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> RedirectDecision {
+    if previous.len() > MAX_REDIRECTS {
+        RedirectDecision::Error("too many redirects".into())
+    } else if previous
+        .last()
+        .is_some_and(|from| !redirect_allowed(from, next))
+    {
+        RedirectDecision::Stop
+    } else {
+        RedirectDecision::Follow
+    }
+}
+
+/// The one `reqwest::Client` constructor for the whole client: `HostClient` and any other
+/// fetch of a URL the host supplied go through it, so none can fall back to a bare,
 /// timeout-less `Client::builder().build()`. Such a client lets a host-advertised URL
 /// (attacker-influenceable, since it comes from the host verbatim) tarpit the caller
 /// indefinitely or feed it an unbounded redirect chain. A response body cap is a
 /// per-response concern, so each caller enforces its own.
-pub fn http_client() -> reqwest::Result<reqwest::Client> {
-    http_client_with_timeout(REQUEST_TIMEOUT)
-}
-
-/// `http_client` with an operator-chosen whole-request deadline
-/// (the caller sets it). Only the host client uses this; other fetches keep the fixed
-/// default, since a body cap and tarpit bound are a separate concern from how long an
-/// operator lets a verb run.
-pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+///
+/// It is built for one target: ambient proxies are off unless the target parses as
+/// `https` (see [`bypasses_ambient_proxy`]), and redirects follow [`redirect_decision`].
+pub fn http_client_for(
+    target: Option<&str>,
+    timeout: Duration,
+) -> reqwest::Result<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        match redirect_decision(attempt.previous(), attempt.url()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::Stop => attempt.stop(),
+            RedirectDecision::Error(e) => attempt.error(e),
+        }
+    });
+    let mut b = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-        .build()
+        .redirect(policy);
+    if target.is_some_and(bypasses_ambient_proxy) {
+        b = b.no_proxy();
+    }
+    b.build()
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error
@@ -127,9 +174,12 @@ impl HostClient {
         bearer: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<HostClient> {
-        let client = http_client_with_timeout(timeout)?;
+        let client = http_client_for(Some(url), timeout)?;
+        // The base is the parsed (canonical) spelling when the text parses, so the URL requests
+        // go to is the one the proxy decision was made on.
+        let base = reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string());
         Ok(HostClient {
-            base_url: url.trim_end_matches('/').to_string(),
+            base_url: base.trim_end_matches('/').to_string(),
             bearer,
             client,
             timeout,

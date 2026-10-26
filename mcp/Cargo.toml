@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 # The client core (#486): HostClient, discovery, problems, the safe route builder. Everything
 # MCP-specific stays in this crate.
-restact = { path = "../cli" }
+restact = { path = "../cli", default-features = false }
 # main/setup boundary only — no thiserror, no custom error enums (sibling convention).
 # `Problem` (problem.rs) is a data struct, not an error type; anyhow is for "can't start"
 # / "transport broke" failures the bridge just logs and exits or maps to an MCP error.
@@ -80,7 +80,7 @@ libc = "0.2"
 
 [dev-dependencies]
 # The request-capturing mock host the bridge's unit tests drive.
-restact = { path = "../cli", features = ["testing"] }
+restact = { path = "../cli", default-features = false, features = ["testing"] }
 
 # Mirror the REST:ACT family's security-critical lint posture (the bridge carries the
 # caller's bearer token — trusted code); inherited from the workspace root (unsafe

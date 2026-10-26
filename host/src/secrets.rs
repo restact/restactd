@@ -777,8 +777,12 @@ pub(crate) fn birth_policy_json() -> String {
 /// days-since-epoch → civil-date algorithm (Howard Hinnant's `civil_from_days`,
 /// public domain, the same one libc++/abseil ship) rather than adding a crate
 /// for two output-only fields.
+///
+/// The rendering is fixed-width: an instant past 9999-12-31T23:59:59Z (a
+/// backend may report any year) is clamped to it.
 pub(crate) fn rfc3339_utc(unix_secs: u64) -> String {
-    let secs = unix_secs as i64;
+    const LAST_INSTANT: u64 = 253_402_300_799;
+    let secs = unix_secs.min(LAST_INSTANT) as i64;
     let days = secs.div_euclid(86400);
     let time_of_day = secs.rem_euclid(86400);
     let (h, m, s) = (time_of_day / 3600, (time_of_day / 60) % 60, time_of_day % 60);
@@ -1192,6 +1196,10 @@ mod tests {
         assert_eq!(rfc3339_utc(1_609_459_200), "2021-01-01T00:00:00Z");
         // Time-of-day component renders correctly, not just midnight.
         assert_eq!(rfc3339_utc(1_609_459_200 + 3661), "2021-01-01T01:01:01Z");
+        // Fixed width to the last instant of year 9999; anything later clamps to it.
+        assert_eq!(rfc3339_utc(253_402_300_799), "9999-12-31T23:59:59Z");
+        assert_eq!(rfc3339_utc(253_402_300_800), "9999-12-31T23:59:59Z");
+        assert_eq!(rfc3339_utc(u64::MAX), "9999-12-31T23:59:59Z");
     }
 
     #[test]

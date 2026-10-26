@@ -1,0 +1,266 @@
+//! restact#571: loading the verb index must read each DISTINCT stored blob at most once,
+//! however many deployed verbs point at it, so one invocation's cost (which under process
+//! isolation rebuilds the index in the worker) does not grow with the number of verbs.
+//!
+//! The pin counts `Store::get_blob` calls through a counting wrapper (behaviour at the store
+//! seam, not timing). The shared bytes are the script tier's runner component; raw-wasm
+//! verbs get the same rule, and a retired core-module blob must still be refused for every
+//! route that points at it.
+//!
+//! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd blob_read`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use crate::store::{
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord,
+    SecretRotation, Store,
+};
+use crate::policy::Policy;
+use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
+
+/// Wraps a store and counts `get_blob` calls per sha256.
+struct CountingStore {
+    inner: Arc<dyn Store>,
+    reads: Mutex<HashMap<String, usize>>,
+}
+
+impl CountingStore {
+    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, reads: Mutex::new(HashMap::new()) })
+    }
+    fn reads_of(&self, sha: &str) -> usize {
+        self.reads.lock().unwrap().get(sha).copied().unwrap_or(0)
+    }
+    fn snapshot(&self) -> HashMap<String, usize> {
+        self.reads.lock().unwrap().clone()
+    }
+    fn reset(&self) {
+        self.reads.lock().unwrap().clear();
+    }
+}
+
+impl Store for CountingStore {
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
+        *self.reads.lock().unwrap().entry(a.to_string()).or_insert(0) += 1;
+        self.inner.get_blob(a)
+    }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> { self.inner.put_attrs(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
+    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+fn opts(media: &str) -> DeployOptions {
+    DeployOptions {
+        kind: VerbKind::Action,
+        limits: Limits::default(),
+        allowed_calls: HashSet::new(),
+        source_media_type: media.to_string(),
+        policy: Policy::default_for("anonymous"),
+        grant_compose: false,
+        grant_data: false,
+        grant_event: false,
+        grant_llm: false,
+        produces: None,
+        description: None,
+        runs_as_owner: false,
+        invoker_grant: false,
+        paused: false,
+        deployed_by: None,
+        stamp: Default::default(),
+    }
+}
+
+/// A valid, distinct (per `i`) empty-ish component.
+fn component(i: usize) -> Vec<u8> {
+    wat::parse_str(format!(r#"(component (core module (func (export "f{i}"))))"#)).unwrap()
+}
+
+fn runner_or_skip() -> Option<Vec<u8>> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    match std::fs::read(&p) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                panic!("RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}", p.display());
+            }
+            eprintln!("  (skip) js-runner unavailable");
+            None
+        }
+    }
+}
+
+/// Deploy `n` script verbs sharing the one runner blob; return the store and the runner's sha.
+fn store_with_script_verbs(runner: &[u8], n: usize) -> (Arc<MemStore>, String) {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+    let runner_sha = exec.register_script_runtime("text/javascript", runner).unwrap();
+    for i in 0..n {
+        exec.deploy_source(&format!("blob:s{i}"), format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(), opts("text/javascript"))
+            .unwrap();
+    }
+    (store, runner_sha)
+}
+
+fn assert_each_blob_read_at_most_once(counting: &CountingStore, what: &str) {
+    for (sha, n) in counting.snapshot() {
+        assert!(n <= 1, "{what}: blob {sha} was read {n} times; each distinct blob is read at most once");
+    }
+}
+
+#[test]
+fn blob_read_script_verbs_share_one_runner_read_regardless_of_count() {
+    let Some(runner) = runner_or_skip() else { return };
+    for n in [1usize, 40] {
+        let (store, runner_sha) = store_with_script_verbs(&runner, n);
+        let counting = CountingStore::new(store);
+        let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
+        for i in 0..n {
+            assert!(exec.verb_info(&format!("blob:s{i}")).is_some(), "n={n}: verb {i} must still be indexed");
+        }
+        assert!(
+            counting.reads_of(&runner_sha) <= 1,
+            "n={n}: the shared runner blob was read {} times at load",
+            counting.reads_of(&runner_sha)
+        );
+        assert_each_blob_read_at_most_once(&counting, &format!("load with {n} script verbs"));
+
+        counting.reset();
+        exec.reload_all();
+        assert!(
+            counting.reads_of(&runner_sha) <= 1,
+            "n={n}: reload_all read the shared runner blob {} times",
+            counting.reads_of(&runner_sha)
+        );
+    }
+}
+
+#[test]
+fn blob_read_raw_wasm_distinct_blobs_are_each_read_once_and_shared_blobs_once() {
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+    let mut shas = Vec::new();
+    for i in 0..5 {
+        let info = exec.deploy(&format!("blob:raw{i}"), &component(i), opts("application/wasm")).unwrap();
+        shas.push(info.sha256);
+    }
+    // Five more routes carrying the SAME bytes as blob 0.
+    for j in 0..5 {
+        exec.deploy(&format!("blob:dup{j}"), &component(0), opts("application/wasm")).unwrap();
+    }
+    drop(exec);
+
+    let counting = CountingStore::new(store);
+    let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
+    for (i, sha) in shas.iter().enumerate().take(5) {
+        assert!(exec.verb_info(&format!("blob:raw{i}")).is_some());
+        assert_eq!(counting.reads_of(sha), 1, "distinct blob {i} must still be read and validated, once");
+    }
+    for j in 0..5 {
+        assert!(exec.verb_info(&format!("blob:dup{j}")).is_some(), "a route sharing a validated blob stays indexed");
+    }
+    assert_each_blob_read_at_most_once(&counting, "raw wasm load");
+}
+
+#[test]
+fn blob_read_core_module_blob_is_refused_for_every_route_sharing_it() {
+    let store = Arc::new(MemStore::new());
+    {
+        let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+        exec.deploy("blob:seed", &component(0), opts("application/wasm")).unwrap();
+    }
+    // A retired core-module blob (layer byte 0), referenced by three routes.
+    let core = wat::parse_str("(module)").unwrap();
+    let core_sha = crate::store::sha256_hex(&core);
+    store.put_blob(&core_sha, &core).unwrap();
+    let seed = store.deployments().unwrap().into_iter().find(|r| r.route == "blob:seed").unwrap();
+    for i in 0..3 {
+        let mut rec = seed.clone();
+        rec.route = format!("blob:core{i}");
+        rec.sha256 = core_sha.clone();
+        rec.source_sha256 = None;
+        rec.imports = Vec::new();
+        store.put_deployment(&rec).unwrap();
+    }
+
+    let counting = CountingStore::new(store);
+    let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
+    assert!(exec.verb_info("blob:seed").is_some(), "the valid component stays indexed");
+    for i in 0..3 {
+        assert!(
+            exec.verb_info(&format!("blob:core{i}")).is_none(),
+            "route {i}: a retired core-module blob must be refused at load, even when another route shares it"
+        );
+    }
+    assert!(counting.reads_of(&core_sha) <= 1, "the shared core-module blob is read at most once");
+}
+
+/// Persisted imports are authoritative: loading N routes that share one component with no
+/// imports must not compile it per route. Counted at the compile cache (every compile of a
+/// component goes through it), so the count must not grow with N.
+#[test]
+fn blob_read_no_import_component_is_not_recompiled_per_route() {
+    use crate::compile_cache::CompileCacheConfig;
+    let lookups = |dir: String| move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| dir.clone());
+    let mut counts = Vec::new();
+    for n in [1usize, 40] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc");
+        let cfg = CompileCacheConfig::resolve(lookups(cc.to_str().unwrap().to_string())).unwrap().unwrap();
+        let store = Arc::new(MemStore::new());
+        {
+            let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+            exec.deploy("blob:seed", &component(0), opts("application/wasm")).unwrap();
+        }
+        let seed = store.deployments().unwrap().into_iter().find(|r| r.route == "blob:seed").unwrap();
+        assert!(seed.imports.is_empty(), "the fixture component imports nothing");
+        for i in 0..n {
+            let mut rec = seed.clone();
+            rec.route = format!("blob:noimp{i}");
+            store.put_deployment(&rec).unwrap();
+        }
+        let exec = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
+        assert!(exec.verb_info(&format!("blob:noimp{}", n - 1)).is_some());
+        let s = exec.compile_cache_stats();
+        counts.push(s.hits + s.misses + s.rejected);
+    }
+    assert_eq!(counts[0], counts[1], "compile work must not grow with the number of routes: {counts:?}");
+    assert_eq!(counts[1], 0, "loading an index compiles nothing: {counts:?}");
+}

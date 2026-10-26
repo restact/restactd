@@ -144,6 +144,12 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
+/// What an accepted deploy debits from the tenant's quota: the flat `DEPLOY_FUEL`, or the
+/// fuel the source validation actually consumed when that is more (ADR-0123).
+fn deploy_debit(info: &crate::wasm_exec::DeployInfo) -> u64 {
+    DEPLOY_FUEL.max(info.validate_fuel)
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -157,6 +163,10 @@ pub(crate) enum GateDecision {
     /// (empty, caller-owned) object — AFTER its own operation succeeds, so a
     /// rejected upload leaves no orphan (SEC-3).
     AutoCreate(String),
+    /// The object exists, the caller neither owns nor may read it: the answer is the one
+    /// the same request gets for an absent object (the inner decision). The span still
+    /// records the true reason (`policy`); the caller renders the inner decision.
+    Hidden(Box<GateDecision>),
 }
 
 /// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
@@ -332,6 +342,12 @@ pub(crate) fn object_binding_gate(
         GateDecision::Proceed | GateDecision::AutoCreate(_) => {
             crate::telemetry::facade::record_policy_allow(&span);
         }
+        GateDecision::Hidden(_) => {
+            crate::telemetry::facade::record_policy_deny(
+                &span,
+                crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+        }
         GateDecision::Reject { code: "object-binding", .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
@@ -346,6 +362,22 @@ pub(crate) fn object_binding_gate(
         }
     }
     decision
+}
+
+/// What a coupled mode answers for a verb on an absent object.
+fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) -> GateDecision {
+    match binding {
+        crate::policy::ObjectBinding::Strict => GateDecision::Reject {
+            status: StatusCode::CONFLICT,
+            code: "object-binding",
+            detail: format!(
+                "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
+                 deploying a verb on it (strict object-binding)"
+            ),
+        },
+        crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
+        crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
+    }
 }
 
 fn object_binding_gate_decide(
@@ -377,6 +409,10 @@ fn object_binding_gate_decide(
         // ADR-0089 amendment (2026-08-12): rollback is exempt from ancestor
         // ownership specifically — see the doc comment above.
         Some(_) if !enforce_ancestor_ownership => GateDecision::Proceed,
+        // A non-owner who may not read the object is answered as for an absent one.
+        Some(_) if !exec.object_directly_readable(&obj, principal) => {
+            GateDecision::Hidden(Box::new(absent_object_decision(binding, obj)))
+        }
         Some(_) => GateDecision::Reject {
             status: StatusCode::FORBIDDEN,
             code: "forbidden",
@@ -385,18 +421,7 @@ fn object_binding_gate_decide(
                 principal.label()
             ),
         },
-        None => match binding {
-            crate::policy::ObjectBinding::Strict => GateDecision::Reject {
-                status: StatusCode::CONFLICT,
-                code: "object-binding",
-                detail: format!(
-                    "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
-                     deploying a verb on it (strict object-binding)"
-                ),
-            },
-            crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
-            crate::policy::ObjectBinding::Implicit => GateDecision::Proceed,
-        },
+        None => absent_object_decision(binding, obj),
     }
 }
 
@@ -847,6 +872,7 @@ async fn upload_module_inner(
     let who = principal.clone();
     let tenant = principal.label().to_string();
     let binding = state.object_binding;
+    let coordinator = state.coordinator.clone();
     // restact#279: the root-accessor check needs the operator matcher, which lives
     // on `AppState`; capture the decision inputs before the blocking hop.
     let root_gate_auth = state.auth_configured();
@@ -862,12 +888,24 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
+    let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
         // inside the verb's critical section, in both the owner and non-owner branches.
-        with_verb_key(&verb, || {
+        // A definition is anchored at the object its route hangs from. Under a coupled
+        // object-binding mode its deploy takes that object's lock (the one a DELETE of the
+        // object holds while it lists the definitions to remove) around the gate, the
+        // auto-create of a missing object and the write, then the verb key: the order is
+        // always object lock, then verb key. So a deploy and a DELETE of its anchor
+        // serialize, and no other writer takes the anchor between the gate and the write.
+        // The slow half of the deploy (compile, validate, import check) runs here, before
+        // any lock: it depends only on the uploaded bytes and the declared options, and a
+        // large module must not hold an object lock (or a pooled connection) while it
+        // compiles. A refusal waits for the gate below, so an unauthorized caller still
+        // sees the authorization answer first.
+        let prepared = exec.prepare_deploy(&verb, &bytes, want_wasm, &opts);
+        let run = || with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -992,6 +1030,20 @@ async fn upload_module_inner(
             GateDecision::AutoCreate(obj) if crate::grants::is_reserved_object_path(&obj) => None,
             GateDecision::AutoCreate(obj) => Some(obj),
             GateDecision::Proceed => None,
+            // A hidden object under strict answers as an absent one; under auto-create
+            // the upload is refused as not found, with nothing registered or created.
+            GateDecision::Hidden(inner) => match *inner {
+                GateDecision::Reject { status, code, detail } => {
+                    return Err(GateOrDeploy::Gate { status, code, detail })
+                }
+                _ => {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::NOT_FOUND,
+                        code: "not-found",
+                        detail: format!("no object data at /v1/{}", crate::wasm_exec::split_route(&verb).0),
+                    })
+                }
+            },
         };
         // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
         // object-binding gate, inside the critical section, before any write.
@@ -1025,52 +1077,93 @@ async fn upload_module_inner(
         // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
         // request itself made, so it carries the actor like any data-plane write.
         let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
-        let info = (if want_wasm {
-            exec.deploy(&verb, &bytes, opts)
-        } else {
-            exec.deploy_source(&verb, &bytes, opts)
-        })
-        .map_err(GateOrDeploy::Deploy)?;
-        if let Some(obj) = auto_obj {
+        let prepared = prepared.map_err(GateOrDeploy::Deploy)?;
+        // Auto-create: the backing object is created HERE, inside the same critical
+        // section as the deployment (the anchor's lock is held by the caller), so no other
+        // writer can take the object between the gate's "absent" and this create. If the
+        // deployment then fails, the object made for it is removed again.
+        let mut created: Option<String> = None;
+        if let Some(obj) = &auto_obj {
             let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
-                crate::delegation::with_request_actor(req_actor, || {
-                    exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
-                })
+                crate::delegation::with_request_actor(req_actor.clone(), || exec.object_create_held(obj, &who))
             });
-            if let Err(e) = put {
-                // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
-                // `obj` is the DEPLOYER's own route's object path
-                // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
-                // newline (F-1 class). It is escaped for the outer `'{obj}'`
-                // quoting, but under `RESTACT_GOVERNED_CREATION=1` the SAME
-                // raw path reaches this line a SECOND time, unescaped,
-                // inside `{e}`'s own `check_creation_gate` text -- a
-                // targeted replace of `obj` alone never named that second
-                // occurrence. Escape the WHOLE rendered `e` once instead
-                // (`escape_for_audit`, never `.to_string()` echoed raw) so
-                // every embedded newline anywhere in it is closed.
-                let obj = crate::egress::escape_field(&obj);
-                // restact#205: the store-fault cause (operators need it) rides this one record.
-                let e = match cause {
-                    Some(c) => format!("{e}: {c}"),
-                    None => e.to_string(),
-                };
-                let e = crate::egress::escape_for_audit(&e).into_owned();
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_MGMT,
-                    "warning: auto-create object '{obj}' failed: {e}"
-                );
+            match put {
+                Ok(true) => created = Some(obj.clone()),
+                Ok(false) => {}
+                Err(e) => {
+                    // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
+                    // `obj` is the DEPLOYER's own route's object path
+                    // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
+                    // newline (F-1 class). It is escaped for the outer `'{obj}'`
+                    // quoting, but under `RESTACT_GOVERNED_CREATION=1` the SAME
+                    // raw path reaches this line a SECOND time, unescaped,
+                    // inside `{e}`'s own `check_creation_gate` text -- a
+                    // targeted replace of `obj` alone never named that second
+                    // occurrence. Escape the WHOLE rendered `e` once instead
+                    // (`escape_for_audit`, never `.to_string()` echoed raw) so
+                    // every embedded newline anywhere in it is closed.
+                    let obj = crate::egress::escape_field(obj);
+                    // restact#205: the store-fault cause (operators need it) rides this one record.
+                    let e = match cause {
+                        Some(c) => format!("{e}: {c}"),
+                        None => e.to_string(),
+                    };
+                    let e = crate::egress::escape_for_audit(&e).into_owned();
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_MGMT,
+                        "warning: auto-create object '{obj}' failed: {e}"
+                    );
+                }
             }
         }
+        match exec.commit_deploy(&verb, &bytes, prepared, opts) {
+            Ok(info) => Ok((info, created, req_actor)),
+            Err(e) => {
+                if let Some(obj) = &created {
+                    exec.object_discard_created(obj);
+                }
+                Err(GateOrDeploy::Deploy(e))
+            }
+        }
+        });
+        let mut run = Some(run);
+        let mut deployed = None;
+        match crate::registry::concrete_ancestor(&verb).filter(|_| binding.is_coupled()) {
+            Some(anchor) => {
+                let locked = coordinator.with_locks(&[anchor.as_str()], &mut || {
+                    if let Some(r) = run.take() {
+                        deployed = Some(r());
+                    }
+                    Ok(())
+                });
+                if let Err(e) = locked {
+                    return Err(GateOrDeploy::Deploy(DeployError::Io(format!("object lock unavailable: {e:?}"))));
+                }
+            }
+            None => {
+                if let Some(r) = run.take() {
+                    deployed = Some(r());
+                }
+            }
+        }
+        let Some(deployed) = deployed else {
+            return Err(GateOrDeploy::Deploy(DeployError::Io("deploy did not run".to_string())));
+        };
+        let (info, created, req_actor) = deployed?;
+        // The created object's lifecycle reaction fires only now, with both locks released
+        // (a hook that writes the same object takes the lock again).
+        if let Some(obj) = created {
+            crate::delegation::with_request_actor(req_actor, || exec.object_fire_created(&obj, &who));
+        }
         Ok(info)
-        })
         })
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    if result.is_ok() {
+    if let Ok(info) = &result {
         // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
-        state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+        // A refused deploy (422/503) debits nothing: restact#541.
+        state.exec.quota_debit(principal.label(), deploy_debit(info));
     }
     match result {
         Ok(info) => {
@@ -1115,6 +1208,9 @@ async fn upload_module_inner(
             format!("no runtime for source language '{l}'"),
             &p.verb,
         ),
+        Err(GateOrDeploy::Deploy(DeployError::ValidationTimeout)) => {
+            crate::http_util::validation_timeout_problem(&p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::InvalidSource(m))) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, &p.verb)
         }
@@ -1213,11 +1309,100 @@ fn property_op_inner(
             | ("rollback", &Method::POST)
     );
     if !mutates {
-        return property_op_locked(state, route, prop, method, principal, deleg, headers, body);
+        return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None);
     }
-    with_verb_key(route, || {
-        property_op_locked(state, route, prop, method, principal, deleg, headers, body)
-    })
+    // A definition never outlives the object it is anchored at. Under a coupled
+    // object-binding mode the write takes that object's lock first (the one a DELETE of
+    // the object holds while it removes the definitions anchored there), then the verb
+    // key: the same order as a deploy, so the two cannot deadlock. The verb is resolved
+    // inside both, so a write that loses to the DELETE finds the verb gone and is
+    // answered as for an absent one.
+    let anchor = crate::registry::concrete_ancestor(route).filter(|_| state.object_binding.is_coupled());
+    // The compile of a code replacement runs here, before any lock: it depends only on the
+    // uploaded bytes and the registration, and must not hold the object lock (or a pooled
+    // connection). The locked half uses it only if the registration is unchanged.
+    let hint = replace_hint(state, route, prop, method, principal, deleg.is_some(), headers, &body);
+    let run = || {
+        with_verb_key(route, || {
+            property_op_locked(state, route, prop, method, principal, deleg, headers, body.clone(), hint)
+        })
+    };
+    let Some(anchor) = anchor else { return run() };
+    let mut run = Some(run);
+    let mut resp = None;
+    let locked = state.coordinator.with_locks(&[anchor.as_str()], &mut || {
+        if let Some(r) = run.take() {
+            resp = Some(r());
+        }
+        Ok(())
+    });
+    match (locked, resp) {
+        (Ok(()), Some(r)) => r,
+        (Err(e), _) => {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_MGMT,
+                "verb property write: the anchor's object lock could not be taken: {e:?}"
+            );
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the object lock is unavailable; retry".to_string(),
+                route,
+            )
+        }
+        (Ok(()), None) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "write did not run".to_string(),
+            route,
+        ),
+    }
+}
+
+/// The lock-free half of a code replacement (`PUT :verb/code`, `POST :verb/rollback`): compile
+/// the new code before the caller's locks are taken. Computed only for a caller who clears the
+/// cheap gates (root scope, write authority, quota), so a refused caller cannot make the host
+/// compile; the locked half runs every gate again and uses the result only if the verb's
+/// registration still matches.
+#[allow(clippy::too_many_arguments)]
+fn replace_hint(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    delegated: bool,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<crate::wasm_exec::PreparedReplace> {
+    let put_code = matches!((prop, method), ("code", &Method::PUT));
+    if !put_code && !matches!((prop, method), ("rollback", &Method::POST)) {
+        return None;
+    }
+    if non_canonical_object_path(route)
+        || root_scope_gate(state, principal, delegated, route).is_some()
+        || state.exec.quota_exceeded(principal.label()).is_some()
+    {
+        return None;
+    }
+    let policy = state.exec.verb_policy(route)?;
+    if deny(state, &policy, policy::Action::Write, principal, route).is_some() {
+        return None;
+    }
+    if put_code {
+        let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
+        let media = ct.split(';').next().unwrap_or(ct).trim();
+        let is_wasm = media.is_empty() || media == "application/wasm";
+        state.exec.prepare_replace(route, body, if is_wasm { None } else { Some(media) })
+    } else {
+        let target = parse_rollback_body(body).ok()?;
+        state.exec.prepare_rollback(
+            route,
+            &target.sha256,
+            target.source_sha256.as_deref(),
+            target.source_media_type.as_deref(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,6 +1415,7 @@ fn property_op_locked(
     deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
+    hint: Option<crate::wasm_exec::PreparedReplace>,
 ) -> Response {
     // restact#279 review C1: a non-canonical object path is refused for everyone,
     // before any lookup, so no spelling can alias another's registration.
@@ -1322,6 +1508,21 @@ fn property_op_locked(
             enforce_ancestor_ownership,
         ) {
             GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+            GateDecision::Hidden(inner) => match *inner {
+                GateDecision::Reject { status, code, detail } => return problem(status, code, detail, route),
+                GateDecision::AutoCreate(obj) => {
+                    return problem(
+                        StatusCode::CONFLICT,
+                        "object-binding",
+                        format!(
+                            "object '{obj}' does not exist; deploy the verb via POST /v1/modules \
+                             to create it (object binding)"
+                        ),
+                        route,
+                    )
+                }
+                GateDecision::Proceed | GateDecision::Hidden(_) => {}
+            },
             GateDecision::AutoCreate(obj) => {
                 return problem(
                     StatusCode::CONFLICT,
@@ -1475,13 +1676,16 @@ fn property_op_locked(
             if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
+            // The in-flight wasm permit for this validation is held by the caller
+            // (`lib.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
+                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone(), hint)
             } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
+                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
             };
-            if matches!(put_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused replace debits nothing: restact#541.
+            if let Some(Ok(info)) = &put_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match put_result {
                 Some(Ok(info)) => {
@@ -1512,6 +1716,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }
@@ -1615,6 +1822,9 @@ fn property_op_locked(
                 }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1792,9 +2002,11 @@ fn property_op_locked(
                 target.source_media_type.as_deref(),
                 deployed_by.clone(),
                 via.clone(),
+                hint,
             );
-            if matches!(rollback_result, Some(Ok(_))) {
-                state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
+            // A refused rollback debits nothing: restact#541.
+            if let Some(Ok(info)) = &rollback_result {
+                state.exec.quota_debit(principal.label(), deploy_debit(info));
             }
             match rollback_result {
                 Some(Ok(info)) => {
@@ -1823,6 +2035,9 @@ fn property_op_locked(
                     format!("no runtime for source language '{l}'"),
                     route,
                 ),
+                Some(Err(DeployError::ValidationTimeout)) => {
+                    crate::http_util::validation_timeout_problem(route)
+                }
                 Some(Err(DeployError::InvalidSource(m))) => {
                     problem(StatusCode::UNPROCESSABLE_ENTITY, "invalid-source", m, route)
                 }

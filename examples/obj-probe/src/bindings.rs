@@ -437,8 +437,11 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// Write a declared data property of `this`. Returns an error on a write-ACL
             /// denial (`forbidden`) or a `final` (write-once) property that is already
-            /// set (`property-final`). The host persists the write only if the whole
-            /// invocation succeeds.
+            /// set (`property-final`). When the object already exists and the caller may
+            /// not read it, the answer is the one the same `set` gets at that path with
+            /// nothing stored there: a creation refusal, else `not-found`, and nothing is
+            /// written. A refused creation fails here, at the call. The host persists the
+            /// write only if the whole invocation succeeds.
             pub fn set(name: &str, value: &str) -> Result<(), InvocationError> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -617,7 +620,9 @@ pub mod rest_act {
             /// effect), so the returned result is authoritative. A `set-at` whose `path`
             /// is the verb's OWN bound object is equivalent to `set` (buffered, merged on
             /// success) — so a key never has divergent in-invocation views. Rejects the
-            /// reserved `@`/`$` namespaces and `shared`-scoped properties.
+            /// reserved `@`/`$` namespaces and `shared`-scoped properties. A target that
+            /// exists but that the caller may not read is answered as an absent target is
+            /// (a creation refusal, else `not-found`), and nothing is written.
             pub fn set_at(
                 path: &str,
                 name: &str,
@@ -747,6 +752,10 @@ pub mod rest_act {
             /// `final`, the object `$policy.write`, first-writer-owns, and the per-object
             /// size caps — so it never writes what the caller could not. Rejects the reserved
             /// `@`/`$` namespaces and `shared`-scoped properties exactly as `set-at` does.
+            /// Authority is decided before the comparison, so a caller who may read the target
+            /// but not write it never learns whether the stored value matched. A caller who may
+            /// not read an existing target gets the answer the same call gets when nothing is
+            /// stored at the target, including the outcome of its comparison.
             ///
             /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
             /// amendment, 2026-08-08): while an invocation executes at that level, this

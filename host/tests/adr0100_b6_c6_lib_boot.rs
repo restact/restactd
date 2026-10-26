@@ -168,6 +168,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -279,7 +285,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -348,7 +354,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -1151,9 +1157,8 @@ fn send_sentinel_oidc_bearer(host: &HostProc) -> u16 {
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(r#"{"iss":"c6-SENTINEL-ISS","aud":"c6-SENTINEL-AUD","sub":"c6-SENTINEL-SUB"}"#);
     let token = format!("{header}.{payload}.");
-    match ureq::get(&format!("{}/v1", host.base)).set("Authorization", &format!("Bearer {token}")).call() {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+    match http().get(&format!("{}/v1", host.base)).header("Authorization", &format!("Bearer {token}")).call() {
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -1273,7 +1278,7 @@ impl PipedHostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -1311,34 +1316,32 @@ impl PipedHostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route_body(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
-        match ureq::post(&url).send_string(body) {
+        match http().post(&url).send(body) {
             Ok(resp) => {
-                let status = resp.status();
-                let text = resp.into_string().unwrap_or_default();
+                let status = resp.status().as_u16();
+                let text = resp.into_body().read_to_string().unwrap_or_default();
                 (status, text)
             }
-            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
             Err(e) => panic!("request failed to even get a status: {e}"),
         }
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -1612,7 +1615,9 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL",
+        // The text is `lib.rs`'s `NO_POSTGRES_MESSAGE`, shared with `restactd checkpoint` and `restore`
+        // (restact#522); the byte-identical line is still pinned at process level above.
+        fragment: "fatal: {NO_POSTGRES_MESSAGE}",
         level: "error",
         target: "TARGET_BOOT",
         args: "",
@@ -1836,9 +1841,9 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
     assert!(
         unexpected.is_empty(),
         "ADR-0100 B.6 cluster 6: every `eprintln!` in src/lib.rs production code EXCEPT the P \
-         allowlist line (`:917`, `run`'s own pre-subscriber telemetry-init failure) and the two \
-         pre-init-reachable `register_route` findings (`:612`/`:620` -- see this file's header \
-         table; ruled to stay `eprintln!` because they run before `telemetry::init`) must convert \
+         allowlist line (`run`'s own pre-subscriber telemetry-init failure) and the two \
+         pre-init-reachable `register_route` findings (the invalid-method and unsupported-method \
+         arms -- see this file's header table; ruled to stay `eprintln!` because they run before `telemetry::init`) must convert \
          to a `tracing` event (conversion rule 7); unexpected remaining eprintln! \
          sites:\n{unexpected:#?}"
     );
