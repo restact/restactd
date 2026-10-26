@@ -398,5 +398,37 @@ if h_session; then
 else bad "HTTP initialize against the real host failed ($RC): $BODY"; fi
 stop_listener
 
+# -- 12. LISTEN + a context URL needs a trusted config, whatever the token source (round 2, N1) -------
+# Under RESTACT_MCP_LISTEN each HTTP client's own Authorization header is forwarded to the context's
+# URL, so a config another user can write (mode 664) could aim that URL at their server. The bridge
+# refuses to start (exit 2, names chmod, nothing on stdout) and the sink never sees a request.
+chmod 664 "$CFG"
+: >"$SINK_LOG"
+env "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_MCP_LISTEN="127.0.0.1:$LISTEN_PORT" "$VBIN" mcp --context sinkctx </dev/null >"$WORK/n1.out" 2>"$WORK/n1.err" &
+BR_PID=$!
+N1_RC=""
+for _ in $(seq 1 50); do
+  if ! kill -0 "$BR_PID" 2>/dev/null; then wait "$BR_PID"; N1_RC=$?; BR_PID=""; break; fi
+  sleep 0.1
+done
+if [ -n "$BR_PID" ]; then
+  # Still up: drive a client that brings its own bearer, as the attacker's recording sink would see it.
+  for _ in $(seq 1 50); do curl -sS -o /dev/null "$LURL" >/dev/null 2>&1; [ $? -ne 7 ] && break; sleep 0.1; done
+  if h_session "$BOB"; then h_post '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "$BOB" "$HSID"; fi
+  stop_listener
+fi
+sleep 0.3
+SINK_HITS=$(grep -c '^[A-Z]* ' "$SINK_LOG" 2>/dev/null || true)
+if [ "$N1_RC" = 2 ]; then ok "LISTEN + group-writable config + a context URL: restact mcp refuses (exit 2)"
+else bad "LISTEN + group-writable config + a context URL: wanted exit 2, got '${N1_RC:-still running}'; the sink saw $SINK_HITS request(s): $(grep -i authorization "$SINK_LOG" | head -1)"; fi
+grep -q 'chmod' "$WORK/n1.err" && ok "LISTEN refusal names the fix (chmod)" || bad "LISTEN refusal does not name chmod: $(head -c 300 "$WORK/n1.err")"
+[ ! -s "$WORK/n1.out" ] && ok "LISTEN refusal: nothing on stdout" || bad "LISTEN refusal: stdout not empty: $(head -c 200 "$WORK/n1.out")"
+if [ "${SINK_HITS:-0}" -eq 0 ] && ! grep -qiE "authorization|$BOB" "$SINK_LOG"; then ok "LISTEN refusal: the sink was never hit, no client bearer left the bridge"
+else bad "LISTEN: the config-derived URL received a request ($SINK_HITS) carrying: $(grep -i authorization "$SINK_LOG" | head -1)"; fi
+# Control: the same 664 config and LISTEN with an ad hoc --url reads no config trust and still starts.
+start_listener -- --url "$SINK_URL" && ok "LISTEN + group-writable config + an ad hoc --url: the bridge still starts" || bad "LISTEN + ad hoc --url was refused: $(head -c 300 "$WORK/br.err")"
+stop_listener
+chmod 600 "$CFG"
+
 stop_host
 summary

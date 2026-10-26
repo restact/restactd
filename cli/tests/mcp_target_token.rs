@@ -371,6 +371,48 @@ async fn listen_with_an_explicit_bearer_still_lends_it_to_header_less_clients() 
     );
 }
 
+// ---- N1 (round 2) --------------------------------------------------------------------------
+
+// Under RESTACT_MCP_LISTEN every HTTP client's own bearer is forwarded to the context's URL, so a
+// context URL needs a trusted config file whatever the token source.
+#[test]
+fn listen_with_a_context_url_needs_a_trusted_config() {
+    let work = Work::new("n1");
+    add_context(&work, "http://127.0.0.1:1");
+    untrusted(&work);
+    let port = free_port().to_string();
+    assert_refused(
+        "LISTEN + context url",
+        &run_stdio(&work, &[("RESTACT_MCP_LISTEN", &format!("127.0.0.1:{port}"))]),
+    );
+}
+
+// Control: an ad hoc --url under LISTEN reads no config trust and still starts.
+#[test]
+fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
+    let work = Work::new("n1-adhoc");
+    add_context(&work, "http://127.0.0.1:1");
+    untrusted(&work);
+    let port = free_port();
+    let mut child = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
+        .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("the bridge exited early with {st:?}");
+        }
+        assert!(Instant::now() < deadline, "the listener never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 // ---- minor 6 -------------------------------------------------------------------------------
 
 // Stdout of `restact mcp` is the MCP wire: `--json` must not put a startup usage error there.
