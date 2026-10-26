@@ -40,7 +40,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # `StreamableHttpService` threads each POST's `http::request::Parts` into every MCP
 # request's extensions, which is how `host::bearer_override` sees the caller's own
 # `Authorization` header per-request with no extra middleware.
-rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 # M4: hosts rmcp's `StreamableHttpService` (a tower service) at `/mcp` when
 # `RESTACT_MCP_LISTEN` is set (see transport.rs). `default-features = false` — just
 # enough (`http1`, `tokio`) to nest a tower service behind a TCP listener; no need for
