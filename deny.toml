@@ -46,6 +46,15 @@ ignore = [
     # once the `rsa` crate ships a fixed release (track RustCrypto/RSA#626); see the
     # `rsa`/Marvin note in CLAUDE.md.
     "RUSTSEC-2023-0071",
+    # NOT APPLICABLE to our usage, by the same reasoning as the entry above. A
+    # timing side channel in `crypto-bigint` 0.5's constant-time arithmetic,
+    # reachable only through `jsonwebtoken`'s `rust_crypto` backend (p256/p384 →
+    # elliptic-curve 0.13, which requires crypto-bigint 0.5; the fix is 0.7.6).
+    # The host's only EC use is ES256 signature VERIFICATION against PUBLIC JWKS
+    # keys; it never holds an EC private key, so no secret integer reaches the
+    # affected operations. DROP THIS ENTRY once jsonwebtoken moves to p256 0.14 /
+    # elliptic-curve 0.14.
+    "RUSTSEC-2026-0387",
 ]
 
 [licenses]
