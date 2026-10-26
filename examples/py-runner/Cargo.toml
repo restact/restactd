@@ -21,7 +21,7 @@ monty = "=1.1.0"
 # monty's value, limit and exception types live in monty-types; monty-alloc is
 # the counting global allocator its `max_memory` limit reads. All three are
 # pinned to the same exact version.
-monty-types = "=1.1.0"
+monty-types = "=1.2.0"
 monty-alloc = "=1.1.0"
 serde = { version = "1", default-features = false }
 # Renders a returned value to JSON through the runner's own `Json` serializer over
