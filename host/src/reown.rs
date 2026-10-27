@@ -268,12 +268,13 @@ impl Progress {
 }
 
 /// The store work: verbs, then objects. `Err` carries the failure text (progress stays in `prog`).
-/// `on_item` is called after each item commits, or is selected on a dry run.
+/// `on_item` is called after each item commits, or is selected on a dry run. An `Err` from it
+/// stops the run like a store failure: what already committed stays committed.
 pub(crate) fn run(
     env: &Env<'_>,
     req: &ReownRequest,
     prog: &mut Progress,
-    on_item: &mut dyn FnMut(Item<'_>),
+    on_item: &mut dyn FnMut(Item<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     use crate::egress::escape_field;
     // Verbs come from the STORED deployments, never the registry, so native verbs are never seen.
@@ -299,7 +300,7 @@ pub(crate) fn run(
             }
         };
         prog.verbs.push((rec.route.clone(), outcome));
-        on_item(Item::Verb { route: &rec.route, outcome: &outcome });
+        on_item(Item::Verb { route: &rec.route, outcome: &outcome })?;
     }
 
     let mut paths: Vec<String> = env
@@ -323,14 +324,14 @@ pub(crate) fn run(
         }
         if req.dry_run {
             prog.objects += 1;
-            on_item(Item::Object { path: &p });
+            on_item(Item::Object { path: &p })?;
             continue;
         }
         let moved = move_object_owner(env.store, env.coordinator, &p, &req.from, &req.to, env.updated_by)
             .map_err(|why| format!("object '{}' was not moved: {}", escape_field(&p), escape_field(&why)))?;
         if moved {
             prog.objects += 1;
-            on_item(Item::Object { path: &p });
+            on_item(Item::Object { path: &p })?;
         }
     }
     Ok(())

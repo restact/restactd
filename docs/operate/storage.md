@@ -280,8 +280,8 @@ To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#reco
 
 ```sh
 restactd reown --from alice --to bob --path area/x --subtree --dry-run
-# object area/x
 # verb area/x/{id}:render runs-as-cleared=true invoker-cleared=false paused=false
+# object area/x
 # done from=alice to=bob path=area/x subtree=true dry-run=true verbs=1 objects=1 secret-slots-skipped=0
 restactd reown --from alice --to bob --path area/x --subtree --yes
 ```
@@ -290,17 +290,17 @@ It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RE
 
 The server skips a verb's secret slot when the slot lies under its secrets mount, so the command needs the same mount. Set `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets` if the server runs without one. With neither, the command exits 2 before it opens the store, a dry run included. It never opens the secrets backend.
 
-**Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
+**Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
 
-**PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock.
+**PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock. A reown on another node, or a deploy racing the command on a single node, can leave a window the command does not cover. Run `--dry-run` again afterwards: it selects nothing when the move held. A stopped cluster has no such windows.
 
-Stdout has one line per moved item and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. The moved records are stamped with the subject `restactd:reown`.
+Stdout has one line per moved item, verbs first and then objects, and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. Moved objects are stamped in their provenance with the subject `restactd:reown` and no actor. A verb's record does not record the move.
 
 | Exit | Meaning |
 |---|---|
 | 0 | Done, including a dry run and a run that matched nothing. |
 | 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database). Committed items are listed on stdout and the audit line ends `(stopped part-way)`; run it again to finish. |
-| 2 | Usage or configuration: a refused value, no confirmation, no secrets setting, no store configured, or a directory that is not a store root. |
+| 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no secrets setting, a half secrets pair, or `--no-secrets` beside a set secrets variable; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
 | 3 | The filesystem cannot lock. |
 | 6 | Busy: a server or another restactd command holds the directory. |
 

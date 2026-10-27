@@ -10,7 +10,7 @@
 //! (exit 2), the secrets mount (exit 2), the store target, the restore marker (exit 1), the store
 //! root (exit 2), then the lock (a real move) or the connection, and the run.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -44,9 +44,11 @@ fn note(msg: &str) {
     eprintln!("restactd reown: {msg}");
 }
 
-/// One stdout line. Rust's stdout is line-buffered, so the line is written out at once.
-fn out_line(l: &str) {
-    println!("{l}");
+/// One stdout line, flushed as it is written. A closed or full stdout is an error the run stops on
+/// (exit 1), never a panic.
+fn out_line(l: &str) -> Result<(), String> {
+    let mut o = std::io::stdout().lock();
+    writeln!(o, "{l}").and_then(|()| o.flush()).map_err(|e| format!("cannot write to stdout, so the run stopped: {e}"))
 }
 
 /// The verb mover without a registry: the record change through the engine, then the peers are
@@ -121,6 +123,13 @@ fn check_fs_root(dir: &Path) -> Result<(), Failure> {
     if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
         return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
     }
+    // A server created these when it first opened the store; a dry run only reads (D3), and
+    // opening the store would create them.
+    for sub in ["blobs", "state"] {
+        if !dir.join(sub).is_dir() {
+            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; reown creates nothing")));
+        }
+    }
     Ok(())
 }
 
@@ -193,14 +202,6 @@ fn install_stderr_log() {
         .try_init();
 }
 
-/// Whether fd 2 is a terminal. The handle is reached through its device node, so this file stays
-/// clear of ADR-0100's print-site scan, which flags any direct stderr handle.
-fn stderr_is_terminal() -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = (rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::NONBLOCK).bits() as i32;
-    std::fs::OpenOptions::new().read(true).custom_flags(flags).open("/dev/stderr").is_ok_and(|f| f.is_terminal())
-}
-
 fn confirmed(q: &str) -> bool {
     eprint!("Move {}? [y/N] ", q);
     let mut line = String::new();
@@ -225,7 +226,7 @@ fn item_line(i: &Item<'_>) -> String {
 
 fn execute(args: &Args) -> Result<(), Failure> {
     let req = ReownRequest::new(&args.from, &args.to, &args.path, args.subtree, args.dry_run).map_err(|m| fail(2, m))?;
-    let interactive = std::io::stdin().is_terminal() && stderr_is_terminal();
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !args.dry_run && !args.yes && !interactive {
         return Err(fail(
             2,
@@ -251,7 +252,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
     if !args.dry_run && !args.yes {
         let probe = ReownRequest::new(&args.from, &args.to, &args.path, args.subtree, true).map_err(|m| fail(2, m))?;
         let mut sel = Progress::default();
-        reown::run(&env, &probe, &mut sel, &mut |_| {}).map_err(|e| fail(1, e))?;
+        reown::run(&env, &probe, &mut sel, &mut |_| Ok(())).map_err(|e| fail(1, e))?;
         if sel.verbs.len() as u64 + sel.objects > 0 {
             let q = format!(
                 "{} verbs and {} objects that {} owns under {} to {}",
@@ -271,8 +272,10 @@ fn execute(args: &Args) -> Result<(), Failure> {
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let json = args.json;
         reown::run(&env, &req, &mut prog, &mut |i| {
-            if !json {
-                out_line(&item_line(&i));
+            if json {
+                Ok(())
+            } else {
+                out_line(&item_line(&i))
             }
         })
     }));
@@ -296,7 +299,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
     }
     if args.json {
         let body = prog.body(&req);
-        println!("{body}");
+        out_line(&body.to_string()).map_err(|e| fail(1, e))?;
     } else {
         let l = format!(
             "done from={} to={} path={} subtree={} dry-run={} verbs={} objects={} secret-slots-skipped={}",
@@ -309,7 +312,7 @@ fn execute(args: &Args) -> Result<(), Failure> {
             prog.objects,
             prog.secret_slots
         );
-        out_line(&l);
+        out_line(&l).map_err(|e| fail(1, e))?;
     }
     Ok(())
 }

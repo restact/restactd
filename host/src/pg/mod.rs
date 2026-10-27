@@ -319,7 +319,7 @@ pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
     // The server's TLS rule and URL parsing, before anything connects.
     connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
-    check_schema(&backend)?;
+    check_schema(&backend, url)?;
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend(backend.clone())),
         coordinator: Arc::new(PgCoordinator::new(backend)),
@@ -328,7 +328,7 @@ pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
 
 /// ADR-0131 D4: every applied migration is one this build knows, successful and with a matching
 /// checksum, and every built-in migration is applied.
-fn check_schema(backend: &PgBackend) -> Result<(), ReownConnectError> {
+fn check_schema(backend: &PgBackend, url: &str) -> Result<(), ReownConnectError> {
     let pool = backend.pool();
     let applied: Vec<(i64, bool, Vec<u8>)> = backend
         .block(async move {
@@ -344,7 +344,7 @@ fn check_schema(backend: &PgBackend) -> Result<(), ReownConnectError> {
                 .await
                 .map_err(to_io)
         })
-        .map_err(|e| ReownConnectError::Io(e.to_string()))?;
+        .map_err(|e| ReownConnectError::Io(crate::telemetry::redact_url_in(&e.to_string(), url).into_owned()))?;
     let built: std::collections::BTreeMap<i64, &[u8]> =
         MIGRATOR.iter().map(|m| (m.version, m.checksum.as_ref())).collect();
     let known = applied.iter().all(|(v, ok, sum)| *ok && built.get(v).is_some_and(|c| *c == sum.as_slice()));

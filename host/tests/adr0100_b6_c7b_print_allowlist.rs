@@ -145,6 +145,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprintln!("restactd reown: {msg}")"#, "reown failure, declined-prompt, secrets-mount and nothing-matched lines (restact#392, ADR-0131 D7), a one-shot subcommand with no subscriber"),
     ("src/cli/reown.rs", r#"eprint!("Move {}"#, "reown confirmation prompt on a terminal (restact#392, ADR-0131 D1)"),
+    ("src/cli/reown.rs", "std::io::stderr().is_terminal()", "reown asks only when stdin and stderr are both terminals (restact#392, ADR-0131 D1)"),
     (
         "src/lib.rs",
         r#"eprintln!("fatal: telemetry initialization failed: {e}")"#,
@@ -332,8 +333,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/cli.rs", r#"println!("{checkpoint_json}")"#, "checkpoint --json output (restact#522)"),
     ("src/cli.rs", r#"println!("{previous}")"#, "restore output: the previous state's path alone on stdout (restact#522)"),
     ("src/cli.rs", r#"println!("{restore_json}")"#, "restore --json output (restact#522)"),
-    ("src/cli/reown.rs", r#"println!("{l}")"#, "reown item and done lines, escaped (restact#392, ADR-0131 D7)"),
-    ("src/cli/reown.rs", r#"println!("{body}")"#, "reown --json output: the HTTP 200 body (restact#392, ADR-0131 D7)"),
+    ("src/cli/reown.rs", "let mut o = std::io::stdout().lock();", "reown item, done and --json lines through one writer that reports a write error instead of panicking (restact#392, ADR-0131 D7)"),
     ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
     ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];
@@ -896,7 +896,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 47, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the two reown outputs + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 46, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

@@ -130,7 +130,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
         secrets_mount: state.secrets_mount.as_deref(),
         updated_by: operator,
     };
-    reown::run(&env, req, prog, &mut |_| {})
+    reown::run(&env, req, prog, &mut |_| Ok(()))
 }
 
 pub(crate) async fn admin_reown(

@@ -771,13 +771,16 @@ fn d1_an_empty_selection_and_a_dry_run_never_ask() {
 fn d1_no_executor_no_verb_runs_and_no_hook_fires() {
     require_js!();
     let d = fresh(&plain_base());
+    // A valid runner is on offer, so an executor the command wrongly built would load it and run
+    // the hooks; the control below shows the hook does fire once a server serves the store.
+    let runner = js_runner_path().expect("require_js! guarantees a runner").to_string_lossy().into_owned();
     let o = go(
         d.path(),
         "bob",
         "alice",
         "ws/acme",
         &["--subtree", "--yes", "--no-secrets"],
-        &[("RESTACT_JS_RUNNER_WASM", "/nonexistent/js_runner.wasm"), ("RESTACT_ISOLATION", "process")],
+        &[("RESTACT_JS_RUNNER_WASM", runner.as_str()), ("RESTACT_ISOLATION", "process")],
     );
     assert_eq!(o.code, 0, "{}", o.dump());
     assert!(o.items("object").iter().any(|l| l.ends_with("ws/acme/deep/y")), "setup: the object under carol's hooks moved: {}", o.dump());
@@ -1153,7 +1156,12 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     std::fs::write(foreign.join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
     let afile = parent.path().join("a-file");
     std::fs::write(&afile, "x").unwrap();
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("a file", &afile)] {
+    // A stamped root without `blobs/` and `state/`: opening the store would create them, and a
+    // dry run only reads (D3), so both doors refuse and create nothing.
+    let stamped = parent.path().join("stamped-incomplete");
+    std::fs::create_dir(&stamped).unwrap();
+    std::fs::copy(ok.path().join("format.json"), stamped.join("format.json")).unwrap();
+    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("a file", &afile), ("no blobs/state", &stamped)] {
         for extra in [&[][..], &["--dry-run"][..]] {
             let before = if dir.is_dir() { Some(tree(dir, false)) } else { None };
             let o = gogo(dir, "bob", "alice", "ws/acme", extra);
@@ -1172,6 +1180,7 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     }
     assert!(!missing.exists(), "the missing directory was created");
     assert!(!empty.join("format.json").exists(), "a store was stamped into the empty directory");
+    assert!(!stamped.join("blobs").exists() && !stamped.join("state").exists(), "the store was completed");
 }
 
 /// ADR-0131 D3 step 1 / D8: no `RESTACT_DATA_DIR` and no database URL is exit 2.
@@ -1597,6 +1606,19 @@ mod pg {
         pub fn env(&self) -> Vec<(&str, &str)> {
             vec![("RESTACT_DATABASE_URL", self.url.as_str()), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")]
         }
+        /// The data of the tables that hold the store (not queues, logs or quota counters).
+        pub fn store_dump(&self) -> String {
+            let o = Command::new("pg_dump")
+                .args(["--data-only", "--no-owner", "-t", "deployments", "-t", "object_attrs", "-t", "blobs", "-t", "grants", "-t", "registrations", &self.url])
+                .output()
+                .expect("pg_dump on PATH");
+            assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        }
         pub fn dump(&self) -> String {
             let o = Command::new("pg_dump").args(["--data-only", "--no-owner", &self.url]).output().expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
@@ -1681,6 +1703,10 @@ fn pg_the_move_and_parity_with_the_http_route() {
         let (sa, sb) = (pg::sweep(&a), pg::sweep(&b));
         assert_eq!(sa, sb, "{tag} the two databases differ");
         assert!(sb.iter().any(|s| s.contains("\"objects\":4")), "{tag} the sweep saw the moved objects: {sb:?}");
+        // The stored rows match too, apart from the stamp's time and subject.
+        let (da, db_) = (scrub_updated(&a.store_dump()), scrub_updated(&b.store_dump()));
+        assert!(da.contains("object_attrs"), "{tag} the dump saw the store tables");
+        assert_eq!(da, db_, "{tag} the stored rows differ");
         // The stamp names the offline actor.
         let mut e = auth_env(be, &[]);
         e.extend(b.env());
@@ -1709,7 +1735,8 @@ fn pg_a_live_node_converges() {
         e.extend(db.env());
         seed(None, &e);
     }
-    let mut e = auth_env(INPROC, &[]);
+    // The periodic reconcile is pinned far out, so the wait below proves the NOTIFY.
+    let mut e = auth_env(INPROC, &[("RESTACT_PG_RESYNC_INTERVAL_SECS", "3600")]);
     e.extend(db.env());
     let node = match spawn(None, &e) {
         Outcome::Booted(h) => h,

@@ -206,6 +206,7 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
                 seen.push(format!("object {path}"));
             }
         }
+        Ok(())
     })
     .expect("run");
     assert_eq!(seen, ["verb ws/a:b", "verb ws/a:z", "object ws/a", "object ws/a/y"]);
@@ -224,7 +225,7 @@ fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     let r = req("bob", "alice", "ws/a", true, true);
     let mut prog = Progress::default();
     let mut n = 0;
-    run(&env, &r, &mut prog, &mut |_| n += 1).expect("run");
+    run(&env, &r, &mut prog, &mut |_| { n += 1; Ok(()) }).expect("run");
     assert_eq!((n, prog.verbs.len(), prog.objects, prog.secret_slots), (4, 2, 2, 1));
     assert!(mover.calls.borrow().is_empty());
     assert_eq!(owner(store.as_ref(), "ws/a"), "bob");
@@ -248,7 +249,7 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
     let r = req("bob", "alice", "ws/a", true, false);
     let mut prog = Progress::default();
-    let err = run(&env, &r, &mut prog, &mut |_| {}).expect_err("stops");
+    let err = run(&env, &r, &mut prog, &mut |_| Ok(())).expect_err("stops");
     assert!(err.contains("object 'ws/a/2' was not moved"), "{err}");
     assert_eq!((prog.verbs.len(), prog.objects), (1, 1));
     assert_eq!(
@@ -258,7 +259,7 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     assert!(prog.audit_message("op", &r, false).ends_with("0 secret slots skipped"));
     fault.heal();
     let mut again = Progress::default();
-    run(&env, &r, &mut again, &mut |_| {}).expect("retry finishes");
+    run(&env, &r, &mut again, &mut |_| Ok(())).expect("retry finishes");
     assert_eq!((again.verbs.len(), again.objects), (0, 2));
 }
 

@@ -113,7 +113,7 @@ Boundaries:
     (after the usual trim), which is a no-op, so a GET-then-PUT keeps working. Any other value, or any
     other caller, is `403` and the write changes nothing; an empty or non-string `$owner` is `400`.
     There is no transfer: *grant* access with `$policy` instead (sharing lends access without moving
-    the owner), and copy an object to give someone their own. The one recovery path is the operator's
+    the owner), and copy an object to give someone their own. An operator can recover ownership with
     [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
@@ -374,8 +374,8 @@ A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read l
 | a string that differs | `403` `forbidden`; nothing in the body is applied |
 | present but not a string | `400` `invalid-input` |
 
-Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. Ownership never changes
-hands except through the operator's [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
+Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. An operator can recover
+ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
 
 **History and rollback (feature `verb-history`).** `GET …:verb/history` returns the verb's current
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
@@ -659,7 +659,7 @@ Only delegated and path-scoped tokens are refused.
 
 Ownership is fixed, so
 nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
-roots would freeze; this route is the one recovery. It moves the verbs and objects that one subject
+roots would freeze; this route recovers them. It moves the verbs and objects that one subject
 owns, under one path, to another subject.
 
 **OFF by default.** Enable with `RESTACT_ADMIN_REOWN=<sub:…,sub:…>`: `sub:` matchers only, none of
@@ -688,7 +688,9 @@ data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment,
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
 boolean. `from: "anonymous"` is allowed.
 
-When the server is down or the route is off, [`restactd reown`](operate/storage.md#move-ownership-offline) runs the same move offline and prints this `200` body with `--json`. The request body is limited to about 64 KiB: a larger one is
+When the server is down or the route is off, [`restactd reown`](operate/storage.md#move-ownership-offline) runs the same move offline and prints this `200` body with `--json`.
+
+The request body is limited to about 64 KiB: a larger one is
 `413` (and with the route off, `404`).
 
 What moves, and what does not:
