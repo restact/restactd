@@ -171,6 +171,9 @@ mod transport_guard_tests;
 mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
+// restact#622: a JSON request body with a repeated member name is refused 400.
+#[cfg(test)]
+mod ijson_tests;
 #[cfg(test)]
 mod source_validate_budget_tests;
 #[cfg(test)]
