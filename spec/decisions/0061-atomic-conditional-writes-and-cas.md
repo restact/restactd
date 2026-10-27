@@ -159,7 +159,7 @@ the attempts must throw, or the verb returns as if it had committed.
   O(size) rewrite cost), retry loops add tail latency under contention, and every
   collection-mutating verb must use the pattern: a verb that still calls plain `setAt` still races.
   The discipline is convention, not enforcement.
-- Coverage: `scripts/cas-test.sh` (both backends) and conformance `OPT/ATOMICCOND-01/02` (gated on
+- Coverage: `scripts/cas-test.sh` (both backends) and conformance `OPT/ATOMICCOND-01/02/03` (gated on
   `atomic-conditional`).
 
 ## Data-plane preconditions: one rule for every object write

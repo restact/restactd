@@ -898,6 +898,47 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let h = &[("content-type", "application/json"), ("if-match", "*")];
         status(&c.send("PUT", "/v1/conf-cas/absent", h, Some(br#"{"v":"x"}"#))?, 412)
     });
+    // The draft's create-only rule: on an `atomic-conditional` server the existence check and
+    // the write of an `If-None-Match: *` PUT are one step, so of N concurrent create-only
+    // writers to one absent resource at most one succeeds and the rest get 412. The path is
+    // fresh per run, so a rerun against the same server still starts from an absent object.
+    r.run("OPT/ATOMICCOND-03", "§Consistency", Optional("atomic-conditional"), |c| {
+        const WRITERS: usize = 8;
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = format!("/v1/conf-cas/race-{}-{uniq}", std::process::id());
+        let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
+        let barrier = std::sync::Barrier::new(WRITERS);
+        let codes: Vec<Result<u16, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|i| {
+                    let (barrier, path) = (&barrier, &path);
+                    s.spawn(move || {
+                        let body = format!(r#"{{"w":"w{i}"}}"#);
+                        barrier.wait();
+                        c.send("PUT", path, h, Some(body.as_bytes())).map(|r| r.status)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("writer thread panicked".into()))).collect()
+        });
+        let mut won = 0;
+        let mut refused = 0;
+        for code in &codes {
+            match code {
+                Ok(s) if (200..300).contains(s) => won += 1,
+                Ok(412) => refused += 1,
+                Ok(other) => return Err(format!("a racing create-only PUT answered {other}, want 2xx or 412")),
+                Err(e) => return Err(e.clone()),
+            }
+        }
+        if won != 1 || refused != WRITERS - 1 {
+            return Err(format!("{WRITERS} racing create-only PUTs gave {won} success and {refused} 412, want exactly 1 and {}", WRITERS - 1));
+        }
+        Ok(())
+    });
 
     r.run("OPT/ASYNC-01", "§Async Operations", Optional("async-operations"), |c| {
         let r = c.send("POST", "/v1/conf:run", &[("prefer", "respond-async")], Some(b"echo a"))?;
