@@ -1,0 +1,50 @@
+# Limits, and when not to use restactd
+
+restactd suits a particular job: letting clients add small sandboxed programs to a server that also holds the data those programs act on. This page lists where it stops being the right tool.
+
+## What it is not
+
+restactd is not a general function-as-a-service platform, a container runtime or a database. A verb is a WebAssembly component, or JavaScript or Python source that a shared runner interprets. It cannot start a process, open a socket or read a file. If you need a long-running service, arbitrary native code or a query planner, use something else and call it from your own code. See [Introduction](../start/introduction.md).
+
+## One node or several
+
+The memory and filesystem stores belong to a single host process; two nodes must not share a data directory. To run several nodes behind a load balancer, use PostgreSQL. Even then the storage quota and the egress quotas are counted in each process, so with N nodes the effective cap is N times the configured value. Fuel and call quotas are shared through the database.
+
+Two other things to plan for with several nodes: every node needs the same authentication settings, and you back up PostgreSQL with the database's own tools, because the checkpoint endpoint cannot restore into it. The memory store writes a checkpoint dump, but only a filesystem checkpoint can be restored.
+
+The details are in [Storage and scaling](../operate/storage.md).
+
+## What the sandbox does not cover
+
+The sandbox confines an uploaded verb. It does not protect against a defect in what the sandbox relies on:
+
+- The host itself, including its HTTP layer, policy engine and executor.
+- Wasmtime, the WebAssembly runtime.
+- The two runner components, QuickJS and monty. Every script verb shares one of them, so a defect there reaches all script verbs.
+- Native verbs that an embedding program registers. They run as trusted host code.
+
+No third party has audited restactd. The [security model](../architecture/security-model.md) describes the intended guarantees; treat them as claims that still need outside review.
+
+The operator still has to set up authentication, TLS in front of the server, the list of allowed host names, quotas and a durable store. With no authentication configured the server is open by design and meant for loopback. The [Production checklist](../operate/production.md) covers each of these.
+
+## What process isolation buys
+
+With `RESTACT_ISOLATION=process`, each verb invocation runs in its own worker process, so one invocation cannot read another's memory or the host's. The worker is the same binary and opens the same store, and it applies the same limits and the same capability checks.
+
+It costs a process spawn and an engine start for every invocation, because there is no worker pool, and it needs a durable store. Without one, the host prints a warning and runs verbs in-process. It does not replace the sandbox.
+
+It also leaves things exposed. The worker opens the same store with the same credentials, runs as the same operating-system user and has no syscall filtering. A Wasmtime escape inside a worker is cut off from other invocations' memory, but not from the store, the database credentials or anything else that user can read.
+
+Use it when untrusted tenants share the host, and skip it when the verbs come from people you trust and latency matters more.
+
+## Default ceilings
+
+An uploaded verb gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory unless it asks for more, and the operator's ceilings cap what it can ask for. A binary value is limited to 8 MiB by default. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering) and [Storage and scaling](../operate/storage.md#limits-that-bound-storage-and-load).
+
+## Outbound calls
+
+A verb has no network access. The one outbound path an uploaded verb has is the `llm` interface, which the host sends through a connector, to a destination on the operator's egress allowlist. Calls with stored credentials to other services are available to Rust code that embeds restactd. See [Outbound calls and secrets](../guides/egress.md).
+
+## Telemetry
+
+restactd sends no telemetry. The server makes outbound connections only to places the operator configures: an OIDC issuer's key set, an OpenBao secrets server, an OTLP collector, a PostgreSQL database, an `llm` connector's endpoint and the egress allowlist. If none is configured, it makes none. The optional built-in website, off by default, loads its fonts from Google Fonts in the visitor's browser.

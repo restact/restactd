@@ -15,7 +15,7 @@ fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 
 unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
-git clone --quiet --local "$REPO_ROOT" "$TMP/w"
+git clone --quiet --shared "$REPO_ROOT" "$TMP/w"
 cd "$TMP/w"
 git config user.email t@example.invalid
 git config user.name lock-merge-test

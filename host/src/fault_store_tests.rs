@@ -49,6 +49,10 @@ pub(crate) struct FaultStore {
     injected: AtomicUsize,
     fail_query: std::sync::atomic::AtomicBool,
     blob_reads: AtomicUsize,
+    after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    snapshots_hooked: AtomicUsize,
+    after_blob: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_wipe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fail_put_deployment: std::sync::atomic::AtomicBool,
     fail_put_attrs: Mutex<HashSet<String>>,
     force_probe_bound: std::sync::atomic::AtomicBool,
@@ -56,7 +60,7 @@ pub(crate) struct FaultStore {
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self { inner, park: Mutex::new(None), park_get: Mutex::new(None), fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false), blob_reads: AtomicUsize::new(0), after_snapshot: Mutex::new(None), snapshots_hooked: AtomicUsize::new(0), after_blob: Mutex::new(None), before_wipe: Mutex::new(None), fail_put_deployment: std::sync::atomic::AtomicBool::new(false), fail_put_attrs: Mutex::new(HashSet::new()), force_probe_bound: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
@@ -106,6 +110,19 @@ impl FaultStore {
     pub(crate) fn blob_reads(&self) -> usize {
         self.blob_reads.load(Ordering::SeqCst)
     }
+    /// Arm a one-shot hook that runs right AFTER the next `deployments()` snapshot is read and
+    /// BEFORE it is returned: it models a deploy on this node committing between a reconcile's
+    /// snapshot and the reconcile's use of it.
+    pub(crate) fn after_next_deployments_snapshot(&self, f: Box<dyn FnOnce() + Send>) {
+        *self.after_snapshot.lock().unwrap() = Some(f);
+    }
+    /// How many times the armed snapshot hook actually ran.
+    pub(crate) fn snapshot_hooks_run(&self) -> usize {
+        self.snapshots_hooked.load(Ordering::SeqCst)
+    }
+    /// Arm a one-shot hook that runs at the start of the next `wipe_all`.
+    pub(crate) fn before_next_wipe(&self, f: Box<dyn FnOnce() + Send>) { *self.before_wipe.lock().unwrap() = Some(f); }
+    pub(crate) fn after_next_get_blob(&self, f: Box<dyn FnOnce() + Send>) { *self.after_blob.lock().unwrap() = Some(f); }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
         self.injected.load(Ordering::SeqCst)
@@ -133,7 +150,10 @@ impl Store for FaultStore {
     fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
     fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> {
         self.blob_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get_blob(a)
+        let r = self.inner.get_blob(a);
+        let hook = self.after_blob.lock().unwrap().take();
+        if let Some(f) = hook { f(); }
+        r
     }
     fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
         let parked = self.park.lock().unwrap().take();
@@ -149,7 +169,15 @@ impl Store for FaultStore {
         }
         self.inner.put_deployment(r)
     }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        let snap = self.inner.deployments()?;
+        let hook = self.after_snapshot.lock().unwrap().take();
+        if let Some(f) = hook {
+            self.snapshots_hooked.fetch_add(1, Ordering::SeqCst);
+            f();
+        }
+        Ok(snap)
+    }
     fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
@@ -200,7 +228,11 @@ impl Store for FaultStore {
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
     fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
+    fn wipe_all(&self) -> io::Result<()> {
+        let hook = self.before_wipe.lock().unwrap().take();
+        if let Some(f) = hook { f(); }
+        self.inner.wipe_all()
+    }
     fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
     fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }

@@ -3626,6 +3626,9 @@ impl WasmtimeExecutor {
     /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
+        // No reconcile may read the store between the registry clear and the wipe: it would
+        // re-add the verbs the wipe is about to remove.
+        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();

@@ -165,12 +165,52 @@ fn blob_read_script_verbs_share_one_runner_read_regardless_of_count() {
 
         counting.reset();
         exec.reload_all();
-        assert!(
-            counting.reads_of(&runner_sha) <= 1,
-            "n={n}: reload_all read the shared runner blob {} times",
-            counting.reads_of(&runner_sha)
+        // Every record's code is unchanged, so the same-code shortcut skips the blob read.
+        assert_eq!(
+            counting.reads_of(&runner_sha),
+            0,
+            "n={n}: reload_all of unchanged script verbs must not read the runner blob"
         );
     }
+}
+
+/// N records whose code changed to ONE shared new blob inside one `reload_all`: the shortcut
+/// does not apply (the registered sha differs), so the blob IS read, and the reconcile's memo
+/// shares that single read across every record.
+#[test]
+fn blob_read_reload_all_reads_a_shared_changed_blob_once() {
+    const N: usize = 12;
+    let store = Arc::new(MemStore::new());
+    {
+        let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+        for i in 0..N {
+            exec.deploy(&format!("blob:chg{i}"), &component(i), opts("application/wasm")).unwrap();
+        }
+    }
+    let counting = CountingStore::new(store.clone());
+    let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
+    for i in 0..N {
+        assert!(exec.verb_info(&format!("blob:chg{i}")).is_some());
+    }
+    // A peer ships the same new code for every route.
+    let new_bytes = component(1000);
+    let new_sha = crate::store::sha256_hex(&new_bytes);
+    store.put_blob(&new_sha, &new_bytes).unwrap();
+    for mut rec in store.deployments().unwrap() {
+        rec.sha256 = new_sha.clone();
+        store.put_deployment(&rec).unwrap();
+    }
+    counting.reset();
+    exec.reload_all();
+    assert_eq!(
+        counting.reads_of(&new_sha),
+        1,
+        "{N} records sharing one changed blob must read it exactly once per reconcile"
+    );
+    for i in 0..N {
+        assert!(exec.verb_info(&format!("blob:chg{i}")).is_some(), "route {i} stays indexed after the change");
+    }
+    assert_each_blob_read_at_most_once(&counting, "reload_all with a shared changed blob");
 }
 
 #[test]
