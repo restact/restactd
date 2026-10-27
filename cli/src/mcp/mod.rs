@@ -36,14 +36,10 @@ pub use target::resolve_default;
 pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliError> {
     use crate::client::CliError;
     let get = |key: &str| std::env::var(key).ok();
-    let config = config::Config::from_vars_with_default(&get, default).map_err(|e| {
-        let code = if e.is::<config::UsageError>() {
-            restact::exit::USAGE
-        } else {
-            restact::exit::FAILED
-        };
-        CliError::new(code, format!("{e:#}"))
-    })?;
+    // `from_vars_with_default` only reads the environment, so every error it returns is a local
+    // configuration error: exit 2, as the CLI's exit table says.
+    let config = config::Config::from_vars_with_default(&get, default)
+        .map_err(|e| CliError::usage(format!("{e:#}")))?;
     check_plaintext_targets(&config, &get)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

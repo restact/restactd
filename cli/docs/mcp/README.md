@@ -158,7 +158,7 @@ one-time local setup cost, not a per-push one.
 
 - `RESTACT_MCP_LISTEN` — unset (default): serve MCP over stdio, exactly as M0–M3. Set to a
   `host:port` (e.g. `127.0.0.1:8080`) to instead serve MCP's Streamable HTTP transport at
-  `http://<host:port>/mcp`. An invalid socket address is a startup error. Binding a
+  `http://<host:port>/mcp`. An invalid socket address is a startup error (exit 2, like every configuration error of the bridge). Binding a
   non-loopback address makes any configured `RESTACT_MCP_BEARER`/`RESTACT_MCP_BEARER_<NAME>` the
   default identity for anyone who can reach the port — see DESIGN.md's M4 security note — so
   it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (any value). With the

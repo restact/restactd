@@ -38,23 +38,6 @@ pub struct HostConfig {
     pub openapi: Option<String>,
 }
 
-/// A configuration error that is a usage mistake (exit 2), not a runtime failure. Its text never
-/// quotes a value the operator typed, which may hold a credential.
-#[derive(Debug)]
-pub struct UsageError(pub String);
-
-impl std::fmt::Display for UsageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UsageError {}
-
-fn usage(message: String) -> anyhow::Error {
-    anyhow::Error::new(UsageError(message))
-}
-
 /// The variable that names the bridge's target explicitly, if one does: a non-blank
 /// `RESTACT_MCP_HOSTS` first, else `RESTACT_MCP_HOST_URL`. Without either the target comes from the
 /// selected context.
@@ -309,36 +292,36 @@ fn parse_hosts(
         let position = index + 1;
         let entry = entry.trim();
         let Some((name, url)) = entry.split_once('=') else {
-            return Err(usage(format!(
+            anyhow::bail!(
                 "RESTACT_MCP_HOSTS entry {position} must be in 'name=url' form"
-            )));
+            );
         };
         let name = name.trim();
         let url = url.trim();
 
         if name.is_empty() {
-            return Err(usage(format!(
+            anyhow::bail!(
                 "RESTACT_MCP_HOSTS entry {position} has an empty host name"
-            )));
+            );
         }
         if !is_valid_host_name(name) {
-            return Err(usage(format!(
+            anyhow::bail!(
                 "RESTACT_MCP_HOSTS entry {position} has an invalid host name; it must match ^[a-zA-Z0-9_-]{{1,32}}$"
-            )));
+            );
         }
         if url.is_empty() {
-            return Err(usage(format!(
+            anyhow::bail!(
                 "RESTACT_MCP_HOSTS host '{name}' (entry {position}) has an empty url"
-            )));
+            );
         }
         // Case-insensitive: names feed `RESTACT_MCP_BEARER_<NAME>` via `to_ascii_uppercase`
         // below, so "alpha" and "Alpha" would silently share one `RESTACT_MCP_BEARER_ALPHA`
         // override — a clash worth failing startup over even though the two names are
         // technically distinct strings.
         if !seen_names.insert(name.to_ascii_lowercase()) {
-            return Err(usage(format!(
+            anyhow::bail!(
                 "RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'"
-            )));
+            );
         }
 
         let bearer_key = format!("RESTACT_MCP_BEARER_{}", name.to_ascii_uppercase());
@@ -356,9 +339,7 @@ fn parse_hosts(
     }
 
     if hosts.is_empty() {
-        return Err(usage(
-            "RESTACT_MCP_HOSTS must contain at least one 'name=url' entry".to_string(),
-        ));
+        anyhow::bail!("RESTACT_MCP_HOSTS must contain at least one 'name=url' entry");
     }
     Ok(hosts)
 }
