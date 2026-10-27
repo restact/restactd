@@ -196,6 +196,13 @@
     "label": "HTTP API"
   },
   {
+    "src": "docs/cli.md",
+    "slug": "reference/cli",
+    "group": "Reference",
+    "order": 15,
+    "label": "The restact command line"
+  },
+  {
     "src": "docs/configuration.md",
     "slug": "reference/configuration",
     "group": "Reference",

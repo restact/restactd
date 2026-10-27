@@ -1,0 +1,191 @@
+# The restact command line
+
+`restact` is the client for any REST:ACT server. It reads the server's discovery document, builds the URL for you, and turns the server's answer into an exit code. It never expands braces in a route, so `items/{id}:get` needs no `curl -g`. The server side is `restactd`, which has its own commands (see [Configuration](configuration.md) and [Operate](operate/production.md)).
+
+Build it from a checkout; there is no prebuilt binary yet:
+
+```sh
+cargo build -p restact          # target/debug/restact
+cargo run -p restact -- --help  # or run it in place
+```
+
+The examples below use a host on the default address, `http://127.0.0.1:8080`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `restact context add NAME --url URL [--token-stdin] [--use] [--allow-plaintext]` | Add or update a named server. |
+| `restact context use NAME` | Make a context current. |
+| `restact context ls` | List contexts. |
+| `restact context rm NAME` | Remove a context and its stored token. |
+| `restact context show [NAME]` | Show a context (the current one by default). |
+| `restact discover [--raw]` | Show the server's version, binding mode, features, accepted languages and verbs. `--raw` prints the discovery document. |
+| `restact deploy FILE --verb ROUTE:NAME [options]` | Deploy a verb from a `.wasm`, `.js` or `.py` file. |
+| `restact call ROUTE:VERB [options]` | Call a verb. A function is a `GET`, an action a `POST`, taken from discovery. |
+| `restact ls verbs [PREFIX]` | List the verbs the server advertises. |
+| `restact ls objects [--prefix P] [--filter K=V] [--limit N]` | List stored objects, following every page. |
+| `restact get PATH [-o FILE]` | Read an object, or a verb property such as `docs:summarize/policy`. |
+| `restact put PATH [FILE] [--content-type T] [--if-match ETAG]` | Store a file (or stdin) as an object. |
+| `restact rm PATH [--yes]` | Remove an object, or a verb when the path is `ROUTE:VERB`. |
+| `restact history ROUTE:VERB` | List a verb's superseded versions. |
+| `restact rollback ROUTE:VERB --to N\|HASH [--yes]` | Restore an earlier version of a verb's code. |
+| `restact events tail PATH [--after ID]` | Follow an object's event stream. |
+| `restact admin reset --yes` | Wipe all tenant state. |
+| `restact admin checkpoint` | Ask the server for a durable checkpoint. |
+| `restact admin reown --from S --to S [--path P] [--subtree] [--dry-run] [--yes]` | Move the verbs and objects one subject owns to another. |
+| `restact mcp` | Serve the MCP bridge. See [below](#restact-mcp). |
+| `restact --version` | Print the version line. |
+
+`restact COMMAND --help` prints the options of each command.
+
+### Global flags
+
+These work on every command.
+
+| Flag | Meaning |
+|---|---|
+| `--url URL` | The server for this command only. No stored token is sent. |
+| `--context NAME` | Use this named context. |
+| `--json[=BOOL]` | Print one JSON document on stdout. A failure prints `{"error": {"exit": N, "message": "..."}}`, with `status` and `problem` added when the server answered. `events tail` prints one JSON event per line. |
+| `-v`, `--verbose` | Log each request line and response status on stderr. The token is never logged. |
+| `--timeout SECS` | Whole-request timeout, 30 by default. For `events tail` it is the idle timeout. |
+| `--max-bytes N` | Largest body, 64 MiB by default. It caps request bodies, response bodies and the total of a listing. |
+
+### Deploy
+
+```sh
+restact deploy hello.js --verb greeter:hello --kind function
+restact deploy save.js --verb 'notes/{id}:save' --kind action
+```
+
+The language comes from the file extension: `.wasm` is a compiled component, `.js` is `text/javascript`, `.py` is `text/x-python`. Source files are checked against the server's accepted languages first, and a server that does not take that language gives exit 3. Any other extension is a usage error.
+
+| Option | Meaning |
+|---|---|
+| `--kind function\|action` | Left out, the server's default applies. |
+| `--calls ROUTE:VERB` | A verb this one composes. Repeat it or separate the values with commas. |
+| `--produces TYPE`, `--description TEXT` | The output media type, and a description for people and models. |
+| `--exec public\|owner` | Who may invoke the verb. The default is `owner`. |
+| `--deny CAP` | Withhold a capability: `object`, `compose`, `event` or `llm`. Repeatable. |
+| `--fuel N`, `--mem-mb N`, `--wall-ms N` | Per-call limits. |
+| `--runs-as owner` | Run with the owner's authority. |
+| `--lib FILE` | Put a library file in front of a `.js` or `.py` source. Repeatable; each file is followed by a newline. |
+| `--update` | Replace the code of an existing verb. |
+| `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
+
+`--update` and `--create-only` cannot be combined. A route with `{id}` is passed as written.
+
+### Call
+
+```sh
+restact call greeter:hello --query input=Ada
+restact call notes/todo:save --input '{"text":"call Sam"}'
+restact call greeter:hello -o greeting.txt
+```
+
+The method comes from the server's discovery document, matched against the route the way a client would. When discovery gives the route no single kind, the command stops with exit 2 and asks for `--get` or `--post`. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers, and `-o FILE` writes the response body to a file.
+
+The response body goes to stdout as the server sent it, with no added newline. On a terminal, control characters are replaced, and a binary body is refused unless you give `-o`.
+
+### Objects
+
+```sh
+restact put notes/x data.json
+restact get notes/x
+restact ls objects --prefix notes/ --limit 20
+restact rm notes/x --yes
+```
+
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects --prefix` needs the server to advertise `object-listing-prefix`.
+
+## Choosing the server
+
+The target comes from the first of these that is set:
+
+1. `--url`
+2. `--context`
+3. `RESTACT_URL`
+4. `RESTACT_CONTEXT`
+5. the config file's `current-context`
+6. `http://127.0.0.1:8080`
+
+A **context** is a name for a URL, with an optional stored token:
+
+```sh
+restact context add prod --url https://restact.example.com --use
+echo "$TOKEN" | restact context add prod --url https://restact.example.com --token-stdin
+restact --context prod ls verbs
+```
+
+Contexts live in `config.toml`, at `$RESTACT_CONFIG` if that is set, else `$XDG_CONFIG_HOME/restact/config.toml`, else `~/.config/restact/config.toml` (on macOS too). The tokens live in `credentials.toml` in the same directory, created with mode 0600. The directory is created 0700. There is no config file inside a project directory, so a cloned repository cannot point the CLI at another server.
+
+The config is TOML:
+
+```toml
+current-context = "prod"
+
+[contexts.prod]
+url = "https://restact.example.com"
+
+[contexts.lab]
+url = "http://10.0.0.5:8080"
+allow-plaintext = true
+```
+
+## Tokens
+
+A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. There is no `--token` flag, because command-line arguments are visible to every local user.
+
+- A stored token goes only to its own context's URL. With `--url` or `RESTACT_URL`, only `RESTACT_TOKEN` is used, so `restact --url https://other.example get x` cannot leak the current context's token.
+- The CLI refuses to send a token over plain `http://` to a host that is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`). The refusal is exit 2. A context sets `allow-plaintext = true` (or `context add --allow-plaintext`) to accept the risk for that server.
+- `credentials.toml` is refused (exit 2) when other users can read or change it, when another user owns it, or when it is a symlink.
+- When a token would be sent to a URL that came from the config file, the config file must belong to you or to root and must not be writable by group or others. Otherwise whoever can edit it could redirect your token. The refusal is exit 2 and names the `chmod` to run.
+- Redirects are not followed. A `3xx` is reported with its `Location` and exits 1.
+- A token is never printed. `context show` says `token: stored`, and `-v` leaves out the `Authorization` header.
+
+To make an HS256 token for a server you operate, use `restactd token mint` (see [Authentication](guides/authentication.md)). Pipe it into the context:
+
+```sh
+restactd token mint --sub alice --ttl 1h | restact context add local --url http://127.0.0.1:8080 --token-stdin
+```
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | The server refused or failed the request (4xx or 5xx not listed below), or a 3xx was not followed. A verb that answers with an error also exits 1. |
+| 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials file, a refused plaintext token, a missing `--yes`. |
+| 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept. |
+| 4 | Authentication or authorization: `401` or `403`. |
+| 5 | Transport: connect, TLS, timeout, a body over `--max-bytes`, or an unreadable response. |
+| 130 | Interrupted. |
+
+The server's problem document is printed on stderr, or inside the `--json` error object.
+
+## Environment variables
+
+The client reads these. The server's own `RESTACT_*` variables are in [Configuration](configuration.md); the two sets share no name.
+
+| Variable | Meaning |
+|---|---|
+| `RESTACT_URL` | Server URL, below `--url` and `--context` in precedence. A target set this way gets no stored token. |
+| `RESTACT_TOKEN` | Bearer token. Beats the stored token. |
+| `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
+| `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
+| `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
+
+`restactd` reads none of these, with one exception it owns: `RESTACT_MCP` (exactly that name) switches on the server's own MCP facet. `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
+
+## restact mcp
+
+`restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
+
+The MCP server still reports its name as `restact-mcp`, and the `restact-mcp:` resource URIs keep that prefix.
+
+## Related
+
+- [HTTP API](http-api.md) for the requests `restact` sends.
+- [Quickstart](start/quickstart.md) for the commands in use.
+- [Decision record](../spec/decisions/0128-the-restact-client.md) for why the client is built this way.
