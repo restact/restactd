@@ -10,7 +10,7 @@ use super::*;
 /// The import a link failure names: the backticked instance after "component imports instance",
 /// plus the member after "instance export" when the linker names one. The whole message when it
 /// has neither.
-fn unlinked_import(text: &str) -> String {
+pub(super) fn unlinked_import(text: &str) -> String {
     fn quoted<'a>(text: &'a str, after: &str) -> Option<&'a str> {
         let rest = &text[text.find(after)? + after.len()..];
         let rest = rest.strip_prefix(" `")?;
@@ -421,13 +421,8 @@ impl WasmtimeExecutor {
     fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
         // The linker accepts an import whose instance type is empty even when the host defines
         // nothing under that name, so an unknown host interface is refused here by name.
-        for i in imports {
-            let iface = i.split('@').next().unwrap_or(i);
-            if let Some(n) = iface.strip_prefix("rest-act:plugin/") {
-                if !HOST_INTERFACES.contains(&n) {
-                    return Err(DeployError::DisallowedImport(i.clone()));
-                }
-            }
+        if let Some(i) = undefined_host_interface(imports) {
+            return Err(DeployError::DisallowedImport(i));
         }
         let ip = self.ctx.linker.instantiate_pre(component).map_err(|e| {
             // The linker names the instance it could not satisfy (and the function, when the
@@ -619,7 +614,7 @@ impl WasmtimeExecutor {
             // Throwaway (single validate-only call, never shared) — ADR-0095's
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            delegation_refusal: Arc::new(Mutex::new(None)),
+            delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
