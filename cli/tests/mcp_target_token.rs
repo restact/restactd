@@ -240,7 +240,7 @@ fn free_port() -> u16 {
 async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
-        .unwrap();
+        .unwrap_or_else(|e| panic!("post: connect to :{port}: {e}"));
     let mut req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -250,8 +250,12 @@ async fn post(port: u16, body: &str, sid: Option<&str>) -> (String, String) {
         req.push_str(&format!("mcp-session-id: {sid}\r\n"));
     }
     req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body.as_bytes()).await.unwrap();
+    s.write_all(req.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("post: writing the head to :{port}: {e}"));
+    s.write_all(body.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("post: writing the body to :{port}: {e}"));
     let mut buf = Vec::new();
     loop {
         let mut chunk = [0u8; 4096];
@@ -275,44 +279,69 @@ async fn listen_run(
     envs: &[(&str, &str)],
     host: &MockHost,
 ) -> Vec<restact::testing::CapturedRequest> {
-    let port = free_port();
     let mut args = vec!["mcp"];
     args.extend_from_slice(extra_args);
-    let mut cmd = base_cmd(&args, &work.config());
-    cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let mut child = KillOnDrop(
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "the listener never came up");
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the bridge exited before listening"
+    // The port comes from `free_port` (bind, read, drop), so another process can take it before
+    // the bridge binds. A connect that succeeds then proves only that SOMETHING listens, not that
+    // it is this bridge. So the bridge counts as up only once it has answered an MCP initialize
+    // with a session id; if the answer is missing and the bridge has exited, it lost the port
+    // and the run starts over on a fresh one. A bridge still alive that does not answer is a
+    // real failure and panics with what came back.
+    let mut attempts = 0;
+    let (mut child, port, sid) = loop {
+        attempts += 1;
+        let port = free_port();
+        let mut cmd = base_cmd(&args, &work.config());
+        cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = KillOnDrop(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let (head, _) = post(
-        port,
-        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
-        None,
-    )
-    .await;
-    let sid = head
-        .lines()
-        .find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("mcp-session-id:")
-                .map(|v| v.trim().to_string())
-        })
-        .expect("initialize must return an mcp-session-id");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut lost_port = false;
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the listener never came up");
+            if child.try_wait().unwrap().is_some() {
+                lost_port = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !lost_port {
+            let (head, body) = post(
+                port,
+                r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+                None,
+            )
+            .await;
+            let sid = head.lines().find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("mcp-session-id:")
+                    .map(|v| v.trim().to_string())
+            });
+            if let Some(sid) = sid {
+                if child.try_wait().unwrap().is_none() {
+                    break (child, port, sid);
+                }
+            } else if child.try_wait().unwrap().is_none() {
+                panic!(
+                    "initialize must return an mcp-session-id; the bridge is alive on {port}, \
+                     head={head:?} body={body:?}"
+                );
+            }
+            // The bridge exited while something else answered on its port.
+        }
+        assert!(
+            attempts < 5,
+            "the bridge could not hold a free port in {attempts} attempts"
+        );
+    };
     post(
         port,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
