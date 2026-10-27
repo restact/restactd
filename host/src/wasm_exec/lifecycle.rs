@@ -179,6 +179,9 @@ impl WasmtimeExecutor {
             page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            unlinkable: Arc::new(Mutex::new(HashMap::new())),
+            unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
+            unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
@@ -476,6 +479,16 @@ impl WasmtimeExecutor {
         }
     }
 
+    /// Record, for a component verb, a stored import naming an interface the host no longer
+    /// defines. The stored import NAMES alone show it; no compile is needed.
+    fn note_if_unlinkable(&self, rec: &DeploymentRecord) {
+        if rec.source_sha256.is_none() {
+            if let Some(import) = undefined_host_interface(&rec.imports) {
+                self.ctx.note_unlinkable_at_boot(&rec.sha256, &rec.route, &import);
+            }
+        }
+    }
+
     /// Index a single deployment record into the registry: read its blob (unless the registered
     /// entry already runs this code, which needs no read), index it, and
     /// (for a source-language verb) ensure its interpreter runtime is registered. The
@@ -494,11 +507,19 @@ impl WasmtimeExecutor {
         let (object_path, verb) = split_route(&rec.route);
         let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
         let indexed = if same_code {
-            self.index_record_checked(rec, true).is_ok()
+            let ok = self.index_record_checked(rec, true).is_ok();
+            if ok {
+                self.note_if_unlinkable(rec);
+            }
+            ok
         } else {
             match blobs.get(self.store.as_ref(), &rec.sha256) {
                 Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        // The stored import NAMES alone show a removed interface; no compile needed.
+                        self.note_if_unlinkable(rec);
+                        true
+                    }
                     Err(e) => {
                         if self.ctx.registry.warn_first(warn_key.clone()) {
                             tracing::warn!(
