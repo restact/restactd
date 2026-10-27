@@ -212,7 +212,7 @@ base64 = "0.23"
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "~3.4", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
 # ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
 # through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
 ring = "0.17"
