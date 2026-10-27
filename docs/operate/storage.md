@@ -241,6 +241,35 @@ To restore, stop every restactd node first. Restore into an empty database (`pg_
 
 The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
 
+## Audit a store for ancestor claims
+
+`restactd audit ancestry` reads a store and lists what the ancestor-claim guard would leave in place. It reads the same `RESTACT_*` variables as the server (`RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` on a PostgreSQL build, and `RESTACT_ADMIN_REOWN`), prints `ancestry-audit:` lines on stdout and exits.
+
+```sh
+restactd audit ancestry
+# ancestry-audit: claimed ancestor area/x owner alice class after: 3 descendants, 2 other owners, hosts 1 verbs; remedy: POST /admin/reown on area/x
+# ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)
+```
+
+It reports three things:
+
+- **Claimed ancestors.** A stored object with at least one descendant owned by someone else. The line names the ancestor and its owner, the descendant and other-owner counts, and whether the ancestor hosts verbs. `class` says whether the ancestor was created `after` its descendants, `before` them, or `unknown` (a missing stamp, the same second, or a mix). It rests on one-second wall-clock stamps, so treat it as a hint. An ancestor whose owner matches `RESTACT_ADMIN_REOWN` is listed as `exempt` and is neither counted nor reflected in the exit code, since an operator-owned ancestor is not a squat.
+- **Precedence changes.** Same-level pattern pairs for one verb, such as `px/{id}:v` and `{id}/leaf:v`, whose winner may differ from the rule before ADR-0118. The line names the deploy-order, route-order and ADR-0118 D8 winners; D8 serves the pattern with the leftmost literal.
+- **Orphan definitions.** A verb definition whose anchor object is absent or owned by someone other than the definition's owner.
+
+The last line is always `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | No findings. |
+| 3 | At least one finding. |
+| 1 | The audit could not complete: the data directory holds an interrupted restore (`RESTORE-IN-PROGRESS.json`; finish it with `restactd restore`), or the store could not be read. |
+| 2 | Usage error, or `RESTACT_DATA_DIR` is missing, empty, unset, or has no `format.json` naming a format this binary reads. |
+
+The audit writes nothing, never creates or stamps a store, takes no data-directory lock and opens no listener. It can run beside a live server, and it can run from a one-off container or Job before a new binary starts serving. On PostgreSQL, run it from one node or one Job. A host serving a store with changed pairs prints one boot line, `N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
+
+To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`.
+
 ## Related
 
 - [Run with Docker](docker.md)

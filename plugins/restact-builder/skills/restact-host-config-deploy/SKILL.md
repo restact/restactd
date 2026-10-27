@@ -84,6 +84,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `POST /admin/checkpoint` when a server runs; a snapshot is a valid store root). `restactd restore --from DIR`
   replaces a stopped host's store with one and keeps the old store in `pre-restore-<time>`. Both refuse on
   PostgreSQL (use `pg_dump`/`pg_restore`). A snapshot carries grants and verb code, so restore only your own.
+- **Audit:** `restactd audit ancestry` is read-only and takes no lock, so it runs beside a live server. It lists claimed
+  ancestors, changed same-level precedence pairs and orphan definitions, then a `done (...)` line; exit 0 clean,
+  3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Remedy: `POST /admin/reown`.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
 - **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
