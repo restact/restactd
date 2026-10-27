@@ -527,3 +527,69 @@ fn listen_with_a_loopback_http_context_url_starts() {
     let (code, stderr) = run_listening(&work);
     assert_eq!(code, None, "must still be running; stderr: {stderr}");
 }
+
+// ---- restact#640 items 1 and 2 -------------------------------------------------------------
+
+// An ad hoc --url has no context, so the plaintext refusal must not tell the user to set
+// `allow-plaintext` "on the context". Under LISTEN the link carries every client's bearer, so the
+// refusal fires even though the bridge holds no token of its own.
+#[test]
+fn listen_with_a_plaintext_remote_ad_hoc_url_is_refused_with_an_ad_hoc_hint() {
+    let work = Work::new("640-listen");
+    let port = free_port().to_string();
+    let (code, out, err) = {
+        let mut cmd = base_cmd(&["mcp", "--url", "http://192.0.2.1:9"], &work.config());
+        cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
+        let o = cmd.stdin(Stdio::null()).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    assert_eq!(code, Some(2), "wanted exit 2; stderr: {err}");
+    assert!(out.is_empty(), "nothing may reach stdout (the MCP wire): {out}");
+    assert!(
+        err.contains("plain http://"),
+        "the refusal must be the plaintext one: {err}"
+    );
+    assert!(
+        err.contains("add a context with `--allow-plaintext`"),
+        "an ad hoc target has no context: the hint must say to add one: {err}"
+    );
+    assert!(
+        !err.contains("on the context"),
+        "an ad hoc target has no context to set it on: {err}"
+    );
+}
+
+// The same message serves `restact get --url http://… ` with RESTACT_TOKEN.
+#[test]
+fn get_with_a_plaintext_remote_ad_hoc_url_and_a_token_gets_the_ad_hoc_hint() {
+    let work = Work::new("640-get");
+    let o = base_cmd(&["get", "--url", "http://192.0.2.1:9", "x"], &work.config())
+        .env("RESTACT_TOKEN", ENV_TOKEN)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(
+        err.contains("add a context with `--allow-plaintext`") && !err.contains("on the context"),
+        "{err}"
+    );
+}
+
+// Control: with a context the hint still names the context setting.
+#[test]
+fn a_context_target_keeps_the_context_hint() {
+    let work = Work::new("640-ctx");
+    add_context(&work, "http://192.0.2.1:9");
+    let o = base_cmd(&["get", "x"], &work.config())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(err.contains("allow-plaintext") && err.contains("context"), "{err}");
+}
