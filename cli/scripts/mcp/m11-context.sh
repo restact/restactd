@@ -430,5 +430,40 @@ start_listener -- --url "$SINK_URL" && ok "LISTEN + group-writable config + an a
 stop_listener
 chmod 600 "$CFG"
 
+# -- 13. RESTACT_MCP_HOST_URL / RESTACT_MCP_HOSTS: a token over plain http:// off the box (restact#640) ---
+# The bridge refuses to start (exit 2, nothing on stdout, names the host and the opt-out, never echoes the
+# token) when it would send a token to a non-loopback http:// target: RESTACT_MCP_BEARER, a per-host
+# RESTACT_MCP_BEARER_<NAME>, or any target under RESTACT_MCP_LISTEN (each client's bearer is forwarded).
+# RESTACT_MCP_ALLOW_PLAINTEXT=1 accepts the risk. 192.0.2.1 is reserved TEST-NET-1 (RFC 5737): a refusal
+# needs no network, and the controls never get an answer from it.
+OFF_BOX="http://192.0.2.1:9"
+plain_row() { # <label> <host-fragment> <env...> -- : run `restact mcp` (stdio, stdin closed), expect the refusal
+  local label="$1" frag="$2"; shift 2
+  local envs=()
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  timeout 20 env "${CLEAN[@]}" "${BASE_ENV[@]}" ${envs[@]+"${envs[@]}"} "$VBIN" mcp </dev/null >"$WORK/p.out" 2>"$WORK/p.err"
+  local rc=$?
+  [ "$rc" = 2 ] && ok "$label: refused (exit 2)" || bad "$label: wanted exit 2, got $rc: $(head -c 300 "$WORK/p.err")"
+  [ ! -s "$WORK/p.out" ] && ok "$label: nothing on stdout" || bad "$label: stdout not empty: $(head -c 200 "$WORK/p.out")"
+  grep -q 'plain http' "$WORK/p.err" && grep -q "$frag" "$WORK/p.err" && grep -q 'RESTACT_MCP_ALLOW_PLAINTEXT' "$WORK/p.err" \
+    && ok "$label: the message names plaintext, $frag and the opt-out" || bad "$label: message lacks plaintext/$frag/opt-out: $(head -c 300 "$WORK/p.err")"
+  ! grep -q "$BOB" "$WORK/p.err" && ok "$label: the token is not echoed" || bad "$label: the token leaked into the message"
+}
+plain_row "HOST_URL + BEARER on remote http" 192.0.2.1 RESTACT_MCP_HOST_URL="$OFF_BOX" RESTACT_MCP_BEARER="$BOB" --
+plain_row "HOSTS entry + its bearer on remote http" betahost RESTACT_MCP_HOSTS="alphahost=$BASE,betahost=$OFF_BOX" RESTACT_MCP_BEARER_BETAHOST="$BOB" --
+plain_row "HOST_URL on remote http under LISTEN" 192.0.2.1 RESTACT_MCP_HOST_URL="$OFF_BOX" RESTACT_MCP_LISTEN="127.0.0.1:$LISTEN_PORT" --
+timeout 20 env "${CLEAN[@]}" "${BASE_ENV[@]}" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_PLAINTEXT=maybe "$VBIN" mcp </dev/null >"$WORK/p.out" 2>"$WORK/p.err"
+rc=$?
+if [ "$rc" = 2 ] && [ ! -s "$WORK/p.out" ] && grep -q 'RESTACT_MCP_ALLOW_PLAINTEXT' "$WORK/p.err"; then ok "RESTACT_MCP_ALLOW_PLAINTEXT=maybe: refused, not ignored (exit 2, named)"
+else bad "RESTACT_MCP_ALLOW_PLAINTEXT=maybe: wanted exit 2 naming the variable, got $rc: $(head -c 300 "$WORK/p.err")"; fi
+# Controls: the opt-out starts the same bridge; loopback http with a token is no exposure.
+start_listener RESTACT_MCP_HOST_URL="$OFF_BOX" RESTACT_MCP_BEARER="$BOB" RESTACT_MCP_ALLOW_PLAINTEXT=1 -- \
+  && ok "HOST_URL + BEARER on remote http + RESTACT_MCP_ALLOW_PLAINTEXT=1: the bridge starts" \
+  || bad "the opt-out did not start the bridge: $(head -c 300 "$WORK/br.err")"
+stop_listener
+start_listener RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" -- \
+  && ok "HOST_URL + BEARER on loopback http: the bridge starts" || bad "loopback http was refused: $(head -c 300 "$WORK/br.err")"
+stop_listener
+
 stop_host
 summary

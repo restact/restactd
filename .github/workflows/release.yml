@@ -60,7 +60,17 @@ jobs:
         with:
           save-if: false
 
+      - name: Release version from the tag
+        id: release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$v" != "$GITHUB_REF_NAME" ] && [ -n "$v" ] || { echo "tag $GITHUB_REF_NAME is not v<version>" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
       - name: Build restact (release)
+        env:
+          RESTACT_RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: cargo build --release --target ${{ matrix.target }} -p restact
 
       - name: Package tarball

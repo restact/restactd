@@ -328,7 +328,7 @@ fn run_mcp(_cli: &Cli, _env: &Env) -> Result<(), CliError> {
 #[cfg(feature = "mcp")]
 fn run_mcp(cli: &Cli, env: &Env) -> Result<(), CliError> {
     let default = mcp::resolve_default(env, cli.verbose)?;
-    mcp::run(default).map_err(|e| CliError::new(exit::FAILED, format!("{e:#}")))
+    mcp::run(default)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
@@ -375,7 +375,12 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     if let Some((t, _)) = &token {
         context::check_token(t, "the stored token")?;
     }
-    check_plaintext(&target.url, token.is_some(), target.allow_plaintext)?;
+    check_plaintext(
+        &target.url,
+        token.is_some(),
+        target.allow_plaintext,
+        target.context.is_some(),
+    )?;
     if cli.verbose {
         let how = match &token {
             Some((_, TokenSource::Env)) => "token from RESTACT_TOKEN",

@@ -259,7 +259,7 @@ fn an_empty_env_token_is_no_token() {
 #[test]
 fn plaintext_to_a_non_loopback_host_is_refused_with_a_token() {
     for u in ["http://example.com", "http://10.1.2.3:8080", "http://192.0.2.1:9/x", "http://[2001:db8::1]:8080"] {
-        let e = check_plaintext(u, true, false).unwrap_err().to_string();
+        let e = check_plaintext(u, true, false, true).unwrap_err().to_string();
         assert!(e.contains("allow-plaintext"), "{u}: the refusal says how to opt in: {e}");
     }
 }
@@ -270,7 +270,7 @@ fn plaintext_to_loopback_is_allowed() {
         "http://localhost:8080", "http://LOCALHOST:8080", "http://127.0.0.1:8080", "http://127.0.0.2:1",
         "http://127.255.255.254", "http://[::1]:8080",
     ] {
-        check_plaintext(u, true, false).unwrap_or_else(|e| panic!("{u} should be allowed: {e}"));
+        check_plaintext(u, true, false, true).unwrap_or_else(|e| panic!("{u} should be allowed: {e}"));
     }
 }
 
@@ -280,15 +280,15 @@ fn hostnames_that_merely_start_like_loopback_are_not_loopback() {
         "http://localhost.evil.com", "http://127.0.0.1.evil.com", "http://127.0.0.1@evil.com",
         "http://evil.com#@127.0.0.1", "http://evil.com/?h=127.0.0.1", "http://0.0.0.0:8080",
     ] {
-        assert!(check_plaintext(u, true, false).is_err(), "{u} must be treated as non-loopback");
+        assert!(check_plaintext(u, true, false, true).is_err(), "{u} must be treated as non-loopback");
     }
 }
 
 #[test]
 fn https_and_allow_plaintext_and_no_token_are_never_refused() {
-    check_plaintext("https://example.com", true, false).unwrap();
-    check_plaintext("http://10.1.2.3:8080", true, true).unwrap();
-    check_plaintext("http://10.1.2.3:8080", false, false).unwrap();
+    check_plaintext("https://example.com", true, false, true).unwrap();
+    check_plaintext("http://10.1.2.3:8080", true, true, true).unwrap();
+    check_plaintext("http://10.1.2.3:8080", false, false, true).unwrap();
 }
 
 // ---- credentials-file permissions (3.2) -----------------------------------------------------

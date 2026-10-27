@@ -1266,7 +1266,7 @@ verb cannot tell which surface called it.
 
 The method is derived from the verb's kind, and the kind comes from discovery — the same
 authority everything else trusts. Resolution order (`bridge::call_invoke_verb_impl`): the current
-catalog snapshot (`Catalog::kind_for_route` — no per-call discovery tax on the common path), then
+catalog snapshot (`Catalog::resolve_route_kind` — no per-call discovery tax on the common path), then
 one `refresh_catalog` and a retry (the just-deployed case: a route forged seconds ago, by this
 session or any other channel entirely, resolves without a session restart), then a clean
 `invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
@@ -1333,11 +1333,12 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   EVERY configured host (it is the same call `tools/list` makes), not just the one the route
   targets — acceptable because the miss path is rare and the code reuse keeps one refresh
   semantics, but a many-host deployment with a chatty mistyping agent would feel it.
-- **A same-name function/action ambiguity is theoretically unrepresentable.** `kind_for_route`
-  returns the single entry for `(host, route)`; REST:ACT itself keys a deployment on the route,
-  so one route cannot be both kinds — recorded only because `SchemaIndex` (M5) chose a
-  `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
-  an oversight.
+- **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
+  can sit under the same route, and two equally specific wildcard templates can match one concrete
+  route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns
+  `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses the `invoke_verb`
+  call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
+  than guess a method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
 
 ## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
 
