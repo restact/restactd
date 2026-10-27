@@ -1236,10 +1236,8 @@ async fn upload_module_inner(
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
-        Err(GateOrDeploy::Invoke(e)) => {
-            let (status, code, detail) = crate::http_util::invoke_error_parts(e);
-            problem(status, &code, detail, &p.verb)
-        }
+        // The same mapping every other site uses, so a quota refusal keeps its own `Retry-After`.
+        Err(GateOrDeploy::Invoke(e)) => invoke_error_to_problem(&p.verb, e),
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",

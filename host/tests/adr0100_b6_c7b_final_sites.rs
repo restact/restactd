@@ -84,7 +84,7 @@
 //! | `data.rs:918` `"{} scan_cap_hit plane={} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
-//! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} window={}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
+//! | `quota.rs:193` `"quota: fuel={} calls={} storage_bytes={} objects={} window={}"` | INFO | `TARGET_BOOT` | NO | numbers/`off`/`lifetime` from operator env -- host. | Posture notice. Parent-only. |
 //! | `policy.rs:302` `"warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"` | WARN | `TARGET_BOOT` | NO | `{env_key}` a hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`; `{raw}` operator env -- host. | Degraded (feature off). Parent-only. **`\`-continued today; fragment is flattened, as above.** |
 //!
 //! ## Worker stdout (rule 6)
@@ -227,6 +227,7 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_QUOTA_FUEL",
         "RESTACT_QUOTA_CALLS",
         "RESTACT_QUOTA_STORAGE_BYTES",
+        "RESTACT_QUOTA_OBJECTS",
         "RESTACT_QUOTA_WINDOW_SECS",
         "RESTACT_ADMIN_RESET",
         "RESTACT_ADMIN_CHECKPOINT",
@@ -527,7 +528,7 @@ fn b6c7b_json_format_quota_window_warning_is_a_warn_event_on_restact_boot() {
     assert_json_line(&stderr, QUOTA_WINDOW_WARNING, "restact.boot", "WARN");
 }
 
-const QUOTA_POSTURE_LINE: &str = "quota: fuel=1000 calls=off storage_bytes=off window=60s";
+const QUOTA_POSTURE_LINE: &str = "quota: fuel=1000 calls=off storage_bytes=off objects=off window=60s";
 
 #[test]
 fn b6c7b_quota_posture_line_byte_identical() {
@@ -975,7 +976,7 @@ fn b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm() {
 #[test]
 fn b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning() {
     let env = [("RESTACT_QUOTA_FUEL", "1000"), ("RESTACT_QUOTA_WINDOW_SECS", "1h")];
-    let posture = "quota: fuel=1000 calls=off storage_bytes=off window=lifetime";
+    let posture = "quota: fuel=1000 calls=off storage_bytes=off objects=off window=lifetime";
     let mut quiet_env = env.to_vec();
     quiet_env.push(("RESTACT_LOG", "warn"));
     // Wait on the line this SAME boot still emits (the WARN window
@@ -1145,10 +1146,10 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/quota.rs",
-        fragment: "quota: fuel={} calls={} storage_bytes={} window={}",
+        fragment: "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
         level: "info",
         target: "TARGET_BOOT",
-        args: r#"show(self.max_fuel), show(self.max_calls), show(self.max_storage), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs()))"#,
+        args: r#"show(self.max_fuel), show(self.max_calls), show(self.max_storage), show(self.max_objects), self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs()))"#,
     },
     // -- policy.rs (1) -- `\`-continued today; flattened fragment, as above.
     site_pin::SitePin {

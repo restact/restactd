@@ -261,7 +261,8 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
             // ADR-0111 D8 item 7 / ADR-0109 D10: an object reown is a committed `$owner`
             // mutation, so `updated.subject` is the operator and there is no `actor`.
             crate::provenance::stamp(&mut fresh, Some(operator), None, false);
-            match state.store.put_attrs(&p, &fresh) {
+            // The owner-move write: the count follows the owner, and the cap never refuses a reown.
+            match state.store.put_attrs_owner_move(&p, &fresh) {
                 Ok(()) => {
                     moved = true;
                     Ok(())

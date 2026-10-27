@@ -17,7 +17,7 @@ REST:ACT host on http://127.0.0.1:8080
 
 The first stdout line is the build: version, the commit it was built from (`unknown` when the build could not tell), target, profile and compiled features. `restactd --version` prints the same line and exits without starting anything, so quote it in bug reports.
 
-Read the boot summary after every deployment: it states the store, the authentication mode, the quotas (`quota: fuel=off calls=3 storage_bytes=off window=lifetime`) and which optional surfaces are on. A `warning:` line there means the host started with a feature disabled, such as a missing runner component.
+Read the boot summary after every deployment: it states the store, the authentication mode, the quotas (`quota: fuel=off calls=3 storage_bytes=off objects=off window=lifetime`) and which optional surfaces are on. A `warning:` line there means the host started with a feature disabled, such as a missing runner component.
 
 | Variable | Effect |
 |---|---|

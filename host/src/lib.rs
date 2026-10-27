@@ -183,6 +183,9 @@ mod ownership_tests;
 mod ijson_tests;
 #[cfg(test)]
 mod ancestry_guard_tests;
+/// restact#391: the per-owner object-count cap, end to end over the host's write sites.
+#[cfg(test)]
+mod object_count_tests;
 #[cfg(test)]
 mod source_validate_budget_tests;
 #[cfg(test)]
@@ -351,14 +354,14 @@ pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathB
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
 /// that path is unchanged.
-fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
+fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Option<u64>) -> Backends {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
         if let Err(e) = pg::resync_interval() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
-        match pg::connect(url) {
+        match pg::connect_with_object_cap(url, object_cap) {
             Ok(b) => {
                 println!("store: postgresql (durable, active-active capable; ADR-0050)");
                 let transport = b.event_transport; // Arc<PgEventTransport>
@@ -403,10 +406,17 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     let cross_process = env_wants_cross_process_locks(data_dir);
     let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
-        Some(dir) => match FsStore::open(dir) {
+        Some(dir) => match FsStore::open_with_object_cap(dir, object_cap) {
             Ok(s) => {
                 println!("store: filesystem (durable) at {dir}");
                 fs_dir = Some(dir);
+                // The counts are derived: a crash or a killed worker can leave one too high, and
+                // the file may be absent or stale (a restored checkpoint). Rebuild them from the
+                // rows now, while the data-directory lock is held and before anything is served
+                // or bootstrapped. Workers and the offline commands never recount.
+                if let Err(e) = s.recount_owner_objects() {
+                    fatal_cannot_open_data_dir(dir, &format_args!("cannot recount the object tally: {e}"));
+                }
                 Arc::new(s)
             }
             Err(e) => {
@@ -415,7 +425,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
         },
         None => {
             println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist");
-            Arc::new(MemStore::new())
+            Arc::new(MemStore::with_object_cap(object_cap))
         }
     };
     let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
@@ -1362,6 +1372,14 @@ async fn serve(
     // `set_secrets_backend`, once the executor exists, so the mediated mount
     // (D4, tranche c) can reach it.
     let secrets_backend = crate::secrets::open_secrets_backend_from_env();
+    // The per-owner object cap: a set-but-unusable value refuses boot, before the store opens.
+    let object_cap = match quota::object_cap_from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let data_dir = std::env::var("RESTACT_DATA_DIR")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1376,7 +1394,7 @@ async fn serve(
         event_transport,
         listeners,
         data_dir_lock,
-    } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap);
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
@@ -3046,13 +3064,14 @@ async fn shutdown_signal() {
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
     hook_allowance: Option<Vec<quota::HookAllowance>>,
+    object_cap: Option<u64>,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
         .filter(|s| !s.is_empty())
     {
-        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
+        let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap)?;
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
@@ -3061,7 +3080,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_with_object_cap(&dir, object_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
@@ -3082,6 +3101,14 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
     // broken spawn and refuses to start (stderr only: stdout carries the response).
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
+        .map_err(|m| {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+            anyhow::anyhow!(m)
+        })?;
+
+    // The object cap comes from the parent only, like the guard's switch: it is always handed over
+    // (`off` or a number), so a worker without a usable value is a broken spawn.
+    let object_cap = quota::object_cap_for_worker(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
         .map_err(|m| {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)
@@ -3110,7 +3137,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         if let Some(ms) = req.deadline_unix_ms {
             wasm_exec::set_worker_deadline(ms);
         }
-        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone())?;
+        let mut exec = build_worker_executor(compile_cache, req.hook_allowance.clone(), object_cap)?;
         exec.set_ancestry_guard(ancestry_guard);
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
