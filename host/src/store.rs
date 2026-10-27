@@ -1018,9 +1018,96 @@ impl std::fmt::Display for ObjectQuotaRefusal {
 impl std::error::Error for ObjectQuotaRefusal {}
 
 /// The typed refusal inside `e`, if `e` is one.
-// T2 implements
-pub fn object_quota_refusal(_e: &io::Error) -> Option<&ObjectQuotaRefusal> {
-    None
+#[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
+    e.get_ref().and_then(|inner| inner.downcast_ref::<ObjectQuotaRefusal>())
+}
+
+pub(crate) fn object_quota_error(owner: &str) -> io::Error {
+    io::Error::other(ObjectQuotaRefusal { owner: owner.to_string() })
+}
+
+/// The owner a stored row is charged to: its `$owner` attribute. A row without one is not counted.
+fn row_owner(attrs: &BTreeMap<String, String>) -> Option<&str> {
+    attrs.get("$owner").map(String::as_str)
+}
+
+/// The net per-owner count change of a set of row writes, each given as (the old row's owner,
+/// the new row's owner). An unchanged owner contributes nothing.
+fn owner_deltas<'a>(
+    moves: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> BTreeMap<String, i64> {
+    let mut out: BTreeMap<String, i64> = BTreeMap::new();
+    for (old, new) in moves {
+        if old == new {
+            continue;
+        }
+        if let Some(o) = old {
+            *out.entry(o.to_string()).or_insert(0) -= 1;
+        }
+        if let Some(n) = new {
+            *out.entry(n.to_string()).or_insert(0) += 1;
+        }
+    }
+    out.retain(|_, d| *d != 0);
+    out
+}
+
+/// Refuse when any owner's net rise would carry its count past `cap` (`None`: no cap). Owners
+/// are judged in ascending order, so the refusal names the same owner on every store.
+fn check_object_cap(
+    cap: Option<u64>,
+    deltas: &BTreeMap<String, i64>,
+    current: impl Fn(&str) -> u64,
+) -> io::Result<()> {
+    let Some(cap) = cap else { return Ok(()) };
+    for (owner, d) in deltas {
+        if *d > 0 && current(owner).saturating_add(*d as u64) > cap {
+            return Err(object_quota_error(owner));
+        }
+    }
+    Ok(())
+}
+
+/// Apply `deltas` to an owner-to-count map; an owner that reaches zero is dropped.
+fn apply_deltas<M: CountMap>(counts: &mut M, deltas: &BTreeMap<String, i64>) {
+    for (owner, d) in deltas {
+        let n = counts.get_count(owner);
+        let next = if *d >= 0 { n.saturating_add(*d as u64) } else { n.saturating_sub(d.unsigned_abs()) };
+        counts.set_count(owner, next);
+    }
+}
+
+/// The two owner-to-count maps: `HashMap` for Mem, `BTreeMap` for the Fs file image.
+trait CountMap {
+    fn get_count(&self, owner: &str) -> u64;
+    fn set_count(&mut self, owner: &str, n: u64);
+}
+
+impl CountMap for HashMap<String, u64> {
+    fn get_count(&self, owner: &str) -> u64 {
+        self.get(owner).copied().unwrap_or(0)
+    }
+    fn set_count(&mut self, owner: &str, n: u64) {
+        if n == 0 {
+            self.remove(owner);
+        } else {
+            self.insert(owner.to_string(), n);
+        }
+    }
+}
+
+impl CountMap for BTreeMap<String, u64> {
+    fn get_count(&self, owner: &str) -> u64 {
+        self.get(owner).copied().unwrap_or(0)
+    }
+    fn set_count(&mut self, owner: &str, n: u64) {
+        if n == 0 {
+            self.remove(owner);
+        } else {
+            self.insert(owner.to_string(), n);
+        }
+    }
 }
 
 /// File under the Fs data directory holding the per-owner counts: a JSON object of owner to
@@ -1110,21 +1197,16 @@ pub trait Store: Send + Sync {
     fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
     /// The advisory object count charged to `owner`: rows whose attrs carry `$owner == owner`.
-    // T2 implements (no trait default; every store and wrapper decides)
-    fn owner_object_count(&self, _owner: &str) -> io::Result<u64> {
-        Ok(0)
-    }
+    /// No trait default: every store and wrapper decides.
+    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64>;
     /// Reown only: write `attrs`, moving the count from the old `$owner` to the new one, never
     /// refused by the cap.
-    // T2 implements
-    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        self.put_attrs(object_path, attrs)
-    }
+    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
     /// Rebuild the counts from the rows (Fs; a no-op on Mem and PG).
-    // T2 implements
-    fn recount_owner_objects(&self) -> io::Result<()> {
-        Ok(())
-    }
+    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+    fn recount_owner_objects(&self) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever
     /// written, plus the internal `@shared/<def>` keys. The store is a pure
@@ -1659,6 +1741,11 @@ pub struct MemStore {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    /// Rows per `$owner` (restact#391). Always taken AFTER `attrs`, under which every change
+    /// to it is made, so a count and the rows it tallies move together.
+    counts: Mutex<HashMap<String, u64>>,
+    /// The per-owner creation cap, fixed at construction (`None`: no cap).
+    object_cap: Option<u64>,
     registrations: Mutex<HashMap<String, RegistrationRecord>>,
     grants: Mutex<HashMap<String, GrantRecord>>,
     /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
@@ -1684,9 +1771,28 @@ impl MemStore {
     }
 
     /// A store that refuses a creation past `cap` objects per owner (`None`: no cap).
-    // T2 implements (the cap is ignored)
-    pub fn with_object_cap(_cap: Option<u64>) -> Self {
-        Self::default()
+    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+    pub fn with_object_cap(cap: Option<u64>) -> Self {
+        Self { object_cap: cap, ..Self::default() }
+    }
+
+    /// The single-row write, with the cap enforced unless `enforce` is false (a reown).
+    fn put_counted(&self, object_path: &str, attrs: &BTreeMap<String, String>, enforce: bool) -> io::Result<()> {
+        let mut rows = self.attrs.lock_safe();
+        let old = rows.get(object_path).and_then(|a| row_owner(a)).map(str::to_string);
+        let deltas = owner_deltas([(old.as_deref(), row_owner(attrs))]);
+        if !deltas.is_empty() {
+            let mut counts = self.counts.lock_safe();
+            if enforce {
+                check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            }
+            apply_deltas(&mut *counts, &deltas);
+        }
+        rows.insert(object_path.to_string(), attrs.clone());
+        // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
+        // path-ordered resume ranges this, not `attrs` itself (a `HashMap`, unordered).
+        self.index.lock_safe().insert(object_path.to_string());
+        Ok(())
     }
 
     /// Cumulative `get_attrs` call count (ADR-0077 test instrumentation): lets a
@@ -1828,17 +1934,57 @@ impl Store for MemStore {
         Ok(self.attrs.lock_safe().get(object_path).cloned().unwrap_or_default())
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        self.attrs.lock_safe().insert(object_path.to_string(), attrs.clone());
-        // Keep the sorted path index (ADR-0077) in step with `attrs` — `query`'s
-        // path-ordered resume ranges this, not `attrs` itself (a `HashMap`, unordered).
-        self.index.lock_safe().insert(object_path.to_string());
+        self.put_counted(object_path, attrs, true)
+    }
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        self.put_counted(object_path, attrs, false)
+    }
+    /// The whole batch is checked, then written, under the rows lock: no row of a refused batch
+    /// lands.
+    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+        let mut rows = self.attrs.lock_safe();
+        // The owner each path holds as the batch is applied in order (a path may repeat).
+        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
+        let mut moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
+        for (key, attrs) in writes {
+            let old = match seen.get(key.as_str()) {
+                Some(o) => o.clone(),
+                None => rows.get(key).and_then(|a| row_owner(a)).map(str::to_string),
+            };
+            let new = row_owner(attrs);
+            seen.insert(key.as_str(), new.map(str::to_string));
+            moves.push((old, new));
+        }
+        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        if !deltas.is_empty() {
+            let mut counts = self.counts.lock_safe();
+            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            apply_deltas(&mut *counts, &deltas);
+        }
+        let mut index = self.index.lock_safe();
+        for (key, attrs) in writes {
+            rows.insert(key.clone(), attrs.clone());
+            index.insert(key.clone());
+        }
         Ok(())
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         // The `attrs` map IS the `list_objects` source, so removing the key prunes
         // both the data and the index in one step.
-        self.attrs.lock_safe().remove(object_path);
+        let mut rows = self.attrs.lock_safe();
+        if let Some(gone) = rows.remove(object_path) {
+            if let Some(owner) = row_owner(&gone) {
+                let deltas = owner_deltas([(Some(owner), None)]);
+                apply_deltas(&mut *self.counts.lock_safe(), &deltas);
+            }
+        }
         self.index.lock_safe().remove(object_path);
+        Ok(())
+    }
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        Ok(self.counts.lock_safe().get_count(owner))
+    }
+    fn recount_owner_objects(&self) -> io::Result<()> {
         Ok(())
     }
     fn list_objects(&self) -> io::Result<Vec<String>> {
@@ -1875,7 +2021,10 @@ impl Store for MemStore {
     fn wipe_all(&self) -> io::Result<()> {
         self.blobs.lock_safe().clear();
         self.deployments.lock_safe().clear();
-        self.attrs.lock_safe().clear();
+        let mut rows = self.attrs.lock_safe();
+        rows.clear();
+        self.counts.lock_safe().clear();
+        drop(rows);
         self.registrations.lock_safe().clear();
         self.grants.lock_safe().clear();
         self.index.lock_safe().clear();
@@ -1947,6 +2096,13 @@ pub struct FsStore {
     /// so repeat writes skip all index I/O (the common case).
     objects_path: PathBuf,
     objects: Mutex<BTreeSet<String>>,
+    /// Rows per `$owner` (`object-counts.json`, restact#391) and the lock that orders every
+    /// change to it and to `objects.json` across the processes sharing the directory. Lock
+    /// order: this flock, then `objects`.
+    counts_path: PathBuf,
+    index_lock_path: PathBuf,
+    /// The per-owner creation cap, fixed at open (`None`: no cap).
+    object_cap: Option<u64>,
     /// The last parse of `objects.json`, stamped with the `index_gen` value that
     /// was current when the read started (ADR-0077 amendment 2). Served to
     /// `list_objects`/`query` only while that stamp still matches `index_gen`.
@@ -2095,15 +2251,14 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(
 }
 
 impl FsStore {
-    /// `open`, with a per-owner object cap fixed for the store's life (`None`: no cap).
-    // T2 implements (the cap is ignored)
-    pub fn open_with_object_cap(root: impl Into<PathBuf>, _cap: Option<u64>) -> io::Result<Self> {
-        Self::open(root)
-    }
-
     /// Open (creating if needed) a store rooted at `root`, loading any existing
     /// manifest.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_object_cap(root, None)
+    }
+
+    /// `open`, with a per-owner object cap fixed for the store's life (`None`: no cap).
+    pub fn open_with_object_cap(root: impl Into<PathBuf>, object_cap: Option<u64>) -> io::Result<Self> {
         let root = root.into();
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
@@ -2111,6 +2266,8 @@ impl FsStore {
         let objects_path = root.join("objects.json");
         let regs_path = root.join("registrations.json");
         let grants_path = root.join("grants.json");
+        let counts_path = root.join(OBJECT_COUNTS_FILE);
+        let index_lock_path = root.join(crate::coordinator::LOCK_SUBDIR).join("object-index.lock");
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
         // tell what it is looking at instead of guessing — the LambdaMOO
@@ -2203,6 +2360,9 @@ impl FsStore {
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
+            counts_path,
+            index_lock_path,
+            object_cap,
             index_cache: Mutex::new(None),
             index_gen: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2266,6 +2426,143 @@ impl FsStore {
             *slot = Some((generation, idx.clone()));
         }
         idx
+    }
+
+    /// Take the exclusive index lock (`locks/object-index.lock`), held until the guard drops.
+    /// Each call opens its own descriptor, so it excludes other threads, other handles on the
+    /// directory and other processes alike.
+    fn index_lock(&self) -> io::Result<fs::File> {
+        if let Some(dir) = self.index_lock_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&self.index_lock_path)?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// The owner of the row now stored at `object_path`; a missing or unreadable file has none.
+    fn stored_owner(&self, object_path: &str) -> Option<String> {
+        let data = fs::read(self.state_path(object_path)).ok()?;
+        let attrs: BTreeMap<String, String> = serde_json::from_slice(&data).ok()?;
+        row_owner(&attrs).map(str::to_string)
+    }
+
+    /// The counts file as written. A missing file reads as no counts (the server recounts at
+    /// open); an unparsable one is an `InvalidData` error.
+    fn read_counts(&self) -> io::Result<BTreeMap<String, u64>> {
+        match fs::read(&self.counts_path) {
+            Ok(data) => serde_json::from_slice(&data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{OBJECT_COUNTS_FILE}: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The counts for a change made under the index lock: a torn file is rebuilt from the rows.
+    fn counts_locked(&self) -> io::Result<BTreeMap<String, u64>> {
+        match self.read_counts() {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => self.recount_locked(),
+            other => other,
+        }
+    }
+
+    fn write_counts(&self, counts: &BTreeMap<String, u64>) -> io::Result<()> {
+        let data = serde_json::to_vec(counts).map_err(io::Error::other)?;
+        write_atomic(&self.counts_path, &data)
+    }
+
+    /// Rebuild the counts from the state files, which are the truth (not `objects.json`, which a
+    /// crash can leave short of a row). Caller holds the index lock.
+    fn recount_locked(&self) -> io::Result<BTreeMap<String, u64>> {
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for entry in fs::read_dir(&self.state_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let attrs = fs::read(&path)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<BTreeMap<String, String>>(&data).ok());
+            match attrs {
+                Some(a) => {
+                    if let Some(owner) = row_owner(&a) {
+                        *counts.entry(owner.to_string()).or_insert(0) += 1;
+                    }
+                }
+                None => tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: state file {} is unreadable and is not counted",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                ),
+            }
+        }
+        self.write_counts(&counts)?;
+        Ok(counts)
+    }
+
+    /// Add `object_path` to `objects.json` if it is not there. Caller holds the index lock.
+    fn index_add_locked(&self, object_path: &str) -> io::Result<()> {
+        let mut cached = self.objects.lock_safe();
+        if !cached.contains(object_path) {
+            let mut idx = read_object_index(&self.objects_path);
+            if idx.insert(object_path.to_string()) {
+                // A BTreeSet serializes in sorted order — no explicit sort needed.
+                let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+                write_atomic(&self.objects_path, &json)?;
+            }
+            // The read cache must not outlive this write (ADR-0077 amendment 2).
+            // Bump first, then hand the merged truth we already hold straight to the
+            // cache, so the next read is served without a re-parse.
+            let generation = self.bump_index_gen();
+            self.install_index(generation, idx.clone());
+            // Refresh the cache from the merged on-disk truth so future repeat
+            // writes (to this path, or any another process added) skip index I/O.
+            *cached = idx;
+        }
+        Ok(())
+    }
+
+    /// The single-row write. The count follows `$owner`; a creation (or a change of owner) that
+    /// would carry the new owner past the cap is refused before anything is written, unless
+    /// `enforce` is false (a reown). Order under the index lock: counts, state file, index, so a
+    /// crash leaves a count too high (fixed by a recount), never too low.
+    fn put_row(&self, object_path: &str, attrs: &BTreeMap<String, String>, enforce: bool) -> io::Result<()> {
+        // Compact (not pretty): per-object attribute state is machine-only and
+        // rewritten on every property write — avoid the pretty-printer's cost and
+        // bytes (review M-perf4). The deployments manifest stays pretty.
+        let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
+        let new_owner = row_owner(attrs);
+        let prelim = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
+        // A repeat write that moves no count and adds no index entry needs no lock (the common case).
+        if prelim.is_empty() && self.objects.lock_safe().contains(object_path) {
+            return write_atomic(&self.state_path(object_path), &data);
+        }
+        let _guard = self.index_lock()?;
+        // Re-read under the lock: the decision above was only a hint.
+        let deltas = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
+        let mut before = None;
+        if !deltas.is_empty() {
+            let mut counts = self.counts_locked()?;
+            if enforce {
+                check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            }
+            let snapshot = counts.clone();
+            apply_deltas(&mut counts, &deltas);
+            self.write_counts(&counts)?;
+            before = Some(snapshot);
+        }
+        // The state file is written first so a crash between the two writes just leaves the
+        // path unindexed until its next write (NOTE: `write_atomic` is rename-atomic, not
+        // fsync'd). The index is read-merge-written under the lock, so a parent and an
+        // isolation worker (each its own `FsStore`) never clobber each other's additions.
+        let written = write_atomic(&self.state_path(object_path), &data).and_then(|_| self.index_add_locked(object_path));
+        if let Err(e) = written {
+            if let Some(b) = before {
+                let _ = self.write_counts(&b);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
@@ -2591,48 +2888,69 @@ impl Store for FsStore {
         }
     }
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        // Compact (not pretty): per-object attribute state is machine-only and
-        // rewritten on every property write — avoid the pretty-printer's cost and
-        // bytes (review M-perf4). The deployments manifest stays pretty.
-        let data = serde_json::to_vec(attrs).map_err(io::Error::other)?;
-        write_atomic(&self.state_path(object_path), &data)?;
-        // Index maintenance (ADR-0028). `objects` is a per-process cache of paths
-        // we've confirmed are already in the on-disk index; a hit means a repeat
-        // write, so we skip all index I/O (the common case). On a miss we treat the
-        // on-disk `objects.json` as authoritative: read it, add this path, write it
-        // back. This read-merge-write means a parent and an isolation worker (each
-        // its own `FsStore`) never clobber each other's additions (review OPS-1),
-        // and the state file above is written first so a crash between the two just
-        // leaves the path unindexed until its next write (NOTE: `write_atomic` is
-        // rename-atomic, not fsync'd). A rare cross-process interleave can still
-        // drop a concurrent first-write from the index; it self-heals on that
-        // path's next write (acceptable for v1 — see DEFERRED.md).
-        let mut cached = self.objects.lock_safe();
-        if !cached.contains(object_path) {
-            let mut idx = read_object_index(&self.objects_path);
-            if idx.insert(object_path.to_string()) {
-                // A BTreeSet serializes in sorted order — no explicit sort needed.
-                let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
-                write_atomic(&self.objects_path, &json)?;
-            }
-            // The read cache must not outlive this write (ADR-0077 amendment 2).
-            // Bump first, then hand the merged truth we already hold straight to the
-            // cache, so the next read is served without a re-parse.
-            let generation = self.bump_index_gen();
-            self.install_index(generation, idx.clone());
-            // Refresh the cache from the merged on-disk truth so future repeat
-            // writes (to this path, or any another process added) skip index I/O.
-            *cached = idx;
+        self.put_row(object_path, attrs, true)
+    }
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        self.put_row(object_path, attrs, false)
+    }
+    /// The whole batch is checked against the cap, under the index lock, before any row is
+    /// written; per-key writes then proceed best-effort, as the trait default does.
+    fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+        if writes.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let _guard = self.index_lock()?;
+        // The owner each path holds as the batch is applied in order (a path may repeat).
+        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
+        let mut moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
+        for (key, attrs) in writes {
+            let old = match seen.get(key.as_str()) {
+                Some(o) => o.clone(),
+                None => self.stored_owner(key),
+            };
+            let new = row_owner(attrs);
+            seen.insert(key.as_str(), new.map(str::to_string));
+            moves.push((old, new));
+        }
+        let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
+        if !deltas.is_empty() {
+            let mut counts = self.counts_locked()?;
+            check_object_cap(self.object_cap, &deltas, |o| counts.get_count(o))?;
+            apply_deltas(&mut counts, &deltas);
+            self.write_counts(&counts)?;
+        }
+        let mut result = Ok(());
+        for (key, attrs) in writes {
+            let one = serde_json::to_vec(attrs)
+                .map_err(io::Error::other)
+                .and_then(|data| write_atomic(&self.state_path(key), &data))
+                .and_then(|_| self.index_add_locked(key));
+            if let Err(e) = one {
+                result = Err(e); // attempt all keys (per-key best-effort), surface an error
+            }
+        }
+        if result.is_err() && !deltas.is_empty() {
+            // Which rows landed is not tracked: rebuild the counts from the rows.
+            let _ = self.recount_locked();
+        }
+        result
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
+        let _guard = self.index_lock()?;
+        let owner = self.stored_owner(object_path);
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
         match fs::remove_file(self.state_path(object_path)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+        // Credit the row's owner after the file is gone: a crash in between leaves the count
+        // too high, never too low.
+        if let Some(owner) = owner {
+            let mut counts = self.counts_locked()?;
+            apply_deltas(&mut counts, &owner_deltas([(Some(owner.as_str()), None)]));
+            self.write_counts(&counts)?;
         }
         // Prune the on-disk index (disk is authoritative, review OPS-1): read it
         // fresh, drop the path, write back, and update the per-process cache so a
@@ -2649,6 +2967,20 @@ impl Store for FsStore {
         self.install_index(generation, idx.clone());
         *cached = idx;
         Ok(())
+    }
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        match self.read_counts() {
+            Ok(counts) => Ok(counts.get_count(owner)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let _guard = self.index_lock()?;
+                Ok(self.counts_locked()?.get_count(owner))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        let _guard = self.index_lock()?;
+        self.recount_locked().map(|_| ())
     }
     fn note_foreign_write(&self) {
         // A worker subprocess was reaped (ADR-0077 amendment 2): it may have written
@@ -2703,6 +3035,7 @@ impl Store for FsStore {
         // Hold every cache lock across the disk wipe so a concurrent write can't
         // interleave a half-wiped view back into a cache (the residual race with a
         // writer already past its lock is accepted and recorded in ADR-0047).
+        let _index_guard = self.index_lock()?;
         let mut manifest = self.manifest.lock_safe();
         let mut regs = self.regs.lock_safe();
         let mut grants = self.grants.lock_safe();
@@ -2731,6 +3064,12 @@ impl Store for FsStore {
                     }
                 }
             }
+            // The per-owner counts go with the rows they tally.
+            match fs::remove_file(&self.counts_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             // `page-token.key` is deliberately not removed: a wipe resets data, not the host's
             // key, and a running server holds it in memory (ADR-0071 A4).
             Ok(())
@@ -2746,6 +3085,7 @@ impl Store for FsStore {
                 *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
             }
             *objects = read_object_index(&self.objects_path);
+            let _ = self.recount_locked();
             return Err(e);
         }
         manifest.clear();
