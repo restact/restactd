@@ -11,7 +11,6 @@ on:
       # Repeated verbatim in pull_request below; Actions YAML anchors are not relied on.
       - "docs/**"
       - "docs-site/**"
-      - "CHANGELOG.md"
       # The C4 diagrams are generated from these trees and graft's call graph over them; the pages
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
@@ -40,7 +39,6 @@ on:
     paths:
       - "docs/**"
       - "docs-site/**"
-      - "CHANGELOG.md"
       # The C4 diagrams are generated from these trees and graft's call graph over them; the pages
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
