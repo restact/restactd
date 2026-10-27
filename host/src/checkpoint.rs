@@ -339,8 +339,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// ADR-0125 D5: once the stop signal is set, no tick starts another checkpoint, and a tick
-    /// that was already due does not start one either.
+    /// ADR-0125 D5: once the stop signal is set, no tick starts another checkpoint.
     #[tokio::test]
     async fn interval_loop_starts_no_tick_after_the_stop_signal() {
         let (tx, rx) = tokio::sync::watch::channel(false);
@@ -359,6 +358,32 @@ mod tests {
         let at_stop = ticks.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(ticks.load(Ordering::SeqCst), at_stop, "a tick started after the stop signal");
+    }
+
+    /// A tick that came due while a checkpoint was running does not start another once the signal
+    /// was set during that run.
+    #[tokio::test]
+    async fn interval_loop_does_not_run_a_due_tick_after_a_signal_set_mid_run() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t2 = ticks.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            interval_loop(Duration::from_millis(10), rx, move || {
+                let t = t2.clone();
+                let tx = tx.clone();
+                async move {
+                    t.fetch_add(1, Ordering::SeqCst);
+                    // Longer than the period, so the next tick is already due when this returns.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    tx.send(true).unwrap();
+                }
+            }),
+        )
+        .await
+        .expect("the loop ends on the signal");
+        assert_eq!(ticks.load(Ordering::SeqCst), 1, "a due tick ran after the stop signal");
     }
 
     /// A signal that is already set when the loop starts runs no checkpoint at all.

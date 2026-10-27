@@ -402,6 +402,10 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     let rp = rpause.path().to_str().unwrap().to_string();
     let mut env: Vec<(&str, &str)> = backend.to_vec();
     env.push(("RESTACT_TEST_RESET_PAUSE_DIR", &rp));
+    // A nonexistent demo path, so an exported RESTACT_DEMO_WASM cannot hide the marker line.
+    let nowasm = data.path().join("no-such-demo.wasm");
+    let nowasm = nowasm.to_str().unwrap().to_string();
+    env.push(("RESTACT_DEMO_WASM", &nowasm));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
     let boot_runs = bootstrap_runs(&h);
     assert!(boot_runs >= 1, "the boot bootstrap leaves its marker line on stderr:\n{}", text(&h.stderr));

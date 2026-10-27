@@ -182,6 +182,30 @@ fn unknown_isolation_value_is_refused_at_boot() {
     }
 }
 
+/// An empty `RESTACT_ISOLATION` is a set-but-blank value, refused like the other settings; only
+/// an unset variable runs in-process.
+#[test]
+fn empty_isolation_value_is_refused_at_boot() {
+    let _g = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = private_tempdir::private_tempdir();
+    let bind = format!("127.0.0.1:{P568}");
+    let mut p = spawn(&[
+        ("RESTACT_ISOLATION", ""),
+        ("RESTACT_BIND", &bind),
+        ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
+    ]);
+    let outcome = settle(&mut p);
+    let err = text(&p.stderr);
+    match outcome {
+        Result_::Serving => panic!("an empty RESTACT_ISOLATION booted instead of exiting 1\nstderr: {err}"),
+        Result_::Exited(code) => assert_eq!(code, Some(1), "exit code; stderr: {err}"),
+    }
+    assert!(
+        err.lines().any(|l| l.contains("RESTACT_ISOLATION") && l.contains("empty")),
+        "no stderr line says RESTACT_ISOLATION is set but empty:\n{err}"
+    );
+}
+
 // ---- #555 ---------------------------------------------------------------------------------------
 
 fn localhost_addrs(port: u16) -> Vec<SocketAddr> {
