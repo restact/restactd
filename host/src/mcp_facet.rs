@@ -112,16 +112,31 @@ pub(crate) fn mount(
     )
 }
 
+/// The largest `POST /mcp` body the facet reads. It is rmcp's own default
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.5.1 `streamable_http_server/tower.rs`, which is
+/// `pub(crate)`), set on the transport config as well so the two cannot drift.
+const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
 /// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
 /// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
-/// no value; a body that is not JSON at all is left to rmcp's own answer.
+/// no value. It scans only a request that would reach rmcp's parse (`Content-Type:
+/// application/json`, an `Accept` naming both JSON and an event stream, a body within
+/// `MCP_MAX_BODY_BYTES`); anything else goes to rmcp unchanged, so it answers its own
+/// 406/415/413. A body that is not JSON at all is left to rmcp's own answer.
 async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    if req.method() != axum::http::Method::POST {
+    use axum::http::header;
+    let h = req.headers();
+    let text = |n| h.get(n).and_then(|v| v.to_str().ok());
+    let reaches_parse = req.method() == axum::http::Method::POST
+        && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
+        && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))
+        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_none_or(|l| l <= MCP_MAX_BODY_BYTES);
+    if !reaches_parse {
         return next.run(req).await;
     }
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, crate::MAX_MODULE_BYTES + 2 * 1024 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
             return crate::http_util::problem(
@@ -168,7 +183,8 @@ pub(crate) fn mcp_server_config(hosts: &crate::origin_guard::HostAllowlist) -> S
         // available — prefer it over an SSE stream for a one-shot MCP call
         // (still falls back to SSE automatically if that assumption is ever
         // violated; see the field's own doc comment upstream).
-        .with_json_response(true);
+        .with_json_response(true)
+        .with_max_request_body_bytes(MCP_MAX_BODY_BYTES);
     match hosts.rmcp_hosts() {
         Some(list) => config.with_allowed_hosts(list),
         None => config.disable_allowed_hosts(),

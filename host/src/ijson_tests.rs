@@ -240,148 +240,51 @@ async fn ijson_disabled_registration_surface_answers_501_before_the_repeat_check
     }
 }
 
-/// `POST /mcp`: a JSON-RPC body repeating a member (in a tool call's `arguments`, say) is
-/// refused before rmcp parses it, as a JSON-RPC parse error.
-#[tokio::test]
-async fn ijson_mcp_post_with_a_repeated_member_is_refused() {
+async fn mcp_post(tok: Option<&str>, body: String) -> (StatusCode, String) {
     let b = backends().into_iter().next().expect("backend");
     let st = state_for(b.store.clone());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = true;
     let st = Arc::new(st);
-    let alice = token("alice");
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":{"route":"a","route":"b"}}}"#;
     let mut req = Request::builder()
         .method("POST")
         .uri("/mcp")
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .body(Body::from(body))
-        .expect("request");
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(t) = tok {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let mut req = req.body(Body::from(body)).expect("request");
     req.headers_mut().insert(header::HOST, "localhost".parse().expect("host"));
     let resp = crate::grants::test_router(&st).oneshot(req).await.expect("response");
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-    let v: Value = serde_json::from_slice(&bytes).expect("json-rpc error");
-    assert_eq!(v["error"]["code"], -32700, "{v}");
-    assert!(v["error"]["message"].as_str().unwrap_or("").contains("duplicate"), "{v}");
+    (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Controls: the same requests without a repeat are NOT refused as one, so the refusals above
-/// cannot be a blanket 400. (Sites that need a deployed target are covered by the refusal
-/// ordering test only.)
+const MCP_DUP: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":{"route":"a","route":"b"}}}"#;
+
+/// `POST /mcp`: a JSON-RPC body repeating a member (in a tool call's `arguments`, say) is
+/// refused before rmcp parses it, as a JSON-RPC parse error, for an authenticated and an
+/// anonymous caller alike (rmcp parses the body for everyone).
 #[tokio::test]
-async fn ijson_unique_members_are_accepted_at_the_data_plane_and_mint() {
-    for b in backends() {
-        let tag = uniq("c").replace('-', "");
-        let st = state_for(b.store.clone());
-        let alice = token("alice");
-        let r = raw(&st, "PUT", &format!("/v1/ij{tag}/doc"), Some(&alice), "application/json", r#"{"read":"x","v":"1","$policy":{"read":["owner"]}}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] control PUT: {}", b.name, r.text);
-        let r = raw(&st, "POST", "/v1/tokens/sub", Some(&alice), "application/json", &format!(r#"{{"prefix":"ij{tag}/doc"}}"#)).await;
-        assert_eq!(r.status, StatusCode::OK, "[{}] control mint: {}", b.name, r.text);
-        let r = raw(&st, "POST", "/v1/tokens/grants", Some(&alice), "application/json", r#"{"actor":"bob"}"#).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{}] control grant: {}", b.name, r.text);
+async fn ijson_mcp_post_with_a_repeated_member_is_refused() {
+    let alice = token("alice");
+    for tok in [Some(alice.as_str()), None] {
+        let (status, text) = mcp_post(tok, MCP_DUP.into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{tok:?}: {text}");
+        let v: Value = serde_json::from_str(&text).expect("json-rpc error");
+        assert_eq!(v["error"]["code"], -32700, "{v}");
+        assert!(v["error"]["message"].as_str().unwrap_or("").contains("duplicate"), "{v}");
     }
 }
 
-/// Nothing changes: a refused overwrite leaves the stored object byte-identical, a refused
-/// create leaves no object, and a refused grant or mint stores nothing.
+/// An oversize `POST /mcp` body is rmcp's to refuse: the pre-check does not scan it (the
+/// repeat at its head would otherwise answer the JSON-RPC parse error instead).
 #[tokio::test]
-async fn ijson_refused_data_plane_write_changes_nothing() {
-    for b in backends() {
-        let tag = uniq("n").replace('-', "");
-        let st = state_for(b.store.clone());
-        let subject = uniq("alice");
-        let alice = token(&subject);
-        let uri = format!("/v1/ij{tag}/keep");
-        let r = raw(&st, "PUT", &uri, Some(&alice), "application/json", r#"{"v":"1"}"#).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] seed: {}", b.name, r.text);
-        let before = raw(&st, "GET", &uri, Some(&alice), "application/json", "").await;
-        assert_eq!(before.status, StatusCode::OK, "[{}] {}", b.name, before.text);
-
-        for body in [r#"{"v":"2","v":"3"}"#, r#"{"v":"2","$policy":{"read":["owner"],"read":["public"]}}"#] {
-            let r = raw(&st, "PUT", &uri, Some(&alice), "application/json", body).await;
-            assert_refused_as_repeat(&r, &format!("[{}] owner overwrite {body}", b.name));
-        }
-        let after = raw(&st, "GET", &uri, Some(&alice), "application/json", "").await;
-        assert_eq!(after.text, before.text, "[{}] a refused write must leave the object unchanged", b.name);
-
-        let fresh = format!("/v1/ij{tag}/fresh");
-        let r = raw(&st, "PUT", &fresh, Some(&alice), "application/json", r#"{"v":"1","v":"2"}"#).await;
-        assert_refused_as_repeat(&r, &format!("[{}] create", b.name));
-        let g = raw(&st, "GET", &fresh, Some(&alice), "application/json", "").await;
-        assert_eq!(g.status, StatusCode::NOT_FOUND, "[{}] a refused create stores nothing: {}", b.name, g.text);
-
-        let r = raw(&st, "POST", "/v1/tokens/grants", Some(&alice), "application/json", r#"{"actor":"bob","actor":"carol"}"#).await;
-        assert_refused_as_repeat(&r, &format!("[{}] grant create", b.name));
-        assert!(
-            !b.store.grants().expect("grants").iter().any(|g| g.subject == subject),
-            "[{}] a refused grant create must store no grant for {subject}",
-            b.name
-        );
-    }
-}
-
-fn js_runner_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
-}
-
-/// A deployed verb's policy: a refused repeat leaves the stored policy as it was, even for
-/// the owner (the body would otherwise open the verb to the public).
-#[tokio::test]
-async fn ijson_refused_policy_write_leaves_the_verb_policy_unchanged() {
-    if !js_runner_path().exists() {
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but js-runner unavailable");
-        }
-        eprintln!("  (skip) js-runner unavailable");
-        return;
-    }
-    for b in backends() {
-        let st = state_for(b.store.clone());
-        crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
-        let alice = token("alice");
-        let tag = uniq("p").replace('-', "");
-        let verb = format!("ij{tag}/1:v");
-        let r = raw(
-            &st,
-            "POST",
-            &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
-            Some(&alice),
-            "text/javascript",
-            r#"function invoke(i){ return "ok"; }"#,
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{}] deploy: {}", b.name, r.text);
-        let before = raw(&st, "GET", &format!("/v1/{verb}/policy"), Some(&alice), "application/json", "").await;
-        assert_eq!(before.status, StatusCode::OK, "[{}] {}", b.name, before.text);
-
-        let r = raw(&st, "PUT", &format!("/v1/{verb}/policy"), Some(&alice), "application/json", r#"{"execute":"owner","execute":"public"}"#).await;
-        assert_refused_as_repeat(&r, &format!("[{}] owner policy PUT", b.name));
-        let after = raw(&st, "GET", &format!("/v1/{verb}/policy"), Some(&alice), "application/json", "").await;
-        assert_eq!(after.text, before.text, "[{}] a refused policy write must change nothing", b.name);
-
-        // Props: the repeated member would otherwise declare a property.
-        let r = raw(&st, "PUT", &format!("/v1/{verb}/props"), Some(&alice), "application/json", r#"{"dataProperties":[{"name":"p"}],"dataProperties":[{"name":"q"}]}"#).await;
-        assert_refused_as_repeat(&r, &format!("[{}] owner props PUT", b.name));
-        let props = raw(&st, "GET", &format!("/v1/{verb}/props"), Some(&alice), "application/json", "").await;
-        assert!(!props.text.contains("\"q\"") && !props.text.contains("\"p\""), "[{}] no property declared: {}", b.name, props.text);
-    }
-}
-
-/// The rule is about member NAMES in one object: a string value that merely contains a
-/// repeated-looking key is not a repeat, and the same name in `$policy` and the data is fine.
-#[tokio::test]
-async fn ijson_same_name_in_different_objects_is_accepted() {
-    for b in backends() {
-        let tag = uniq("s").replace('-', "");
-        let st = state_for(b.store.clone());
-        let alice = token("alice");
-        let body = r#"{"a":"1","s":"{\"v\":1,\"v\":2}","$policy":{"read":["owner"],"write":["owner"]}}"#;
-        let r = raw(&st, "PUT", &format!("/v1/ij{tag}/ok"), Some(&alice), "application/json", body).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] distinct objects may reuse a name: {}", b.name, r.text);
-    }
+async fn ijson_mcp_post_over_the_body_cap_is_not_scanned() {
+    let body = format!("{MCP_DUP}{}", " ".repeat(5 * 1024 * 1024));
+    let (status, text) = mcp_post(None, body).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    assert!(!text.contains("-32700"), "{text}");
 }

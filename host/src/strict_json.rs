@@ -4,8 +4,8 @@
 //! could otherwise disagree about what the body says. The rule follows I-JSON (RFC 7493
 //! section 2.3).
 //!
-//! Use [`from_slice`] at every site that parses a request body the host
-
+//! Use [`from_slice`] at every site that parses a request body the host acts on. Verb input
+//! is handed to the guest unparsed and does not come through here.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
