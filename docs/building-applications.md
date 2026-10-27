@@ -139,15 +139,16 @@ identical capability cores so native and wasm behavior match:
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
-Native verbs are defaults registered by the embedder.
+Native verbs are defaults registered by the embedder. An uploaded verb at the same `(object, verb)` key
+takes precedence over the native, and removing the upload brings the native back. Precedence compares
+the route patterns first, so an upload at a more specific pattern outranks a native at a less specific
+one, and a native at a more specific pattern outranks an upload at a less specific one. This lets a
+platform ship a built-in such as `timeline:rank` that each user can replace on their own object.
 
-<!-- site:omit -->
-Default-vs-override. A native verb is a default that an uploaded verb at the same
-`(object, verb)` key shadows: deploy an upload and it wins; remove it and the native re-appears. A
-more specific upload also outranks a native at a less specific pattern. This is how a platform ships
-a sensible built-in (`timeline:rank` that just sorts by time) that any user may replace with their own
-upload, and get the default back by un-deploying.
-<!-- /site:omit -->
+Who may upload follows the usual deploy rules: the object's owner under a coupled binding mode. At the
+native's exact key the native's own write policy also applies. A native registered with
+`Policy::default_for("anonymous")`, as the examples are, admits no named user there on an authenticated
+host.
 
 ### Custom routes
 
