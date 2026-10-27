@@ -25825,7 +25825,7 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
         let n = b.name;
         let st = crate::grants_tests::state_on(b.store.clone());
         let tok = crate::grants_tests::token("alice");
-        let cases = ["image/png, application/merge-patch+json", "x+json", "image/png, text/html", "text/ html", "/json"];
+        let cases = ["image/png, application/merge-patch+json", "x+json", "image/png, text/html", "text/ html", "/json", "image/png; a=1, text/html", "text/plain; q=\"a,b\""];
         for (i, ct) in cases.iter().enumerate() {
             let uri = format!("/v1/mal660/o{i}");
             let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
