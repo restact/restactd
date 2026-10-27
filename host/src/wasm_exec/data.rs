@@ -454,7 +454,7 @@ impl WasmtimeExecutor {
     /// Delete a bare object's stored data (the noun; `DELETE /v1/<obj>`). In a
     /// COUPLED object-binding mode (`cascade = true`, ADR-0030) the object is the
     /// entity that owns its verbs, so also remove every uploaded definition ANCHORED
-    /// at this concrete path (`Registry::verbs_anchored_at`: the verbs bound to it
+    /// at this concrete path (`Store::deployments_anchored_under`: the verbs bound to it
     /// and the `{id}` patterns beneath it, never a native default and never an
     /// ancestor's pattern, which would orphan sibling instances) and the shared state
     /// those definitions declared.
@@ -581,7 +581,19 @@ impl WasmtimeExecutor {
             // it is removed — the same instant a `GET` would have read.
             pre_delete_attrs = Some(Arc::new(attrs.clone()));
             if cascade {
-                let routes = self.ctx.registry.verbs_anchored_at(object_path);
+                // The definitions come from the STORE (not this node's registry), so one
+                // another node deployed is removed, and its authority checked, before this
+                // node has loaded it.
+                let want = crate::registry::split_segments(object_path).join("/");
+                let recs: Vec<crate::store::DeploymentRecord> = self
+                    .ctx
+                    .store
+                    .deployments_anchored_under(object_path)
+                    .map_err(|e| store_fault(object_path, "read", &e))?
+                    .into_iter()
+                    .filter(|r| crate::registry::concrete_ancestor(&r.route).as_deref() == Some(want.as_str()))
+                    .collect();
+                let routes: Vec<String> = recs.iter().map(|r| r.route.clone()).collect();
                 // ADR-0100 D4: `restact.object.delete` is recorded ONLY when
                 // the deleted object actually binds a verb here (a coupled-mode
                 // cascade) — the same `routes` check that drives the cascade itself,
@@ -596,23 +608,24 @@ impl WasmtimeExecutor {
                 // Fail-closed precheck: every definition anchored at the object (bound
                 // to it, or a pattern beneath it) must be the caller's to delete.
                 let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
-                for route in &routes {
-                    let (op, v) = split_route(route);
-                    if let Some(dv) = self.ctx.registry.resolve_exact(op, v) {
-                        if !dv
-                            .policy
-                            .allows(crate::policy::Action::Write, principal, readers_resolver)
-                        {
-                            // A caller who may not read the object is answered as for an
-                            // absent one; a reader gets the honest refusal.
-                            if !can_read {
-                                return Err(InvokeError::NotFound);
-                            }
-                            return Err(InvokeError::Forbidden(format!(
-                                "object '{object_path}' carries a verb ('{route}') you may not remove; \
-                                 delete or reassign it before deleting the object"
-                            )));
+                for rec in &recs {
+                    let route = &rec.route;
+                    let policy = crate::policy::Policy {
+                        owner: rec.owner.clone(),
+                        read: crate::policy::parse_verb_subjects(&rec.read),
+                        execute: crate::policy::parse_verb_subjects(&rec.execute),
+                        write: crate::policy::parse_verb_subjects(&rec.write),
+                    };
+                    if !policy.allows(crate::policy::Action::Write, principal, readers_resolver) {
+                        // A caller who may not read the object is answered as for an
+                        // absent one; a reader gets the honest refusal.
+                        if !can_read {
+                            return Err(InvokeError::NotFound);
                         }
+                        return Err(InvokeError::Forbidden(format!(
+                            "object '{object_path}' carries a verb ('{route}') you may not remove; \
+                             delete or reassign it before deleting the object"
+                        )));
                     }
                 }
                 if let Some(pre) = pending_pre.take() {
@@ -630,7 +643,7 @@ impl WasmtimeExecutor {
                 // in-memory cache from disk.
                 for route in &routes {
                     let (op, v) = split_route(route);
-                    if self.ctx.registry.exists_exact_uploaded(op, v) {
+                    {
                         let store_route = crate::registry::canonical_route(route);
                         self.ctx.store.delete_deployment(&store_route).map_err(|e| {
                             // `route` is the DEPLOYER's own chosen route (not
@@ -911,10 +924,21 @@ filled: delete and recreate the slot as the anchor owner"
             // ADR-0109 D10: the mediated secrets-mount write is a committed
             // mutation too; stamped into the very map `put_attrs` writes.
             crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), crate::delegation::request_actor().as_deref(), was_created);
-            self.ctx
-                .store
-                .put_attrs(object_path, &fresh)
-                .map_err(|e| store_fault(object_path, "write", &e))?;
+            if let Err(e) = self.ctx.store.put_attrs(object_path, &fresh) {
+                // A creation commits the backend value and the object's reference together or
+                // neither: purge the value just written (still under the object lock) and
+                // report the original error. A rotation keeps the slot it already had.
+                if was_created {
+                    if let Err(pe) = backend.delete(object_path) {
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "secrets mount: a creation whose reference write failed could not purge its backend value for '{}': {pe}",
+                            crate::egress::escape_field(object_path)
+                        );
+                    }
+                }
+                return Err(store_fault(object_path, "write", &e));
+            }
             restamp_done = restamp;
             Ok(())
         });

@@ -1026,6 +1026,25 @@ pub trait Store: Send + Sync {
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         Ok(self.deployments()?.into_iter().find(|r| r.route == route))
     }
+    /// The deployment records whose route sits at or beneath the concrete object `prefix`
+    /// (`prefix:verb`, `prefix/...`), read from the store itself rather than this node's
+    /// registry, so a definition another node deployed is listed before this node has
+    /// loaded it. A superset by design: the caller refines with `concrete_ancestor`. An empty
+    /// prefix lists nothing. The default filters `deployments()` (fine for the in-memory and
+    /// filesystem stores, which hold every record in memory); PostgreSQL overrides it with a
+    /// byte-range scan of the route index.
+    fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        let want = crate::registry::split_segments(prefix).join("/");
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (colon, slash) = (format!("{want}:"), format!("{want}/"));
+        Ok(self
+            .deployments()?
+            .into_iter()
+            .filter(|r| r.route.starts_with(&colon) || r.route.starts_with(&slash))
+            .collect())
+    }
     /// Remove a deployment record by route (the content-addressed blob is left
     /// in place — it may be shared by other verbs).
     fn delete_deployment(&self, route: &str) -> io::Result<()>;

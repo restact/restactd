@@ -276,6 +276,39 @@ impl Store for PgStore {
         })
     }
 
+    fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        let want = crate::registry::split_segments(prefix).join("/");
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Two bytewise ranges (`want:` and `want/`) over the `text_pattern_ops` route index,
+        // so the scan is bounded to the object's own subtree on a large table.
+        let pool = self.backend.pool();
+        let colon = format!("{want}:");
+        let slash = format!("{want}/");
+        let (colon_hi, slash_hi) = (prefix_upper_bound(&colon), prefix_upper_bound(&slash));
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT record FROM deployments \
+                 WHERE (route ~>=~ $1 AND ($2::text IS NULL OR route ~<~ $2)) \
+                    OR (route ~>=~ $3 AND ($4::text IS NULL OR route ~<~ $4)) \
+                 ORDER BY route",
+            )
+            .bind(&colon)
+            .bind(&colon_hi)
+            .bind(&slash)
+            .bind(&slash_hi)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for v in rows {
+                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
+            }
+            Ok(out)
+        })
+    }
+
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         // Indexed point lookup on the PK (review P-H1): the per-route cross-node reload
         // fetches one row instead of scanning + deserializing the whole table per node.
