@@ -25686,3 +25686,120 @@ async fn empty_unlabelled_put_keeps_its_current_answer() {
         assert!(body.contains("invalid-input"), "[{n}] {body}");
     }
 }
+
+// ---- restact#660 review round 1: repeated and blank Content-Type, and the check's ordering ---
+
+/// PUT `body` at `uri` as alice with each of `cts` as its own `Content-Type` field line.
+async fn put_cts_as_alice(
+    st: &Arc<AppState>,
+    uri: &str,
+    cts: &[&str],
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")));
+    for ct in cts {
+        rb = rb.header(header::CONTENT_TYPE, *ct);
+    }
+    let (s, _, b) = send(st, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Two `Content-Type` lines are refused in either order, and nothing is written; one line works.
+#[tokio::test]
+async fn repeated_content_type_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, cts) in [["application/json", "image/png"], ["image/png", "application/json"]].iter().enumerate() {
+            let uri = format!("/v1/rep660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, cts, br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {cts:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
+            assert!(body.contains("more than one Content-Type"), "[{n}] the detail names the cause: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {cts:?}: nothing was written");
+        }
+        let (s, body) = put_cts_as_alice(&st, "/v1/rep660/one", &["application/json"], br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] one line still works: {body}");
+    }
+}
+
+/// A blank media type counts as no type: a body is the 415, an empty body keeps its 400.
+#[tokio::test]
+async fn blank_content_type_put_counts_as_none() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, ct) in ["", ";charset=utf-8"].iter().enumerate() {
+            let uri = format!("/v1/blank660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: no blob was stored");
+            let (s, body) = put_cts_as_alice(&st, &format!("{uri}e"), &[ct], b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {ct:?} empty body keeps its answer: {body}");
+        }
+    }
+}
+
+/// Ordering pin: under auth the M3 gate answers an anonymous unlabelled PUT first (401, not 415).
+#[tokio::test]
+async fn anonymous_unlabelled_put_is_401_before_415() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let req = Request::builder().method("PUT").uri("/v1/order660/x").body(Body::from(br#"{"k":"v"}"#.to_vec())).unwrap();
+        let (s, _, body) = send(&st, req).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {}", String::from_utf8_lossy(&body));
+    }
+}
+
+/// Ordering pin: a path a deployed `:update` accessor serves gets the body unparsed, so an
+/// unlabelled PUT reaches the accessor.
+#[tokio::test]
+async fn unlabelled_put_reaches_an_update_accessor() {
+    if !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return;
+    }
+    let st = js_auth_state().expect("js runner artifact present (checked above)");
+    let alice = tok("alice");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=acc660/{id}:update&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "ran"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/acc660/x")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(b"not json at all".to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert!(s.is_success(), "the accessor ran: {s} {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("ran"), "{}", String::from_utf8_lossy(&body));
+}
+
+/// Ordering pin: on a secrets-mount path an unlabelled `{"value":...}` is the 415 and creates nothing.
+#[tokio::test]
+async fn unlabelled_put_on_a_mount_path_is_415_and_creates_nothing() {
+    let (st, backend, alice, _bob) = r3_mount_fixture(false, false).await.unwrap();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{R3_OTHER_SLOT}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(br#"{"value":"sk_x"}"#.to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", String::from_utf8_lossy(&body));
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+    assert_eq!(get_as(&st, &format!("/v1/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
