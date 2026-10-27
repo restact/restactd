@@ -7,6 +7,24 @@
 
 use super::*;
 
+/// The import a link failure names: the backticked instance after "component imports instance",
+/// plus the member after "instance export" when the linker names one. The whole message when it
+/// has neither.
+fn unlinked_import(text: &str) -> String {
+    fn quoted<'a>(text: &'a str, after: &str) -> Option<&'a str> {
+        let rest = &text[text.find(after)? + after.len()..];
+        let rest = rest.strip_prefix(" `")?;
+        rest.split('`').next()
+    }
+    match quoted(text, "component imports instance") {
+        Some(iface) => match quoted(text, "instance export") {
+            Some(f) => format!("{iface} (function '{f}')"),
+            None => iface.to_string(),
+        },
+        None => text.to_string(),
+    }
+}
+
 /// Reject a reserved representation-accessor name deployed with the wrong kind
 /// (ADR-0031): `get`/`list` must be functions, `create`/`update`/`set`/`delete`
 /// actions. A non-accessor (application) verb name is unconstrained. This is what
@@ -224,7 +242,7 @@ fn apply_stamp(
 pub struct PreparedDeploy(Prepared);
 
 enum Prepared {
-    Wasm { component: Component, imports: Vec<String> },
+    Wasm { pre: Option<VerbPre>, imports: Vec<String> },
     Source { runtime: ScriptRuntime, validate_fuel: u64 },
 }
 
@@ -335,7 +353,7 @@ impl WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { component, imports }) => self.commit_wasm(route, bytes, component, imports, opts),
+            PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, bytes, pre, imports, opts),
             PreparedDeploy(Prepared::Source { runtime, validate_fuel }) => {
                 self.commit_source(route, bytes, runtime, validate_fuel, opts)
             }
@@ -392,14 +410,41 @@ impl WasmtimeExecutor {
         // `validate_function_call_edges` above (same purity-contradiction shape,
         // caught fast at deploy rather than left to the runtime refusal alone).
         validate_function_llm_purity(kind, &imports)?;
-        Ok(PreparedDeploy(Prepared::Wasm { component, imports }))
+        let pre = self.link_check(&component, &imports)?;
+        Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+    }
+
+    /// Link `component` against the host's world. An import the host does not provide is refused
+    /// (`disallowed-import`, naming it), and so is a component that links but lacks the world's
+    /// `invoke` export (`invalid-component`). On success the pre-instantiation is returned so the
+    /// caller can warm the cache without linking twice.
+    fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
+        // The linker accepts an import whose instance type is empty even when the host defines
+        // nothing under that name, so an unknown host interface is refused here by name.
+        for i in imports {
+            let iface = i.split('@').next().unwrap_or(i);
+            if let Some(n) = iface.strip_prefix("rest-act:plugin/") {
+                if !HOST_INTERFACES.contains(&n) {
+                    return Err(DeployError::DisallowedImport(i.clone()));
+                }
+            }
+        }
+        let ip = self.ctx.linker.instantiate_pre(component).map_err(|e| {
+            // The linker names the instance it could not satisfy (and the function, when the
+            // instance exists but a member does not match) in backticks.
+            let text = format!("{e:#}");
+            DeployError::DisallowedImport(unlinked_import(&text))
+        })?;
+        let pre = PluginObjectComposeEventLlmPre::new(ip)
+            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+        Ok(Some(Arc::new(pre)))
     }
 
     fn commit_wasm(
         &self,
         route: &str,
         wasm: &[u8],
-        component: Component,
+        pre: Option<VerbPre>,
         imports: Vec<String>,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
@@ -503,12 +548,10 @@ impl WasmtimeExecutor {
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
-        // We compiled `component` to validate; warm the lazy pre-cache with it so
+        // We linked the component to validate it; warm the lazy pre-cache with the result so
         // the first invocation after deploy doesn't recompile (PERF-C2).
-        if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
-                self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
-            }
+        if let Some(pre) = pre {
+            self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
         }
 
         // Index in memory.
@@ -871,12 +914,12 @@ impl WasmtimeExecutor {
                 // A non-component upload fails in compile_code as InvalidComponent.
                 let (component, imports) = self.compile_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
+                // Refuse a runner that does not link before anything is stored; then warm the
+                // lazy pre-cache so the first script invocation doesn't compile.
+                let pre = self.link_check(&component, &imports)?;
                 self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
-                // Warm the lazy pre-cache so the first script invocation doesn't compile.
-                if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-                    if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
-                        self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
-                    }
+                if let Some(pre) = pre {
+                    self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
                 }
                 self.ctx.runner_imports.lock_safe().insert(sha256.clone(), imports.clone());
                 imports
@@ -922,8 +965,7 @@ mod tests {
     /// `component_importing` helper uses at the HTTP layer, exercised here
     /// directly against the executor.
     fn component_importing(interface: &str) -> Vec<u8> {
-        wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
-            .expect("a component with one bare func import must be valid WAT")
+        crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
     }
 
     /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
@@ -1154,7 +1196,7 @@ mod tests {
         let mut o = opts(VerbKind::Action, false);
         o.description = Some("Counts the words.".to_string());
         node_a
-            .deploy("persist:desc", &wat::parse_str("(component)").unwrap(), o)
+            .deploy("persist:desc", &crate::link_at_deploy_tests::verb_component(""), o)
             .expect("deploy with description");
         drop(node_a);
 
@@ -1258,7 +1300,7 @@ mod tests {
         // SAME bytes through `deploy`) never trips the D8 gate instead.
         exec.set_egress_config(configured_egress());
         let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        let plain = wat::parse_str("(component)").expect("empty component");
+        let plain = crate::link_at_deploy_tests::verb_component("");
         let sha_llm = exec
             .deploy("rb:probe", &llm_wasm, opts(VerbKind::Action, true))
             .map(|i| i.sha256)

@@ -677,7 +677,7 @@ mod remove_tests {
     /// use) — valid enough to deploy, needs no build step, and avoids the
     /// unbuilt `demo.wasm`/`word_count.wasm` fixtures entirely.
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {
@@ -775,7 +775,7 @@ mod ownership_fixed_tests {
     use std::collections::HashSet;
 
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> DeployOptions {

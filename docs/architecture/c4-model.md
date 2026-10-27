@@ -7,7 +7,7 @@ The architecture diagrams are derived from the repository, not drawn by hand, so
 | Part of the model | Derived from | Rule |
 | --- | --- | --- |
 | System description | `README.md`, or `docs-site/c4-descriptions.json` | The `system` entry of the override file whenever it is present. Otherwise the whole sentences of the first prose paragraph that fit in 160 characters, with the title and badges skipped and markdown removed. |
-| People | Fixed, plus `mcp/Cargo.toml` | A client and a verb author always; an AI agent when the restact-mcp bridge crate exists. |
+| People | Fixed, plus `cli/src/mcp` | A client and a verb author always; an AI agent when the `restact mcp` bridge module exists. |
 | Containers | Directories | The host, the verbs and the object store always; the JavaScript runner when `examples/js-runner` exists and the Python runner when `examples/py-runner` exists. The host's technology line carries the Wasmtime version from `host/Cargo.toml`. |
 | External systems | Files | An external system appears only when its source does: the identity provider needs `host/src/oidc.rs`, PostgreSQL needs `host/src/pg`, outbound origins need `host/src/egress.rs`, telemetry needs `host/src/telemetry`, the secrets backend needs `docker-compose.openbao.yml`, and the conformance suite needs `conformance/Cargo.toml`. |
 | Host components | `host/src` | One component per `.rs` file or subdirectory. Test files, modules the crate root declares under `#[cfg(test)]`, and the `tests` and `bin` directories are left out. |
@@ -16,13 +16,13 @@ The architecture diagrams are derived from the repository, not drawn by hand, so
 | Arrows between components | Graft's call graph | An arrow exists when one module imports another, as graft records it in `graft/.graph/wiring.json`. Every arrow is labelled `uses`. Calls that graft only guessed from names never create an arrow. |
 | Which arrows show | `--min-calls` (default 8) | An arrow whose ordered pair of modules has fewer call edges than that is minor. The `HostComponents` overview hides minor arrows. A group view shows its members and the neighbours joined to a member by a non-minor arrow. |
 | Split views | Member count | A group of more than 12 members becomes numbered views (`HostSupport1`, `HostSupport2`, …) over the module names in sorted order. |
-| restact-mcp components | `mcp/src` | The same module rule as the host, without groups. |
+| restact mcp components | `cli/src/mcp` | The same module rule as the host, without groups. |
 | Client core components | `cli/src` | The same module rule as the host, without groups, when `cli/Cargo.toml` exists. The crate root `lib` and the `testing` support module are left out. The bridge builds on the core (a library) and reaches its `host` module; the core has no edge to the host, because the bridge process makes the HTTP calls. |
 | Deployment | `Dockerfile`, `docker-compose.postgres.yml`, `docker-compose.openbao.yml` | One node per service in the compose files and one for the image. |
 
 ## Colours
 
-The diagram colours are not set in the generator. It reads the `--c4-*` colour tokens from the site's stylesheet, `docs-site/src/styles/theme.css`, and exits with an error naming any token that is missing. Only the element in scope carries the accent outline: the restactd system in the context view, and the host container in the container, deployment and host component views. The restact-mcp and client core component views have none. The site build removes the accent from the enclosing restactd boundary so that each view has one lit element. Other elements use the neutral element, person and external colours. Relationship lines use the edge colour; the plate, soft ink and edge-label tokens are carried by the page styles and the Mermaid theme, which the DSL cannot set.
+The diagram colours are not set in the generator. It reads the `--c4-*` colour tokens from the site's stylesheet, `docs-site/src/styles/theme.css`, and exits with an error naming any token that is missing. Only the element in scope carries the accent outline: the restactd system in the context view, and the host container in the container, deployment and host component views. The `restact mcp` and client core component views have none. The site build removes the accent from the enclosing restactd boundary so that each view has one lit element. Other elements use the neutral element, person and external colours. Relationship lines use the edge colour; the plate, soft ink and edge-label tokens are carried by the page styles and the Mermaid theme, which the DSL cannot set.
 
 ## From DSL to page
 

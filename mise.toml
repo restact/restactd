@@ -28,6 +28,14 @@ rust = { version = "1.99.0", components = "rustfmt,clippy", targets = "wasm32-wa
 # `make secrets-scan` both run this version. Rules live in .gitleaks.toml.
 gitleaks = "8.30.1"
 
+# shellcheck and cargo-deny: `make plugins-check` lints the shell scripts and `make deny` runs
+# cargo-deny. cargo-deny is pinned to the version CI's supply-chain job installs
+# (taiki-e/install-action, `tool: cargo-deny@...` in .github/workflows/ci.yml;
+# scripts/ci/test-bootstrap.sh fails if the two differ). shellcheck is pinned at 0.11.0 here and in
+# CI's plugins-static job (`tool: shellcheck@0.11.0`); the same script fails if those differ too.
+shellcheck = "0.11.0"
+cargo-deny = "0.19.8"
+
 # graft (2026-10-14, Claude-config parity with stackumi): the codebase context engine — a
 # LOCAL, gitignored graph of markdown cards under `graft/` (built by `make graft-build`), queried
 # via the `graft` CLI or the MCP server in `.mcp.json`. Same tooling as stackumi's (its

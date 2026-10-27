@@ -2,7 +2,7 @@
 # Shared port knob + port-scoped host cleanup for the black-box suites (restact#300).
 # Source it (never execute it), from a script that lives in scripts/:
 #     . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
-# (mcp/scripts/lib.sh sources it for the MCP suites.)
+# (cli/scripts/mcp/lib.sh sources it for the MCP suites.)
 #
 # Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
 #

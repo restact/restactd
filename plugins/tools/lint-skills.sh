@@ -12,9 +12,9 @@
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
 # vendored sources.lock is current, (if shellcheck is installed) every
-# plugins/**/*.sh passes shellcheck, and the mcp/restact-mcp-pins.env updater's
-# fixture test (tools/test-update-mcp-pins.sh) and the MCP bootstrap's
-# decision-logic fixture test (tools/test-restact-mcp-bootstrap.sh) pass, and
+# plugins/**/*.sh passes shellcheck, and the mcp/restact-pins.env updater's
+# fixture test (tools/test-update-restact-pins.sh) and the MCP bootstrap's
+# decision-logic fixture test (tools/test-restact-bootstrap.sh) pass, and
 # sources.lock's merge behaviour (tools/test-lock-merge.sh): different docs
 # merge cleanly, the same doc conflicts, a malformed lock fails --check-lock.
 set -uo pipefail
@@ -184,14 +184,27 @@ fi
 # --- vendored drift sentinels -------------------------------------------------
 "$REPO_ROOT/plugins/tools/sync-vendored.sh" --check-lock || FAILURES=$((FAILURES + 1))
 
-# --- mcp/restact-mcp-pins.env updater fixture test (M4) -------------------------
-"$REPO_ROOT/plugins/tools/test-update-mcp-pins.sh" || FAILURES=$((FAILURES + 1))
+# --- mcp/restact-pins.env updater fixture test (M4) -------------------------
+"$REPO_ROOT/plugins/tools/test-update-restact-pins.sh" || FAILURES=$((FAILURES + 1))
 
 # --- sources.lock merge behaviour (restact#590) --------------------------------
 "$REPO_ROOT/plugins/tools/test-lock-merge.sh" || FAILURES=$((FAILURES + 1))
 
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
-"$REPO_ROOT/plugins/tools/test-restact-mcp-bootstrap.sh" || FAILURES=$((FAILURES + 1))
+"$REPO_ROOT/plugins/tools/test-restact-bootstrap.sh" || FAILURES=$((FAILURES + 1))
+
+# --- .mcp.json runs the bootstrap with the `mcp` subcommand --------------------
+MCP_JSON="$REPO_ROOT/plugins/restact-client/.mcp.json"
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$MCP_JSON" <<'PY' || fail ".mcp.json must run \${CLAUDE_PLUGIN_ROOT}/mcp/restact-bootstrap.sh with args [\"mcp\"]"
+import json, sys
+srv = json.load(open(sys.argv[1]))["mcpServers"]["restact"]
+ok = srv.get("command") == "${CLAUDE_PLUGIN_ROOT}/mcp/restact-bootstrap.sh" and srv.get("args") == ["mcp"]
+sys.exit(0 if ok else 1)
+PY
+else
+  echo "warn: python3 not found — skipping the .mcp.json check" >&2
+fi
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

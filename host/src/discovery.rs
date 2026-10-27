@@ -267,6 +267,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.governed_creation {
         features.push("governed-creation");
     }
+    // Ancestor-creation guard (restact#292): a write that would create an object is refused
+    // while something at or below it belongs to another principal. Advertised from the SAME
+    // `AppState` field that switches the engine's guard on, never from the object-binding
+    // advert, and never on a host with no authentication.
+    if state.ancestry_guard {
+        features.push("ancestor-creation-guard");
+    }
     // Verb-tier per-property compare-and-swap (ADR-0061): the `object.set-at-if`
     // capability method (and its `obj.setAtIf` script binding) — write iff the
     // property's current committed value equals the expected value, atomic under
@@ -843,8 +850,7 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
-            .expect("valid minimal component");
+        let wasm = crate::link_at_deploy_tests::verb_component(r#"(import "rest-act:plugin/llm@0.1.0" (instance))"#);
 
         // Unconfigured: no token, AND a component declaring `llm` is refused
         // at upload (D8's last sentence) — the same predicate that withholds

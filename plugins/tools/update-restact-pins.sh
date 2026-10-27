@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# update-restact-pins.sh — refresh plugins/restact-client/mcp/restact-pins.env
+# from a published restact GitHub Release (see .github/workflows/release.yml
+# and the "Release ritual" section of plugins/README.md).
+#
+#   update-restact-pins.sh <tag> [options]        # fetch + rewrite the pins file
+#   update-restact-pins.sh <tag> --check [options] # verify only, no write (exit
+#                                              # 1 on drift); useful in CI/tests
+#
+#   Options:
+#     --checksums-file <path>  use this checksums.txt instead of fetching one
+#                               from the release (also how the fixture test
+#                               skips the network)
+#     --repo <owner/repo>      override the GitHub repo slug (default: parsed
+#                               from `git remote get-url origin`)
+#     --pins-file <path>       override the pins file to read/write (default:
+#                               plugins/restact-client/mcp/restact-pins.env)
+#
+# Fetch order (unless --checksums-file is given): `gh release download <tag>
+# --pattern checksums.txt`, falling back to a plain curl of the release's
+# public download URL.
+#
+# Fails loudly (nonzero exit + a stderr message) if a known target's tarball
+# is missing from checksums.txt, or a checksums.txt line doesn't look like the
+# `sha256sum` format (`<64-hex-char sha>  <filename>`).
+#
+# Exit: 0 ok (write mode: pins file rewritten; --check: pins file matches);
+#       1 fetch/parse/drift failure; 2 usage.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+# Deterministic function of the Rust target triple -> pin variable name (see
+# the contract documented at the top of restact-pins.env): uppercase, `-` -> `_`.
+KNOWN_TARGETS=(
+  x86_64-unknown-linux-gnu
+  aarch64-unknown-linux-gnu
+  aarch64-apple-darwin
+)
+
+# Restricted to the header block (up to `set -euo pipefail`, above) — the
+# render_pins() heredoc later in this file also emits "#   "-indented lines
+# (the pins-file's own contract comment) and must NOT bleed into usage output.
+usage() { sed -n '1,/^set -euo pipefail$/p' "$0" | grep '^#   ' | sed 's/^#   //' >&2; exit 2; }
+
+sha_var_name() {
+  printf 'SHA256_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
+}
+
+default_repo() {
+  local url
+  url="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null)" || return 1
+  url="${url%.git}"
+  case "$url" in
+    git@github.com:*) printf '%s' "${url#git@github.com:}" ;;
+    ssh://git@github.com/*) printf '%s' "${url#ssh://git@github.com/}" ;;
+    https://github.com/*) printf '%s' "${url#https://github.com/}" ;;
+    *)
+      echo "error: could not derive a GitHub owner/repo slug from origin url: $url (pass --repo)" >&2
+      return 1
+      ;;
+  esac
+}
+
+# render_pins <tag>  — assumes TARGET_SHA[...] is populated for every entry of
+# KNOWN_TARGETS; prints the pins file content to stdout.
+render_pins() {
+  local tag="$1" target var
+  cat <<HEADER
+# Pinned restact release for the restact-client plugin's MCP bootstrap.
+#
+# Contract (consumed by restact-bootstrap.sh, this file's sibling, and by
+# plugins/tools/update-restact-pins.sh which writes this file — do not hand-edit
+# the values below):
+#
+#   - RESTACT_MCP_RELEASE_TAG empty ⇒ no release published yet ⇒ the bootstrap
+#     MUST fall back to \`cargo install --git https://github.com/<owner>/<repo>
+#     restact\` (HEAD of the default branch — there is no tag to pin to yet).
+#     A non-empty tag but a download/verify failure at runtime falls back the
+#     same way, except pinned via \`--tag <RESTACT_MCP_RELEASE_TAG>\`.
+#   - Each SHA256_<TARGET> variable name is a deterministic function of the
+#     Rust target triple: uppercase the triple and replace every \`-\` with \`_\`
+#     (e.g. \`x86_64-unknown-linux-gnu\` -> \`SHA256_X86_64_UNKNOWN_LINUX_GNU\`).
+#   - A non-empty tag pairs with a non-empty sha256 for the caller's target;
+#     the release asset for that (tag, target) pair is downloaded from:
+#       https://github.com/<owner>/<repo>/releases/download/<tag>/restact-<tag>-<target>.tar.gz
+#     (built + uploaded by .github/workflows/release.yml) and verified against
+#     the pinned hex digest before use.
+#
+# Update by running: plugins/tools/update-restact-pins.sh <tag>
+# (then review the diff and commit — see "Release ritual" in plugins/README.md)
+
+HEADER
+  printf 'RESTACT_MCP_RELEASE_TAG="%s"\n' "$tag"
+  for target in "${KNOWN_TARGETS[@]}"; do
+    var="$(sha_var_name "$target")"
+    printf '%s="%s"\n' "$var" "${TARGET_SHA[$target]}"
+  done
+}
+
+# parse_checksums <checksums-file> <tag>  — populates the global TARGET_SHA
+# assoc array; fails loudly on a missing target or a malformed line.
+parse_checksums() {
+  local file="$1" tag="$2" target want_name sha name line lineno=0
+  declare -gA TARGET_SHA=()
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    [ -n "$line" ] || continue
+    sha="${line%% *}"
+    name="${line##* }"
+    if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || [ -z "$name" ] || [ "$name" = "$line" ]; then
+      echo "error: $file:$lineno: not a sha256sum line (expected '<64-hex-char sha>  <filename>'): $line" >&2
+      exit 1
+    fi
+  done <"$file"
+
+  for target in "${KNOWN_TARGETS[@]}"; do
+    want_name="restact-${tag}-${target}.tar.gz"
+    sha=""
+    lineno=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      lineno=$((lineno + 1))
+      [ -n "$line" ] || continue
+      name="${line##* }"
+      if [ "$name" = "$want_name" ]; then
+        sha="${line%% *}"
+        break
+      fi
+    done <"$file"
+    if [ -z "$sha" ]; then
+      echo "error: $file: no entry for $want_name (target $target) — release asset missing?" >&2
+      exit 1
+    fi
+    TARGET_SHA["$target"]="$sha"
+  done
+}
+
+fetch_checksums() {
+  local tag="$1" repo="$2" dest="$3" dest_dir downloaded
+  dest_dir="$(dirname "$dest")"
+  if command -v gh >/dev/null 2>&1 \
+    && gh release download "$tag" --repo "$repo" --pattern 'checksums.txt' --dir "$dest_dir" --clobber 2>/dev/null; then
+    # `gh release download --pattern checksums.txt --dir "$dest_dir"` already
+    # writes exactly `$dest_dir/checksums.txt`. Every caller today passes
+    # `dest="$dest_dir/checksums.txt"`, making this a same-file no-op — but a
+    # same-file `mv` errors out (exit 1, which `set -e` turns into a hard
+    # failure of an otherwise-successful download), so only move when the
+    # download actually landed somewhere other than `dest`.
+    downloaded="$dest_dir/checksums.txt"
+    if [ "$downloaded" != "$dest" ]; then
+      mv "$downloaded" "$dest"
+    fi
+    return 0
+  fi
+  echo "info: gh unavailable/failed — falling back to curl" >&2
+  curl -fsSL "https://github.com/${repo}/releases/download/${tag}/checksums.txt" -o "$dest"
+}
+
+main() {
+  [ $# -ge 1 ] || usage
+  local tag="$1"; shift
+  case "$tag" in --check|-h|--help) usage ;; esac
+
+  local check_mode="" checksums_file="" repo="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-pins.env"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) check_mode=1 ;;
+      --checksums-file) checksums_file="${2:?--checksums-file needs a path}"; shift ;;
+      --repo) repo="${2:?--repo needs an owner/repo}"; shift ;;
+      --pins-file) pins_file="${2:?--pins-file needs a path}"; shift ;;
+      *) echo "error: unknown option: $1" >&2; usage ;;
+    esac
+    shift
+  done
+
+  local tmp=""
+  if [ -z "$checksums_file" ]; then
+    [ -n "$repo" ] || repo="$(default_repo)" || exit 1
+    tmp="$(mktemp -d)"
+    # Double-quoted (not '...') so "$tmp" expands NOW, at trap-registration
+    # time, baking the literal path into the trap command. `tmp` is `local` to
+    # this function, and an EXIT trap set here still fires after `main`
+    # returns (once the whole script is exiting) — by then `tmp`'s local
+    # binding is out of scope, so a single-quoted `trap '... "$tmp" ...'`
+    # would defer expansion to that point and hit `nounset` ("tmp: unbound
+    # variable"), turning even a fully successful run into a nonzero exit.
+    # shellcheck disable=SC2064 # deliberate: see comment above.
+    trap "rm -rf '$tmp'" EXIT
+    checksums_file="$tmp/checksums.txt"
+    fetch_checksums "$tag" "$repo" "$checksums_file"
+  fi
+  [ -f "$checksums_file" ] || { echo "error: checksums file not found: $checksums_file" >&2; exit 1; }
+
+  parse_checksums "$checksums_file" "$tag"
+  local rendered
+  rendered="$(render_pins "$tag")"
+
+  if [ -n "$check_mode" ]; then
+    if [ ! -f "$pins_file" ]; then
+      echo "error: --check: pins file not found: $pins_file" >&2
+      exit 1
+    fi
+    if diff -u "$pins_file" <(printf '%s\n' "$rendered") >&2; then
+      echo "ok: $pins_file matches $checksums_file (tag $tag)"
+      exit 0
+    fi
+    echo "error: $pins_file is stale vs $checksums_file (tag $tag) — see diff above" >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$pins_file")"
+  printf '%s\n' "$rendered" >"$pins_file"
+  echo "wrote $pins_file (tag $tag, ${#KNOWN_TARGETS[@]} targets)"
+}
+
+main "$@"

@@ -1642,6 +1642,11 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// this target; the one documented exception is bootstrap's
 /// `DisallowedImport` names, below.
 pub(crate) const TARGET_BOOT: &str = "restact.boot";
+/// The ancestor-creation guard's operator log (restact#292): one line per refused or exempted
+/// creating write and per commit-time discard. The lines carry object paths and principal labels
+/// (escaped), so the body is NOT in [`EXPORT_BODY_TARGETS`]: it reaches stderr and no exporter.
+/// Under the default filter (`restact.` at info) these lines print.
+pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
 /// Fully static text; never guest- or caller-authored.

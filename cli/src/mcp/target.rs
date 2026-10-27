@@ -1,0 +1,128 @@
+//! The bridge's default target: which host and bearer `restact mcp` uses when the
+//! `RESTACT_MCP_*` target variables name none.
+//!
+//! `RESTACT_MCP_HOSTS` and `RESTACT_MCP_HOST_URL` keep their meaning exactly: when either is
+//! set, the config file is not read and no stored token is borrowed. Otherwise the target is
+//! chosen like every `restact` command (`--url`, `--context`, `RESTACT_URL`, `RESTACT_CONTEXT`,
+//! the current context, the default URL). A context's stored token goes only to that context's
+//! own URL; an ad hoc target (`--url`, `RESTACT_URL`, the default) gets none. The same local
+//! refusals as `restact get` run before the bridge starts.
+
+use super::ContextDefault;
+use crate::client::CliError;
+use crate::context::check_token;
+use crate::Env;
+use restact::config::{
+    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials,
+    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
+    TokenSource,
+};
+use restact::output::sanitize;
+
+fn set(key: &str) -> bool {
+    std::env::var(key).is_ok()
+}
+
+/// The context default for `Config::from_vars_with_default`, or `None` when the `RESTACT_MCP_*`
+/// target variables already decide the host.
+pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault>, CliError> {
+    let hosts_set = std::env::var("RESTACT_MCP_HOSTS").is_ok_and(|raw| !raw.trim().is_empty());
+    let explicit = if hosts_set {
+        Some("RESTACT_MCP_HOSTS")
+    } else if set("RESTACT_MCP_HOST_URL") {
+        Some("RESTACT_MCP_HOST_URL")
+    } else {
+        None
+    };
+    if let Some(var) = explicit {
+        if env.url_flag.is_some() || env.context_flag.is_some() {
+            return Err(CliError::usage(format!(
+                "--url and --context cannot be used with {var}; unset one of them"
+            )));
+        }
+        return Ok(None);
+    }
+
+    let cfg_path = env.config_path();
+    let (cfg, cfg_meta) = match &cfg_path {
+        Some(p) => load_config_with_mode(p)?,
+        None => (
+            ConfigFile::default(),
+            FileMeta {
+                mode: 0o600,
+                owner_is_self: true,
+            },
+        ),
+    };
+    let target = resolve_target(&env.inputs(), &cfg)?;
+    let url = parse_server_url(&target.url)?;
+    let target = Target {
+        url: url.to_string(),
+        ..target
+    };
+    // RESTACT_MCP_BEARER wins over every token the CLI would pick, so those are not read then.
+    let mcp_bearer = std::env::var("RESTACT_MCP_BEARER").ok();
+    let mut bearer = mcp_bearer.clone();
+    let mut source = None;
+    // Under RESTACT_MCP_LISTEN the context supplies the URL only: a token here would become the
+    // fallback identity of every header-less HTTP client. An explicit RESTACT_MCP_BEARER is the
+    // operator's own choice and still works.
+    let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
+    if mcp_bearer.is_none() && !listening {
+        let env_token = env.token.as_deref().filter(|t| !t.is_empty());
+        if let Some(t) = env_token {
+            check_token(t, "RESTACT_TOKEN")?;
+        }
+        let creds = match (&cfg_path, &target.context, env_token) {
+            (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
+            _ => Credentials::default(),
+        };
+        if let Some((t, s)) = resolve_token(&target, env_token, &creds) {
+            // The URL came from the config and a token is about to be sent to it, whatever the
+            // token's source (the rule `connect()` follows).
+            if let (Some(_), Some(p)) = (&target.context, &cfg_path) {
+                check_config_file(p, cfg_meta)?;
+            }
+            let label = match s {
+                TokenSource::Env => "RESTACT_TOKEN",
+                TokenSource::Stored => "the stored token",
+            };
+            check_token(&t, label)?;
+            bearer = Some(t);
+            source = Some(s);
+        }
+    } else if let (true, Some(_), Some(p)) = (mcp_bearer.is_some(), &target.context, &cfg_path) {
+        // The URL came from the config and the bearer is about to be sent to it.
+        check_config_file(p, cfg_meta)?;
+    } else if let (true, Some(_), Some(p)) = (listening, &target.context, &cfg_path) {
+        // No token of ours, but each client's own bearer is forwarded to this URL.
+        check_config_file(p, cfg_meta)?;
+    }
+    // Under LISTEN each HTTP client's own bearer is forwarded to this URL, so
+    // the link carries tokens even when we hold none.
+    check_plaintext(
+        &target.url,
+        bearer.is_some() || listening,
+        target.allow_plaintext,
+    )
+    .map_err(|e| {
+        if listening && bearer.is_none() {
+            anyhow::anyhow!("{e} (listening: HTTP clients' tokens would be forwarded in plain http)")
+        } else {
+            e
+        }
+    })?;
+    if verbose {
+        let how = match (mcp_bearer.is_some(), source) {
+            (true, _) => "token from RESTACT_MCP_BEARER",
+            (false, Some(TokenSource::Env)) => "token from RESTACT_TOKEN",
+            (false, Some(TokenSource::Stored)) => "stored token",
+            (false, None) => "no token",
+        };
+        eprintln!("* target {} ({how})", sanitize(&target.url));
+    }
+    Ok(Some(ContextDefault {
+        url: target.url,
+        bearer,
+    }))
+}

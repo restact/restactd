@@ -341,5 +341,13 @@
     "group": "Project",
     "order": 36,
     "label": "Limits, and when not to use restactd"
+  },
+  {
+    "src": "CHANGELOG.md",
+    "slug": "project/changelog",
+    "group": "Project",
+    "order": 50,
+    "label": "Changelog",
+    "stripRefs": true
   }
 ]

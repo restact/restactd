@@ -134,6 +134,7 @@ pub(crate) fn mk_state_bound(
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -586,6 +587,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         lifecycle_hooks: false,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -705,8 +707,7 @@ fn pct_encode_bytes(s: &str) -> String {
 /// on a bare `cargo test` (fresh checkout, hosted CI's `clippy + unit tests +
 /// openapi` job) rather than silently `(skip)`-ing there.
 fn desc_component_b() -> Vec<u8> {
-    wat::parse_str("(component (core module))")
-        .expect("a component with one embedded empty core module must be valid WAT")
+    crate::link_at_deploy_tests::verb_component("(core module)")
 }
 
 /// T1 — a declared description is reflected verbatim in `/.well-known/restact`,
@@ -1208,13 +1209,12 @@ async fn upload_rejects_non_component_and_disallowed_imports() {
 /// `wat::parse_str` technique the invalid-component-proposal probes below
 /// already use, applied to import DECLARATION rather than a bad proposal.
 fn component_importing(interface: &str) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
-        .expect("a component with one bare func import must be valid WAT")
+    crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
 }
 
 /// A component with no imports at all (a `function` that never declares `llm`).
 fn component_with_no_imports() -> Vec<u8> {
-    wat::parse_str("(component)").expect("an empty component must be valid WAT")
+    crate::link_at_deploy_tests::verb_component("")
 }
 
 #[tokio::test]
@@ -2998,8 +2998,7 @@ async fn rollback_runs_as_owner_verb_only_owner_may_roll_back() {
 /// security pins need no example artifact (hosted CI's unit-test jobs build none)
 /// and can never skip. They have different hashes, which is all the cases need.
 fn hook_fixture(variant: u8) -> Vec<u8> {
-    let src = if variant == 0 { "(component)" } else { "(component (core module))" };
-    wat::parse_str(src).expect("valid WAT component")
+    crate::link_at_deploy_tests::verb_component(if variant == 0 { "" } else { "(core module)" })
 }
 
 /// Fixture for one case: alice owns a lifecycle hook (`kind` = hook) or a plain
@@ -11086,6 +11085,7 @@ fn oidc_state() -> Arc<AppState> {
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -20422,6 +20422,7 @@ impl crate::store::Store for R5FailPut {
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
@@ -20467,6 +20468,7 @@ impl crate::store::Store for R5FailDel {
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }

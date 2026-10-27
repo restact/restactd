@@ -76,6 +76,7 @@
         "binary-values",
         "object-binary",
         "object-binding",
+        "ancestor-creation-guard",
         "object-policy",
         "object-policy-read",
         "object-policy-inheritance",
