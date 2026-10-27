@@ -132,6 +132,7 @@ fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
+        .env_remove("RESTACT_EXAMPLES")
         .env_remove("RESTACT_BIND")
         .env_remove("RESTACT_PG_ALLOW_PLAINTEXT")
         .stdin(Stdio::null())
@@ -259,6 +260,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
+        .env_remove("RESTACT_EXAMPLES")
         .env("RESTACT_DATA_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -997,7 +999,9 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
 /// The env a stock host's startup bootstrap reads, pointed at the checkout's built artifacts and the
 /// fixture docs tree. The audit is given the SAME values so it can recompute what bootstrap writes.
 fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
+    // Example content is off by default (restact#677, R1); a stock host with bootstrap opts in.
     let mut v = vec![
+        ("RESTACT_EXAMPLES".to_string(), "1".to_string()),
         ("RESTACT_DOCS_DIR".to_string(), docs.to_string_lossy().into_owned()),
         ("RESTACT_SITE_DIR".to_string(), manifest().join("../site").to_string_lossy().into_owned()),
     ];
@@ -1207,4 +1211,86 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     assert_eq!(o.code, 3, "{}", o.dump());
     assert!(o.stdout.lines().any(|l| l.contains("counters/{id}:increment") && !l.contains("host-bootstrap")), "{}", o.dump());
     assert!(o.stdout.lines().any(|l| l.contains("hello:greet") && l.contains("class host-bootstrap")), "{}", o.dump());
+}
+
+// ==== restact#677 R1/R2: the examples switch and the `counters` claim =====================================
+
+/// A stock HS256 store (examples on) in which alice has written `counters/alice1` beneath the
+/// anonymous `counters` backing object that bootstrap created. With `tamper`, an open host restarted
+/// over it then adds an attribute to `counters`, so it no longer matches what bootstrap writes.
+fn seed_counters_claim(dir: &Path, tamper: bool) {
+    seed_stock(dir, HS);
+    let be = bootstrap_env(&fixture_docs());
+    let mut env = refs(&be);
+    env.extend_from_slice(HS);
+    let h = boot(dir, &env);
+    let alice = mint("alice");
+    assert_eq!(h.put(Some(&alice), "/v1/counters/alice1") / 100, 2, "alice writes below the anonymous counters");
+    h.stop();
+    if tamper {
+        let h = boot(dir, &refs(&be));
+        assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100, 2, "tamper");
+        h.stop();
+    }
+}
+
+/// The audit with the stock bootstrap env but the switch removed (the host would seed nothing).
+fn audit_switch_off(dir: &Path) -> Out {
+    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_EXAMPLES").collect();
+    let mut env = refs(&be);
+    env.extend_from_slice(HS);
+    audit(dir, &env)
+}
+
+/// The finding lines that name the claimed ancestor `counters` (not a descendant or a verb route).
+fn counters_claim_lines(o: &Out) -> Vec<&str> {
+    audit_lines(o)
+        .into_iter()
+        .filter(|l| !l.contains("done (") && !l.contains("counters/{id}") && !l.contains("counters-py") && l.contains("counters"))
+        .collect()
+}
+
+#[test]
+fn with_examples_off_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim(d.path(), false);
+    // Control: with the switch on, the same store is clean (R2), so the exit below is the switch.
+    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control: switch on, the claim is bootstrap's");
+    let o = audit_switch_off(d.path());
+    assert_eq!(o.code, 3, "bootstrap would not have written counters: {}", o.dump());
+    assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
+    let claim = counters_claim_lines(&o);
+    assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
+    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the switch off\n{}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the switch off\n{}", o.dump());
+}
+
+#[test]
+fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim(d.path(), false);
+    let o = audit_stock(d.path(), &fixture_docs(), HS);
+    assert_eq!(o.code, 0, "the claim is not counted: {}", o.dump());
+    assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
+    let claim = counters_claim_lines(&o);
+    assert!(
+        claim.iter().any(|l| l.contains("host-bootstrap") && l.contains("claim")),
+        "the claim is listed with class host-bootstrap, naming counters\n{}",
+        o.dump()
+    );
+}
+
+#[test]
+fn with_examples_on_a_tampered_counters_claim_is_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim(d.path(), true);
+    let o = audit_stock(d.path(), &fixture_docs(), HS);
+    assert_eq!(o.code, 3, "counters carries an attribute bootstrap does not write: {}", o.dump());
+    assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
+    let claim = counters_claim_lines(&o);
+    assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
+    assert!(claim.iter().any(|l| !l.contains("host-bootstrap")), "the tampered claim is not host-bootstrap\n{}", o.dump());
 }
