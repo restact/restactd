@@ -255,30 +255,18 @@ async fn http_get_of_an_unlinkable_verb_is_a_500_problem_and_discovery_still_lis
 
 // ---- 4. one log line per verb ----------------------------------------------------------------
 
-/// Run `f` under a subscriber that writes every event's formatted message to a buffer, and
-/// return that text.
+/// Run `f` under a capturing subscriber and return the messages of every event it emitted, one
+/// per line. `CaptureLayer::new()` keeps tracing's callsite registry in many-dispatcher mode and
+/// the interest cache is rebuilt inside the scope, so a call site another test thread reached
+/// first is still seen.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    use std::sync::Mutex;
     use tracing_subscriber::layer::SubscriberExt as _;
-    #[derive(Clone)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let mk = {
-        let buf = buf.clone();
-        move || Buf(buf.clone())
-    };
-    let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(mk);
-    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
-    let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let out = tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+        tracing::callsite::rebuild_interest_cache();
+        f()
+    });
+    let text = layer.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect::<Vec<_>>().join("\n");
     (out, text)
 }
 
@@ -312,4 +300,90 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
             }
         });
     }
+}
+
+// ---- 5. a process-isolated host --------------------------------------------------------------
+
+/// GET `path` from `127.0.0.1:port` over a plain socket; returns (status, body).
+fn raw_get(port: u16, path: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out.split("\r\n\r\n").nth(1).unwrap_or_default().to_string())
+}
+
+/// The real host binary in process-isolation mode over a seeded data directory: several calls to
+/// an unlinkable verb log one `verb-unlinkable:` line in total, however many workers they spawn.
+#[test]
+fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
+    for case in cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = format!("{}:probe", tag());
+        {
+            let fs = FsStore::open(dir.path()).unwrap();
+            fs.page_token_key(&[7u8; 32]).expect("page-token key");
+            seed(&fs, &route, &case);
+        }
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let errlog = dir.path().join("host.stderr");
+        let mut cmd = std::process::Command::new(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_DATA_DIR", dir.path())
+            .env("RESTACT_ISOLATION", "process")
+            .env_remove("RESTACT_JWT_SECRET")
+            .env_remove("RESTACT_WORKER")
+            .env_remove("RESTACT_DATABASE_URL")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&errlog).unwrap());
+        let mut child = cmd.spawn().expect("spawn restactd");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "the host never listened");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for n in 1..=4 {
+            let (status, body) = raw_get(port, &format!("/v1/{route}"));
+            assert_eq!(status, 500, "{} call {n}: {body}", case.label);
+            assert!(body.contains("verb-unlinkable"), "{} call {n}: {body}", case.label);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let text = std::fs::read_to_string(&errlog).unwrap();
+        assert_eq!(lines_for(&text, &route).len(), 1, "{}: one line for the verb across four calls: {text}", case.label);
+    }
+}
+
+/// A wildcard verb is named by its deployed pattern, not by the caller's concrete route.
+#[test]
+fn the_detail_and_the_log_name_the_deployed_route_pattern() {
+    let case = &cases()[0];
+    for be in backends() {
+        let pattern = format!("{}/{{id}}:probe", tag());
+        seed(be.store.as_ref(), &pattern, case);
+        let exec = WasmtimeExecutor::new(be.store.clone()).unwrap();
+        let concrete = pattern.replace("{id}", "7");
+        let (status, code, detail) = call(&exec, &concrete);
+        assert_eq!((status, code.as_str()), (500, "verb-unlinkable"), "{}", be.name);
+        assert!(detail.contains(&pattern) && !detail.contains("/7:"), "{}: {detail}", be.name);
+    }
+}
+
+/// A changed signature names the function the linker rejected, as deploy does.
+#[test]
+fn the_detail_names_the_function_the_linker_rejected() {
+    let case = &cases()[1];
+    let be = &backends()[0];
+    let route = format!("{}:probe", tag());
+    seed(be.store.as_ref(), &route, case);
+    let exec = WasmtimeExecutor::new(be.store.clone()).unwrap();
+    let (_, _, detail) = call(&exec, &route);
+    assert!(detail.contains("'log'"), "{detail}");
 }

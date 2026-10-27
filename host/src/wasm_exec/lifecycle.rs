@@ -180,6 +180,7 @@ impl WasmtimeExecutor {
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             unlinkable: Arc::new(Mutex::new(HashMap::new())),
+            unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),

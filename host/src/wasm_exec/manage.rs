@@ -579,6 +579,32 @@ impl WasmtimeExecutor {
         v
     }
 
+    /// The answer for a stored verb already known not to link, so a process-isolating parent can
+    /// reply without spawning a worker. `None` when the route is unknown, is a script verb, is
+    /// not of the `required` kind (the worker reports that mismatch), or links as far as known.
+    pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
+        let (object_path, verb) = split_route(route);
+        let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;
+        if dv.source_sha256.is_some() || required.is_some_and(|k| k != dv.kind) {
+            return None;
+        }
+        let import = self.ctx.unlinkable.lock_safe().get(&dv.sha256)?.clone();
+        Some(unlinkable_error(&pattern, &import))
+    }
+
+    /// Record a worker's `verb-unlinkable` answer: the stored verb it names is remembered by
+    /// component hash and logged once, here in the parent (a worker never logs it).
+    pub(crate) fn note_worker_unlinkable(&self, detail: &str) {
+        let Some(rest) = detail.strip_prefix("the stored verb '") else { return };
+        let Some((pattern, rest)) = rest.split_once("' no longer links against this host (import ") else { return };
+        let Some((import, _)) = rest.split_once("); redeploy") else { return };
+        let (object_path, verb) = split_route(pattern);
+        let Some((dv, _, pattern)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return };
+        if dv.source_sha256.is_none() {
+            self.ctx.remember_unlinkable(&dv.sha256, &pattern, import);
+        }
+    }
+
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);

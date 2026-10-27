@@ -148,9 +148,11 @@ pub(crate) struct ExecCtx {
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     /// Component content hash -> the import that does not link, for a stored verb the host can no
     /// longer link. Consulted before `pre_cache` so a repeat call neither loads nor links again;
-    /// its insertion is also the once-per-hash guard for the operator log line. Bounded to
-    /// `UNLINKABLE_CAP` entries (a miss past the cap just re-links and re-answers).
+    /// its insertion is also the once-per-hash guard for the operator log line. Keyed by the
+    /// stored hashes, so it never outgrows the deployed set.
     unlinkable: Arc<Mutex<HashMap<String, String>>>,
+    /// Routes whose boot-time line was already written, so a reload does not repeat it.
+    unlinkable_logged: Arc<Mutex<HashSet<String>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
     /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
@@ -406,8 +408,8 @@ impl ExecCtx {
             return Err(unlinkable_error(route, &import));
         }
         self.pre_for_sha_linked(&dv.sha256).map_err(|e| match e {
-            PreError::Link(text) => {
-                let import = deploy::unlinked_import(&text);
+            PreError::Link(e) => {
+                let import = deploy::unlinked_import(&format!("{e:#}"));
                 self.remember_unlinkable(&dv.sha256, route, &import);
                 unlinkable_error(route, &import)
             }
@@ -418,7 +420,7 @@ impl ExecCtx {
     /// Remember that the component `sha` does not link, and log it the first time only.
     fn remember_unlinkable(&self, sha: &str, route: &str, import: &str) {
         let mut cache = self.unlinkable.lock_safe();
-        if cache.len() < UNLINKABLE_CAP && cache.insert(sha.to_string(), import.to_string()).is_none() {
+        if cache.insert(sha.to_string(), import.to_string()).is_none() {
             log_unlinkable(route, import);
         }
     }
@@ -427,11 +429,10 @@ impl ExecCtx {
     /// stored import names show a removed interface is logged (several verbs can share one
     /// component), and the hash is remembered so a call answers without loading it.
     fn note_unlinkable_at_boot(&self, sha: &str, route: &str, import: &str) {
-        log_unlinkable(route, import);
-        let mut cache = self.unlinkable.lock_safe();
-        if cache.len() < UNLINKABLE_CAP {
-            cache.insert(sha.to_string(), import.to_string());
+        if self.unlinkable_logged.lock_safe().insert(route.to_string()) {
+            log_unlinkable(route, import);
         }
+        self.unlinkable.lock_safe().insert(sha.to_string(), import.to_string());
     }
 
     /// Like [`verb_pre`](Self::verb_pre) but keyed directly on a content hash —
@@ -439,7 +440,7 @@ impl ExecCtx {
     /// own) for compile-only source validation (ADR-0024).
     fn pre_for_sha(&self, sha: &str) -> std::result::Result<VerbPre, InvokeError> {
         self.pre_for_sha_linked(sha).map_err(|e| match e {
-            PreError::Link(text) => InvokeError::Trap(text),
+            PreError::Link(e) => InvokeError::Trap(e.to_string()),
             PreError::Other(e) => e,
         })
     }
@@ -452,7 +453,7 @@ impl ExecCtx {
         }
         let bytes = self.load_blob(sha)?;
         let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.to_string()))?;
+        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
         let pre = Arc::new(
             PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
@@ -472,13 +473,10 @@ impl ExecCtx {
     }
 }
 
-/// Most component hashes whose link failure is remembered.
-const UNLINKABLE_CAP: usize = 1024;
-
 /// Why a component's pre-instantiation could not be built.
 enum PreError {
-    /// The linker (or the world) rejected the component; the text names the import.
-    Link(String),
+    /// The linker rejected the component; the error names the import.
+    Link(anyhow::Error),
     Other(InvokeError),
 }
 impl From<InvokeError> for PreError {
@@ -488,7 +486,7 @@ impl From<InvokeError> for PreError {
 }
 
 /// The first stored import naming a `rest-act:plugin/` interface the host does not define.
-fn undefined_host_interface(imports: &[String]) -> Option<String> {
+pub(crate) fn undefined_host_interface(imports: &[String]) -> Option<String> {
     imports.iter().find_map(|i| {
         let iface = i.split('@').next().unwrap_or(i);
         let n = iface.strip_prefix("rest-act:plugin/")?;
@@ -496,7 +494,7 @@ fn undefined_host_interface(imports: &[String]) -> Option<String> {
     })
 }
 
-fn unlinkable_error(route: &str, import: &str) -> InvokeError {
+pub(crate) fn unlinkable_error(route: &str, import: &str) -> InvokeError {
     InvokeError::Refused {
         code: "verb-unlinkable".to_string(),
         detail: format!(
@@ -507,9 +505,10 @@ fn unlinkable_error(route: &str, import: &str) -> InvokeError {
 
 /// The one operator line for an unlinkable verb (stderr through the log layer, never stdout).
 fn log_unlinkable(route: &str, import: &str) {
-    // Once per verb, so the cost is nil: re-derive the call site's cached interest so a
-    // subscriber installed after another thread first reached this line still sees it.
-    tracing::callsite::rebuild_interest_cache();
+    // A worker is spawned per request; the parent writes the line once for the verb.
+    if crate::telemetry::is_worker() {
+        return;
+    }
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
         "verb-unlinkable: route={} import={}",
@@ -3123,7 +3122,7 @@ fn invoke_core(
 
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
-    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(route, &dv) {
+    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&route_pattern, &dv) {
         Err(e) => Err(e),
         Ok(pre) => {
             // Reserve this frame's fuel slice from the shared pool (C3): take

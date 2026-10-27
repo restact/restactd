@@ -421,13 +421,8 @@ impl WasmtimeExecutor {
     fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
         // The linker accepts an import whose instance type is empty even when the host defines
         // nothing under that name, so an unknown host interface is refused here by name.
-        for i in imports {
-            let iface = i.split('@').next().unwrap_or(i);
-            if let Some(n) = iface.strip_prefix("rest-act:plugin/") {
-                if !HOST_INTERFACES.contains(&n) {
-                    return Err(DeployError::DisallowedImport(i.clone()));
-                }
-            }
+        if let Some(i) = undefined_host_interface(imports) {
+            return Err(DeployError::DisallowedImport(i));
         }
         let ip = self.ctx.linker.instantiate_pre(component).map_err(|e| {
             // The linker names the instance it could not satisfy (and the function, when the
