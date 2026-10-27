@@ -93,7 +93,7 @@ const MSGS = [
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
 
-test('allow: the three quoted server messages pass on the troubleshooting page only', () => {
+test('allow: the three quoted server messages pass on the troubleshooting page and llms-full.txt only', () => {
   for (const q of MSGS) {
     assert.deepEqual(scanFile(TROUBLE, `<span>${q}</span>`), [], q);
     assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');

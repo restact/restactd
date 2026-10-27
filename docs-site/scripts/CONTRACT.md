@@ -145,9 +145,10 @@ Helpers (exported, pure unless noted):
   which keeps its issue numbers and decision ids as the repo's record while the site shows neither. Outside code
   spans and fences it removes a parenthesised list made only of refs (`#n`, `ADR-nnnn`), with the space before it
   (` (#522)`, ` (#558, #559)`, ` (ADR-0126)`), and a trailing `, #n` / `, ADR-nnnn` inside a parenthesis that has
-  other words (`(capped at 6 MiB, ADR-0126)` -> `(capped at 6 MiB)`). Nothing else changes. Fails closed: a ref or
-  decision id still left outside code throws, naming the file and the text, so such prose never publishes. An entry
-  without the flag is byte-identical to its source.
+  other words (`(capped at 6 MiB, ADR-0126)` -> `(capped at 6 MiB)`). Nothing else changes, and a match right after `]` (a link destination) is skipped. Fails closed: anything the
+  leak scan's first four patterns (`embargo.json`, one source of truth) still match outside code throws, naming the
+  file and the text, as does a list item emptied by the removal, so such prose never publishes. The transform is
+  skipped for an entry without the flag.
 - `rewriteImages(md, {srcPath, base, root}) -> {md, assets}` re-points relative markdown images to
   `<base>/docs-assets/<repo-relative path>`; `sync` copies them to `<public>/docs-assets/` (flag `--public`,
   default `<root>/docs-site/public`; the directory is wiped and rebuilt each run, so it is gitignored). A
@@ -187,5 +188,6 @@ by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not s
 `check-images.mjs`, `check-no-innerhtml.mjs --dir docs-site`, `check-docs-anchors.mjs`, and after the build
 `check-public-leaks.mjs` and `check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json
 --build-log docs-site/build.log --repo-root .` (every manifest slug served, `architecture/c4-all-views` always, no
-`[ERROR]` or unknown route-collision line in the log, no page rendered below 20% of its source length).
+`[ERROR]` or unknown route-collision line in the log, no page rendered below 20% of its source length, `llms.txt` with a `# restactd` heading, and `llms-full.txt` and
+`llms-small.txt` present).
 `contrast.mjs` measures the theme's colour pairs (`pnpm contrast`, `--check` fails under a floor); it is a tool, not a gate.

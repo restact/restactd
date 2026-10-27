@@ -371,3 +371,16 @@ test('CLI: a stripRefs entry is cleaned and a leftover fails the run; an unflagg
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /docs\/ref-changes\.md.*#5/);
 });
+
+test('stripRefs: a leftover is judged by the leak scan patterns, so repo-qualified and URL forms fail', () => {
+  for (const bad of ['see restactd#12 now', 'see PR#12 now', 'at github.com/x/y/issues/522 now', 'at x/pull/9 now', 'per adr-0126 now', 'per ADR 12 now']) {
+    assert.throws(() => stripRefs(`${bad}\n`, 'CHANGELOG.md'), /CHANGELOG\.md/, bad);
+  }
+});
+
+test('stripRefs: a link destination is not a ref list; an emptied bullet throws', () => {
+  assert.throws(() => stripRefs('Go [to anchor](#12) now.\n', 'CHANGELOG.md'), /#12/); // left whole, then refused by the leftover check
+  assert.throws(() => stripRefs('- (#5)\n', 'CHANGELOG.md'), /CHANGELOG\.md.*empty/i);
+  assert.throws(() => stripRefs('  * (ADR-0001, #2)\n', 'CHANGELOG.md'), /empty/i);
+  assert.equal(stripRefs('- kept (#5)\n', 'CHANGELOG.md'), '- kept\n');
+});

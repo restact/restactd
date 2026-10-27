@@ -24,6 +24,7 @@ const manifestOf = (d, entries) => {
 const llms = (dist, text = '# restactd\n\n> Documentation for restactd.\n') => {
   fs.mkdirSync(dist, { recursive: true });
   fs.writeFileSync(path.join(dist, 'llms.txt'), text);
+  if (text.startsWith('# restactd')) for (const f of ['llms-full.txt', 'llms-small.txt']) fs.writeFileSync(path.join(dist, f), 'x');
 };
 const GEN = { src: 'generated:c4-all-views', slug: 'architecture/c4-all-views' };
 
@@ -140,8 +141,13 @@ test('llms.txt must exist in dist and name the project', () => {
   const dist = path.join(d, 'dist');
   page(dist, 'architecture/c4-all-views');
   assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms\.txt/);
-  llms(dist, '# Something else\n');
+  llms(dist, '# Something else\n\n[a](/restactd/start/install/)\n');
   assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /llms\.txt.*restactd/);
   llms(dist);
+  for (const f of ['llms-full.txt', 'llms-small.txt']) fs.rmSync(path.join(dist, f));
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms-full\.txt/);
+  fs.writeFileSync(path.join(dist, 'llms-full.txt'), 'x');
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms-small\.txt/);
+  fs.writeFileSync(path.join(dist, 'llms-small.txt'), 'x');
   assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
 });

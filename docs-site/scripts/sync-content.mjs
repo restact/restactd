@@ -78,9 +78,13 @@ export function stripOmitted(md, srcPath = '') {
 
 /* Issue/PR refs and design-record ids, as the leak scan reads them. */
 const REF = String.raw`(?:#\d+|ADR-\d{1,4})`;
-const REF_ONLY_PAREN = new RegExp(String.raw` ?\(\s*${REF}(?:\s*,\s*${REF})*\s*\)`, 'g');
+const REF_ONLY_PAREN = new RegExp(String.raw`(?<!\]) ?\(\s*${REF}(?:\s*,\s*${REF})*\s*\)`, 'g');
 const REF_TRAILING = new RegExp(String.raw`\s*,\s*${REF}(?:\s*,\s*${REF})*(?=\s*\))`, 'g');
-const REF_LEFT = /(?<![\w&])#\d+(?![\w-])|\bADRs?[\s#\u2010-\u2015\u2212-]{0,3}\d{1,4}\b/;
+/* One source of truth with the leak scan: its issue/PR and decision-id patterns (the first four in embargo.json). */
+const REF_LEFT = new RegExp(
+  JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).patterns.slice(0, 4).map((p) => `(?:${p})`).join('|'),
+  'i',
+);
 
 /**
  * For a manifest entry with `stripRefs: true` (CHANGELOG.md, which keeps its issue numbers and
@@ -97,6 +101,8 @@ export function stripRefs(md, srcPath = '') {
     const out = masked.replace(REF_ONLY_PAREN, '').replace(REF_TRAILING, '');
     const left = REF_LEFT.exec(out);
     if (left) throw new Error(`${srcPath}: reference left in published prose: ${left[0]} (in: ${line.trim()})`);
+    const bullet = /^\s*(?:[-*+]|\d+[.)])\s*$/;
+    if (bullet.test(out) && !bullet.test(masked)) throw new Error(`${srcPath}: list item left empty after removing its refs: ${line.trim()}`);
     return out.replace(/\u0000(\d+)\u0000/g, (_, i) => spans[Number(i)]);
   };
   return mapLines(md, (line, inFence) => (inFence ? undefined : [clean(line)]));

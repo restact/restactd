@@ -18,7 +18,7 @@
  *     to turn this off), the dist page's rendered text inside its `sl-markdown-content` div must be
  *     at least MIN_BODY_RATIO of the source markdown's character count (frontmatter stripped). A page
  *     with no such div counts as 0 characters. Generated sources are skipped.
- *   - `<dist>/llms.txt` must exist and name the project (`restactd`).
+ *   - `<dist>/llms.txt` must exist with a `# restactd` heading; `llms-full.txt` and `llms-small.txt` must exist.
  *   - Exit 1 if any violation is found (each printed on stderr), exit 0 otherwise.
  */
 
@@ -139,7 +139,10 @@ export function checkSiteBuild(opts) {
   // The llms.txt index (starlight-llms-txt) must be emitted and name the project.
   const llmsFile = path.join(opts.dist, "llms.txt");
   if (!existsSync(llmsFile)) violations.push("dist missing llms.txt");
-  else if (!/restactd/i.test(readFileSync(llmsFile, "utf8"))) violations.push("llms.txt does not name the project (restactd)");
+  else if (!/^# restactd$/m.test(readFileSync(llmsFile, "utf8"))) violations.push("llms.txt does not name the project: no `# restactd` heading");
+  for (const f of ["llms-full.txt", "llms-small.txt"]) {
+    if (!existsSync(path.join(opts.dist, f))) violations.push(`dist missing ${f}`);
+  }
 
   // One light per diagram: at most one element in a drawing carries the focus line (see oneLight in
   // sync-content.mjs). A second means the restactd boundary or another element is lit again.
