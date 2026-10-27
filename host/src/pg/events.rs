@@ -1339,12 +1339,12 @@ mod tests {
     /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
     /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
     /// Kills: a claim that locks `subscription_cursors` then `registrations` against a TRUNCATE that takes
-    /// them in the other order.
+    /// them in the other order, on the hot path or on the insert arm (the registrations read removed).
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_wipe_races_claims_without_deadlock() {
         use std::sync::atomic::AtomicU64;
         use tracing_subscriber::layer::SubscriberExt as _;
-        const ROUNDS: usize = 10;
+        const ROUNDS: usize = 30;
         scratch(|url| async move {
             let mut admin = conn(&url).await;
             // Make a deadlock show up in milliseconds rather than after the default second.
@@ -1365,7 +1365,10 @@ mod tests {
                         let mut n = 0u64;
                         while !stop.load(Ordering::SeqCst) {
                             let seq = next.fetch_add(1, Ordering::SeqCst);
-                            co.claim_subscription_fire(&format!("s683k{}", seq % 4), seq);
+                            // Every second claim names a subscription that is never registered, so the insert arm
+                            // (no cursor row) races the TRUNCATE too.
+                            let id = if seq % 2 == 0 { "s683gone".to_string() } else { format!("s683k{}", (seq / 2) % 4) };
+                            co.claim_subscription_fire(&id, seq);
                             n += 1;
                         }
                         n
