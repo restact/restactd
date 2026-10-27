@@ -13,12 +13,27 @@ fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
+/// token characters), with optional `;` parameters? A comma-joined list (`image/png,
+/// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
+/// a filter and the host could read it as different types, so the host refuses it like a
+/// missing type. This is the one test that both the JSON and the blob decision go through.
+fn is_single_media_type(ct: &str) -> bool {
+    let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    // A comma anywhere (even in a parameter) could make a list-reading filter see a second type.
+    !ct.contains(',')
+        && matches!(
+            media_base(ct).split_once('/'),
+            Some((t, s)) if !t.is_empty() && !s.is_empty() && t.chars().all(tchar) && s.chars().all(tchar)
+        )
+}
+
 /// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
 /// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
 /// JSON noun (property-merge), not a binary blob.
 fn is_json_media_type(ct: &str) -> bool {
     let base = media_base(ct);
-    base == "application/json" || base == "text/json" || base.ends_with("+json")
+    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
 }
 
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
@@ -278,9 +293,9 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
-            // A blank media type (`Content-Type:` or `;charset=...`) is no type.
-            let content_type = content_type
-                .filter(|c| !c.split(';').next().unwrap_or("").trim().is_empty());
+            // A blank or malformed media type (`Content-Type:`, `;charset=...`, a comma-joined
+            // list, `x+json`) is no type.
+            let content_type = content_type.filter(|c| is_single_media_type(c));
             // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
             // gated, size-capped). A JSON Content-Type is the property-merge noun below.

@@ -65,8 +65,9 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # Overwrite: a second binary PUT replaces the stored bytes.
   printf 'COMPLETELY-NEW-avatar-bytes' > "$TMP/avatar2.png"
   code "[$label] overwrite avatar" 204 -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/avatar"
-  # A tab is legal in an HTTP field value but never in a content type: the blob write refuses it (ADR-0126 D3).
-  code "[$label] PUT blob with a tab in its Content-Type" 422 -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
+  # A tab is legal in an HTTP field value but never in a content type: the data plane refuses it as a malformed
+  # type before the blob write is reached (restact#660; the blob write's own 422 guard, ADR-0126 D3, stays for verbs).
+  code "[$label] PUT blob with a tab in its Content-Type" 415 -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
   code "[$label] the refused tabbed blob was not stored" 404 -X GET "$B/v1/users/alice/tabbed"
   body "[$label] the tabbed Content-Type is invalid-input" 'invalid-input' -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
   # restact#660: a non-empty body with no Content-Type is refused, not read as a JSON merge.
