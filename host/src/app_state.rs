@@ -403,10 +403,10 @@ impl AdminLock {
         }
     }
 
-    /// Wait until no admin operation runs, up to `max` (graceful shutdown).
-    pub(crate) async fn wait_idle(&self, max: std::time::Duration) {
-        let end = std::time::Instant::now() + max;
-        while self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some() && std::time::Instant::now() < end {
+    /// Wait until no admin operation runs (graceful shutdown). No cap: an operation holds the lock
+    /// only while its blocking work runs, and the runtime waits for that work anyway.
+    pub(crate) async fn wait_idle(&self) {
+        while self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }

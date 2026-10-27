@@ -64,7 +64,7 @@ pub(crate) struct SnapshotInfo {
 /// sub-second interval would be an accidental I/O storm). Runs even when the
 /// HTTP endpoint is unconfigured: the interval is operator config, not a
 /// caller-reachable mutation.
-pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
+pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::watch::Receiver<bool>) {
     let secs: u64 = std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -74,12 +74,9 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
     }
     let secs = secs.max(30);
     println!("interval checkpoints: every {secs}s (ADR-0048)");
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await; // the first tick fires immediately — skip it
-        loop {
-            tick.tick().await;
+    tokio::spawn(interval_loop(std::time::Duration::from_secs(secs), stop, move || {
+        let state = state.clone();
+        async move {
             // Failures are already announced on @host/checkpoint; keep looping. A tick that finds
             // another admin operation running is skipped (ADR-0125 D5).
             if let Err(CheckpointError::Busy(op)) = run_checkpoint(&state, "interval").await {
@@ -89,7 +86,34 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
                 );
             }
         }
-    });
+    }));
+}
+
+/// The loop body: run `run` every `period` until `stop` is set (or its sender is gone). The signal
+/// is checked again after each tick fires, so no tick starts a checkpoint once shutdown began; a
+/// checkpoint already running is not interrupted (ADR-0125 D5).
+pub(crate) async fn interval_loop<F, Fut>(period: std::time::Duration, mut stop: tokio::sync::watch::Receiver<bool>, mut run: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // The first tick is one period away, not immediate.
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => {}
+            _ = tick.tick() => {}
+        }
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return;
+        }
+        run().await;
+    }
 }
 
 /// Why a checkpoint did not produce a snapshot.

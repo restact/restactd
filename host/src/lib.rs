@@ -1508,9 +1508,25 @@ async fn serve(
     // PostgreSQL database as the parent (the worker inherits RESTACT_DATABASE_URL and
     // shares the backend, so its capability writes serialize cluster-wide for free).
     let pg_active = cfg!(feature = "postgres") && pg_url.is_some();
-    let isolate = std::env::var("RESTACT_ISOLATION")
-        .map(|v| v == "process")
-        .unwrap_or(false);
+    let isolate = match std::env::var("RESTACT_ISOLATION") {
+        Ok(v) if v == "process" => true,
+        Ok(v) if v.is_empty() => false,
+        Err(std::env::VarError::NotPresent) => false,
+        Ok(v) => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
+    };
     if isolate && data_dir.is_none() && !pg_active {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
@@ -1895,7 +1911,10 @@ async fn serve(
     }
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
-    checkpoint::spawn_checkpoint_loop(state.clone());
+    // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
+    // is stopping (ADR-0125 D5).
+    let (checkpoint_stop_tx, checkpoint_stop_rx) = tokio::sync::watch::channel(false);
+    checkpoint::spawn_checkpoint_loop(state.clone(), checkpoint_stop_rx);
 
     // Captured BEFORE `state` moves into `build_router` below — `cors_layer`
     // needs both to fully verify a sub-token bearer (H2), the same source
@@ -2016,36 +2035,27 @@ async fn serve(
     // A host name that resolves to several addresses would bind only the first one that works and
     // skip the rest silently (restact#555), so it is refused; an IP literal resolves to one address.
     let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr).await?.collect();
-    if resolved.len() > 1 {
-        tracing::error!(
-            target: telemetry::facade::TARGET_BOOT,
-            "fatal: RESTACT_BIND={addr} resolves to {} addresses ({}); use an IP literal such as 127.0.0.1:PORT or [::1]:PORT",
-            resolved.len(),
-            resolved.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-        );
-        std::process::exit(1);
-    }
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let bind_to = match single_bind_address(&addr, &resolved) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let listener = tokio::net::TcpListener::bind(bind_to).await?;
     // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
     // `localhost:8080`), before the boot line and before serving.
     if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
     }
-    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
-    // ACTUALLY bound, via `listener.local_addr()`, never the configured
-    // `addr` string verbatim — for a fixed, nonzero port given as a
-    // canonical IP literal (e.g. `127.0.0.1:8080`, `[::1]:8080`) the two
-    // print byte-identically (pinned by
-    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but that
-    // holds ONLY for an IP literal (hardening fix round 1, m-3,
-    // 2026-09-28): `RESTACT_BIND=localhost:8080` still prints
-    // `http://[::1]:8080` (a name that resolves to a single address is
-    // bound as that address — this line prints what was BOUND, not what
-    // was configured; a name with several addresses is refused above), and `RESTACT_BIND=<host>:0` asks the OS to choose a
-    // port, so printing the literal `:0` back would be a port no caller
-    // could ever dial. An embedder that polls `/healthz` and discovery for
-    // readiness, and binds only IP literals, is unaffected either way.
+    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS ACTUALLY bound, via
+    // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
+    // literal with a fixed port (`127.0.0.1:8080`, `[::1]:8080`) the two print byte-identically
+    // (pinned by `f_port_fixed_bind_boot_line_is_byte_identical_to_today`). A host name that
+    // resolves to one address (`RESTACT_BIND=somehost:8080`) is bound as that address, and the line
+    // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
+    // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
     if let Some(lock) = &data_dir_lock {
@@ -2062,15 +2072,30 @@ async fn serve(
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
         .await?;
-    // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits.
-    admin_lock_for_shutdown.wait_idle(std::time::Duration::from_secs(120)).await;
+    // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
+    // wait has no cap: the copy is blocking work the runtime waits for anyway.
+    admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
     Ok(())
+}
+
+/// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
+fn single_bind_address(setting: &str, resolved: &[std::net::SocketAddr]) -> Result<std::net::SocketAddr, String> {
+    match resolved {
+        [one] => Ok(*one),
+        [] => Err(format!("RESTACT_BIND={setting} resolves to no address")),
+        many => Err(format!(
+            "RESTACT_BIND={setting} resolves to {} addresses ({}); use an IP literal such as 127.0.0.1:PORT or [::1]:PORT",
+            many.len(),
+            many.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// Build the application router and bind the shared state. Extracted from `main`

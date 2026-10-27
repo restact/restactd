@@ -2592,7 +2592,13 @@ impl Store for FsStore {
         crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
-        copy_store_root(self.root_dir(), dest)
+        // Test hook (restact#551), on the live path only: park after `state/`, before `blobs/`.
+        // The offline `checkpoint` and `restore` copies never reach it.
+        copy_store_root_with(self.root_dir(), dest, |p| {
+            if p.file_name().is_some_and(|n| n == "state") {
+                test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
+            }
+        })
     }
 }
 
@@ -2748,13 +2754,13 @@ pub(crate) fn copy_plan(plan: &[PathBuf], dest: &Path, mut done: impl FnMut(&Pat
 /// which may hold the snapshots directory itself. The result is itself a valid store root. A
 /// failure removes a `dest` this call created.
 pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
+    copy_store_root_with(src_root, dest, |_| {})
+}
+
+/// [`copy_store_root`] calling `after` with each artifact path once it is copied.
+fn copy_store_root_with(src_root: &Path, dest: &Path, after: impl FnMut(&Path)) -> io::Result<()> {
     let existed = dest.exists();
-    let r = copy_plan(&checkpoint_plan(src_root), dest, |p| {
-        // Test hook: park after `state/`, before `blobs/` (restact#551). Debug builds only.
-        if p.file_name().is_some_and(|n| n == "state") {
-            test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
-        }
-    });
+    let r = copy_plan(&checkpoint_plan(src_root), dest, after);
     if r.is_err() && !existed {
         let _ = fs::remove_dir_all(dest);
     }

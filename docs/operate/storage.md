@@ -103,7 +103,7 @@ The store decides where state lives. The executor decides where verb code runs. 
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
 | Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
 | Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
-| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host logs a warning and runs in-process |
+| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host refuses to start (exit 1) and names `RESTACT_ISOLATION`, `RESTACT_DATA_DIR` and `RESTACT_DATABASE_URL` |
 
 Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 
