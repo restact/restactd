@@ -5205,6 +5205,58 @@ fn report_and_exit(records: &[Record]) {
 mod tests {
     use super::openapi_path_key;
 
+    /// The ids at the call sites that RUN a check (`r.run`, `r.run_cond`). A check id names one
+    /// check in the report and in docs, so it may be run from one place only. A `r.skip` or
+    /// `r.fail` for the same id is another arm of the same check (feature, fixture or token
+    /// absent), which is why those are not counted.
+    fn run_site_ids(src: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        for call in ["r.run(", "r.run_cond("] {
+            let mut rest = src;
+            while let Some(at) = rest.find(call) {
+                rest = &rest[at + call.len()..];
+                let after = rest.trim_start();
+                if let Some(lit) = after.strip_prefix('"') {
+                    if let Some(end) = lit.find('"') {
+                        ids.push(lit[..end].to_string());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    fn duplicates(ids: &[String]) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dup = std::collections::BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id) {
+                dup.insert(id.clone());
+            }
+        }
+        dup.into_iter().collect()
+    }
+
+    #[test]
+    fn the_guard_sees_a_second_run_of_one_id() {
+        let src = r#"r.run("CORE/X-01", "d", Must, |c| ok); r.run(
+            "CORE/X-01", "d", Must, |c| ok); r.skip("CORE/X-01", "d", "why");"#;
+        assert_eq!(duplicates(&run_site_ids(src)), vec!["CORE/X-01".to_string()]);
+        // run + skip of one id is one check with two outcomes, not a duplicate.
+        let ok = r#"r.run("CORE/X-02", "d", Must, |c| ok); r.skip("CORE/X-02", "d", "why");"#;
+        assert!(duplicates(&run_site_ids(ok)).is_empty());
+    }
+
+    /// restact#582: no two checks share an id.
+    #[test]
+    fn every_check_id_is_run_from_one_place() {
+        let src = include_str!("main.rs");
+        // Only the runner above this module: the fixtures in these tests are not checks.
+        let ids = run_site_ids(src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src));
+        assert!(ids.len() > 150, "the scan found only {} run sites; the pattern drifted", ids.len());
+        assert_eq!(duplicates(&ids), Vec::<String>::new(), "check ids run from more than one place");
+    }
+
     #[test]
     fn single_wildcard_unchanged() {
         assert_eq!(openapi_path_key("docs/{id}:read"), "/v1/docs/{id}:read");
