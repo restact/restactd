@@ -243,7 +243,7 @@ impl WasmtimeExecutor {
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
         self.ctx
-            .write_object_props_as(object_path, principal, incoming, pre.map(WritePrecondition::Http), origin)
+            .write_object_props_as(object_path, principal, incoming, pre.map(WritePrecondition::Http), origin, 0)
     }
 
     /// Create bare object `object_path` for `principal` while the CALLER holds the
@@ -273,7 +273,7 @@ impl WasmtimeExecutor {
             ));
         }
         let actor = crate::delegation::request_actor();
-        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref(), origin)
+        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref(), origin, 0)
     }
 
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
@@ -1559,19 +1559,11 @@ impl ExecCtx {
     /// Returns whether the object was **newly created** by this write (no prior
     /// stored data), decided under the object lock — the data plane uses it to fire
     /// the right lifecycle hook (ADR-0035) without a racy pre-read.
-    pub(crate) fn write_object_props(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        incoming: BTreeMap<String, String>,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.write_object_props_pre(object_path, principal, incoming, None)
-    }
-
     /// The reload, validate, merge and persist of one object write. The CALLER holds
     /// `object_path`'s write lock for the whole call (it is not reentrant, so this never
     /// takes it) and fires the lifecycle hooks after releasing it. Returns whether the
     /// write created the object (no stored data before it).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_object_props_held(
         &self,
         object_path: &str,
@@ -1580,6 +1572,7 @@ impl ExecCtx {
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
         origin: CreateOrigin,
+        pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
         let caller = principal.label();
         // Refusals independent of stored state come first, so they answer alike
@@ -1714,7 +1707,7 @@ impl ExecCtx {
         }
         check_object_size(&fresh)?;
         // The ancestor-creation guard: after every authorization and size check, before commit.
-        self.admit_creation(object_path, principal, was_created, origin, origin_site(origin))?;
+        self.admit_creation_pending(object_path, principal, was_created, origin, origin_site(origin), pending)?;
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -1760,7 +1753,7 @@ impl ExecCtx {
         incoming: BTreeMap<String, String>,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.write_object_props_as(object_path, principal, incoming, precondition, CreateOrigin::VerbFrame)
+        self.write_object_props_as(object_path, principal, incoming, precondition, CreateOrigin::VerbFrame, 0)
     }
 
     /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
@@ -1772,6 +1765,7 @@ impl ExecCtx {
         incoming: BTreeMap<String, String>,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
+        pending: u64,
     ) -> std::result::Result<bool, InvokeError> {
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
@@ -1799,7 +1793,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref(), origin)?;
+            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref(), origin, pending)?;
             Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
@@ -2692,13 +2686,16 @@ impl ExecCtx {
     /// (cross-object write-policy intersection — the confused-deputy mitigation).
     /// Rejects the reserved `@`/`$` namespaces (a verb may not set another object's
     /// `$policy`/`$owner` or forge `@shared` state); `shared`-scoped declared
-    /// properties are rejected inside `write_object_props`.
+    /// properties are rejected inside `write_object_props_held`.
+    /// `pending` is the creations the calling verb frame has staged that the owner's count has
+    /// not seen yet (the bound object's buffered create): the count check adds them.
     pub(crate) fn object_set_at(
         &self,
         path: &str,
         name: &str,
         value: String,
         principal: &Principal,
+        pending: u64,
     ) -> std::result::Result<(), InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
@@ -2726,7 +2723,7 @@ impl ExecCtx {
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props(path, principal, incoming)
+        self.write_object_props_as(path, principal, incoming, None, CreateOrigin::VerbFrame, pending)
             .map(|_| ())
     }
 
@@ -6622,7 +6619,7 @@ mod tests {
         exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
         let err = exec
             .ctx
-            .object_set_at("ws/1/connectors/new", "k", "v".to_string(), &alice())
+            .object_set_at("ws/1/connectors/new", "k", "v".to_string(), &alice(), 0)
             .expect_err("a verb-tier create under the prefix must refuse");
         match &err {
             InvokeError::Refused { code, .. } => {
@@ -6632,7 +6629,7 @@ mod tests {
         }
         // Outside the prefix the same write is ordinary.
         exec.ctx
-            .object_set_at("ws/1/plain/new", "k", "v".to_string(), &alice())
+            .object_set_at("ws/1/plain/new", "k", "v".to_string(), &alice(), 0)
             .expect("an ordinary verb-tier create is untouched");
         // And an UPDATE under the prefix is untouched too: seed the object with
         // its own owner-only policy first, then write a property.
@@ -6650,7 +6647,7 @@ mod tests {
             .put_attrs("ws/1/connectors/api", &governed)
             .expect("seed");
         exec.ctx
-            .object_set_at("ws/1/connectors/api", "k", "v".to_string(), &alice())
+            .object_set_at("ws/1/connectors/api", "k", "v".to_string(), &alice(), 0)
             .expect("an update under the prefix is not a birth");
     }
 
@@ -6946,13 +6943,13 @@ mod tests {
     #[test]
     fn verb_tier_set_at_refuses_value_and_version_on_a_mount_path() {
         let (exec, _backend) = exec_secrets();
-        let err = exec.ctx.object_set_at(MOUNT_PATH, "value", "sneaky".to_string(), &alice());
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "value", "sneaky".to_string(), &alice(), 0);
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
-        let err = exec.ctx.object_set_at(MOUNT_PATH, "version", "99".to_string(), &alice());
+        let err = exec.ctx.object_set_at(MOUNT_PATH, "version", "99".to_string(), &alice(), 0);
         assert!(matches!(err, Err(InvokeError::Forbidden(_))), "got {err:?}");
         // A non-reserved name is unaffected.
         exec.ctx
-            .object_set_at(MOUNT_PATH, "notes", "hi".to_string(), &alice())
+            .object_set_at(MOUNT_PATH, "notes", "hi".to_string(), &alice(), 0)
             .expect("a non-reserved name on a mount path is an ordinary write");
     }
 
@@ -6973,10 +6970,10 @@ mod tests {
         let exec = exec_inherit();
         exec.object_put("things/1", &alice(), BTreeMap::new(), None).unwrap();
         exec.ctx
-            .object_set_at("things/1", "value", "ordinary".to_string(), &alice())
+            .object_set_at("things/1", "value", "ordinary".to_string(), &alice(), 0)
             .expect("no mount configured: 'value' is just a property name");
         exec.ctx
-            .object_set_at("things/1", "version", "1".to_string(), &alice())
+            .object_set_at("things/1", "version", "1".to_string(), &alice(), 0)
             .expect("no mount configured: 'version' is just a property name");
     }
 
@@ -6986,7 +6983,7 @@ mod tests {
         // A path that does NOT match the configured mount pattern: 'value' is
         // just an ordinary property name there.
         exec.ctx
-            .object_set_at("ws/w1/pages/1", "value", "ordinary".to_string(), &alice())
+            .object_set_at("ws/w1/pages/1", "value", "ordinary".to_string(), &alice(), 0)
             .expect("off-mount path: 'value' is unaffected");
     }
 

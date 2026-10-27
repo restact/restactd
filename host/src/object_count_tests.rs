@@ -731,6 +731,33 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
     }
 }
 
+/// Without atomic buffering the bound object's create is still staged until the commit, so a
+/// foreign creation in the same invocation counts it: at one held and a cap of two, the bound
+/// create takes the last slot and the foreign create is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN, Some(&runner));
+        let t = tag();
+        let alice = who(&t, "alice");
+        let (held, bound, foreign) = (format!("{t}/held"), format!("{t}/9"), format!("{t}/foreign"));
+        let src = format!(
+            r#"function invoke(i){{ obj.set("k","v"); try {{ obj.setAt("{foreign}","k","v"); return "no-error"; }} catch(e){{ return String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message); }} }}"#
+        );
+        let r = deploy_js(&st, &alice, &format!("verb={t}/{{id}}:mk&kind=action&exec=public&object=allow"), &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        seed(&st, &held, &alice);
+        let r = invoke(&st, Some(&alice), &format!("{bound}:mk")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] the invocation succeeds: {}", r.text);
+        assert!(r.text.contains("quota"), "[{n}] the foreign create saw the code quota: {}", r.text);
+        assert!(exists(&st, &bound), "[{n}] the bound object is stored");
+        assert!(!exists(&st, &foreign), "[{n}] the foreign object is absent");
+        assert_exact(&st, &alice, &[held, bound], 2, &format!("[{n}]"));
+    }
+}
+
 // ---- H7, H8, H9, H10: who is charged -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -935,6 +962,43 @@ async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() 
         assert_quota(&h, &format!("[{n}] a hidden object at the cap"));
         assert_eq!(h.json["detail"], e.json["detail"], "[{n}] the same detail");
         assert_eq!(owner_of(&st, &hidden).as_deref(), Some(alice.as_str()), "[{n}] the hidden object is untouched");
+    }
+}
+
+/// Inside an atomic invocation the staged creations count toward a hidden object's answer too:
+/// with one held and a cap of two, after one staged create a hidden object answers `quota` like
+/// the empty path beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends(Some(2)) {
+        let n = b.name;
+        let st = plain(b.store.clone(), Cfg::PLAIN.atomic(true), Some(&runner));
+        let t = tag();
+        let (alice, bob) = (who(&t, "alice"), who(&t, "bob"));
+        let (held, hidden, new1, new2) = (format!("{t}/held"), format!("{t}/hidden"), format!("{t}/new1"), format!("{t}/new2"));
+        seed(&st, &held, &alice);
+        let private = BTreeMap::from([
+            ("k".to_string(), "v".to_string()),
+            ("$owner".to_string(), bob.clone()),
+            ("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#.to_string()),
+        ]);
+        st.store.put_attrs(&hidden, &private).expect("seed the hidden object");
+        let src = format!(
+            r#"function invoke(i){{
+                function code(p){{ try {{ obj.setAt(p,"k","v"); return "no-error"; }} catch(e){{ var m = String(e && e.message); return m.indexOf("quota") >= 0 ? "quota" : m; }} }}
+                obj.setAt("{new1}","k","v");
+                return code("{hidden}") + "," + code("{new2}");
+            }}"#
+        );
+        let r = deploy_js(&st, &alice, &format!("verb={t}/probe:go&kind=action&exec=public&object=allow"), &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let r = invoke(&st, Some(&alice), &format!("{t}/probe:go")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        assert!(r.text.contains("quota,quota"), "[{n}] both answer quota: {}", r.text);
+        assert!(exists(&st, &new1), "[{n}] the first create is stored");
+        assert!(!exists(&st, &new2), "[{n}] the second is absent");
+        assert_eq!(owner_of(&st, &hidden).as_deref(), Some(bob.as_str()), "[{n}] the hidden object is untouched");
     }
 }
 

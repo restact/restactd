@@ -2279,8 +2279,11 @@ impl rest_act::plugin::object::Host for HostState {
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
+        // The bound object's buffered create is not in the owner's count yet; the call-time
+        // count check adds it.
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
         self.ctx
-            .object_set_at(&path, &name, value, &self.principal)
+            .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
     }
 
