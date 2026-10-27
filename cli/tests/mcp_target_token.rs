@@ -1069,3 +1069,27 @@ fn a_malformed_second_hosts_entry_is_named_by_position() {
     assert!(r.2.contains("entry 2"), "must name the position: {}", r.2);
     assert!(!r.2.contains("pw-secret"), "echoed: {}", r.2);
 }
+
+// ---- restact#650: every configuration error of `restact mcp` exits 2 -------------------------------
+
+#[test]
+fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
+    let cases: &[(&str, &str)] = &[
+        ("RESTACT_MCP_LISTEN", "not-a-socket-addr"),
+        ("RESTACT_MCP_LISTEN", "0.0.0.0:9"),
+        ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "0"),
+        ("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "soon"),
+        ("RESTACT_MCP_MAX_SOURCE_BYTES", "0"),
+        ("RESTACT_MCP_MAX_SOURCE_BYTES", "big"),
+        ("RESTACT_MCP_MAX_BLOB_BYTES", "0"),
+        ("RESTACT_MCP_MAX_BLOB_BYTES", "big"),
+        ("RESTACT_MCP_PAGE_SIZE", "0"),
+        ("RESTACT_MCP_PAGE_SIZE", "many"),
+    ];
+    for (var, value) in cases {
+        let r = probe(&[(var, value)], false);
+        assert_eq!(r.0, Some(2), "{var}={value}: wanted exit 2; stderr: {}", r.2);
+        assert!(r.1.is_empty(), "{var}={value}: stdout: {}", r.1);
+        assert!(r.2.contains(var), "{var}={value}: must name the variable: {}", r.2);
+    }
+}
