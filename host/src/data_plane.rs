@@ -278,14 +278,19 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
+            // A blank media type (`Content-Type:` or `;charset=...`) is no type.
+            let content_type = content_type
+                .filter(|c| !c.split(';').next().unwrap_or("").trim().is_empty());
             // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
             // gated, size-capped). A JSON Content-Type is the property-merge noun below.
             // A non-empty body with NO Content-Type is refused 415 (#660): a filter that
             // inspects only requests labelled JSON would otherwise let an unlabelled body
-            // through unread, and the host would apply it as JSON. The check reads headers
-            // only and runs after authentication and the M3 anonymous-mutation gate (both
-            // in `handle_v1`, before this function), ahead of every store access. An empty
+            // through unread, and the host would apply it as JSON. The check reads the body
+            // length and headers only and runs after authentication and the M3
+            // anonymous-mutation gate (both in `handle_v1`, before this function) and
+            // after accessor dispatch (`handle_v1_inner`, which hands a `:update` accessor
+            // the body unparsed), ahead of every store access. An empty
             // body keeps its own 400. Metered against the per-tenant write quota like a
             // JSON PUT.
             if !body.is_empty() && content_type.is_none() {

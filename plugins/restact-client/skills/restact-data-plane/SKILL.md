@@ -67,8 +67,8 @@ writes are `401` once auth is configured.
 
 ## Binary values
 
-`PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); a non-empty body with no `Content-Type` is `415` and writes nothing; `GET`
-serves them back byte-identical with the stored type and a content-hash ETag.
+`PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); `GET`
+serves them back byte-identical with the stored type and a content-hash ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or more than one `Content-Type` is `415` and writes nothing.
 Server-capped size (`413`); HTML/SVG downloads instead of rendering
 (anti-XSS). Details: `references/objects.md`.
 
