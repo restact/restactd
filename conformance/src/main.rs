@@ -878,9 +878,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // `atomic-conditional` guarantees a single-resource `If-Match` check-and-write is
     // one atomic compare-and-swap. Observable single-writer guarantees: a matching
     // ETag commits, a stale one 412s and leaves state untouched, `If-Match: *` on an
-    // absent object 412s. (The two-racing-writers guarantee is exercised in the
-    // host's black-box `cas-test.sh` + unit suite; here we assert the discoverable
-    // per-request behavior any compliant `atomic-conditional` server must show.)
+    // absent object 412s. -01/-02 assert single-request behaviour; -03 races N writers. (The
+    // two-racing-`If-Match`-writers guarantee is in the host's `cas-test.sh` + unit suite.)
     r.run("OPT/ATOMICCOND-01", "§Consistency", Optional("atomic-conditional"), |c| {
         let j = &[("content-type", "application/json")];
         status(&c.send("PUT", "/v1/conf-cas/1", j, Some(br#"{"v":"1"}"#))?, 204)?;
@@ -903,10 +902,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // writers to one absent resource at most one succeeds and the rest get 412. Each writer
     // opens its own connection after the barrier; writers sharing one keep-alive connection
     // would be sent one after another and never contend. Several rounds at fresh paths make a
-    // lost race likely to show.
+    // lost race likely to show. A multiple-success failure is never a flake: it must not be
+    // binned as one, whatever the load.
     r.run("OPT/ATOMICCOND-03", "§Consistency", Optional("atomic-conditional"), |c| {
         const WRITERS: usize = 8;
-        const ROUNDS: usize = 10;
+        const ROUNDS: usize = 30;
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -948,24 +948,34 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     winners.len()
                 ));
             }
-            if other.iter().any(|s| *s == 429 || *s == 503) {
+            let throttled = other.iter().any(|s| *s == 429 || *s == 503);
+            if throttled {
+                // A harness that requires the feature must not let throttling hide a regression.
+                if require_features().iter().any(|t| t == "atomic-conditional") {
+                    return Err(format!("round {round}: the server answered {other:?} under {WRITERS} concurrent writers, and atomic-conditional is required"));
+                }
                 busy = Some(format!("the server answered {other:?} under {WRITERS} concurrent writers (round {round})"));
-                continue;
-            }
-            if let Some(s) = other.first() {
+            } else if let Some(s) = other.first() {
                 return Err(format!("round {round}: a racing create-only PUT answered {s}, want 2xx or 412"));
             }
-            let [winner] = winners[..] else {
-                return Err(format!("round {round}: no create-only PUT succeeded on an absent object ({refused} 412)"));
+            let read_back = || -> Result<(), String> {
+                let [winner] = winners[..] else {
+                    return Err(format!("round {round}: no create-only PUT succeeded on an absent object ({refused} 412)"));
+                };
+                // The stored value is the winner's, not a loser's overwrite.
+                let got = c.send("GET", &path, &[], None)?;
+                status(&got, 200)?;
+                let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| format!("round {round}: the stored object is not JSON ({e}): {}", got.body))?;
+                let want = format!("w{winner}");
+                if v.get("w").and_then(|w| w.as_str()) != Some(want.as_str()) {
+                    return Err(format!("round {round}: writer {winner} won but the stored object is {}", got.body));
+                }
+                Ok(())
             };
-            // The stored value is the winner's, not a loser's overwrite.
-            let got = c.send("GET", &path, &[], None)?;
-            status(&got, 200)?;
-            let want = format!(r#""w":"w{winner}""#);
-            if !got.body.contains(&want) {
-                return Err(format!("round {round}: writer {winner} won but the stored object is {}", got.body));
-            }
+            // A busy round still reads back and cleans up whatever was stored.
+            let checked = if throttled && winners.is_empty() { Ok(()) } else { read_back() };
             let _ = c.send("DELETE", &path, &[], None);
+            checked?;
         }
         match busy {
             Some(why) => Err(format!("{UNAVAILABLE}{why}")),
@@ -5246,13 +5256,6 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 // ---- reporting ------------------------------------------------------------
 
 fn report_and_exit(records: &[Record]) {
-    let mut seen = std::collections::BTreeSet::new();
-    for rec in records {
-        if !seen.insert(rec.id) {
-            eprintln!("runner bug: check id {} was recorded twice", rec.id);
-            std::process::exit(2);
-        }
-    }
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
     println!();
     for rec in records {
@@ -5277,6 +5280,14 @@ fn report_and_exit(records: &[Record]) {
         println!("  {tag} {:<13} {:<22}{detail}", rec.id, rec.draft);
     }
     println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
+    // A runner bug, not a server verdict: reported after the table so the results are not lost.
+    let mut seen = std::collections::BTreeSet::new();
+    for rec in records {
+        if !seen.insert(rec.id) {
+            eprintln!("runner bug: check id {} was recorded twice", rec.id);
+            std::process::exit(2);
+        }
+    }
     if fail > 0 {
         std::process::exit(1);
     }
@@ -5363,6 +5374,17 @@ mod tests {
         let src = runner_source();
         let runs: std::collections::BTreeSet<String> = run_site_ids(&src).into_iter().collect();
         let mut orphans: Vec<String> = site_ids(&src, "r.skip(").into_iter().chain(site_ids(&src, "r.fail(")).filter(|id| !runs.contains(id)).collect();
+        // The `for id in [...] { r.skip(id, ...) }` arrays carry ids as well.
+        let mut rest = src.as_str();
+        while let Some(at) = rest.find("for id in [") {
+            rest = &rest[at + "for id in [".len()..];
+            let Some(end) = rest.find(']') else { break };
+            for lit in rest[..end].split('"').skip(1).step_by(2) {
+                if !runs.contains(lit) {
+                    orphans.push(lit.to_string());
+                }
+            }
+        }
         orphans.sort();
         orphans.dedup();
         assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
