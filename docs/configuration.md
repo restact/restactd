@@ -669,38 +669,24 @@ and the others are deleted with a warning. `DELETE` by the canonical route remov
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
 disables lifecycle hooks (`RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks).
 
-<!-- site:omit -->
-
-The authenticated-host default of `strict` closes the non-root case; it protects only ancestors that already exist, so create every collection root (`ws` for `ws/{id}:…`) before users reach the host.
-
-<!-- /site:omit -->
-
-Seed your collection roots (`ws` for `ws/{id}:…`) with an operator credential before users can reach the port.
+Seed your collection roots (`ws` for `ws/{id}:…`) with an operator credential before users can reach the port. The first writer owns a root that does not exist yet, and the owner of a root may define verbs that resolve on every entity beneath it.
 
 Two consequences to plan for before switching a live deployment to a coupled mode:
 
 1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first**.
 2. The gate reads `$owner`, **not** the object's `$policy`: granting someone `write` on an object
    (directly or through a governed anchor) does not let them define verbs on it.
+3. Creating an object under an existing collection root accepts that root owner's verbs, accessors and
+   hooks for it. A create that would sit above objects or verb definitions owned by someone else is
+   refused `409` (`ancestor-claim`) unless it is the operator's direct request, which also needs the
+   `X-Restact-Operator-Exempt` header (see `RESTACT_ADMIN_REOWN`).
 
-<!-- site:omit -->
-
-A third consequence, for maintainers: **collection roots are land-grabbable.** The data plane is
-first-writer-owns, so on a fresh auth host any authenticated caller can `PUT /v1/ws` and own the root
-every entity hangs under, and that owner may then define wildcard verbs which resolve on *every*
-principal's entity. Seed your roots, credentialed, **before** users can
-reach the port.
-
-<!-- /site:omit -->
-
-<!-- site:omit -->
-
-Still open in every mode: an entity's owner may deploy a more-specific verb that shadows an inherited
-one *on their own object*. Because verbs are run-as-caller, on a **shared** object that substituted
-code executes with each visitor's authority. Deploy engine verbs `?runs_as=owner` where that matters, and treat verb output as
-untrusted at the client.
-
-<!-- /site:omit -->
+An object's owner may deploy a more specific verb that takes precedence over an inherited one on that
+object. Verbs run as the caller, so on a shared object that code runs with each visitor's authority. If
+you share an object, deploy engine verbs with `?runs_as=owner` where that matters and treat verb output
+as untrusted at the client. A visitor who only needs to read can use a short-lived read-only
+[path-scoped token](http-api.md#schedules-subscriptions-and-tokens): it reads the stored representation
+and never runs a verb, so a shadowing verb is bypassed.
 
 ## Production checklist
 

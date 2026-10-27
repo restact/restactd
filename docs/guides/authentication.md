@@ -24,6 +24,8 @@ A bearer token or identity header that fails verification is refused before any 
 | OIDC/JWKS (`RESTACT_OIDC_*`) | Production with an identity provider that publishes signing keys. |
 | Trusted header (`RESTACT_TRUSTED_IDENTITY_HEADER`) | Production behind a proxy that already authenticated the user. |
 
+Configuring any of these modes changes the default of `RESTACT_OBJECT_BINDING` to `strict`. On an authenticated host, deploying a verb onto an object that does not exist answers `409`, so create the object first. Deploying onto an existing object requires owning it, and anyone else gets `403`. [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
+
 ## 1. Start restactd with HS256
 
 ```sh
