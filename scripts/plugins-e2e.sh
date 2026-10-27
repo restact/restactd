@@ -140,6 +140,20 @@ case "$out" in
   *) bad "invoke e2e:hello returned: $out" ;;
 esac
 
+say "shared library: restact deploy --lib"
+printf 'function greet(n) { return "Hi, " + n + "!"; }\n' >"$DATA_DIR/_lib.js"
+printf 'function invoke(input) { return greet(input && input.length ? input : "lib"); }\n' >"$DATA_DIR/uselib.js"
+if RESTACT_TOKEN="$TOKEN" deploy e2e:uselib "$DATA_DIR/uselib.js" --lib "$DATA_DIR/_lib.js" --kind function >/dev/null 2>&1; then
+  ok "deployed e2e:uselib with --lib"
+else
+  bad "deploy of e2e:uselib with --lib failed"
+fi
+out="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:uselib --query input=world 2>/dev/null)"
+case "$out" in
+  *"Hi, world!"*) ok "invoke e2e:uselib -> $out (the lib was prepended)" ;;
+  *) bad "invoke e2e:uselib returned: $out" ;;
+esac
+
 say "action verb with object state (counter template)"
 if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --wall-ms 30000 >/dev/null; then
   ok "deployed e2e:count (action)"
@@ -258,13 +272,18 @@ if [ -s "$MCP_STDERR_LOG" ]; then
 fi
 
 say "negative paths (the script must explain, not just fail)"
-cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy has no --lang; the extension names the language
+cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy takes the language from the extension: .wasm, .js, .py
 if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
   bad "deploy with an unsupported language unexpectedly succeeded"
 else
   case "$out" in
-    *415*) ok "unsupported language -> explained 415" ;;
-    *) bad "415 not surfaced: $out" ;;
+    *.wasm*.js*.py*) ok "unsupported language -> refused locally, naming the supported extensions" ;;
+    *) bad "unsupported-language refusal does not name the extensions: $out" ;;
+  esac
+  nope="$(curl -gs -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/v1/e2e:nope/code")"
+  case "$nope" in
+    404|405) ok "nothing was deployed for the refused language ($nope)" ;;
+    *) bad "e2e:nope/code answered $nope after a refused deploy (expected 404/405)" ;;
   esac
 fi
 if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" 2>&1)"; then
