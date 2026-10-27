@@ -1433,6 +1433,12 @@ fn catalog_refresh_failure_message(tool: &str, err_text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::mcp::openapi::{DocFormat, SchemaIndex};
+    use rmcp::model::{ContentBlock, ErrorCode};
+
+    use restact::testing::{mock_once, mock_sequence};
+
     fn assert_one_clean_line(msg: &str) {
         assert!(!msg.contains('\u{1b}'), "{msg:?}");
         assert!(!msg.contains('\n'), "{msg:?}");
@@ -1454,12 +1460,6 @@ mod tests {
             "\x1b[31m\nrestact mcp: FORGED",
         ));
     }
-
-    use super::*;
-    use crate::mcp::openapi::{DocFormat, SchemaIndex};
-    use rmcp::model::{ContentBlock, ErrorCode};
-
-    use restact::testing::{mock_once, mock_sequence};
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
     const DISCOVERY_OBJECT_LISTING: &[u8] =
