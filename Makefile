@@ -191,6 +191,14 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	done
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
+.PHONY: sdk-abi-check
+sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI; restact#233)
+	./scripts/sdk-abi-check.sh
+
+.PHONY: sdk-package-check
+sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package (restact#497)
+	./scripts/sdk-package-check.sh
+
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need Chris's approval); re-bless only a declaration change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
 	./scripts/check-wit-contract-selftest.sh
