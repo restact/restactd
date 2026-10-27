@@ -153,7 +153,9 @@ strings, compiled with flags `gi`; results from all patterns, ordered by index. 
 --dir DIST [--denylist FILE]` (FILE = `{ "patterns": [...], "allow": [...] }`, default `embargo.json` beside the
 script; any FILE may carry `allow`): scans `.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1
 printing `<path relative to DIST>: <match>` per hit, exit 2 for a missing dir or a malformed `allow`. `embargo.json`
-is the embargo list (tests pin its behaviour and derive their inputs from it). Any design-record id (`ADR` or
+is the embargo list (tests pin its behaviour). Every issue or PR reference is a leak, whatever the number: `#N`
+(not after a word character, `&`, `:`, `: `, a quote or `=`, and not followed by a word character or `-`, so HTML
+entities, CSS and SVG attribute colours and heading anchors pass), `restact#N`/`restactd#N`, and `issues/N`/`pull/N` in any URL. Any design-record id (`ADR` or
 `ADRs`, an optional separator of up to three characters from space, `#`, any dash or the minus sign, then 1-4 digits) is a leak. "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
 
