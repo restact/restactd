@@ -6,7 +6,7 @@
 //! the JS is *interpreted* by embedded QuickJS (never compiled on the host),
 //! inside the same wasmtime sandbox and fuel/epoch/memory limits as any verb.
 //!
-//! Frame (host → runner), so the frozen `invoke(payload)` carries both the
+//! Frame (host → runner), so the 0.1.0 `invoke(payload)` carries both the
 //! script and the request input without a new WIT import:
 //!
 //!   [0x52 0x41]       magic "RA"
