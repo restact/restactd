@@ -3497,10 +3497,25 @@ mod tests {
         assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
     }
 
+    /// The host-built lifecycle payload carries the object path, so a long path makes the payload longer than
+    /// the data cap without being oversized: it is forwarded.
+    #[test]
+    #[cfg(unix)]
+    fn an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic() {
+        let topic = format!("wk/{}", "t".repeat(70 * 1024));
+        let data = format!(r#"{{"object":"{}"}}"#, "t".repeat(66_000));
+        assert!(data.len() > crate::events::max_event_data_bytes() && data.len() <= crate::events::max_event_data_bytes() + topic.len());
+        let events = serde_json::json!([[topic, "onChange", data, false]]);
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, &topic), vec!["onChange"]);
+    }
+
     #[test]
     #[cfg(unix)]
     fn unmarked_worker_events_past_the_lifecycle_total_are_dropped() {
-        // 30 lifecycle events of ~60 KiB: the first ones fit the 64 MiB budget only if it is not exceeded.
+        // 30 lifecycle events of ~60 KiB against a 256 KiB reply budget: only the first few fit.
         let data = format!(r#"{{"p":"{}"}}"#, "l".repeat(60 * 1024));
         let events: Vec<_> = (0..30).map(|i| serde_json::json!([format!("wk/lt/{i}"), "onChange", data, false])).collect();
         let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
