@@ -433,7 +433,9 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         n.mk("bob", &format!("{zz}/0")).await;
         let pre = n.invoke("alice", &format!("{zz}/0:x")).await;
         assert!(pre.text.contains("ran:bob"), "control: bob's verb dispatches under zz: {} {}", pre.status, pre.text);
-        // 3. bob deletes the anchor.
+        // 3. bob deletes his child, then the anchor (another principal may not take the name while
+        // his object sits below it).
+        assert_eq!(n.delete_obj("bob", &format!("{zz}/0")).await.status, StatusCode::NO_CONTENT);
         assert_eq!(n.delete_obj("bob", &zz).await.status, StatusCode::NO_CONTENT);
         // 4. it is gone.
         let g = raw(&n.st, "GET", &format!("/v1/{zz}"), Some(n.tok("bob")), None, "").await;
@@ -554,6 +556,11 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
             n.st.store.put_attrs(&key, &attrs).unwrap();
             assert!(!n.st.store.get_attrs(&key).unwrap().is_empty(), "control: {key} is seeded");
+        }
+        // bob's surviving children go first: another principal may not take the name while they
+        // sit below it.
+        for child in [format!("{zz}/1/sub/2"), format!("{zz}/1")] {
+            assert_eq!(n.delete_obj("bob", &child).await.status, StatusCode::NO_CONTENT, "{child}");
         }
         let d = n.delete_obj("bob", &zz).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);

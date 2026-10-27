@@ -518,6 +518,28 @@ impl Registry {
             .collect()
     }
 
+    /// Every uploaded definition anchored at `prefix` or below it, as
+    /// `(route, anchor, owner)` where `anchor` is [`concrete_ancestor`] of the route and
+    /// `owner` the definition's own policy owner. Native defaults are excluded. Drives the
+    /// ancestor-creation guard's definition walk. An empty `prefix` lists nothing.
+    pub fn definitions_at_or_below(&self, prefix: &str) -> Vec<(String, String, String)> {
+        let want = split_segments(prefix).join("/");
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let below = format!("{want}/");
+        self.inner
+            .read_safe()
+            .iter()
+            .filter(|e| !e.is_native)
+            .filter_map(|e| {
+                let route = render_route(&e.path, &e.verb);
+                let anchor = concrete_ancestor(&route)?;
+                (anchor == want || anchor.starts_with(&below)).then(|| (route, anchor, e.dv.policy.owner.clone()))
+            })
+            .collect()
+    }
+
     /// Distinct verb names invokable on the concrete `object_path` — every verb
     /// whose definition resolves up the path ancestry (`{id}` patterns and literal
     /// ancestors), as bare verb tails, sorted. This is

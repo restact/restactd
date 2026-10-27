@@ -249,6 +249,10 @@ impl WasmtimeExecutor {
             // unconditional first-writer-owns, byte-identical to before this ADR.
             // The same env reaches the isolation worker (not stripped at spawn).
             governed_creation: governed_creation_from_env(),
+            // The ancestor-creation guard (restact#292): a server overrides this with its
+            // computed value; an isolation worker sets the one its parent handed it
+            // (`run_worker`). The constructor reads no environment variable for it.
+            ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
             // worker — mirrors `governed_creation` above. The backend handle

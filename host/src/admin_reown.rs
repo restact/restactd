@@ -119,7 +119,7 @@ fn parse_request(headers: &HeaderMap, body: &[u8]) -> Result<ReownRequest, Strin
     if ctype != "application/json" {
         return Err("Content-Type must be application/json".into());
     }
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("body is not valid JSON: {e}"))?;
+    let v: Value = crate::strict_json::from_slice(body).map_err(|e| format!("body is not valid JSON: {e}"))?;
     let Value::Object(obj) = v else {
         return Err("body must be a JSON object".into());
     };
@@ -295,6 +295,14 @@ pub(crate) async fn admin_reown(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // An anonymous mutation is a 401 with the body unparsed; a body that repeats a member
+    // name is then refused before any authority decision.
+    if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {
+        return deny;
+    }
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     // ADR-0092 D4: admin operations are never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, ROUTE) {
         return resp;

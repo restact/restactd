@@ -32,7 +32,7 @@ const MEDIA_PY: &str = "text/x-python";
 /// (preserving today's behavior). Best-effort: a store hiccup just leaves the
 /// object unmaterialized. Bootstrap deploys go straight through the executor (not
 /// the HTTP gate), so this is the only place the demo honors the mode.
-fn ensure_backing_object(state: &AppState, route: &str) {
+pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
     if !state.object_binding.is_coupled() {
         return;
     }
@@ -40,12 +40,22 @@ fn ensure_backing_object(state: &AppState, route: &str) {
         // `object_owner` is `Some` iff the object exists — an O(1) state read, not
         // an O(N) index scan (PERF-2).
         if state.exec.object_owner(&obj).is_none() {
-            let _ = state.exec.object_put(
+            // The ancestor-creation guard may refuse this create (a stored object another
+            // principal owns sits below it). That degrades like any other bootstrap miss: a
+            // boot warning, and the verb deploys without its backing object.
+            if let Err(e) = state.exec.object_put(
                 &obj,
                 &Principal::anonymous(),
                 std::collections::BTreeMap::new(),
                 None,
-            );
+            ) {
+                let obj = crate::egress::escape_field(&obj);
+                let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: bootstrap could not create the backing object '{obj}': {e}"
+                );
+            }
         }
     }
 }

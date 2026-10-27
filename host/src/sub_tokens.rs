@@ -234,6 +234,11 @@ pub(crate) async fn mint_sub_token(
             ROUTE,
         );
     }
+    // A JSON body that repeats a member name is refused after authentication, before any
+    // authority decision.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     // ADR-0109 D7: a delegated principal never mints a credential (PX-3).
     if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
         return resp;
@@ -274,7 +279,7 @@ pub(crate) async fn mint_sub_token(
             }
         }
     }
-    let req: MintRequest = match serde_json::from_slice(&body) {
+    let req: MintRequest = match crate::strict_json::typed_from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             return problem(

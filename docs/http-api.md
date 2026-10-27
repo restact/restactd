@@ -220,7 +220,12 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
-  carrying the dropped count, signalling it should reconnect.
+  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect.
+- **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
+  `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
+  and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
+  `widget/{id}:notify`, never the concrete route. A frame without it was retained from before the stamp
+  existed and is unattested.
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
@@ -228,7 +233,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 
 A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
 also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F);
-anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). `onCreate`, `onChange`,
+`onDelete` and `gap` are the server's own names: a verb publishing one gets `403 forbidden`. The data is empty or
+one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
+`$publisher` member and leaves the rest of the text as the verb wrote it. A verb that publishes to a topic
+others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
 ## Management plane
 
@@ -468,13 +477,13 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component |
-| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, undeclared call edge) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component or lacks the verb world's `invoke` export (nothing is stored) |
+| `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, which also covers an import the host does not provide, and an undeclared call edge) |
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed |
 | `404` | no such verb/property/resolution |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
@@ -493,6 +502,17 @@ A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RE
 `403 forbidden` when a browser marks it cross-origin (`Sec-Fetch-Site`, else `Origin` against the request's
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
+
+A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
+body is refused `400 invalid-input`, naming the member, after authentication and before any authorization
+or lookup, so every authenticated caller gets the same answer. An anonymous mutation on a host with auth
+configured is `401` first, without the body being parsed; with no auth configured the check runs first.
+This covers data-plane `PUT` bodies sent as JSON (a non-JSON body is stored as a blob, and an
+accessor-mediated data-plane `PUT` is checked the same way), verb policy, props and rollback bodies,
+sub-token mint, grants (create and patch; redeem is unauthenticated and answers `400` to everyone),
+schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
+parse error). A disabled schedule or subscription surface still answers `501`. Verb input is not parsed by
+the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
 
 ### Conditional requests
 
