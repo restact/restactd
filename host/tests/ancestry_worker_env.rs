@@ -2,6 +2,8 @@
 //! (restact#292). A worker started without `RESTACT_ANCESTRY_GUARD` is a broken spawn: it
 //! refuses to start with one stderr line and writes nothing to stdout.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 

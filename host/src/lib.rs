@@ -3062,7 +3062,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // broken spawn and refuses to start (stderr only: stdout carries the response).
     let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
         .map_err(|m| {
-            eprintln!("{m}");
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
             anyhow::anyhow!(m)
         })?;
 
