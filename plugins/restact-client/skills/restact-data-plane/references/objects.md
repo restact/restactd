@@ -61,6 +61,12 @@ the object, subject to the creation rules; on a readable object the caller canno
 no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
 `If-None-Match: *` against an existing value is `412`).
 
+Where a verb makes the write, there is no stored tag to compare, so a precondition is refused: a
+`PUT`/`PATCH`/`POST`/`DELETE` that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`)
+carrying `If-Match` or `If-None-Match` is `400 invalid-input` and the verb does not run. Guard it with
+a version field in the body instead. An accessor-served `GET` (`:get`, `:list`) compares the headers
+with the `ETag` of the verb's output (`412` / `304` / `400` when malformed).
+
 ## Binary values (features `binary-values` / `object-binary`)
 
 A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes; the object's
