@@ -86,8 +86,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
 # `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained
-# C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see `mcp/Cargo.toml`'s WHY comment) —
-# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `mcp/`. Pinned to 1.3.x.
+# C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see the `serde-saphyr` entry in `cli/Cargo.toml`) —
+# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 1.3.x.
 serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"] }
 
 # ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
@@ -254,15 +254,15 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
 # false` + an explicit feature list because we hand-roll `ServerHandler` (no
 # `#[tool]` macros — the tool catalog is a fixed, hand-authored set per D4, not
 # generated) and only need the server + Streamable HTTP server transport, not
-# the client-side transports `mcp/`'s bridge also pulls in. Pinned to the 3.1.x
-# line the ADR cites (3.1.4 resolves at this pin) — the SAME version `mcp/`'s own
-# `rmcp = "=3.1.4"` names. Keep them equal: they are separate targets and Cargo
+# the client-side transports the `restact mcp` bridge (`cli/`) also pulls in. This
+# requirement is a caret range; the lockfile resolves it to the SAME version as `cli/Cargo.toml`'s
+# exact `rmcp = "=3.5.1"`. Keep them equal: they are separate targets and Cargo
 # would happily resolve two majors side by side, which is what the workspace
 # carried until that pin was bumped — two rmcp majors and two copies of the
 # protocol model. `http` (carrying `http::request::Parts`, which
 # `StreamableHttpService` threads into every MCP request's extensions — see
 # `mcp_facet::extract_headers`) unifies to ONE version across the workspace
-# (axum 0.8's `^1` requirement and rmcp 3.1's both resolve to the same `http`
+# (axum 0.8's `^1` requirement and rmcp 3.x's both resolve to the same `http`
 # crate instance), so no separate `http` dependency is declared here — the
 # module reaches the type via `axum::http::request::Parts` (`axum::http` is
 # `pub use http;`).

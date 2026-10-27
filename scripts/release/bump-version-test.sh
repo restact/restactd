@@ -35,22 +35,22 @@ ok "scripts/release/bump-version.sh exists and is executable"
 
 # ---------------------------------------------------------------------------------------------
 # Fixture workspace: root + 3 lockstep members (restactd, restact-cwasm, restact-conformance) +
-# restact-mcp, the Cargo.lock, CHANGELOG.md, and the SDK (its own version, 4 lockfiles, a CHANGELOG).
+# restact (cli), the Cargo.lock, CHANGELOG.md, and the SDK (its own version, 4 lockfiles, a CHANGELOG).
 # mk_fixture DIR WS_VERSION SDK_VERSION
 # ---------------------------------------------------------------------------------------------
 mk_fixture() {
   local d="$1" v="$2" s="$3"
-  mkdir -p "$d/host/cwasm/src" "$d/host/src" "$d/conformance/src" "$d/mcp/src" \
+  mkdir -p "$d/host/cwasm/src" "$d/host/src" "$d/conformance/src" "$d/cli/src" \
     "$d/sdk/rust/src" "$d/scripts/release" \
     "$d/examples/word-count-sdk" "$d/examples/summarize-sdk" "$d/examples/clock-probe-sdk"
-  for c in host/cwasm host conformance mcp; do : > "$d/$c/src/lib.rs"; done
+  for c in host/cwasm host conformance cli; do : > "$d/$c/src/lib.rs"; done
   cp "$SCRIPT_SRC" "$d/scripts/release/bump-version.sh"
   chmod +x "$d/scripts/release/bump-version.sh"
 
   cat > "$d/Cargo.toml" <<TOML
 [workspace]
 resolver = "2"
-members = ["host", "host/cwasm", "conformance", "mcp"]
+members = ["host", "host/cwasm", "conformance", "cli"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]
@@ -86,9 +86,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 TOML
-  cat > "$d/mcp/Cargo.toml" <<TOML
+  cat > "$d/cli/Cargo.toml" <<TOML
 [package]
-name = "restact-mcp"
+name = "restact"
 version.workspace = true
 edition = "2021"
 publish = false
@@ -107,7 +107,7 @@ name = "restact-cwasm"
 version = "$v"
 
 [[package]]
-name = "restact-mcp"
+name = "restact"
 version = "$v"
 
 [[package]]
@@ -467,9 +467,9 @@ check_drift() { # check_drift DESC DIR WORD : --check fails, names WORD, edits n
 D="$(new_fixture drift-member)"
 sed 's/^version.workspace = true$/version = "0.0.0"/' "$D/host/Cargo.toml" > "$D/x" && mv "$D/x" "$D/host/Cargo.toml"
 check_drift "--check fails when a member has its own version (host, even equal to the workspace's)" "$D" "host"
-D="$(new_fixture drift-mcp)"
-sed 's/^version.workspace = true$/version = "0.1.0"/' "$D/mcp/Cargo.toml" > "$D/x" && mv "$D/x" "$D/mcp/Cargo.toml"
-check_drift "--check fails when restact-mcp keeps its own version" "$D" "mcp"
+D="$(new_fixture drift-cli)"
+sed 's/^version.workspace = true$/version = "0.1.0"/' "$D/cli/Cargo.toml" > "$D/x" && mv "$D/x" "$D/cli/Cargo.toml"
+check_drift "--check fails when restact (cli) keeps its own version" "$D" "cli"
 D="$(new_fixture drift-req)"
 sed 's/version = "=0.0.0"/version = "=0.0.1"/' "$D/Cargo.toml" > "$D/x" && mv "$D/x" "$D/Cargo.toml"
 check_drift "--check fails on a stale = requirement" "$D" "restact"

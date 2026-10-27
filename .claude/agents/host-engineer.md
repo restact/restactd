@@ -1,6 +1,6 @@
 ---
 name: host-engineer
-description: Implements Rust changes in the restact workspace — the reference host (host/src/, host/tests/), the conformance runner (conformance/), the guest side (wit/, sdk/, examples/ incl. the js-runner/py-runner TCBs), and the scripts/Makefile wiring that builds them. Dispatch to make test-engineer's failing tests pass for any host, capability, executor, store, auth/policy, discovery or SDK change. Not for the restact-mcp bridge (mcp-engineer) or docs-only work (docs-keeper).
+description: Implements Rust changes in the restact workspace — the reference host (host/src/, host/tests/), the conformance runner (conformance/), the guest side (wit/, sdk/, examples/ incl. the js-runner/py-runner TCBs), and the scripts/Makefile wiring that builds them. Dispatch to make test-engineer's failing tests pass for any host, capability, executor, store, auth/policy, discovery or SDK change. Not for the `restact mcp` bridge (mcp-engineer) or docs-only work (docs-keeper).
 model: sonnet
 maxTurns: 400
 ---
@@ -23,7 +23,7 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
 - `conformance/`, `wit/` (additive only), `sdk/`, `examples/` (example verbs and both runner TCBs).
 - The scripts and Makefile targets that build or run the above.
 
-Out of scope: `mcp/` (mcp-engineer), docs/ADRs (docs-keeper — but see the same-PR rules below),
+Out of scope: `cli/src/mcp/` (mcp-engineer), docs/ADRs (docs-keeper — but see the same-PR rules below),
 writing the failing tests first (test-engineer does that; you make them pass, unweakened).
 
 ## Hard rules

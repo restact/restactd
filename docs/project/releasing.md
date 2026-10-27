@@ -4,7 +4,7 @@ A release is a version bump merged to `main`, then a tag on the merge commit. Th
 
 ## Where the version lives
 
-The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact-mcp`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
+The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
 
 `restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the three SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`) must match it.
 
@@ -41,7 +41,7 @@ make check-version          # the script's own tests, then --check
 3. Merge it when CI is green.
 4. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 5. Approve the workflow's protected environments when the run reaches them.
-6. Once the release exists, refresh the bridge pins: `plugins/tools/update-mcp-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
+6. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 
