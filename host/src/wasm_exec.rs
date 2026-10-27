@@ -29,7 +29,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
-use crate::policy::{parse_verb_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
+use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};

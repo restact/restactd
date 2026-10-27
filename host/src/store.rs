@@ -298,6 +298,21 @@ pub struct DeploymentHistoryEntry {
 }
 
 impl DeploymentRecord {
+    /// The record's authorization policy. Lenient load: an unknown token becomes
+    /// `Subject::Never` (denies, fail-closed). An *empty* persisted action list stays empty,
+    /// deny-all: it can only arise from a corrupt or hand-edited record (the management write
+    /// path rejects an empty list), and denying beats defaulting open (read/execute default to
+    /// `public`, so re-defaulting an empty list would fail OPEN). The owner can still recover via
+    /// `PUT …/policy` since `write` persists its own list (defaulting to `[owner]`).
+    pub fn policy(&self) -> crate::policy::Policy {
+        crate::policy::Policy {
+            owner: self.owner.clone(),
+            read: crate::policy::parse_verb_subjects(&self.read),
+            execute: crate::policy::parse_verb_subjects(&self.execute),
+            write: crate::policy::parse_verb_subjects(&self.write),
+        }
+    }
+
     /// Advance the ADR-0089 history/attribution fields on `self` — a record
     /// already built with today's fields (route/kind/sha256/source_sha256/
     /// source_media_type/etc.) for THIS deploy call — given the record
@@ -1138,6 +1153,42 @@ pub trait Store: Send + Sync {
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         Ok(self.deployments()?.into_iter().find(|r| r.route == route))
     }
+    /// The deployment records whose route sits at or beneath the concrete object `prefix`
+    /// (`prefix:verb`, `prefix/...`), read from the store itself rather than this node's
+    /// registry, so a definition another node deployed is listed before this node has
+    /// loaded it. A superset by design: the caller refines with `concrete_ancestor`. An empty
+    /// prefix lists nothing. The default filters `deployments()` (fine for the in-memory and
+    /// filesystem stores, which hold every record in memory); PostgreSQL overrides it with a
+    /// byte-range scan of the route index.
+    fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        let want = crate::registry::split_segments(prefix).join("/");
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (colon, slash) = (format!("{want}:"), format!("{want}/"));
+        self.deployments_where(&|route| route.starts_with(&colon) || route.starts_with(&slash))
+    }
+
+    /// The registrants of every stored lifecycle hook (`onCreate`/`onChange`/`onDelete`): the
+    /// same source the hooks themselves load from, so a hook a peer node stored counts before
+    /// this node's registry has it. PostgreSQL reads a partial index of the hook routes.
+    fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
+        Ok(self
+            .deployments_where(&|route| {
+                matches!(route.rsplit_once(':').map(|(_, v)| v), Some("onCreate" | "onChange" | "onDelete"))
+            })?
+            .into_iter()
+            .map(|r| r.owner)
+            .collect())
+    }
+
+    /// The records whose route satisfies `keep`, sorted by route. The default of the in-memory
+    /// and filesystem stores, which hold every record already: it filters BEFORE cloning.
+    fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
+        let mut v: Vec<DeploymentRecord> = self.deployments()?.into_iter().filter(|r| keep(&r.route)).collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
+    }
     /// Remove a deployment record by route (the content-addressed blob is left
     /// in place — it may be shared by other verbs).
     fn delete_deployment(&self, route: &str) -> io::Result<()>;
@@ -1821,6 +1872,12 @@ impl Store for MemStore {
         // Sorted by route: a deterministic order so the rebuilt registry is
         // reproducible (a HashMap iterates in a per-process-random order).
         let mut v: Vec<DeploymentRecord> = self.deployments.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
+    }
+    fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
+        let mut v: Vec<DeploymentRecord> =
+            self.deployments.lock_safe().values().filter(|r| keep(&r.route)).cloned().collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
     }
@@ -2668,6 +2725,12 @@ impl Store for FsStore {
         // reproducible across restarts and isolation workers (a HashMap iterates
         // in a per-process-random order).
         let mut v: Vec<DeploymentRecord> = self.manifest.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.route.cmp(&b.route));
+        Ok(v)
+    }
+    fn deployments_where(&self, keep: &dyn Fn(&str) -> bool) -> io::Result<Vec<DeploymentRecord>> {
+        let mut v: Vec<DeploymentRecord> =
+            self.manifest.lock_safe().values().filter(|r| keep(&r.route)).cloned().collect();
         v.sort_by(|a, b| a.route.cmp(&b.route));
         Ok(v)
     }

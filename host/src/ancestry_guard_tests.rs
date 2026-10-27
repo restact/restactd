@@ -564,6 +564,234 @@ async fn a_failed_materialization_rolls_the_deploy_back() {
     }
 }
 
+// ---- definitions listed by the store, not by this node's registry (restact#549) -------------
+
+/// A coupled DELETE removes every definition anchored at the object as the STORE lists them. A
+/// definition deployed through another node that this node's registry has not loaded yet (its
+/// notification lost or late) is removed too.
+#[tokio::test]
+async fn a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loaded() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let node_a = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let t = tag();
+        let obj = format!("{t}/lag");
+        let route = format!("{obj}:act");
+        let r = deploy_js(&node_a, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy on node A: {}", r.text);
+        assert!(node_a.store.deployment(&route).expect("deployment").is_some(), "[{n}] the definition is stored");
+        // The intercept: node B really has not loaded it (else this passes vacuously).
+        let r = raw(&node_b, "GET", &format!("/v1/{route}/code"), Some(&token("carol")), None, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
+        assert!(exists(&node_b, &obj), "[{n}] the anchor object exists (auto-created by the deploy)");
+
+        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        assert!(r.status.is_success(), "[{n}] the owner's delete on node B: {} {}", r.status, r.text);
+        assert!(!exists(&node_b, &obj), "[{n}] the object is gone");
+        assert!(
+            node_b.store.deployment(&route).expect("deployment").is_none(),
+            "[{n}] the definition anchored at the deleted object is gone from the store, though node B's registry never had it"
+        );
+    }
+}
+
+/// The same cascade on one node, where the registry and the store agree: the definition and the
+/// definitions of patterns beneath the object are removed, and a sibling's are not.
+#[tokio::test]
+async fn a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let t = tag();
+        let obj = format!("{t}/one");
+        let sib = format!("{t}/onex");
+        let routes = [format!("{obj}:act"), format!("{obj}/{{id}}:act"), format!("{sib}:act")];
+        for route in &routes {
+            let r = deploy_js(&st, "carol", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy {route}: {}", r.text);
+        }
+        let r = raw(&st, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        assert!(r.status.is_success(), "[{n}] delete: {} {}", r.status, r.text);
+        assert!(st.store.deployment(&routes[0]).expect("deployment").is_none(), "[{n}] the bound definition is removed");
+        assert!(st.store.deployment(&routes[1]).expect("deployment").is_none(), "[{n}] the pattern beneath the object is removed");
+        assert!(st.store.deployment(&routes[2]).expect("deployment").is_some(), "[{n}] a sibling object's definition stays");
+    }
+}
+
+/// `Store::deployments_anchored_under` on every backend: a route at or beneath the object, a
+/// superset the caller refines by anchor, and never a sibling that merely shares the prefix.
+#[test]
+fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let routes = [
+            format!("{t}/x:a"),
+            format!("{t}/x/{{id}}:b"),
+            format!("{t}/x/{{id}}/sub/{{id}}:c"),
+            format!("{t}/x/lit:d"),
+            format!("{t}/x/lit/{{id}}:e"),
+            format!("{t}/xy:f"),
+            format!("{t}/xy/{{id}}:g"),
+            ":h".to_string(),
+            "{id}:i".to_string(),
+        ];
+        for r in &routes {
+            let rec = serde_json::from_value(serde_json::json!({
+                "route": r, "kind": "action", "sha256": "deadbeef",
+                "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .expect("record");
+            b.store.put_deployment(&rec).expect("put");
+        }
+        let listed = |p: &str| {
+            let mut v: Vec<String> = b.store.deployments_anchored_under(p).expect("list").into_iter().map(|r| r.route).collect();
+            v.sort();
+            v
+        };
+        let x = format!("{t}/x");
+        // The cascade's refinement: anchored exactly at the object.
+        let anchored = |p: &str| -> Vec<String> {
+            let mut v: Vec<String> = crate::registry::anchored_at(b.store.deployments_anchored_under(p).expect("list"), p)
+                .into_iter()
+                .map(|r| r.route)
+                .collect();
+            v.sort();
+            v
+        };
+        let anchored_x = anchored(&x);
+        let mut want = vec![routes[0].clone(), routes[1].clone(), routes[2].clone()];
+        want.sort();
+        assert_eq!(anchored_x, want, "[{n}] exactly the definitions anchored at x");
+        let lit = format!("{t}/x/lit");
+        let at_lit = anchored(&lit);
+        let mut want = vec![routes[3].clone(), routes[4].clone()];
+        want.sort();
+        assert_eq!(at_lit, want, "[{n}] x/lit's own definitions");
+        assert_eq!(listed(&format!("{t}/xy")).len(), 2, "[{n}] the sibling's own definitions");
+        assert!(listed(&format!("{t}/x/none")).is_empty(), "[{n}]");
+        assert!(listed("").is_empty(), "[{n}] unbound and leading-wildcard definitions have no anchor");
+        // At or below x (the creation guard's walk) includes the deeper anchors but not the sibling.
+        assert_eq!(listed(&x).len(), 5, "[{n}] everything routed beneath x, none of xy");
+        for r in &routes {
+            b.store.delete_deployment(r).expect("cleanup");
+        }
+    }
+}
+
+/// The registrants whose lifecycle hooks a process-isolation worker may charge come from the same
+/// source as the hooks the worker loads, the store: a hook a peer stored and this node's registry
+/// has not loaded yet still names its registrant. A non-hook verb's owner does not.
+#[test]
+fn the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded() {
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let (peer, other) = (format!("peer{t}").replace('/', "_"), format!("other{t}").replace('/', "_"));
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let put = |route: String, owner: &str| {
+            let rec = serde_json::from_value(serde_json::json!({
+                "route": route, "kind": "action", "sha256": "deadbeef", "owner": owner,
+                "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .expect("record");
+            b.store.put_deployment(&rec).expect("put");
+        };
+        put(format!("{t}/hooked:onChange"), &peer);
+        put(format!("{t}/hooked:act"), &other);
+        let owners = exec.hook_owners();
+        assert!(owners.contains(&peer), "[{n}] the stored hook's registrant is listed: {owners:?}");
+        assert!(!owners.contains(&other), "[{n}] a registrant of a non-hook verb is not: {owners:?}");
+        for r in [format!("{t}/hooked:onChange"), format!("{t}/hooked:act")] {
+            b.store.delete_deployment(&r).expect("cleanup");
+        }
+    }
+}
+
+/// The cascade removes only what is anchored at the deleted object. Definitions anchored at a
+/// different object beneath it (`X/lit`) stay, and a foreign owner's definition there does not
+/// refuse the delete.
+#[tokio::test]
+async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let node = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let t = tag();
+        let obj = format!("{t}/tree");
+        let own = format!("{obj}:act");
+        let others = [format!("{obj}/lit:v"), format!("{obj}/lit/{{id}}:v")];
+        let r = deploy_js(&before, "carol", &format!("verb={own}&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] carol's deploy: {}", r.text);
+        for route in &others {
+            let r = deploy_js(&before, "dave", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy {route}: {}", r.text);
+        }
+        seed(&before, &obj, Some("carol"));
+        let r = raw(&node, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        assert!(r.status.is_success(), "[{n}] carol may delete her object; dave's verbs at X/lit are not hers to remove and not hers to be refused over: {} {}", r.status, r.text);
+        assert!(node.store.deployment(&own).expect("deployment").is_none(), "[{n}] the definition anchored at the object is removed");
+        for route in &others {
+            assert!(node.store.deployment(route).expect("deployment").is_some(), "[{n}] {route} is anchored at another object and stays");
+        }
+    }
+}
+
+/// Negative: the store-side listing does not widen what a DELETE may remove. A definition anchored
+/// at the object that the caller may not write still refuses the whole delete, whether or not this
+/// node's registry had loaded it.
+#[tokio::test]
+async fn a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_not_remove() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let node_b = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let t = tag();
+        let obj = format!("{t}/own");
+        // Dave's pattern definition predates the coupled mode: its anchor was never created. Carol's
+        // object is then stored at that anchor.
+        let route = format!("{obj}/{{id}}:act");
+        let r = deploy_js(&before, "dave", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy: {}", r.text);
+        seed(&before, &obj, Some("carol"));
+        let r = raw(&node_b, "GET", &format!("/v1/{t}/own/7:act/code"), Some(&token("dave")), None, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
+        let r = raw(&node_b, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] carol may not remove dave's verb, so the delete is refused: {}", r.text);
+        assert!(exists(&node_b, &obj), "[{n}] the object stays");
+        assert!(node_b.store.deployment(&route).expect("deployment").is_some(), "[{n}] and so does dave's definition");
+    }
+}
+
+/// The ancestor-creation check reads definitions from the store too: a foreign orphan definition
+/// that this node's registry has not loaded still refuses the creation of its anchor.
+#[tokio::test]
+async fn the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let x = format!("{t}/lagp");
+        let node_b = state(b.store.clone(), Cfg::STRICT, Some(&runner));
+        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let route = format!("{x}/{{id}}:v");
+        let r = deploy_js(&before, "alice", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        assert!(!exists(&before, &x), "[{n}] the fixture is an orphan: its anchor is absent");
+        let r = raw(&node_b, "GET", &format!("/v1/{x}/7:v/code"), Some(&token("alice")), None, "").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] node B's registry must lack the definition: {}", r.text);
+        let r = put_json(&node_b, "bob", &x).await;
+        assert_claim(&r, &x, &format!("[{n}] bob creates the anchor of a definition node B has not loaded"));
+        assert!(!exists(&node_b, &x), "[{n}] nothing stored");
+        assert_eq!(put_json(&node_b, "alice", &x).await.status, StatusCode::NO_CONTENT, "[{n}] control: the definition's owner may create it");
+    }
+}
+
 // ---- definitions (coupled modes only) -------------------------------------------------------
 
 #[tokio::test]

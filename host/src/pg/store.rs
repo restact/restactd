@@ -406,6 +406,56 @@ impl Store for PgStore {
         })
     }
 
+    fn deployments_anchored_under(&self, prefix: &str) -> io::Result<Vec<DeploymentRecord>> {
+        let want = crate::registry::split_segments(prefix).join("/");
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Two bytewise ranges (`want:` and `want/`) over the `text_pattern_ops` route index,
+        // so the scan is bounded to the object's own subtree on a large table.
+        let pool = self.backend.pool();
+        let colon = format!("{want}:");
+        let slash = format!("{want}/");
+        // `want` is non-empty, so both prefixes have an upper bound.
+        let (Some(colon_hi), Some(slash_hi)) = (prefix_upper_bound(&colon), prefix_upper_bound(&slash)) else {
+            return Ok(Vec::new());
+        };
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT record FROM deployments \
+                 WHERE (route ~>=~ $1 AND route ~<~ $2) OR (route ~>=~ $3 AND route ~<~ $4) \
+                 ORDER BY route",
+            )
+            .bind(&colon)
+            .bind(&colon_hi)
+            .bind(&slash)
+            .bind(&slash_hi)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for v in rows {
+                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn lifecycle_hook_owners(&self) -> io::Result<std::collections::HashSet<String>> {
+        // Reads the partial index `deployments_hook_routes` (migration 0008): only hook routes.
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let owners: Vec<Option<String>> = sqlx::query_scalar(
+                "SELECT DISTINCT record->>'owner' FROM deployments \
+                 WHERE route ~ ':(onCreate|onChange|onDelete)$'",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(owners.into_iter().map(|o| o.unwrap_or_else(|| "anonymous".to_string())).collect())
+        })
+    }
+
     fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
         // Indexed point lookup on the PK (review P-H1): the per-route cross-node reload
         // fetches one row instead of scanning + deserializing the whole table per node.
