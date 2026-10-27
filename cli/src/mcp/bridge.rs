@@ -2841,7 +2841,7 @@ mod tests {
     /// template (`ws/{id}:rowCreate` — exactly what a real ws-engine host does), but the
     /// caller passes the CONCRETE route it actually wants
     /// (`ws/m11fixture:rowCreate`, matching `scripts/smoke-workspace.sh`'s working
-    /// shape). `kind_for_route`'s template-aware match resolves the kind (action ->
+    /// shape). `resolve_route_kind`'s template-aware match resolves the kind (action ->
     /// POST) without the caller ever spelling the literal template, and the request
     /// that reaches the host carries the CONCRETE path — never the template, never a
     /// percent-encoded `{id}` (that was the second half of the original bug: forwarding

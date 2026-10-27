@@ -32,12 +32,12 @@ forwards (runs-as-caller end to end). The mapping it implements:
 The protocol-generic HTTP client lives in the `restact` library (`cli/`, package `restact`), which has no rmcp in its
 dependency tree. `cli/src/host.rs` is `HostClient` (discover, invoke, objects, deploy, verb properties, blobs,
 registrations, the feature constants), `cli/src/discovery.rs` the discovery model, `cli/src/problem.rs` the RFC 9457
-parsing, `cli/src/route.rs` the route rules plus `kind_for_route` over `CatalogEntry`s, and `cli/src/testing.rs`
+parsing, `cli/src/route.rs` the route rules plus `resolve_route_kind` over `CatalogEntry`s, and `cli/src/testing.rs`
 the request-capturing mock host (feature `testing`, off by default, `#[doc(hidden)]`; this crate's own tests turn
 it on). The `mcp` module keeps everything MCP-specific: `cli/src/mcp/route.rs` wraps the core's checks in
 `invalid_params` errors that name the bridge's tools, `problem.rs` is `ProblemExt::into_tool_error`,
 `bearer.rs` reads the caller's bearer off the rmcp request extensions and hands it to
-`HostClient::with_bearer`, and `Catalog::kind_for_route` calls the core's free function. A protocol-level
+`HostClient::with_bearer`, and `Catalog::resolve_route_kind` calls the core's free function. A protocol-level
 change (a new host call, a discovery field, a route rule) goes in `cli/`; the tool that exposes it goes in `cli/src/mcp/`. The bridge's own files are `mod.rs` (startup), `config.rs`
 (the `RESTACT_MCP_*` environment), `target.rs` (the default host and bearer from the selected context),
 `bridge.rs`, `tools.rs`, `transport.rs` and the rest.

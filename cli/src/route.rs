@@ -23,7 +23,7 @@
 //!   channel and has a dedicated call), no `%`, `\`, control character or dot segment.
 //!
 //! The module also holds the route-to-kind lookup over a discovery catalog
-//! ([`kind_for_route`]), which decides the HTTP method for a route the caller only has as text.
+//! ([`resolve_route_kind`]), which decides the HTTP method for a route the caller only has as text.
 
 use crate::discovery::VerbKind;
 
@@ -215,19 +215,6 @@ fn kind_word(kind: VerbKind) -> &'static str {
     match kind {
         VerbKind::Function => "function",
         VerbKind::Action => "action",
-    }
-}
-
-/// [`resolve_route_kind`] for callers that only need the kind: a conflict reads as `None`,
-/// the same as no match. A caller that must tell the two apart uses [`resolve_route_kind`].
-pub fn kind_for_route<'a>(
-    entries: impl IntoIterator<Item = &'a CatalogEntry>,
-    host: usize,
-    route: &str,
-) -> Option<VerbKind> {
-    match resolve_route_kind(entries, host, route) {
-        RouteKind::Kind(kind) => Some(kind),
-        _ => None,
     }
 }
 
