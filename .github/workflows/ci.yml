@@ -475,6 +475,8 @@ jobs:
       # trips at the cap on both planes (the only quota-enforcement coverage).
       - name: per-tenant quota gate
         run: bash scripts/quota-test.sh
+      - name: failed deploys are debited
+        run: bash scripts/quota-deploy-test.sh
       # Process-isolation worker boundary: fuel consumed in a worker subprocess is
       # debited to the parent's quota ledger (the only worker-boundary fuel coverage).
       - name: process-isolation worker fuel debiting
