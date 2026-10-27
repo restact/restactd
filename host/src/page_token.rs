@@ -199,6 +199,14 @@ pub(crate) fn server_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
     Ok(PageTokenKey::from_bytes(&k))
 }
 
+/// A key drawn for one process and stored nowhere, for a command that opens a store read-only and
+/// mints and checks no page token (`restactd audit ancestry`).
+pub(crate) fn ephemeral_key() -> anyhow::Result<PageTokenKey> {
+    let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut fresh[..]).map_err(|e| anyhow::anyhow!("page-token key: random source: {e}"))?;
+    Ok(PageTokenKey::from_bytes(&fresh))
+}
+
 /// The isolation worker's key: load only, never create. Absent is an error.
 pub(crate) fn worker_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
     match store.load_page_token_key().map_err(|e| anyhow::anyhow!("page-token key: {e}"))? {

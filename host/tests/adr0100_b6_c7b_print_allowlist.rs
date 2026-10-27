@@ -141,7 +141,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd token mint: {msg}")"#, "token mint refusal line (restact#505), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd checkpoint: {msg}")"#, "checkpoint failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd restore: {msg}")"#, "restore failure line (restact#522), a one-shot subcommand with no subscriber"),
-    ("src/cli.rs", r#"eprintln!("restactd audit: {w}")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
+    ("src/cli/audit.rs", r#"eprintln!("restactd audit: warning: RESTACT_ADMIN_REOWN refused: {reason}; no owner is marked exempt")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     (
         "src/lib.rs",
@@ -325,7 +325,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/cli.rs", r#"print!("{}", e.render())"#, "clap help and version output"),
     ("src/cli.rs", r#"println!("{token}")"#, "token mint output: the token alone on stdout (restact#505)"),
     ("src/cli.rs", r#"println!("{json}")"#, "token mint --json output (restact#505)"),
-    ("src/cli.rs", r#"println!("{l}")"#, "audit ancestry findings and done line, escaped (restact#392)"),
+    ("src/cli/audit.rs", "let stdout = std::io::stdout();", "audit ancestry findings and done line, streamed and escaped (restact#392)"),
     ("src/cli.rs", r#"println!("{snapshot}")"#, "checkpoint output: the snapshot path alone on stdout (restact#522)"),
     ("src/cli.rs", r#"println!("{checkpoint_json}")"#, "checkpoint --json output (restact#522)"),
     ("src/cli.rs", r#"println!("{previous}")"#, "restore output: the previous state's path alone on stdout (restact#522)"),

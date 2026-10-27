@@ -4,31 +4,41 @@
 //! 1. claimed ancestors: a stored object with a descendant another principal owns, judged by the
 //!    guard's own rule ([`probe_row_is_foreign`]);
 //! 2. precedence changes: same-level pattern pairs ADR-0118 D8 may resolve differently
-//!    ([`Registry::precedence_changes`], also the boot line's count);
+//!    ([`Registry::for_each_precedence_change`]);
 //! 3. orphan definitions: a definition whose anchor object is absent or owned by someone else
 //!    (the guard's own predicate, [`anchor_owned_by`]).
 //!
-//! Nothing here writes. Every stored string is escaped with [`escape_field`] before it is printed.
+//! Items 1 and 3 are the ancestor-creation guard's (ADR-0118 D2): they are in scope only when the
+//! audit's own environment turns the guard on, and orphans only under a coupled binding mode (D3).
+//! Item 2 applies in every configuration. State that this host's own startup bootstrap writes,
+//! byte for byte, is listed as `host-bootstrap` and not counted.
+//!
+//! Nothing here writes to the store. Every stored string is escaped with [`escape_field`] before
+//! it is printed; the text this module writes itself is not. Lines go to `out` as they are
+//! produced, so a store with many precedence changes is never held in memory.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
 
-use crate::ancestry_guard::anchor_owned_by;
+use crate::ancestry_guard::{anchor_owned_by, AncestryGuard};
 use crate::auth::Principal;
+use crate::bootstrap::Seeds;
 use crate::egress::escape_field;
 use crate::policy::Subject;
 use crate::provenance;
-use crate::registry::{PrecedencePair, Registry};
-use crate::store::{probe_row_is_foreign, Store};
+use crate::registry::Registry;
+use crate::store::{probe_row_is_foreign, DeploymentRecord, Store};
 use crate::wasm_exec::is_addressable_object_path;
 
 /// Whether the ancestor was created after, before, or at an undetermined time relative to its
-/// foreign descendants. Advisory: it rests on one-second wall-clock stamps.
+/// foreign descendants (advisory: it rests on one-second wall-clock stamps), or is state this
+/// host's own bootstrap writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     After,
     Before,
     Unknown,
+    HostBootstrap,
 }
 
 impl Class {
@@ -37,6 +47,7 @@ impl Class {
             Class::After => "after",
             Class::Before => "before",
             Class::Unknown => "unknown",
+            Class::HostBootstrap => "host-bootstrap",
         }
     }
 }
@@ -55,6 +66,15 @@ pub(crate) struct Claim {
     pub verbs: usize,
     /// An operator owner (`RESTACT_ADMIN_REOWN`) matches: listed, not counted.
     pub exempt: bool,
+    /// The first item (the ancestor, else a descendant) that is not what bootstrap writes, named
+    /// when some other member of the claim is.
+    pub mismatch: Option<String>,
+}
+
+impl Claim {
+    fn counted(&self) -> bool {
+        !self.exempt && self.class != Class::HostBootstrap
+    }
 }
 
 /// A same-level pair and the three winners it names.
@@ -75,77 +95,108 @@ pub(crate) struct Orphan {
     pub owner: String,
     /// `None` when the anchor object is absent, else the anchor's owner.
     pub anchor_owner: Option<Option<String>>,
+    /// The verb and its anchor are what this host's bootstrap writes: listed, not counted.
+    pub bootstrap: bool,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Report {
-    pub claims: Vec<Claim>,
-    pub flips: Vec<Flip>,
-    pub orphans: Vec<Orphan>,
+/// What a finished audit counts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub claims: usize,
+    pub flips: u64,
+    pub orphans: usize,
 }
 
-impl Report {
-    /// Claims that count: an operator-owned ancestor is by design no squat.
-    pub fn counted_claims(&self) -> usize {
-        self.claims.iter().filter(|c| !c.exempt).count()
-    }
-
+impl Summary {
     pub fn has_findings(&self) -> bool {
-        self.counted_claims() > 0 || !self.flips.is_empty() || !self.orphans.is_empty()
+        self.claims > 0 || self.flips > 0 || self.orphans > 0
+    }
+}
+
+impl Claim {
+    fn line(&self) -> String {
+        let a = escape_field(&self.ancestor);
+        let owner = escape_field(self.owner.as_deref().unwrap_or("(none)"));
+        let mut l = format!(
+            "ancestry-audit: claimed ancestor {a} owner {owner} class {}: {} descendants, {} other owners",
+            self.class.as_str(),
+            self.descendants,
+            self.other_owners
+        );
+        if self.verbs > 0 {
+            l.push_str(&format!(", hosts {} verbs", self.verbs));
+        }
+        if self.class == Class::HostBootstrap {
+            l.push_str(", written by this host's bootstrap (not counted)");
+        } else if self.exempt {
+            l.push_str(", exempt (operator-owned, not counted)");
+        } else {
+            l.push_str(&format!("; remedy: POST /admin/reown on {a}"));
+        }
+        if let Some(m) = &self.mismatch {
+            l.push_str(&format!("; differs from what this host's bootstrap writes: {}", escape_field(m)));
+        }
+        l
+    }
+}
+
+impl Flip {
+    fn line(&self) -> String {
+        format!(
+            "ancestry-audit: precedence {} vs {}: deploy-order {}, route-order {}, D8 {} (ADR-0118 D8: the leftmost literal wins)",
+            escape_field(&self.first),
+            escape_field(&self.second),
+            self.deploy_order_text(),
+            self.route_order_text(),
+            escape_field(&self.d8)
+        )
     }
 
-    /// The `ancestry-audit:` lines, ending with the done line.
-    pub fn lines(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for c in &self.claims {
-            let a = escape_field(&c.ancestor);
-            let owner = escape_field(c.owner.as_deref().unwrap_or("(none)"));
-            let mut l = format!(
-                "ancestry-audit: claimed ancestor {a} owner {owner} class {}: {} descendants, {} other owners",
-                c.class.as_str(),
-                c.descendants,
-                c.other_owners
-            );
-            if c.verbs > 0 {
-                l.push_str(&format!(", hosts {} verbs", c.verbs));
-            }
-            if c.exempt {
-                l.push_str(", exempt (operator-owned, not counted)");
-            } else {
-                l.push_str(&format!("; remedy: POST /admin/reown on {a}"));
-            }
-            out.push(l);
-        }
-        for f in &self.flips {
-            out.push(format!(
-                "ancestry-audit: precedence {} vs {}: deploy-order {}, route-order {}, D8 {} (ADR-0118 D8: the leftmost literal wins)",
-                escape_field(&f.first),
-                escape_field(&f.second),
-                escape_field(&f.deploy_order),
-                escape_field(&f.route_order),
-                escape_field(&f.d8)
-            ));
-        }
-        for o in &self.orphans {
-            let route = escape_field(&o.route);
-            let anchor = escape_field(&o.anchor);
-            let why = match &o.anchor_owner {
-                None => "the anchor object is absent".to_string(),
-                Some(a) => format!("the anchor is owned by {}", escape_field(a.as_deref().unwrap_or("(none)"))),
-            };
-            out.push(format!(
-                "ancestry-audit: orphan definition {route} owner {}: {why}; remedy: POST /admin/reown on {anchor}, with subtree for a definition below it",
-                escape_field(&o.owner)
-            ));
-        }
-        out.push(format!(
-            "ancestry-audit: done ({} claimed ancestors, {} precedence changes, {} orphan definitions)",
-            self.counted_claims(),
-            self.flips.len(),
-            self.orphans.len()
-        ));
-        out
+    // A winner is a stored route (escaped); a tie or an unknown is text this module writes.
+    fn deploy_order_text(&self) -> String {
+        winner_text(&self.deploy_order, &self.first, &self.second)
     }
+
+    fn route_order_text(&self) -> String {
+        winner_text(&self.route_order, &self.first, &self.second)
+    }
+}
+
+fn winner_text(w: &str, first: &str, second: &str) -> String {
+    if w == first || w == second {
+        escape_field(w).into_owned()
+    } else {
+        w.to_string()
+    }
+}
+
+impl Orphan {
+    fn line(&self) -> String {
+        let route = escape_field(&self.route);
+        let anchor = escape_field(&self.anchor);
+        let why = match &self.anchor_owner {
+            None => "the anchor object is absent".to_string(),
+            Some(a) => format!("the anchor is owned by {}", escape_field(a.as_deref().unwrap_or("(none)"))),
+        };
+        let owner = escape_field(&self.owner);
+        if self.bootstrap {
+            format!("ancestry-audit: orphan definition {route} owner {owner} class host-bootstrap: {why}; written by this host's bootstrap (not counted)")
+        } else {
+            format!("ancestry-audit: orphan definition {route} owner {owner}: {why}; remedy: POST /admin/reown on {anchor}, with subtree for a definition below it")
+        }
+    }
+}
+
+fn done_line(s: &Summary) -> String {
+    format!(
+        "ancestry-audit: done ({} claimed ancestors, {} precedence changes, {} orphan definitions)",
+        s.claims, s.flips, s.orphans
+    )
+}
+
+/// Why the guard does not apply, for the one note the audit prints then.
+fn guard_off_note() -> &'static str {
+    "ancestry-audit: note: the ancestor-creation guard (ADR-0118 D2) is off in this environment (it needs authentication and either a coupled RESTACT_OBJECT_BINDING mode or RESTACT_POLICY_INHERITANCE), so claimed ancestors and orphan definitions are not listed or counted; run the audit with the server's environment"
 }
 
 /// `$provenance.created.at` as stored: a fixed-width UTC RFC 3339 stamp, which orders as text. Any
@@ -191,88 +242,202 @@ pub(crate) fn classify(ancestor: Option<&str>, descendants: &[Option<String>]) -
 struct Row {
     owner: Option<String>,
     created: Option<String>,
+    /// Exactly what bootstrap writes at this path.
+    bootstrap: bool,
 }
 
-/// Run the three items. `operators` are the `RESTACT_ADMIN_REOWN` matchers (empty: none).
-pub(crate) fn audit(store: &dyn Store, registry: &Registry, operators: &[Subject]) -> io::Result<Report> {
-    let mut paths: Vec<String> = store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
-    paths.sort();
-    let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
-    for p in &paths {
-        let attrs = store.get_attrs(p)?;
-        rows.insert(p, Row { owner: attrs.get("$owner").cloned(), created: created_at(&attrs) });
-    }
+/// An owner that is the anonymous principal: an open host stores none, an authenticated host
+/// stores the reserved subject. The guard's own probe treats both alike.
+fn anonymous(owner: Option<&String>) -> bool {
+    owner.is_none_or(|o| o == "anonymous")
+}
 
-    // Claims: every stored ancestor of every object, judged by the guard's rule.
-    #[derive(Default)]
-    struct Acc {
-        stamps: Vec<Option<String>>,
-        owners: BTreeSet<Option<String>>,
+/// Does the stored object equal what bootstrap writes at `path`: anonymous, the expected user
+/// attributes and no system key beyond the owner and the provenance?
+fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, String>) -> bool {
+    let Some(want) = seeds.objects.get(path) else { return false };
+    if !anonymous(attrs.get("$owner")) {
+        return false;
     }
-    let mut acc: BTreeMap<&str, Acc> = BTreeMap::new();
-    for (path, row) in &rows {
-        let mut end = 0;
-        while let Some(i) = path[end..].find('/') {
-            end += i;
-            let ancestor = &path[..end];
-            end += 1;
-            let Some(a) = rows.get(ancestor) else { continue };
-            if probe_row_is_foreign(row.owner.as_ref(), a.owner.as_deref()) {
-                let e = acc.entry(ancestor).or_default();
-                e.stamps.push(row.created.clone());
-                e.owners.insert(row.owner.clone());
+    let mut user = 0;
+    for (k, v) in attrs {
+        if k.starts_with('$') {
+            if k != "$owner" && k != "$provenance" {
+                return false;
             }
+        } else if want.get(k) == Some(v) {
+            user += 1;
+        } else {
+            return false;
         }
     }
-    let defs = registry.all_definitions();
-    let mut claims = Vec::new();
-    for (ancestor, e) in acc {
-        let row = &rows[ancestor];
-        let exempt = row.owner.as_deref().is_some_and(|o| {
-            let p = Principal { subject: Some(o.to_string()), ..Principal::default() };
-            operators.iter().any(|s| s.matches(&p, ""))
-        });
-        claims.push(Claim {
-            ancestor: ancestor.to_string(),
-            owner: row.owner.clone(),
-            class: classify(row.created.as_deref(), &e.stamps),
-            descendants: e.stamps.len(),
-            other_owners: e.owners.len(),
-            verbs: defs.iter().filter(|(_, anchor, _)| anchor == ancestor).count(),
-            exempt,
-        });
+    user == want.len()
+}
+
+/// A stored deployment, as far as the audit reads it.
+struct Deployed {
+    created_at: u64,
+    owner: String,
+    media: String,
+    sha256: String,
+    source_sha256: Option<String>,
+}
+
+/// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
+/// of its route (`{name}` for `{id}`) is found by the registry's rendering of it.
+fn deployed(store: &dyn Store) -> io::Result<HashMap<String, Deployed>> {
+    let mut m = HashMap::new();
+    for r in store.deployments()? {
+        let DeploymentRecord { route, created_at_unix, owner, source_media_type, sha256, source_sha256, .. } = r;
+        m.insert(crate::registry::canonical_route(&route), Deployed { created_at: created_at_unix, owner, media: source_media_type, sha256, source_sha256 });
+    }
+    Ok(m)
+}
+
+/// Run the three items, writing the `ancestry-audit:` lines to `out`. `operators` are the
+/// `RESTACT_ADMIN_REOWN` matchers (empty: none); `guard` is the audit's own computation of
+/// ADR-0118 D2; `seeds` is what this host's bootstrap would write.
+pub(crate) fn audit(
+    store: &dyn Store,
+    registry: &Registry,
+    operators: &[Subject],
+    guard: AncestryGuard,
+    seeds: &Seeds,
+    out: &mut dyn Write,
+) -> io::Result<Summary> {
+    let mut summary = Summary::default();
+    if !guard.is_on() {
+        writeln!(out, "{}", guard_off_note())?;
+    }
+    let mut stored: Option<HashMap<String, Deployed>> = None;
+
+    // Claims: every stored ancestor of every object, judged by the guard's rule.
+    if guard.is_on() {
+        let mut paths: Vec<String> = store.list_objects()?.into_iter().filter(|p| is_addressable_object_path(p)).collect();
+        paths.sort();
+        let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
+        for p in &paths {
+            let attrs = store.get_attrs(p)?;
+            let bootstrap = is_bootstrap_object(seeds, p, &attrs);
+            rows.insert(p, Row { owner: attrs.get("$owner").cloned(), created: created_at(&attrs), bootstrap });
+        }
+        #[derive(Default)]
+        struct Acc {
+            stamps: Vec<Option<String>>,
+            owners: BTreeSet<Option<String>>,
+            /// The first foreign descendant that is not what bootstrap writes.
+            stray: Option<String>,
+            /// Some descendant is what bootstrap writes.
+            seeded: bool,
+        }
+        let mut acc: BTreeMap<&str, Acc> = BTreeMap::new();
+        for (path, row) in &rows {
+            let mut end = 0;
+            while let Some(i) = path[end..].find('/') {
+                end += i;
+                let ancestor = &path[..end];
+                end += 1;
+                let Some(a) = rows.get(ancestor) else { continue };
+                if probe_row_is_foreign(row.owner.as_ref(), a.owner.as_deref()) {
+                    let e = acc.entry(ancestor).or_default();
+                    e.stamps.push(row.created.clone());
+                    e.owners.insert(row.owner.clone());
+                    if row.bootstrap {
+                        e.seeded = true;
+                    } else if e.stray.is_none() {
+                        e.stray = Some(path.to_string());
+                    }
+                }
+            }
+        }
+        let defs = registry.all_definitions();
+        let mut claims = Vec::new();
+        for (ancestor, e) in acc {
+            let row = &rows[ancestor];
+            let exempt = row.owner.as_deref().is_some_and(|o| {
+                let p = Principal { subject: Some(o.to_string()), ..Principal::default() };
+                operators.iter().any(|s| s.matches(&p, ""))
+            });
+            // The first thing in the claim that bootstrap did not write, if the rest of it is.
+            let stray = if !row.bootstrap { Some(ancestor.to_string()) } else { e.stray.clone() };
+            let all_seeded = stray.is_none();
+            let some_seeded = row.bootstrap || e.seeded;
+            claims.push(Claim {
+                ancestor: ancestor.to_string(),
+                owner: row.owner.clone(),
+                class: if all_seeded { Class::HostBootstrap } else { classify(row.created.as_deref(), &e.stamps) },
+                descendants: e.stamps.len(),
+                other_owners: e.owners.len(),
+                verbs: defs.iter().filter(|(_, anchor, _)| anchor == ancestor).count(),
+                exempt,
+                mismatch: if some_seeded { stray } else { None },
+            });
+        }
+        for c in &claims {
+            writeln!(out, "{}", c.line())?;
+            summary.claims += usize::from(c.counted());
+        }
+        drop(defs);
     }
 
-    // Precedence changes, with the deploy-order winner read from the stored records.
-    let mut flips = Vec::new();
-    for PrecedencePair { first, second, d8, earlier_rule } in registry.precedence_changes() {
-        let stamp = |route: &str| -> io::Result<Option<u64>> { Ok(store.deployment(route)?.map(|r| r.created_at_unix)) };
-        let deploy_order = match earlier_rule.clone() {
+    // Precedence changes, with the deploy-order winner read from the stored records. Streamed.
+    registry.for_each_precedence_change(|pair| -> io::Result<()> {
+        let map = stored_map(&mut stored, store)?;
+        let stamp = |route: &str| map.get(route).map(|r| r.created_at);
+        let deploy_order = match pair.earlier_rule.clone() {
             Some(w) => w,
-            None => match (stamp(&first)?, stamp(&second)?) {
-                (Some(a), Some(b)) if a > b => first.clone(),
-                (Some(a), Some(b)) if b > a => second.clone(),
+            None => match (stamp(&pair.first), stamp(&pair.second)) {
+                (Some(a), Some(b)) if a > b => pair.first.clone(),
+                (Some(a), Some(b)) if b > a => pair.second.clone(),
                 (Some(_), Some(_)) => "tie (deployed in the same second)".to_string(),
                 _ => "unknown (a native verb has no deploy time)".to_string(),
             },
         };
         // The route-sorted manifest: the later route wins a tie of literal counts.
-        let route_order = earlier_rule.unwrap_or_else(|| second.clone());
-        flips.push(Flip { first, second, deploy_order, route_order, d8 });
-    }
+        let route_order = pair.earlier_rule.clone().unwrap_or_else(|| pair.second.clone());
+        let flip = Flip { first: pair.first, second: pair.second, deploy_order, route_order, d8: pair.d8 };
+        writeln!(out, "{}", flip.line())?;
+        summary.flips += 1;
+        Ok(())
+    })?;
 
-    // Orphan definitions.
-    let mut orphans = Vec::new();
-    for (route, anchor, owner) in defs {
-        let attrs = store.get_attrs(&anchor)?;
-        if !anchor_owned_by(&attrs, &owner) {
-            let anchor_owner = (!attrs.is_empty()).then(|| attrs.get("$owner").cloned());
-            orphans.push(Orphan { route, anchor, owner, anchor_owner });
+    // Orphan definitions: the guard's own scope is stored objects and, under a coupled binding
+    // mode, definitions (D3).
+    if guard == AncestryGuard::ObjectsAndDefinitions {
+        let map = stored_map(&mut stored, store)?;
+        let mut orphans = Vec::new();
+        for (route, anchor, owner) in registry.all_definitions() {
+            let attrs = store.get_attrs(&anchor)?;
+            if !anchor_owned_by(&attrs, &owner) {
+                let anchor_owner = (!attrs.is_empty()).then(|| attrs.get("$owner").cloned());
+                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &route, &owner);
+                orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
+            }
+        }
+        orphans.sort_by(|a, b| a.route.cmp(&b.route));
+        for o in &orphans {
+            writeln!(out, "{}", o.line())?;
+            summary.orphans += usize::from(!o.bootstrap);
         }
     }
-    orphans.sort_by(|a, b| a.route.cmp(&b.route));
 
-    Ok(Report { claims, flips, orphans })
+    writeln!(out, "{}", done_line(&summary))?;
+    Ok(summary)
+}
+
+fn stored_map<'a>(slot: &'a mut Option<HashMap<String, Deployed>>, store: &dyn Store) -> io::Result<&'a HashMap<String, Deployed>> {
+    if slot.is_none() {
+        *slot = Some(deployed(store)?);
+    }
+    slot.as_ref().ok_or_else(|| io::Error::other("deployments unread"))
+}
+
+/// Is the stored verb at `route` the one bootstrap deploys there: anonymous, the same media type
+/// and the same content hash as the configured file?
+fn is_bootstrap_verb(seeds: &Seeds, stored: &HashMap<String, Deployed>, route: &str, owner: &str) -> bool {
+    let (Some((media, hash)), Some(rec)) = (seeds.verbs.get(route), stored.get(route)) else { return false };
+    let have = if *media == "application/wasm" { Some(&rec.sha256) } else { rec.source_sha256.as_ref() };
+    owner == "anonymous" && rec.owner == "anonymous" && rec.media == *media && have == Some(hash)
 }
 
 #[cfg(test)]
@@ -319,29 +484,39 @@ mod tests {
             other_owners: 1,
             verbs: 0,
             exempt,
+            mismatch: None,
         };
-        let r = Report { claims: vec![claim(true)], ..Report::default() };
-        assert!(!r.has_findings());
-        let lines = r.lines();
-        assert!(lines[0].contains("exempt"), "{lines:?}");
-        assert_eq!(lines.last().unwrap(), "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)");
-        let r = Report { claims: vec![claim(false)], ..Report::default() };
-        assert!(r.has_findings());
+        assert!(claim(true).line().contains("exempt"));
+        assert!(!claim(true).counted());
+        assert!(claim(false).counted());
+        assert!(!Summary::default().has_findings());
     }
 
     #[test]
     fn a_stored_string_cannot_forge_a_line() {
-        let r = Report {
-            orphans: vec![Orphan {
-                route: "x\nancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions):v".into(),
-                anchor: "x".into(),
-                owner: "o\r\nforged".into(),
-                anchor_owner: None,
-            }],
-            ..Report::default()
+        let o = Orphan {
+            route: "x\nancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions):v".into(),
+            anchor: "x".into(),
+            owner: "o\r\nforged".into(),
+            anchor_owner: None,
+            bootstrap: false,
         };
-        let lines = r.lines();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines.iter().all(|l| !l.contains('\n') && !l.contains('\r')));
+        let line = o.line();
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line:?}");
+        assert!(line.starts_with("ancestry-audit: orphan definition"));
+    }
+
+    #[test]
+    fn host_text_is_written_as_is_and_stored_routes_are_escaped() {
+        let f = Flip {
+            first: "a b/{id}:v".into(),
+            second: "{id}/c:v".into(),
+            deploy_order: "tie (deployed in the same second)".into(),
+            route_order: "{id}/c:v".into(),
+            d8: "a b/{id}:v".into(),
+        };
+        let l = f.line();
+        assert!(l.contains("deploy-order tie (deployed in the same second)"), "{l}");
+        assert!(!l.contains("a b/{id}:v"), "a stored route's space is escaped: {l}");
     }
 }

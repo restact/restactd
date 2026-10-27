@@ -218,15 +218,7 @@ fn run_restore(args: restore::Args, json: bool) -> std::process::ExitCode {
 /// Run `audit ancestry`: the lines on stdout, a refusal as one stderr line.
 fn run_audit_ancestry() -> std::process::ExitCode {
     match audit::run() {
-        Ok(d) => {
-            for w in &d.warnings {
-                eprintln!("restactd audit: {w}");
-            }
-            for l in &d.lines {
-                println!("{l}");
-            }
-            std::process::ExitCode::from(if d.findings { 3 } else { 0 })
-        }
+        Ok(d) => std::process::ExitCode::from(if d.findings { 3 } else { 0 }),
         Err(f) => {
             let msg = crate::datadir_lock::one_line(&f.msg);
             eprintln!("restactd audit: {msg}");

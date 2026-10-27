@@ -1538,15 +1538,8 @@ async fn serve(
     // `AppState`, and `run_worker` never reaches this function at all).
     let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
-    // ADR-0118 D11: one boot line, from the registry alone, when same-level pairs resolve
-    // differently since D8. The audit (`restactd audit ancestry`) lists them.
-    let flipped = wexec.registry().precedence_changes().len();
-    if flipped > 0 {
-        tracing::warn!(
-            target: telemetry::facade::TARGET_BOOT,
-            "{flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
-        );
-    }
+    // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
+    let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
@@ -2080,6 +2073,18 @@ async fn serve(
     // could ever dial. An embedder that polls `/healthz` and discovery for
     // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
+    // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
+    // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
+    // (`restactd audit ancestry`) lists the pairs.
+    tokio::task::spawn_blocking(move || {
+        let flipped = precedence_registry.precedence_change_count();
+        if flipped > 0 {
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+            );
+        }
+    });
     println!("REST:ACT host on http://{bound_addr}");
     if let Some(lock) = &data_dir_lock {
         lock.mark_serving();
@@ -3072,6 +3077,39 @@ fn build_worker_executor(
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
+}
+
+/// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
+/// opens it, but with the in-process coordinator whatever isolation the environment names (so no
+/// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
+/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
+/// created. The caller has already checked a filesystem root.
+pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
+    let key = page_token::ephemeral_key()?;
+    let quotas = Arc::new(Quotas::for_worker(None));
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        let pg::PgWorkerBackends { store, .. } = pg::connect_worker(&url)?;
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key);
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key)
+}
+
+/// The auth switches the audit computes from its own environment, through the server's own
+/// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
+/// server would refuse to boot on.
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+    let secret = check_auth_env()?;
+    let oidc = build_oidc_config()?;
+    let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
+    let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
+    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
+    Ok((auth, guard))
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
