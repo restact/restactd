@@ -24,8 +24,6 @@ A bearer token or identity header that fails verification is refused before any 
 | OIDC/JWKS (`RESTACT_OIDC_*`) | Production with an identity provider that publishes signing keys. |
 | Trusted header (`RESTACT_TRUSTED_IDENTITY_HEADER`) | Production behind a proxy that already authenticated the user. |
 
-Configuring any of these modes changes the default of `RESTACT_OBJECT_BINDING` to `strict`. On an authenticated host, deploying a verb onto an object that does not exist answers `409`, so create the object first. Deploying onto an existing object requires owning it, and anyone else gets `403`. [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
-
 ## 1. Start restactd with HS256
 
 ```sh
@@ -44,7 +42,7 @@ object binding: strict (…)
 …
 ```
 
-Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And new verbs can only be deployed on objects that already exist, which is the `strict` binding mode.
+Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And `RESTACT_OBJECT_BINDING` now defaults to `strict`: deploying a verb onto an object that does not exist answers `409`, so create the object first, and deploying onto an existing object requires owning it (`403` otherwise). [Who may define a verb where](../configuration.md#who-may-define-a-verb-where) has the full rules.
 
 ```sh
 curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/v1/x

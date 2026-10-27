@@ -141,13 +141,13 @@ identical capability cores so native and wasm behavior match:
 
 Native verbs are defaults registered by the embedder.
 
-A native verb is a default. An uploaded verb at the same `(object, verb)` key takes precedence over it,
+An uploaded verb at the same `(object, verb)` key takes precedence over it,
 and removing the upload brings the native back. Precedence compares the route patterns first, so an
 upload at a more specific pattern outranks a native at a less specific one, and a native at a more
 specific pattern outranks an upload at a less specific one. This lets a platform ship a built-in such as
-`timeline:rank` and let each user replace it on their own object. Who may upload follows the usual
+`timeline:rank` that each user can replace on their own object. Who may upload follows the usual
 deploy rules: the object's owner under a coupled binding mode, and at the native's exact key the
-native's own write policy, which for a stock native on an authenticated host admits no named user.
+native's own write policy, which for a native registered with `Policy::default_for("anonymous")`, as the examples are, admits no named user on an authenticated host.
 
 ### Custom routes
 
