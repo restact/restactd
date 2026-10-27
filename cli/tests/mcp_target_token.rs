@@ -53,23 +53,26 @@ fn base_cmd(args: &[&str], config: &Path) -> Command {
 
 /// A context `c` at `url` with a stored token, selected as current.
 fn add_context(work: &Work, url: &str) {
-    let mut child = base_cmd(
-        &[
-            "context",
-            "add",
-            "c",
-            "--url",
-            url,
-            "--token-stdin",
-            "--use",
-        ],
-        &work.config(),
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    add_context_with(work, url, &[]);
+}
+
+fn add_context_with(work: &Work, url: &str, extra: &[&str]) {
+    let mut args = vec![
+        "context",
+        "add",
+        "c",
+        "--url",
+        url,
+        "--token-stdin",
+        "--use",
+    ];
+    args.extend_from_slice(extra);
+    let mut child = base_cmd(&args, &work.config())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     writeln!(child.stdin.take().unwrap(), "{STORED}").unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -383,7 +386,10 @@ fn listen_with_a_context_url_needs_a_trusted_config() {
     let port = free_port().to_string();
     assert_refused(
         "LISTEN + context url",
-        &run_stdio(&work, &[("RESTACT_MCP_LISTEN", &format!("127.0.0.1:{port}"))]),
+        &run_stdio(
+            &work,
+            &[("RESTACT_MCP_LISTEN", &format!("127.0.0.1:{port}"))],
+        ),
     );
 }
 
@@ -451,4 +457,73 @@ fn json_mcp_startup_usage_errors_stay_off_stdout() {
         !o.stdout.is_empty(),
         "control: other subcommands keep the --json envelope on stdout"
     );
+}
+
+// ---- M1 (round 3) --------------------------------------------------------------------------
+
+// Reserved TEST-NET-1 address (RFC 5737): never routable, so nothing leaves the box. The rule is
+// decided before any connection, so a refusal needs no network at all.
+const OFF_BOX: &str = "http://192.0.2.1:9";
+
+/// Run `restact mcp` listening on a free loopback port with nothing in the environment but
+/// LISTEN. Gives it a short window: a refusal exits at once; a bridge that starts is killed at the
+/// deadline. Returns (exit code if it exited on its own, stderr).
+fn run_listening(work: &Work) -> (Option<i32>, String) {
+    let port = free_port();
+    let mut child = base_cmd(&["mcp"], &work.config())
+        .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut code = None;
+    while Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            code = Some(st.code());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if code.is_none() {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        code.flatten(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+// Under LISTEN every HTTP client's own bearer is forwarded to the context's URL, so a non-loopback
+// http:// URL leaks those bearers unless the context opted in.
+#[test]
+fn listen_with_a_plaintext_context_url_is_refused_without_allow_plaintext() {
+    let work = Work::new("m1");
+    add_context(&work, OFF_BOX);
+    let (code, stderr) = run_listening(&work);
+    assert_eq!(code, Some(2), "wanted exit 2; stderr: {stderr}");
+    assert!(
+        stderr.contains("plain http"),
+        "the refusal must name plaintext: {stderr}"
+    );
+}
+
+// Control: the operator accepted the risk on the context.
+#[test]
+fn listen_with_a_plaintext_context_url_starts_with_allow_plaintext() {
+    let work = Work::new("m1-allow");
+    add_context_with(&work, OFF_BOX, &["--allow-plaintext"]);
+    let (code, stderr) = run_listening(&work);
+    assert_eq!(code, None, "must still be running; stderr: {stderr}");
+}
+
+// Control: loopback http:// is not a plaintext exposure.
+#[test]
+fn listen_with_a_loopback_http_context_url_starts() {
+    let work = Work::new("m1-loop");
+    add_context(&work, "http://127.0.0.1:1");
+    let (code, stderr) = run_listening(&work);
+    assert_eq!(code, None, "must still be running; stderr: {stderr}");
 }
