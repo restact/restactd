@@ -98,7 +98,20 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         // No token of ours, but each client's own bearer is forwarded to this URL.
         check_config_file(p, cfg_meta)?;
     }
-    check_plaintext(&target.url, bearer.is_some(), target.allow_plaintext)?;
+    // Under LISTEN each HTTP client's own bearer is forwarded to this URL, so
+    // the link carries tokens even when we hold none.
+    check_plaintext(
+        &target.url,
+        bearer.is_some() || listening,
+        target.allow_plaintext,
+    )
+    .map_err(|e| {
+        if listening && bearer.is_none() {
+            anyhow::anyhow!("{e} (listening: HTTP clients' tokens would be forwarded in plain http)")
+        } else {
+            e
+        }
+    })?;
     if verbose {
         let how = match (mcp_bearer.is_some(), source) {
             (true, _) => "token from RESTACT_MCP_BEARER",
