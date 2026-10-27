@@ -25786,6 +25786,17 @@ async fn unlabelled_put_reaches_an_update_accessor() {
     let (s, _, body) = send(&st, req).await;
     assert!(s.is_success(), "the accessor ran: {s} {}", String::from_utf8_lossy(&body));
     assert!(String::from_utf8_lossy(&body).contains("ran"), "{}", String::from_utf8_lossy(&body));
+    // A repeated type still reaches the accessor: it receives the body unparsed.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/acc660/y")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(b"not json at all".to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert!(s.is_success(), "the accessor ran on a repeated type: {s} {}", String::from_utf8_lossy(&body));
 }
 
 /// Ordering pin: on a secrets-mount path an unlabelled `{"value":...}` is the 415 and creates nothing.
@@ -25802,4 +25813,30 @@ async fn unlabelled_put_on_a_mount_path_is_415_and_creates_nothing() {
     assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", String::from_utf8_lossy(&body));
     assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
     assert_eq!(get_as(&st, &format!("/v1/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- restact#660 review round 2: a Content-Type that is not one type/subtype -------------------
+
+/// A comma-joined or slash-less type is refused like a missing one, on both backends, and
+/// nothing is written; a plain parameterised JSON type still merges.
+#[tokio::test]
+async fn malformed_content_type_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        let cases = ["image/png, application/merge-patch+json", "x+json", "image/png, text/html", "text/ html", "/json"];
+        for (i, ct) in cases.iter().enumerate() {
+            let uri = format!("/v1/mal660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {ct:?}: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing was written");
+            let (s, body) = put_cts_as_alice(&st, &format!("{uri}e"), &[ct], b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {ct:?} empty body keeps its 400: {body}");
+        }
+        let (s, body) =
+            put_cts_as_alice(&st, "/v1/mal660/ok", &["application/json; charset=utf-8"], br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] control: {body}");
+    }
 }
