@@ -187,6 +187,94 @@ say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
 
 
+# suite_precond <label> — restact#576 / restact#659: a precondition the host can't evaluate honestly
+# is refused, never ignored. An accessor-dispatched write carrying If-Match / If-None-Match is
+# 400 and the accessor never runs (the `ran` marker stays absent); a verb-route ACTION likewise;
+# :get and a verb-route FUNCTION evaluate both headers against their output ETag; the plain
+# data-plane path (no accessor) keeps its 412 / 204.
+JSR=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+JSH='Content-Type: text/javascript'
+RAN='function invoke(i){ obj.set("ran","1"); return "ok"; }'
+STABLE='function invoke(i){ return "stable-output"; }'
+etag_of() { curl -gs -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p'; }
+# ran_absent <desc> <url>: the object is readable (so this is not vacuous) and holds no `ran`.
+ran_absent() { local d="$1" u="$2"; code "$d (object readable)" 200 "$u"; nbody "$d (accessor never ran)" '"ran"' "$u"; }
+ran_present() { body "$1" '"ran"' "$2"; }
+
+suite_precond() {
+  local m="$1"
+  say "[$m] Preconditions are refused or evaluated, never ignored (restact#576, restact#659)"
+  if [ ! -f "$JSR" ]; then bad "[$m] JS runner missing ($JSR): build it with scripts/build-js-runner.sh"; return; fi
+  local i
+  for i in c1 c2 c3 c4 c5 c6 c7 ok_put; do
+    code "[$m] seed pc/$i" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pc/$i"
+  done
+  code "[$m] seed pg/rd1" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pg/rd1"
+  local TAG; TAG="$(etag_of "$B/v1/pc/c1")"
+  [ -n "$TAG" ] && ok "[$m] seed ETag read ($TAG)" || bad "[$m] no ETag on pc/c1"
+  for a in update set create delete; do
+    code "[$m] deploy pc/{id}:$a (JS action)" 201 -X POST -H "$JSH" --data-binary "$RAN" "$B/v1/modules?verb=pc/{id}:$a&kind=action&exec=public&lang=text/javascript&$WALL"
+  done
+  code "[$m] deploy pg/{id}:get (JS function)" 201 -X POST -H "$JSH" --data-binary "$STABLE" "$B/v1/modules?verb=pg/{id}:get&kind=function&exec=public&lang=text/javascript&$WALL"
+
+  # Control: the same writes without a header reach the accessor.
+  code "[$m] PUT pc/ok_put no header -> accessor runs" 200 -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/pc/ok_put"
+
+  # Accessor-served writes carrying a precondition: 400 invalid-input, accessor never ran.
+  code  "[$m] PUT If-Match current tag -> 400"      400 -X PUT -H "$JA" -H "If-Match: $TAG" -d '{"a":"1"}' "$B/v1/pc/c1"
+  body  "[$m] 400 is invalid-input"                 'invalid-input' -X PUT -H "$JA" -H "If-Match: $TAG" -d '{"a":"1"}' "$B/v1/pc/c1"
+  code  "[$m] PUT If-Match stale -> 400"            400 -X PUT -H "$JA" -H 'If-Match: "nope"' -d '{"a":"1"}' "$B/v1/pc/c2"
+  code  "[$m] PUT If-Match malformed -> 400"        400 -X PUT -H "$JA" -H 'If-Match: abc' -d '{"a":"1"}' "$B/v1/pc/c3"
+  code  "[$m] PUT If-None-Match * -> 400"           400 -X PUT -H "$JA" -H 'If-None-Match: *' -d '{"a":"1"}' "$B/v1/pc/c4"
+  code  "[$m] PATCH (:set) If-Match -> 400"         400 -X PATCH -H "$JA" -H 'If-Match: "nope"' -d '{"a":"1"}' "$B/v1/pc/c5"
+  code  "[$m] POST (:create) If-None-Match * -> 400" 400 -X POST -H "$JA" -H 'If-None-Match: *' -d '{"a":"1"}' "$B/v1/pc/c6"
+  code  "[$m] DELETE (:delete) If-Match -> 400"     400 -X DELETE -H 'If-Match: "nope"' "$B/v1/pc/c7"
+  for i in c1 c2 c3 c4 c5 c6 c7; do ran_absent "[$m] pc/$i" "$B/v1/pc/$i"; done
+  ran_present "[$m] control: the headerless PUT ran the accessor" "$B/v1/pc/ok_put"
+
+  # :get evaluates both headers against the output ETag.
+  local GT; GT="$(etag_of "$B/v1/pg/rd1")"
+  [ -n "$GT" ] && ok "[$m] :get output ETag ($GT)" || bad "[$m] no ETag on the :get response"
+  code "[$m] :get If-Match stale -> 412"            412 "$B/v1/pg/rd1" -H 'If-Match: "nope"'
+  code "[$m] :get If-Match current -> 200"          200 "$B/v1/pg/rd1" -H "If-Match: $GT"
+  code "[$m] :get If-None-Match exact -> 304"       304 "$B/v1/pg/rd1" -H "If-None-Match: $GT"
+  code "[$m] :get If-None-Match weak -> 304"        304 "$B/v1/pg/rd1" -H "If-None-Match: W/$GT"
+  code "[$m] :get If-None-Match list -> 304"        304 "$B/v1/pg/rd1" -H "If-None-Match: \"other\", $GT"
+  code "[$m] :get If-Match malformed -> 400"        400 "$B/v1/pg/rd1" -H 'If-Match: abc'
+  code "[$m] :get If-None-Match malformed -> 400"   400 "$B/v1/pg/rd1" -H 'If-None-Match: abc'
+  code "[$m] ?meta=policy If-Match \"x\" -> 412"    412 "$B/v1/pg/rd1?meta=policy" -H 'If-Match: "x"'
+  code "[$m] ?meta=policy If-Match malformed -> 400" 400 "$B/v1/pg/rd1?meta=policy" -H 'If-Match: abc'
+  # SSE: -m 2 bounds a stream that (wrongly) opens; the status is read from the first line.
+  code "[$m] SSE subscribe + If-None-Match -> 400"  400 -m 2 -H 'Accept: text/event-stream' -H 'If-None-Match: *' "$B/v1/pc/c1"
+
+  # Verb routes (#659): an action with a precondition is refused; a function evaluates them.
+  code "[$m] deploy pcv/{id}:act (JS action)" 201 -X POST -H "$JSH" --data-binary "$RAN" "$B/v1/modules?verb=pcv/{id}:act&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$m] deploy pcv/{id}:fn (JS function)" 201 -X POST -H "$JSH" --data-binary "$STABLE" "$B/v1/modules?verb=pcv/{id}:fn&kind=function&exec=public&lang=text/javascript&$WALL"
+  for i in va1 va2 va3 va_ok vf1; do code "[$m] seed pcv/$i" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pcv/$i"; done
+  code "[$m] action POST control (no header) -> 200" 200 -X POST -d x "$B/v1/pcv/va_ok:act"
+  ran_present "[$m] control: the action ran" "$B/v1/pcv/va_ok"
+  code "[$m] action + If-Match stale -> 400"        400 -X POST -H 'If-Match: "nope"' -d x "$B/v1/pcv/va1:act"
+  code "[$m] action + If-None-Match * -> 400"       400 -X POST -H 'If-None-Match: *' -d x "$B/v1/pcv/va2:act"
+  code "[$m] action + If-Match malformed -> 400"    400 -X POST -H 'If-Match: abc' -d x "$B/v1/pcv/va3:act"
+  for i in va1 va2 va3; do ran_absent "[$m] pcv/$i" "$B/v1/pcv/$i"; done
+  local FT; FT="$(etag_of "$B/v1/pcv/vf1:fn")"
+  [ -n "$FT" ] && ok "[$m] function output ETag ($FT)" || bad "[$m] no ETag on the function response"
+  code "[$m] fn If-None-Match exact -> 304"         304 "$B/v1/pcv/vf1:fn" -H "If-None-Match: $FT"
+  code "[$m] fn If-Match current -> 200"            200 "$B/v1/pcv/vf1:fn" -H "If-Match: $FT"
+  code "[$m] fn If-None-Match weak -> 304"          304 "$B/v1/pcv/vf1:fn" -H "If-None-Match: W/$FT"
+  code "[$m] fn If-Match stale -> 412"              412 "$B/v1/pcv/vf1:fn" -H 'If-Match: "nope"'
+  code "[$m] fn If-Match malformed -> 400"          400 "$B/v1/pcv/vf1:fn" -H 'If-Match: abc'
+  code "[$m] fn If-None-Match malformed -> 400"     400 "$B/v1/pcv/vf1:fn" -H 'If-None-Match: abc'
+
+  # Unchanged: the plain data-plane path (no accessor on `plain`).
+  local PT
+  code "[$m] seed plain/p1" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/plain/p1"
+  PT="$(etag_of "$B/v1/plain/p1")"
+  code "[$m] plain PUT stale tag -> 412"            412 -X PUT -H "$JA" -H 'If-Match: "stale"' -d '{"a":"1"}' "$B/v1/plain/p1"
+  code "[$m] plain PUT If-None-Match * existing -> 412" 412 -X PUT -H "$JA" -H 'If-None-Match: *' -d '{"a":"1"}' "$B/v1/plain/p1"
+  code "[$m] plain PUT current tag -> 204"          204 -X PUT -H "$JA" -H "If-Match: $PT" -d '{"a":"1"}' "$B/v1/plain/p1"
+}
+
 # suite_inherit_auth <label> — restact#407 (ADR-0112 amendment): an inherited value is gated
 # at the HOLDING ancestor, never at the child, under HS256 auth. RESTACT_OBJECT_BINDING=implicit
 # is deliberate (as conformance-test.sh): it lets bob define a verb on his own child.
@@ -247,6 +335,11 @@ if command -v openssl >/dev/null 2>&1; then
 else
   echo "skip: inherit-gate legs need openssl to mint JWTs"
 fi
+
+say "Preconditions on accessor/verb routes, in-process (restact#576, #659)"
+start_host && suite_precond "in-process"
+say "Preconditions on accessor/verb routes, process isolation (restact#576, #659)"
+start_host RESTACT_ISOLATION=process && suite_precond "process"
 
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
