@@ -218,3 +218,26 @@ fn an_oversized_mount_creation_leaves_no_backend_value() {
     assert!(!backend.has(PATH), "a refused creation must not leave a backend value");
     assert!(exec.object_get(PATH, &who("alice")).is_none(), "and no reference");
 }
+
+/// A creation whose reference write fails leaves no backend value: the backend value and the
+/// object's reference to it are committed together or not at all. The mount write runs in the
+/// parent process under either executor backend (the secrets backend lives only there), so the
+/// in-process executor covers the isolation path too.
+#[test]
+fn a_mount_creation_whose_reference_write_fails_leaves_no_backend_value() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let mut exec = WasmtimeExecutor::new(fs.clone()).expect("executor");
+    exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+    let backend = GateBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    fs.fail_put_attrs(PATH);
+    let r = put_value(&exec, &who("alice"), b"v1");
+    assert!(fs.injected() >= 1, "the injected fault must have fired (else this passes vacuously)");
+    assert!(r.is_err(), "the creation reports the store error, got {r:?}");
+    assert!(!backend.has(PATH), "a creation whose reference write failed must not leave a backend value");
+    assert!(exec.object_get(PATH, &who("alice")).is_none(), "and no reference");
+    // Healed, the same creation succeeds and both halves exist.
+    fs.heal();
+    assert!(put_value(&exec, &who("alice"), b"v1").expect("after healing"), "created");
+    assert!(backend.has(PATH) && exec.object_get(PATH, &who("alice")).is_some());
+}
