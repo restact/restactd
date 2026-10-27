@@ -558,9 +558,11 @@ ancestry_guard_switch() {
 }
 
 # audit_run [KEY=VAL env...] — run `restactd audit ancestry` over $DATA (the host already stopped);
-# the output lands in AUDIT_OUT and the exit code in AUDIT_RC.
+# the output lands in AUDIT_OUT and the exit code in AUDIT_RC. The audit reads the guard's switch
+# (ADR-0118 D2) from its own environment, so the caller passes the auth, binding and inheritance
+# env the store's host ran with (or, for an upgrade audit, the guard-on env being moved to).
 audit_run() {
-  AUDIT_OUT="$(env -u RESTACT_OBJECT_BINDING -u RESTACT_JWT_SECRET RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd audit ancestry 2>"$LOG.audit")"
+  AUDIT_OUT="$(env -u RESTACT_OBJECT_BINDING -u RESTACT_JWT_SECRET -u RESTACT_POLICY_INHERITANCE -u RESTACT_ISOLATION RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd audit ancestry 2>"$LOG.audit")"
   AUDIT_RC=$?
 }
 
@@ -572,28 +574,31 @@ ancestry_audit() {
   local L="$1"; shift
   command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
   local AH BH before after
-  # The bootstrap's demo and docs verbs hang off objects an implicit host never creates, so the audit
-  # would list them as orphan definitions; these cells keep them out of the store they audit.
-  local NOBOOT='RESTACT_DEMO_WASM=/nonexistent RESTACT_RENDER_WASM=/nonexistent'
+  # The stock bootstrap stays in the store: its demo and docs verbs hang off objects an implicit host
+  # never creates, so only a coupled-mode audit would call them orphans. The audit env is the upgrade
+  # one: auth, implicit binding (orphans out of scope, D3) and inheritance on (the guard is on, D2).
+  # BOOTENV is what start_host gives a host: the audit recomputes the bootstrap from the same files.
+  local BOOTENV="RESTACT_DEMO_WASM=$DEMO RESTACT_RENDER_WASM=$RENDER RESTACT_DOCS_DIR=scripts/fixtures/docs"
+  local AENV="RESTACT_JWT_SECRET=$SECRET RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 $BOOTENV"
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   # a clean store: two principals, no ancestor above a foreign object
-  start_host implicit RESTACT_JWT_SECRET="$SECRET" $NOBOOT "$@" || return 0
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   code "[$L] clean: alice writes au/a"       204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/au/a"
   code "[$L] clean: bob writes bu/b/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/bu/b/leaf"
   stop_host
-  audit_run "$@"
+  audit_run $AENV "$@"
   [ "$AUDIT_RC" = 0 ] && ok "[$L] audit of a clean store exits 0" || bad "[$L] audit of a clean store: wanted exit 0, got $AUDIT_RC ($AUDIT_OUT)"
   case "$(printf '%s\n' "$AUDIT_OUT" | tail -n1)" in
     "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)") ok "[$L] ... and ends with the done line";;
     *) bad "[$L] clean done line wrong: '$AUDIT_OUT'";;
   esac
   # a seeded claim: bob writes below, then alice writes the ancestor above him
-  start_host implicit RESTACT_JWT_SECRET="$SECRET" $NOBOOT "$@" || return 0
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   code "[$L] claim: bob writes cl/x/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x/leaf"
   code "[$L] claim: alice writes cl/x (guard off)" 204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x"
   stop_host
   before="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
-  audit_run "$@"
+  audit_run $AENV "$@"
   [ "$AUDIT_RC" = 3 ] && ok "[$L] audit of a seeded claim exits 3" || bad "[$L] seeded claim: wanted exit 3, got $AUDIT_RC ($AUDIT_OUT)"
   printf '%s\n' "$AUDIT_OUT" | grep '^ancestry-audit:' | grep -v 'done (' | grep 'cl/x' | grep 'alice' | grep -q 'POST /admin/reown' \
     && ok "[$L] ... a finding line names cl/x, its owner and the remediation" || bad "[$L] no finding line for cl/x with owner and remediation: '$AUDIT_OUT'"
@@ -603,6 +608,29 @@ ancestry_audit() {
   esac
   after="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
   [ "$before" = "$after" ] && ok "[$L] the audit left every store file byte-identical" || bad "[$L] the audit changed the store"
+  # a stock open host: default bootstrap (demo, render, JS examples when present), no auth, no seeding
+  start_host - "$@" || return 0
+  stop_host
+  audit_run $BOOTENV "$@"
+  [ "$AUDIT_RC" = 0 ] && ok "[$L] audit of a stock open host's store exits 0" || bad "[$L] stock open host: wanted exit 0, got $AUDIT_RC ($AUDIT_OUT)"
+  case "$(printf '%s\n' "$AUDIT_OUT" | tail -n1)" in
+    "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)") ok "[$L] ... and ends with the zero done line";;
+    *) bad "[$L] stock open host done line wrong: '$AUDIT_OUT'";;
+  esac
+  # a stock HS256 host (strict by default): its bootstrap is classed host-bootstrap and not counted
+  start_host - RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  stop_host
+  audit_run $BOOTENV RESTACT_JWT_SECRET="$SECRET" "$@"
+  [ "$AUDIT_RC" = 0 ] && ok "[$L] audit of a stock HS256 host's store exits 0" || bad "[$L] stock HS256 host: wanted exit 0, got $AUDIT_RC ($AUDIT_OUT)"
+  case "$(printf '%s\n' "$AUDIT_OUT" | tail -n1)" in
+    "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)") ok "[$L] ... and ends with the zero done line";;
+    *) bad "[$L] stock HS256 host done line wrong: '$AUDIT_OUT'";;
+  esac
+  printf '%s\n' "$AUDIT_OUT" | grep '^ancestry-audit:' | grep 'host-bootstrap' | grep -q docs \
+    && ok "[$L] ... and the docs tree is listed as host-bootstrap" || bad "[$L] no host-bootstrap line for docs: '$AUDIT_OUT'"
+  # the same store audited without the docs files to match against: the fail-safe case reports them
+  audit_run RESTACT_DEMO_WASM="$DEMO" RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=/nonexistent-docs RESTACT_JWT_SECRET="$SECRET" "$@"
+  [ "$AUDIT_RC" = 3 ] && ok "[$L] with no docs files to match, the bootstrap objects are reported (exit 3)" || bad "[$L] docs dir absent: wanted exit 3, got $AUDIT_RC ($AUDIT_OUT)"
   # usage and store-root refusals never reach stdout
   local empty; empty="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind-empty.XXXXXX")"
   AUDIT_OUT="$(env RESTACT_DATA_DIR="$empty" ./target/debug/restactd audit ancestry 2>"$LOG.audit")"; AUDIT_RC=$?
