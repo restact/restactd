@@ -13,7 +13,7 @@ you who you are in every phase.
 ## Your lens
 
 Whether the AI-facing parts will actually work. REST:ACT is meant to be driven by agents — through
-the restact-mcp bridge (`mcp/`), the agent plugins and skills (`plugins/`), and verbs that call a
+the `restact mcp` bridge (`cli/src/mcp/`), the agent plugins and skills (`plugins/`), and verbs that call a
 model through the `llm` capability. You care about: what an agent actually sees and can do each
 turn (discovery → `tools/list`, descriptor quality, error messages an agent can act on, tools that
 clients cache at connect time); whether skills and cheat-sheets teach what the proposal assumes

@@ -39,7 +39,7 @@ check true  host/src/lib.rs
 check true  cli/src/main.rs cli/build.rs
 check true  docs/x/a.md host/src/lib.rs
 check true  README.md Makefile
-check true  mcp/src/guide/authoring-core.md
+check true  cli/src/mcp/guide/authoring-core.md
 check true  plugins/restact-client/skills/x/SKILL.md
 check true  openapi/x-restact-extension.schema.json
 check true  site/play.js

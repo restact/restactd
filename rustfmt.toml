@@ -1,0 +1,4 @@
+# This codebase is deliberately not rustfmt-formatted: default rustfmt would rewrite almost every
+# function in every file. This switch turns `cargo fmt` and format-on-save into no-ops, so an
+# editor cannot rewrite a whole file. Match the surrounding style when you edit.
+disable_all_formatting = true

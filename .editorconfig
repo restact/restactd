@@ -1,0 +1,29 @@
+# Matches the code as it is. The repository has no auto-formatter; match the surrounding style.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+indent_style = space
+indent_size = 2
+
+[*.{rs,py,wit,toml}]
+indent_size = 4
+
+[*.{sh,js,mjs,json,yml,yaml,html,css}]
+indent_size = 2
+
+# Markdown keeps trailing spaces (hard line breaks).
+[*.md]
+trim_trailing_whitespace = false
+
+[Makefile]
+indent_style = tab
+
+# Hand-edited plugin scripts that are tab-indented.
+[plugins/restact-builder/skills/{restact-build-application/references/seed-template.sh,restact-build-application/scripts/preflight.sh,restact-conformance-validation/scripts/run-conformance.sh}]
+indent_style = tab
+
+[*.lock]
+insert_final_newline = unset

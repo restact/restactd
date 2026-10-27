@@ -1,6 +1,6 @@
 ---
 name: run-host
-description: Start, check, and stop a local restactd for manual testing (curl, the restact-mcp bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
+description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
 ---
 
 # run-host

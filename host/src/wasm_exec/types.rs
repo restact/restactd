@@ -307,7 +307,7 @@ pub struct DeployOptions {
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →
 /// `("demo", "run")`; `docs/1:wordCount` → `("docs/1", "wordCount")`;
 /// `:bulkImport` → `("", "bulkImport")` (unbound, service root).
-// MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
+// MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 pub fn split_route(route: &str) -> (&str, &str) {
     match route.rsplit_once(':') {
         Some((path, verb)) => (path, verb),

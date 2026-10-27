@@ -16,7 +16,7 @@ GET  /v1/pages/home                 # the data stored on the object pages/home, 
 ```
 
 There is no tagged release yet and the HTTP surface may change. The
-`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release. The motivation
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
 in the specification repository.
@@ -224,7 +224,7 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
-[`restact-mcp`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
+[`restact mcp`](cli/docs/mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
 it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
 [Configuration](docs/configuration.md#environment-variables).

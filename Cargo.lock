@@ -2732,11 +2732,17 @@ name = "restact"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "futures-util",
+ "http",
+ "libc",
  "reqwest 0.12.28",
  "restact",
+ "rmcp",
  "rustix",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tokio",
  "toml",
@@ -2760,24 +2766,6 @@ dependencies = [
  "wasmtime",
  "wat",
  "zeroize",
-]
-
-[[package]]
-name = "restact-mcp"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "futures-util",
- "http",
- "libc",
- "reqwest 0.12.28",
- "restact",
- "rmcp",
- "serde",
- "serde-saphyr",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

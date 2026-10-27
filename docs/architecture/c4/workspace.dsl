@@ -4,7 +4,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     model {
         client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"
         author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"
-        agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"
+        agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"
         idp = softwareSystem "OIDC provider" "Issues the JWTs the host verifies against its JWKS." "External"
         postgres = softwareSystem "PostgreSQL" "Optional shared object, blob and registry store." "External"
         origins = softwareSystem "External HTTP services" "Origins that verbs reach through mediated egress." "External"
@@ -73,6 +73,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets = component "secrets" "The seam for external secrets backends, and the mediation in front of them." "Rust module" "Component"
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
+                    strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
@@ -104,7 +105,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             }
         }
 
-        mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
+        mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
                 bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"
@@ -113,12 +114,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
-                main = component "main" "Entry point: reads the configuration, builds the host clients and the bridge, then serves stdio or Streamable HTTP." "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
                 route = component "route" "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs." "Rust module" "Component"
+                target = component "target" "The bridge's default target: which host and bearer restact mcp uses when the RESTACT_MCP_* target variables name none." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
@@ -465,18 +466,19 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.data_plane
             include restactd.host.datadir_lock
             include restactd.host.delegation
+            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
             exclude r_budget_store
             exclude r_checkpoint_store
+            exclude r_events_store
             exclude r_wasm_exec_ancestry_guard
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.keyfile
@@ -486,6 +488,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
+            include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -493,14 +497,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostSupport3" {
             include restactd.host.management
-            include restactd.host.preconditions
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.shared_state
+            include restactd.host.strict_json
             include restactd.host.sub_tokens
             include restactd.host.sync
             include restactd.host.telemetry

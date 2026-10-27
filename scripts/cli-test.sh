@@ -28,6 +28,9 @@
 # admin reset/checkpoint/reown (feature gates, --yes for reset, --dry-run), against scripted fixture modes and
 # restactd on both backends (RESTACT_SSE_MAX_SECS=2 for the live reconnect).
 #
+# T9 (restact#486): the build matrix (the library alone; the binary without the `mcp` feature, where `restact mcp`
+# exits 2 naming the feature). The bridge's own suites are cli/scripts/mcp/m*.sh (`make mcp-black-box`).
+#
 # Knobs: RESTACTD_BIN / RESTACT_BIN override the binaries (default target/debug/...);
 # RESTACT_CLI_TEST_NO_BUILD=1 skips the cargo builds (and the --version build-variant section).
 set -u
@@ -173,6 +176,19 @@ if [ -z "${RESTACT_CLI_TEST_NO_BUILD:-}" ]; then
   else file_has "mismatched RESTACT_RELEASE_VERSION fails the build, naming the variable" "$TMP/b2.log" RESTACT_RELEASE_VERSION; fi
   if RESTACT_RELEASE_VERSION="v$PKG_VERSION" cargo build -p restact >"$TMP/b3.log" 2>&1; then bad "a leading v in RESTACT_RELEASE_VERSION must fail the build"
   else file_has "RESTACT_RELEASE_VERSION=v... fails the build, naming the variable" "$TMP/b3.log" RESTACT_RELEASE_VERSION; fi
+  # Build matrix (T9, restact#486): the library builds with no features at all, and the binary builds
+  # without the bridge (`cli` only). On that build `restact mcp` is a local configuration error
+  # (exit 2, design 3.5) that names the missing feature, not clap's "unrecognized subcommand".
+  if cargo build -p restact --no-default-features >"$TMP/b5.log" 2>&1; then ok "cargo build -p restact --no-default-features (the library alone) builds"
+  else bad "cargo build -p restact --no-default-features failed: $(grep -E '^error' "$TMP/b5.log" | head -3)"; fi
+  if cargo build -p restact --no-default-features --features cli >"$TMP/b6.log" 2>&1 && cp "$CLI" "$TMP/restact-nomcp" 2>/dev/null; then
+    ok "the binary builds without the mcp feature"
+    nm_err="$(timeout 20 env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$TMP/restact-nomcp" mcp 2>&1 >/dev/null </dev/null)"; nm_rc=$?
+    [ "$nm_rc" = 2 ] && ok "restact mcp on a build without the mcp feature exits 2" || bad "restact mcp without the mcp feature: wanted exit 2, got $nm_rc; stderr: $(printf '%s' "$nm_err" | head -c 300)"
+    case "$nm_err" in *'`mcp` feature'*) ok "the refusal names the mcp feature" ;; *) bad "the refusal does not name the \`mcp\` feature: $(printf '%s' "$nm_err" | head -c 300)" ;; esac
+    out="$(timeout 20 env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$TMP/restact-nomcp" --version 2>&1)"
+    case "$out" in "restact "*) ok "the mcp-less build still runs its other commands (--version)" ;; *) bad "mcp-less --version: $out" ;; esac
+  else bad "cargo build -p restact --no-default-features --features cli failed: $(grep -E '^error' "$TMP/b6.log" | head -3)"; fi
   cargo build -p restact >"$TMP/b4.log" 2>&1
   out="$("$CLI" --version 2>&1)"
   case "$out" in "restact dev "*) ok "the plain rebuild is dev again" ;; *) bad "plain rebuild version: $out" ;; esac
