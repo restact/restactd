@@ -1180,6 +1180,12 @@ pub trait Store: Send + Sync {
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
     /// Remove a registration record by id (no-op if absent).
     fn delete_registration(&self, id: &str) -> io::Result<()>;
+    /// Whether a registration row exists in a store SHARED by several nodes, read fresh
+    /// (one primary-key lookup). `None` when the store is single-node (the in-memory table
+    /// is already exact there); the firing path then keeps its in-memory check.
+    fn registration_present_shared(&self, _id: &str) -> io::Result<Option<bool>> {
+        Ok(None)
+    }
 
     /// Record (or replace) a delegation grant (ADR-0109 D1), keyed by id.
     /// Durable on `FsStore` (`grants.json`) and `PgStore` (the `grants` table);

@@ -192,6 +192,17 @@ impl PgEventTransport {
         regs: Arc<crate::registrations::RegState>,
     ) {
         let pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
+        let interval = self.resync_interval;
+        let periodic = regs.clone();
+        self.backend.spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let regs = periodic.clone();
+                let _ = tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
+            }
+        });
         self.backend.spawn(async move {
             loop {
                 let mut listener = match PgListener::connect_with(&pool).await {
@@ -216,8 +227,19 @@ impl PgEventTransport {
                 let reconcile = regs.clone();
                 let _ = tokio::task::spawn_blocking(move || reconcile.reload_from_store()).await;
                 loop {
-                    match listener.recv().await {
-                        Ok(_notif) => {
+                    match listener.try_recv().await {
+                        // The driver reconnected and re-LISTENed on its own: anything notified
+                        // in the gap is gone, so reload the whole registration set.
+                        Ok(None) => {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                                "registration LISTEN connection re-established; reconciling registrations"
+                            );
+                            let regs = regs.clone();
+                            let _ =
+                                tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
+                        }
+                        Ok(Some(_notif)) => {
                             let regs = regs.clone();
                             let _ =
                                 tokio::task::spawn_blocking(move || regs.reload_from_store()).await;

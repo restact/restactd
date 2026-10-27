@@ -730,6 +730,19 @@ async fn fire(
         if is_schedule && !regs.live.read_safe().contains_key(&rec_id) {
             return None;
         }
+        // On a store shared by several nodes the in-memory table can lag a peer's DELETE, so
+        // the shared row decides (one primary-key read per firing). A failed read fails closed.
+        match regs.store.registration_present_shared(&rec_id) {
+            Ok(Some(false)) => return None,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "[registration {rec_id}] not fired: its row could not be read: {e}"
+                );
+                return None;
+            }
+        }
         Some(crate::delegation::with_invoke_actor(actor, || {
             exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
         }))

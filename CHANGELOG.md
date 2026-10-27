@@ -19,6 +19,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- On PostgreSQL a schedule or subscription deleted on another node no longer fires once the DELETE has returned 204: each firing reads the registration's row by primary key just before it starts. The registration listener reloads all registrations when its connection is re-established, and the periodic reconcile (`RESTACT_PG_RESYNC_INTERVAL_SECS`) reloads them too (#595, #618).
 - A JSON request body that repeats a member name at any depth is refused `400 invalid-input` naming the member (data-plane `PUT`, verb policy, props and rollback, sub-token mint, grants, schedules, subscriptions, `/admin/reown` and `POST /mcp`). The check runs after authentication and before any authorization or lookup: an anonymous mutation on a host with auth configured is still `401` and its body is not parsed, and a disabled schedule or subscription surface still answers `501` (#622).
 - An upload that imports something the host does not provide is refused at deploy, at a code replace and at runner registration with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component`. Before, such an upload was stored and every call to it failed.
 - Requests to an `http://` server no longer go through `HTTP_PROXY`, `http_proxy`, `ALL_PROXY` or `all_proxy`, for both the `restact` command and the MCP bridge, so a proxy never sees the bearer token in the clear. An `https://` server keeps the proxy settings.
