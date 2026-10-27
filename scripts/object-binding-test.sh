@@ -557,6 +557,57 @@ ancestry_guard_switch() {
   stop_host
 }
 
+# audit_run [KEY=VAL env...] — run `restactd audit ancestry` over $DATA (the host already stopped);
+# the output lands in AUDIT_OUT and the exit code in AUDIT_RC.
+audit_run() {
+  AUDIT_OUT="$(env -u RESTACT_OBJECT_BINDING -u RESTACT_JWT_SECRET RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd audit ancestry 2>"$LOG.audit")"
+  AUDIT_RC=$?
+}
+
+# ancestry_audit <label> [extra KEY=VAL env...] — `restactd audit ancestry` (ADR-0118 D11,
+# restact#392): exit 3 on a seeded claim, exit 0 on a clean store, and it writes nothing. The claim
+# is seeded the way an upgrade from a pre-guard host leaves it: an authenticated host with
+# implicit binding (the guard is off), bob below, alice above.
+ancestry_audit() {
+  local L="$1"; shift
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  local AH BH before after
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  # a clean store: two principals, no ancestor above a foreign object
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  code "[$L] clean: alice writes au/a"       204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/au/a"
+  code "[$L] clean: bob writes bu/b/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/bu/b/leaf"
+  stop_host
+  audit_run "$@"
+  [ "$AUDIT_RC" = 0 ] && ok "[$L] audit of a clean store exits 0" || bad "[$L] audit of a clean store: wanted exit 0, got $AUDIT_RC ($AUDIT_OUT)"
+  case "$(printf '%s\n' "$AUDIT_OUT" | tail -n1)" in
+    "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 0 orphan definitions)") ok "[$L] ... and ends with the done line";;
+    *) bad "[$L] clean done line wrong: '$AUDIT_OUT'";;
+  esac
+  # a seeded claim: bob writes below, then alice writes the ancestor above him
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  code "[$L] claim: bob writes cl/x/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x/leaf"
+  code "[$L] claim: alice writes cl/x (guard off)" 204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x"
+  stop_host
+  before="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
+  audit_run "$@"
+  [ "$AUDIT_RC" = 3 ] && ok "[$L] audit of a seeded claim exits 3" || bad "[$L] seeded claim: wanted exit 3, got $AUDIT_RC ($AUDIT_OUT)"
+  printf '%s\n' "$AUDIT_OUT" | grep '^ancestry-audit:' | grep -v 'done (' | grep 'cl/x' | grep 'alice' | grep -q 'POST /admin/reown' \
+    && ok "[$L] ... a finding line names cl/x, its owner and the remediation" || bad "[$L] no finding line for cl/x with owner and remediation: '$AUDIT_OUT'"
+  case "$(printf '%s\n' "$AUDIT_OUT" | tail -n1)" in
+    "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)") ok "[$L] ... and the done line counts one claimed ancestor";;
+    *) bad "[$L] claim done line wrong: '$AUDIT_OUT'";;
+  esac
+  after="$(find "$DATA" -type f -exec sha256sum {} + | sort -k2)"
+  [ "$before" = "$after" ] && ok "[$L] the audit left every store file byte-identical" || bad "[$L] the audit changed the store"
+  # usage and store-root refusals never reach stdout
+  local empty; empty="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind-empty.XXXXXX")"
+  AUDIT_OUT="$(env RESTACT_DATA_DIR="$empty" ./target/debug/restactd audit ancestry 2>"$LOG.audit")"; AUDIT_RC=$?
+  [ "$AUDIT_RC" = 2 ] && [ -z "$AUDIT_OUT" ] && ok "[$L] an empty directory is exit 2 with nothing on stdout" || bad "[$L] empty dir: rc $AUDIT_RC stdout '$AUDIT_OUT'"
+  [ -z "$(ls -A "$empty")" ] && ok "[$L] ... and the audit created nothing in it" || bad "[$L] the audit wrote into an empty directory"
+  rmdir "$empty" 2>/dev/null
+}
+
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
@@ -590,6 +641,8 @@ say "... definitions as claims"
 ancestry_guard_defs "guard/defs"
 say "... the switch and discovery"
 ancestry_guard_switch "guard/switch"
+say "... the offline audit (restactd audit ancestry, restact#392)"
+ancestry_audit "audit"
 
 # restact#282 / ruling 125 — an authentication-configured host defaults to `strict`.
 # RED before the fix: the unset default is `implicit` even with RESTACT_JWT_SECRET.
@@ -665,6 +718,7 @@ ancestry_guard_verbs "guard/verbs/default/atomic/iso" - RESTACT_ISOLATION=proces
 ancestry_guard_verbs "guard/verbs/inherit/iso" implicit RESTACT_ISOLATION=process RESTACT_POLICY_INHERITANCE=1
 ancestry_guard_defs "guard/defs/iso" RESTACT_ISOLATION=process
 ancestry_guard_switch "guard/switch/iso" RESTACT_ISOLATION=process
+ancestry_audit "audit/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"
