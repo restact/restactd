@@ -1465,7 +1465,7 @@ pub(crate) const TARGET_WORKER: &str = "restact.worker";
 /// failed" line (`registrations.rs`'s own, not the task-panic one) targets
 /// [`TARGET_GUEST_REGISTRATIONS`] below instead, per rule 8. The `pg/`
 /// backend's registration-change NOTIFY failure (send side,
-/// `pg/coordinator.rs`) and its listener's three lines (receive side,
+/// `pg/coordinator.rs`) and its listener's four lines (receive side,
 /// `pg/events.rs`'s `spawn_registration_listener`) also target this
 /// constant, by the target-coherence ruling documented on
 /// [`TARGET_STORE_PG`] below.
@@ -1494,7 +1494,7 @@ pub(crate) const TARGET_STORE: &str = "restact.store";
 /// reasoning as `TARGET_STORE` immediately above. Four sites target
 /// `TARGET_REGISTRATIONS` instead, by target-coherence ruling (2026-09-23):
 /// `pg/coordinator.rs`'s registration-change NOTIFY failure (the send side)
-/// and `pg/events.rs`'s `spawn_registration_listener`'s three lines (the
+/// and `pg/events.rs`'s `spawn_registration_listener`'s four lines (the
 /// receive side) all share the `LOG_PG_REGISTRATIONS` message-text prefix
 /// with `registrations.rs`'s own postgres reload-failure site (cluster 1),
 /// so they belong with that sibling rather than under `restact.store.pg`.

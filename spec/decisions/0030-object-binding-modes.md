@@ -82,7 +82,7 @@ Design points:
   verb's writes bring the instance into existence.
 - **Symmetric teardown — `DELETE /v1/<obj>`, fail-closed.** `implicit` deletes the object's data only
   (verbs remain). A coupled mode treats the object as the owning entity: it cascades to the verbs
-  anchored at that concrete path (`verbs_anchored_at`: bound to it, or an `{id}` pattern whose
+  anchored at that concrete path (the definitions the store lists as anchored there, `registry::anchored_at`: bound to it, or an `{id}` pattern whose
   leading literals are that path) — never an inherited ancestor verb — and prunes the `@shared/<path>`
   state of each removed definition. Deleting the last verb
   never deletes the object. Object-DELETE is **owner-gated**. The cascade is **fail-closed**: before
@@ -142,3 +142,11 @@ answer an absent object would get at that call site: `409` `object-binding` unde
 the verb-property plane, and `404` `not-found` for an upload under `auto-create`, which never
 creates the object or defines the verb. Existence is still tested against the registry. The rule
 and its reasoning are in [ADR-0023](0023-object-data-capability.md)'s 2026-10-22 amendment (A6).
+
+## Amendment (2026-10-27, restact#549, restact#592): the cascade reads the store
+
+The coupled-mode `DELETE` cascade lists the definitions anchored at the object from the store
+(`Store::deployments_where`, refined by `registry::anchored_at`), not from the deleting node's
+registry, so a verb another node deployed is removed and checked by the fail-closed precheck
+before this node has loaded it. Detail: [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md)'s
+2026-10-27 amendment.

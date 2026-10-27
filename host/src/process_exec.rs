@@ -161,6 +161,11 @@ pub struct WireResponse {
     /// parent to debit on its ledger. Carried in the response, never on any other stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_usage: Vec<(String, u64)>,
+    /// `(route pattern, component hash, import)` for each stored component the worker's own link
+    /// step refused during the request. Set only from the host's typed link results, never from a
+    /// verb's returned code or any text, so the parent can remember the component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinkable: Vec<(String, String, String)>,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -594,6 +599,9 @@ impl ProcessExecutor {
             }
         };
         let consumed = resp.consumed_fuel;
+        for (pattern, sha, import) in &resp.unlinkable {
+            self.inner.note_worker_unlinkable(pattern, sha, import);
+        }
         // Charge each hook the worker ran to its registrant. The worker is host code, but the
         // entries are still checked: only a registrant of a hook deployed when the worker was
         // spawned, or deployed now, is debited (a hook undeployed mid-run is still charged).
@@ -1094,6 +1102,7 @@ impl Executor for ProcessExecutor {
         // unaffected). Entered only long enough for `invoke_span` below to
         // pick it up as parent, exactly like the wasmtime backend.
         let policy = self.inner.verb_policy(route);
+        let mut may_execute = true;
         let policy_span = policy
             .as_ref()
             .map(|_| crate::telemetry::facade::policy_span());
@@ -1103,6 +1112,7 @@ impl Executor for ProcessExecutor {
             if policy.allows(Action::Execute, principal, &readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
+                may_execute = false;
                 crate::telemetry::facade::record_policy_deny(
                     policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
@@ -1154,8 +1164,13 @@ impl Executor for ProcessExecutor {
         // The worker reports the fuel its tree consumed; debit it here so the
         // per-tenant compute (denial-of-wallet) cap is enforced under process
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
-        let (result, consumed_fuel, wire_outcome) =
-            self.run_in_worker(route, required, principal, input);
+        // A stored verb already known not to link is answered here, without a worker, once the
+        // caller is allowed to execute it (the worker applies the policy first, too).
+        let known = if may_execute { self.inner.known_unlinkable(route, required) } else { None };
+        let (result, consumed_fuel, wire_outcome) = match known {
+            Some(e) => (Err(e), 0, None),
+            None => self.run_in_worker(route, required, principal, input),
+        };
         // A worker the parent had to kill reports nothing, so the caller is charged the root
         // verb's whole fuel limit: a run cut off outside wasm is never free.
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
@@ -3243,5 +3258,40 @@ mod tests {
             pe.quota_exceeded("mallory").is_none(),
             "usage naming a principal who registered no hook must debit nothing"
         );
+    }
+
+    /// The registrants a worker may charge come from the STORE: a hook a peer node stored, absent
+    /// from this node's registry, is listed in the spawn-time allowance, and the usage the worker
+    /// reports for it is debited.
+    #[test]
+    #[cfg(unix)]
+    fn the_spawn_allowance_lists_a_peers_stored_hook_and_its_usage_is_charged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["peer",1000]]}"#;
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        inner.set_quotas(Some(500), None);
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+
+        // The peer's record goes straight into the store, behind this node's registry.
+        let rec = serde_json::from_value(serde_json::json!({
+            "route": "x/{id}:onChange", "kind": "action", "sha256": "deadbeef", "owner": "peer",
+            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+        }))
+        .unwrap();
+        store.put_deployment(&rec).unwrap();
+
+        let allowances = pe.inner.hook_allowances().expect("a cap is set");
+        assert!(allowances.iter().any(|a| a.owner == "peer"), "the peer's stored hook registrant is allowed: {allowances:?}");
+        assert!(pe.quota_exceeded("peer").is_none(), "control: the peer starts within quota");
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert!(pe.quota_exceeded("peer").is_some(), "the hook compute the worker reported for the peer is debited");
     }
 }

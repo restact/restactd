@@ -496,50 +496,6 @@ impl Registry {
             .map(|e| e.dv.clone())
     }
 
-    /// Every definition ANCHORED at `object_path`, as full route ids: those whose
-    /// concrete ancestor (the leading run of literal segments, see
-    /// [`concrete_ancestor`]) is exactly `object_path`. Includes the uploaded verbs
-    /// bound to the path itself and every `{id}` pattern beneath it; native defaults are excluded. Drives the coupled
-    /// object-DELETE cascade: a definition never outlives its anchor. Unbound and
-    /// leading-wildcard definitions have no anchor and are never listed.
-    pub fn verbs_anchored_at(&self, object_path: &str) -> Vec<String> {
-        let want = split_segments(object_path).join("/");
-        if want.is_empty() {
-            return Vec::new();
-        }
-        self.inner
-            .read_safe()
-            .iter()
-            // Uploaded definitions only: a native default is the host's, never the object
-            // owner's to remove, and it outlives the object it is mounted under.
-            .filter(|e| !e.is_native)
-            .map(|e| render_route(&e.path, &e.verb))
-            .filter(|route| concrete_ancestor(route).as_deref() == Some(want.as_str()))
-            .collect()
-    }
-
-    /// Every uploaded definition anchored at `prefix` or below it, as
-    /// `(route, anchor, owner)` where `anchor` is [`concrete_ancestor`] of the route and
-    /// `owner` the definition's own policy owner. Native defaults are excluded. Drives the
-    /// ancestor-creation guard's definition walk. An empty `prefix` lists nothing.
-    pub fn definitions_at_or_below(&self, prefix: &str) -> Vec<(String, String, String)> {
-        let want = split_segments(prefix).join("/");
-        if want.is_empty() {
-            return Vec::new();
-        }
-        let below = format!("{want}/");
-        self.inner
-            .read_safe()
-            .iter()
-            .filter(|e| !e.is_native)
-            .filter_map(|e| {
-                let route = render_route(&e.path, &e.verb);
-                let anchor = concrete_ancestor(&route)?;
-                (anchor == want || anchor.starts_with(&below)).then(|| (route, anchor, e.dv.policy.owner.clone()))
-            })
-            .collect()
-    }
-
     /// Distinct verb names invokable on the concrete `object_path` — every verb
     /// whose definition resolves up the path ancestry (`{id}` patterns and literal
     /// ancestors), as bare verb tails, sorted. This is
@@ -695,7 +651,7 @@ fn binding_of(path: &[Seg]) -> Binding {
 
 /// Split an object-path into non-empty segments. `""` → no segments (root).
 // MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
-fn split_segments(path: &str) -> Vec<&str> {
+pub(crate) fn split_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
 
@@ -722,6 +678,19 @@ pub fn concrete_ancestor(route: &str) -> Option<String> {
     } else {
         Some(segs.join("/"))
     }
+}
+
+/// The records among `recs` ANCHORED at `object_path`: those whose concrete ancestor (the leading
+/// run of literal segments, see [`concrete_ancestor`]) is exactly that path. They are the uploaded
+/// verbs bound to the path itself and every `{id}` pattern beneath it, never a definition anchored
+/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade: a
+/// definition never outlives its anchor. Unbound and leading-wildcard definitions have no anchor.
+pub(crate) fn anchored_at(
+    recs: Vec<crate::store::DeploymentRecord>,
+    object_path: &str,
+) -> Vec<crate::store::DeploymentRecord> {
+    let want = split_segments(object_path).join("/");
+    recs.into_iter().filter(|r| concrete_ancestor(&r.route).as_deref() == Some(want.as_str())).collect()
 }
 
 // MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
@@ -1186,33 +1155,6 @@ mod tests {
     }
 
     // ---- definitions anchored at an object (coupled DELETE cascade) -------
-
-    #[test]
-    fn verbs_anchored_at_lists_every_definition_whose_concrete_ancestor_is_the_path() {
-        let r = Registry::new();
-        r.insert("x", "a", dv(VerbKind::Action)); // bound exactly to x
-        r.insert("x/{id}", "b", dv(VerbKind::Action)); // pattern anchored at x
-        r.insert("x/{name}/sub/{id}", "c", dv(VerbKind::Action)); // deeper pattern, still anchored at x
-        r.insert("x/lit", "d", dv(VerbKind::Action)); // anchored at x/lit, a different object
-        r.insert("x/lit/{id}", "e", dv(VerbKind::Action)); // anchored at x/lit
-        r.insert("xy", "f", dv(VerbKind::Action)); // a sibling sharing the prefix
-        r.insert("xy/{id}", "g", dv(VerbKind::Action));
-        r.insert("", "h", dv(VerbKind::Action)); // unbound: no anchor
-        r.insert("{id}", "i", dv(VerbKind::Action)); // leading wildcard: no anchor
-        let mut at_x = r.verbs_anchored_at("x");
-        at_x.sort();
-        assert_eq!(
-            at_x,
-            vec!["x/{id}/sub/{id}:c".to_string(), "x/{id}:b".to_string(), "x:a".to_string()],
-            "every definition anchored at x, rendered canonically, and no other"
-        );
-        let mut at_lit = r.verbs_anchored_at("x/lit");
-        at_lit.sort();
-        assert_eq!(at_lit, vec!["x/lit/{id}:e".to_string(), "x/lit:d".to_string()]);
-        assert_eq!(r.verbs_anchored_at("xy").len(), 2, "the sibling's own definitions");
-        assert!(r.verbs_anchored_at("x/none").is_empty());
-        assert!(r.verbs_anchored_at("").is_empty(), "unbound and leading-wildcard definitions have no anchor");
-    }
 
     // ---- same-level precedence: the literal prefix decides ----------------
 

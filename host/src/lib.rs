@@ -204,6 +204,9 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
+#[cfg(test)]
+mod verb_unlinkable_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -290,8 +293,8 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 /// so the validate/compile work + durable storage on the upload path is metered
 /// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
 /// source deploy debits the larger of this and the fuel its validation actually consumed
-/// (up to 1.44G for a 256 KiB source, ADR-0123). A refused deploy debits nothing
-/// (restact#541).
+/// (up to 1.44G for a 256 KiB source, ADR-0123). The same charge applies to a request
+/// that ran validation and was then refused (restact#541).
 const DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
@@ -3160,8 +3163,10 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 events,
                 outcome: None,
                 hook_usage,
+                unlinkable: exec.take_unlinkable_reports(),
             },
             Err(e) => {
+                let unlinkable = exec.take_unlinkable_reports();
                 let (status, code, detail) = invoke_error_parts(e);
                 process_exec::WireResponse {
                     ok: false,
@@ -3173,6 +3178,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     events,
                     outcome: Some(outcome),
                     hook_usage,
+                    unlinkable,
                 }
             }
         };
