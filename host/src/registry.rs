@@ -574,41 +574,70 @@ impl Registry {
     /// whose winner is not fixed by the rule ADR-0118 replaced (ADR-0118 D11 item 2). That rule
     /// ranked by literal count and left a tie to registry order, so a pair is listed when the
     /// counts are equal, or when the leftmost-literal winner (D8) has fewer literals. Natives are
-    /// included. Sorted by the pair's routes.
-    pub fn precedence_changes(&self) -> Vec<PrecedencePair> {
-        let r = self.inner.read_safe();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
-        for (i, a) in r.iter().enumerate() {
-            for b in r.iter().skip(i + 1) {
-                if a.verb != b.verb || a.path == b.path || a.path.len() != b.path.len() {
-                    continue;
-                }
-                let overlap = a.path.iter().zip(&b.path).all(|(x, y)| match (x, y) {
-                    (Seg::Lit(l), Seg::Lit(m)) => l == m,
-                    _ => true,
-                });
-                if !overlap {
-                    continue;
-                }
-                let lit = |e: &Entry| e.path.iter().filter(|s| matches!(s, Seg::Lit(_))).count();
-                let (la, lb) = (lit(a), lit(b));
-                let d8_is_a = rank(&a.path) > rank(&b.path);
-                let changes = la == lb || (la > lb) != d8_is_a;
-                if !changes {
-                    continue;
-                }
-                let (ra, rb) = (render_route(&a.path, &a.verb), render_route(&b.path, &b.verb));
-                let earlier_rule = (la != lb).then(|| if la > lb { ra.clone() } else { rb.clone() });
-                let d8 = if d8_is_a { ra.clone() } else { rb.clone() };
-                let (first, second) = if ra <= rb { (ra, rb) } else { (rb, ra) };
-                if !seen.insert((first.clone(), second.clone())) {
-                    continue;
-                }
-                out.push(PrecedencePair { first, second, d8, earlier_rule });
+    /// included. Streamed to `each` in the order of the pair's routes (`first`, then `second`);
+    /// the registry lock is released before the first call, so `each` may be slow.
+    pub fn for_each_precedence_change<E>(
+        &self,
+        mut each: impl FnMut(PrecedencePair) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut shapes: Vec<(String, String, Vec<Seg>)> = self
+            .inner
+            .read_safe()
+            .iter()
+            .map(|e| (render_route(&e.path, &e.verb), e.verb.clone(), e.path.clone()))
+            .collect();
+        shapes.sort_by(|x, y| x.0.cmp(&y.0));
+        // Only entries of one verb name and one length can cross; each bucket keeps route order.
+        let mut buckets: std::collections::HashMap<(&str, usize), Vec<usize>> = std::collections::HashMap::new();
+        for (i, (_, verb, path)) in shapes.iter().enumerate() {
+            buckets.entry((verb.as_str(), path.len())).or_default().push(i);
+        }
+        for (i, (ra, verb, pa)) in shapes.iter().enumerate() {
+            let members = &buckets[&(verb.as_str(), pa.len())];
+            let at = members.partition_point(|m| *m <= i);
+            for &j in &members[at..] {
+                let (rb, _, pb) = &shapes[j];
+                let Some(f) = precedence_facts(pa, pb) else { continue };
+                let d8 = if f.d8_is_a { ra.clone() } else { rb.clone() };
+                let earlier_rule = (f.la != f.lb).then(|| if f.la > f.lb { ra.clone() } else { rb.clone() });
+                each(PrecedencePair { first: ra.clone(), second: rb.clone(), d8, earlier_rule })?;
             }
         }
-        out.sort_by(|x, y| (&x.first, &x.second).cmp(&(&y.first, &y.second)));
+        Ok(())
+    }
+
+    /// How many pairs [`for_each_precedence_change`](Self::for_each_precedence_change) would list.
+    /// Allocates per entry, never per pair: the entries are bucketed by verb name and segment count
+    /// (only a bucket's members can cross) and each pair is judged in place. The registry lock is
+    /// held only to copy the patterns, so a long count never delays a deploy or a lookup.
+    pub fn precedence_change_count(&self) -> u64 {
+        let shapes: Vec<(String, Vec<Seg>)> =
+            self.inner.read_safe().iter().map(|e| (e.verb.clone(), e.path.clone())).collect();
+        let mut buckets: std::collections::HashMap<(&str, usize), Vec<&[Seg]>> = std::collections::HashMap::new();
+        for (verb, path) in &shapes {
+            buckets.entry((verb.as_str(), path.len())).or_default().push(path);
+        }
+        let mut n = 0u64;
+        for members in buckets.values() {
+            for (i, a) in members.iter().enumerate() {
+                for b in &members[i + 1..] {
+                    if precedence_facts(a, b).is_some() {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// The pairs of [`for_each_precedence_change`](Self::for_each_precedence_change), collected.
+    #[cfg(test)]
+    pub fn precedence_changes(&self) -> Vec<PrecedencePair> {
+        let mut out = Vec::new();
+        let _ = self.for_each_precedence_change::<()>(|p| {
+            out.push(p);
+            Ok(())
+        });
         out
     }
 
@@ -827,6 +856,35 @@ fn pattern_matches(pattern: &[Seg], concrete: &[&str]) -> bool {
 /// differ in a literal-versus-wildcard position somewhere (the literals they
 /// share are pinned by the path), so the order is total and never depends on
 /// registry order.
+/// What judging one same-level pair found.
+struct PrecedenceFacts {
+    /// D8's winner (the leftmost literal) is the first pattern.
+    d8_is_a: bool,
+    /// Literal counts.
+    la: usize,
+    lb: usize,
+}
+
+/// Does the pair of patterns of one verb name resolve differently under D8 than under the
+/// literal-count rule? `None` for different lengths, the same pattern, no common path, or a pair
+/// the old rule already ordered the way D8 does. Allocates nothing.
+fn precedence_facts(a: &[Seg], b: &[Seg]) -> Option<PrecedenceFacts> {
+    if a.len() != b.len() || a == b {
+        return None;
+    }
+    let overlap = a.iter().zip(b).all(|(x, y)| match (x, y) {
+        (Seg::Lit(l), Seg::Lit(m)) => l == m,
+        _ => true,
+    });
+    if !overlap {
+        return None;
+    }
+    let lit = |s: &Seg| matches!(s, Seg::Lit(_));
+    let (la, lb) = (a.iter().filter(|s| lit(s)).count(), b.iter().filter(|s| lit(s)).count());
+    let d8_is_a = a.iter().map(lit).cmp(b.iter().map(lit)) == std::cmp::Ordering::Greater;
+    (la == lb || (la > lb) != d8_is_a).then_some(PrecedenceFacts { d8_is_a, la, lb })
+}
+
 fn rank(pattern: &[Seg]) -> Vec<bool> {
     pattern.iter().map(|s| matches!(s, Seg::Lit(_))).collect()
 }

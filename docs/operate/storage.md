@@ -243,7 +243,7 @@ The page-token key is the `host_keys` row named `page-token`; it travels with th
 
 ## Audit a store for ancestor claims
 
-`restactd audit ancestry` reads a store and lists what the ancestor-claim guard would leave in place. It reads the same `RESTACT_*` variables as the server (`RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` on a PostgreSQL build, and `RESTACT_ADMIN_REOWN`), prints `ancestry-audit:` lines on stdout and exits.
+`restactd audit ancestry` reads a store and lists what the ancestor-claim guard would leave in place. It reads the same `RESTACT_*` variables as the server (`RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` on a PostgreSQL build, the auth, `RESTACT_OBJECT_BINDING` and `RESTACT_POLICY_INHERITANCE` settings, `RESTACT_ADMIN_REOWN`, and the bootstrap file settings), prints `ancestry-audit:` lines on stdout and exits. Run it with the server's environment and working directory: the environment decides what is in scope, and the bootstrap files (`docs/`, `site/examples/`, the example `.wasm` files) are found by the same relative paths the server uses.
 
 ```sh
 restactd audit ancestry
@@ -257,6 +257,10 @@ It reports three things:
 - **Precedence changes.** Same-level pattern pairs for one verb, such as `px/{id}:v` and `{id}/leaf:v`, whose winner may differ from the rule before ADR-0118. The line names the deploy-order, route-order and ADR-0118 D8 winners; D8 serves the pattern with the leftmost literal.
 - **Orphan definitions.** A verb definition whose anchor object is absent or owned by someone other than the definition's owner.
 
+Claims and orphans belong to the ancestor-creation guard, so they are listed and counted only when the guard is on in the audit's own environment: authentication configured, and either a coupled `RESTACT_OBJECT_BINDING` mode (`strict` is the default under HS256) or `RESTACT_POLICY_INHERITANCE`. Orphans are in scope only under a coupled mode. When the guard is off the audit prints one `ancestry-audit: note:` line saying so. Precedence changes are always listed and counted.
+
+What this host's own startup bootstrap writes is listed with class `host-bootstrap` and is not counted: the backing objects, each `docs/<name>` with exactly the title and document the docs directory gives, and the bootstrap verbs whose route and file hash match. The match is exact. An extra anonymous object under `docs/`, an edited doc, a verb the bootstrap did not deploy, a different hash, or a file the audit cannot read is counted, and its line names the first item that differs.
+
 The last line is always `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
 
 | Exit | Meaning |
@@ -264,9 +268,9 @@ The last line is always `ancestry-audit: done (<claims> claimed ancestors, <pair
 | 0 | No findings. |
 | 3 | At least one finding. |
 | 1 | The audit could not complete: the data directory holds an interrupted restore (`RESTORE-IN-PROGRESS.json`; finish it with `restactd restore`), or the store could not be read. |
-| 2 | Usage error, or `RESTACT_DATA_DIR` is missing, empty, unset, or has no `format.json` naming a format this binary reads. |
+| 2 | Usage error; `RESTACT_DATA_DIR` is missing, empty, unset, has no `format.json` naming a format this binary reads, or lacks its `blobs/` or `state/` directory; or the environment is one the server refuses to start on. |
 
-The audit writes nothing, never creates or stamps a store, takes no data-directory lock and opens no listener. It can run beside a live server, and it can run from a one-off container or Job before a new binary starts serving. On PostgreSQL, run it from one node or one Job. A host serving a store with changed pairs prints one boot line, `N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
+The audit writes nothing, by construction: it never creates or stamps a store or a directory, uses the in-process coordinator whatever `RESTACT_ISOLATION` says (so it creates no `locks/`), keeps its own page-token key in memory (so a snapshot, a restored store or one without `page-token.key` or the `host_keys` row audits like any other), takes no data-directory lock and opens no listener. It can run beside a live server, and it can run from a one-off container or Job before a new binary starts serving. On PostgreSQL, run it from one node or one Job. A host serving a store with changed pairs prints one boot line, `N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
 
 To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`, or [`restactd reown`](#move-ownership-offline) when no server is running.
 

@@ -86,7 +86,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   PostgreSQL (use `pg_dump`/`pg_restore`). A snapshot carries grants and verb code, so restore only your own.
 - **Audit:** `restactd audit ancestry` is read-only and takes no lock, so it runs beside a live server. It lists claimed
   ancestors, changed same-level precedence pairs and orphan definitions, then a `done (...)` line; exit 0 clean,
-  3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Remedy: `POST /admin/reown`.
+  3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Run it with the server's environment
+  and working directory: claims and orphans are listed only when the guard is on there, and what the host's own
+  bootstrap wrote is shown as `host-bootstrap` and not counted. Remedy: `POST /admin/reown`.
 - **Reown offline:** `restactd reown --from S --to S --path P [--subtree] [--dry-run] [--yes] [--json] [--no-secrets]` is the
   offline door to `POST /admin/reown`: same engine, no bearer, no `RESTACT_ADMIN_REOWN`. A real move takes the data-directory
   lock on a filesystem store (exit 6 while a server holds it; a dry run takes none) and runs as one more node on PostgreSQL.

@@ -150,6 +150,23 @@ fn audit(dir: &Path, env: &[(&str, &str)]) -> Out {
     run(&["audit", "ancestry"], Some(dir), env)
 }
 
+/// The audit's environment for a store written by a host with HS256 auth and the default (strict)
+/// binding: ADR-0118 D2's guard is on, so claims and orphans are in scope (ADR-0124 D1: the audit
+/// reads the same variables the server does).
+fn guard_on(extra: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = vec![("RESTACT_JWT_SECRET", SECRET.to_string())];
+    for (k, val) in extra {
+        let k: &'static str = Box::leak(k.to_string().into_boxed_str());
+        v.push((k, val.to_string()));
+    }
+    v
+}
+
+fn audit_with(dir: &Path, env: &[(&str, String)]) -> Out {
+    let e: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    audit(dir, &e)
+}
+
 fn mint(sub: &str) -> String {
     let o = run(&["token", "mint", "--sub", sub, "--ttl", "10m"], None, &[("RESTACT_JWT_SECRET", SECRET)]);
     assert_eq!(o.code, 0, "token mint: {}", o.dump());
@@ -387,6 +404,14 @@ fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     out
 }
 
+/// Fail with the names of the entries that appeared, vanished or changed, not a byte dump.
+fn assert_same_tree(what: &str, before: &BTreeMap<String, Option<Vec<u8>>>, after: &BTreeMap<String, Option<Vec<u8>>>) {
+    let added: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
+    let gone: Vec<_> = before.keys().filter(|k| !after.contains_key(*k)).collect();
+    let changed: Vec<_> = before.iter().filter(|(k, v)| after.get(*k).is_some_and(|a| a != *v)).map(|(k, _)| k).collect();
+    assert!(added.is_empty() && gone.is_empty() && changed.is_empty(), "{what}: added {added:?}, removed {gone:?}, changed {changed:?}");
+}
+
 fn tokens(line: &str) -> Vec<String> {
     line.split(|c: char| !c.is_alphanumeric() && c != '/' && c != '-' && c != '_').filter(|s| !s.is_empty()).map(String::from).collect()
 }
@@ -399,6 +424,7 @@ fn clean_store_exits_zero_with_the_done_line_and_opens_no_listener() {
         let d = private_tempdir::private_tempdir();
         seed_clean(d.path());
         let mut env: Vec<(&str, &str)> = backend.to_vec();
+        env.push(("RESTACT_JWT_SECRET", SECRET));
         env.push(("RESTACT_BIND", "127.0.0.1:9318"));
         let mut child = audit_cmd(&["audit", "ancestry"], Some(d.path()), &env).spawn().expect("spawn");
         let mut served = false;
@@ -431,7 +457,7 @@ fn seeded_claim_after_exits_three_and_names_the_ancestor_class_counts_and_remedy
     for (name, backend) in BACKENDS {
         let d = private_tempdir::private_tempdir();
         seed_claim_after(d.path(), backend, false);
-        let o = audit(d.path(), backend);
+        let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] {}", o.dump());
         let f = o.finding("area/x").unwrap_or_else(|| panic!("[{name}] no finding line names area/x\n{}", o.dump()));
         assert!(f.starts_with("ancestry-audit:"), "[{name}] {f}");
@@ -457,7 +483,7 @@ fn seeded_claim_after_exits_three_and_names_the_ancestor_class_counts_and_remedy
 fn seeded_claim_before_is_classed_before() {
     let d = private_tempdir::private_tempdir();
     seed_claim_before(d.path());
-    let o = audit(d.path(), INPROC);
+    let o = audit_with(d.path(), &guard_on(INPROC));
     assert_eq!(o.code, 3, "{}", o.dump());
     let f = o.finding("early/x").unwrap_or_else(|| panic!("no finding line names early/x\n{}", o.dump()));
     let t = tokens(f);
@@ -470,7 +496,7 @@ fn a_claimed_ancestor_that_hosts_a_verb_says_so() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_after(d.path(), INPROC, true);
-    let o = audit(d.path(), INPROC);
+    let o = audit_with(d.path(), &guard_on(INPROC));
     assert_eq!(o.code, 3, "{}", o.dump());
     let f = o.finding("area/x").unwrap_or_else(|| panic!("no finding line names area/x\n{}", o.dump()));
     assert!(f.to_lowercase().contains("verb"), "the line says what the ancestor hosts (a bound verb): {f}");
@@ -482,14 +508,14 @@ fn a_claimed_ancestor_that_hosts_a_verb_says_so() {
 fn an_operator_matched_owner_is_marked_exempt() {
     let d = private_tempdir::private_tempdir();
     seed_claim_after(d.path(), INPROC, false);
-    let plain = audit(d.path(), INPROC);
+    let plain = audit_with(d.path(), &guard_on(INPROC));
     assert_eq!(plain.code, 3, "control: {}", plain.dump());
     assert!(!plain.finding("area/x").expect("control finding").contains("exempt"), "control: {}", plain.dump());
-    let o = audit(d.path(), &[("RESTACT_ADMIN_REOWN", "sub:alice")]);
+    let o = audit_with(d.path(), &guard_on(&[("RESTACT_ADMIN_REOWN", "sub:alice")]));
     let f = o.finding("area/x").unwrap_or_else(|| panic!("no finding line names area/x\n{}", o.dump()));
     assert!(f.contains("exempt"), "alice is a RESTACT_ADMIN_REOWN subject, so her ancestor is marked exempt: {f}");
     // Another owner stays unmarked: naming alice exempts nobody else.
-    let o2 = audit(d.path(), &[("RESTACT_ADMIN_REOWN", "sub:bob")]);
+    let o2 = audit_with(d.path(), &guard_on(&[("RESTACT_ADMIN_REOWN", "sub:bob")]));
     let f2 = o2.finding("area/x").unwrap_or_else(|| panic!("no finding line names area/x\n{}", o2.dump()));
     assert!(!f2.contains("exempt"), "bob is the operator, alice owns the ancestor: {f2}");
 }
@@ -502,7 +528,7 @@ fn orphan_definitions_exit_three_and_are_counted() {
     for (name, backend) in BACKENDS {
         let d = private_tempdir::private_tempdir();
         seed_orphans(d.path(), backend);
-        let o = audit(d.path(), backend);
+        let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] {}", o.dump());
         assert_eq!(
             o.last(),
@@ -558,6 +584,9 @@ fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {
     let out = h.output();
     assert_eq!(out.lines().filter(|l| l.contains("same-level pattern pairs")).count(), 1, "one boot line:\n{out}");
     assert!(out.lines().any(|l| l.trim_end() == BOOT_LINE || l.contains(BOOT_LINE)), "the boot line:\n{out}");
+    // R8: the line carries the `warning:` prefix the sibling boot warnings use.
+    let line = out.lines().find(|l| l.contains(BOOT_LINE)).unwrap();
+    assert!(line.trim_start().starts_with("warning:"), "the boot line must start `warning:`: {line:?}");
     h.stop();
 
     let clean = private_tempdir::private_tempdir();
@@ -656,7 +685,7 @@ fn the_audit_writes_nothing_to_the_store_even_with_findings() {
             h.stop();
         }
         let before = tree(d.path());
-        let o = audit(d.path(), backend);
+        let o = audit_with(d.path(), &guard_on(backend));
         assert_eq!(o.code, 3, "[{name}] control: the run had findings\n{}", o.dump());
         assert_eq!(before, tree(d.path()), "[{name}] the store tree (objects, indexes, locks) changed under an audit");
     }
@@ -670,7 +699,7 @@ fn the_audit_runs_beside_a_live_server_and_leaves_it_serving() {
     assert!(h.healthy());
     let lock_before = tree(&d.path().join("locks"));
     assert!(!lock_before.is_empty(), "control: the live host holds a lock file");
-    let o = audit(d.path(), INPROC);
+    let o = audit_with(d.path(), &guard_on(INPROC));
     assert_eq!(o.code, 3, "the audit does not need the data-dir lock\n{}", o.dump());
     assert!(o.finding("area/x").is_some(), "{}", o.dump());
     assert_eq!(lock_before, tree(&d.path().join("locks")), "the audit rewrote the lock");
@@ -686,4 +715,389 @@ fn the_audit_runs_beside_a_live_server_and_leaves_it_serving() {
     assert!(h2.healthy());
     h2.stop();
     h.stop();
+}
+
+// ==== #392 review round 1 ===========================================================================
+
+/// The `ancestry-audit:` lines of a run, the done line included.
+fn audit_lines(o: &Out) -> Vec<&str> {
+    o.lines().into_iter().filter(|l| l.starts_with("ancestry-audit:")).collect()
+}
+
+/// Claims plus an orphan definition in one store (written by a guard-off host). Needs the JS runner.
+fn seed_claim_and_orphan(dir: &Path) {
+    seed_claim_after(dir, INPROC, false);
+    let h = boot(dir, GUARD_OFF);
+    assert_eq!(h.deploy(Some(&mint("alice")), "ghost:hello"), 201, "implicit binding allows a verb on an absent object");
+    h.stop();
+}
+
+/// Both a note and the zero done line: what a guard-off audit of a store full of claims and orphans prints.
+fn assert_guard_off_clean(what: &str, o: &Out) {
+    assert_eq!(o.code, 0, "[{what}] {}", o.dump());
+    assert_eq!(o.last(), DONE_CLEAN, "[{what}] {}", o.dump());
+    assert!(o.finding("area/x").is_none(), "[{what}] a claim is out of scope with the guard off\n{}", o.dump());
+    assert!(o.finding("ghost").is_none(), "[{what}] an orphan is out of scope with the guard off\n{}", o.dump());
+    let l = audit_lines(o);
+    assert_eq!(l.len(), 2, "[{what}] one note that the guard does not apply, then the done line: {l:?}");
+    assert!(!l[0].contains("done ("), "[{what}] the note comes first: {l:?}");
+}
+
+// R1: the audit applies ADR-0118 D2's switch from its own environment.
+
+#[test]
+fn guard_off_by_implicit_binding_lists_and_counts_no_claim_or_orphan_and_says_so() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_claim_and_orphan(d.path());
+    // Auth on, implicit binding, inheritance unset: the host that wrote the store ran the guard off.
+    assert_guard_off_clean("auth + implicit", &audit(d.path(), GUARD_OFF));
+}
+
+#[test]
+fn guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_claim_and_orphan(d.path());
+    // No authentication configured: the guard does not apply, whatever the stored owners are.
+    assert_guard_off_clean("open", &audit(d.path(), INPROC));
+}
+
+#[test]
+fn guard_off_still_lists_and_counts_precedence_changes() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_crossed_pair(d.path(), true);
+    for (what, env) in [("open", INPROC), ("auth + implicit", GUARD_OFF)] {
+        let o = audit(d.path(), env);
+        assert_eq!(o.code, 3, "[{what}] D8 applies in every mode: {}", o.dump());
+        assert_eq!(o.last(), "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)", "[{what}] {}", o.dump());
+        assert!(o.finding("deploy-order").is_some(), "[{what}] the pair is listed\n{}", o.dump());
+        assert_eq!(audit_lines(&o).len(), 3, "[{what}] the guard note, the pair, the done line: {:?}", audit_lines(&o));
+    }
+}
+
+#[test]
+fn guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_claim_and_orphan(d.path());
+    let mut env: Vec<(&str, &str)> = GUARD_OFF.to_vec();
+    env.push(("RESTACT_POLICY_INHERITANCE", "1"));
+    let o = audit(d.path(), &env);
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert!(o.finding("area/x").is_some(), "inheritance turns the guard on, so the claim is listed\n{}", o.dump());
+    assert!(o.finding("ghost").is_none(), "an orphan counts only under a coupled binding mode (D3)\n{}", o.dump());
+    assert_eq!(o.last(), "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)", "{}", o.dump());
+    assert_eq!(audit_lines(&o).len(), 2, "no guard note when the guard applies: {:?}", audit_lines(&o));
+}
+
+#[test]
+fn guard_on_by_a_coupled_binding_mode_prints_no_note() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_claim_and_orphan(d.path());
+    for mode in ["strict", "auto-create"] {
+        let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", mode)]));
+        assert_eq!(o.code, 3, "[{mode}] {}", o.dump());
+        assert_eq!(
+            o.last(),
+            "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 1 orphan definitions)",
+            "[{mode}] {}",
+            o.dump()
+        );
+        assert_eq!(audit_lines(&o).len(), 3, "[{mode}] claim, orphan, done; no note: {:?}", audit_lines(&o));
+    }
+}
+
+// R2: the operator matchers use the computed `auth_configured`.
+
+#[test]
+fn without_auth_admin_reown_exempts_nobody_and_is_refused_as_the_server_refuses_it() {
+    let d = private_tempdir::private_tempdir();
+    seed_claim_after(d.path(), INPROC, false);
+    // The server refuses RESTACT_ADMIN_REOWN on an open host ("an open host has one identity"); the
+    // audit reads it the same way and says so on stderr instead of honouring it.
+    let o = audit(d.path(), &[("RESTACT_ADMIN_REOWN", "sub:alice")]);
+    assert!(o.stderr.contains("RESTACT_ADMIN_REOWN refused"), "stderr must say the variable is refused without auth: {}", o.dump());
+    assert!(!o.stdout.contains("exempt"), "no owner is exempt on an open host: {}", o.dump());
+}
+
+// R3: a stock bootstrap host audits clean.
+
+#[test]
+fn a_stock_open_host_store_audits_clean_on_both_backends() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = private_tempdir::private_tempdir();
+        // The default bootstrap: demo, render, docs and (with the runner) the JS examples; no auth, no seeding.
+        seed_stock(d.path(), backend);
+        let o = audit_stock(d.path(), &fixture_docs(), backend);
+        assert_eq!(o.code, 0, "[{name}] a stock bootstrap store has no finding: {}", o.dump());
+        assert_eq!(o.last(), DONE_CLEAN, "[{name}] {}", o.dump());
+    }
+}
+
+// R4: no page-token key is needed.
+
+#[test]
+fn a_store_without_the_page_token_key_audits_like_any_other() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_claim_after(d.path(), INPROC, false);
+    let key = d.path().join("page-token.key");
+    assert!(key.exists(), "control: the serving host created the key");
+    let with_key = audit_with(d.path(), &guard_on(INPROC));
+    assert_eq!(with_key.code, 3, "control: {}", with_key.dump());
+    std::fs::remove_file(&key).unwrap();
+    let before = tree(d.path());
+    let o = audit_with(d.path(), &guard_on(INPROC));
+    assert_eq!(o.code, 3, "a missing key is no reason to refuse: {}", o.dump());
+    assert!(o.finding("area/x").is_some(), "{}", o.dump());
+    assert!(!key.exists(), "the audit must not create the key");
+    assert_eq!(before, tree(d.path()), "the audit changed the tree");
+    // And a clean store without the key exits 0.
+    let c = private_tempdir::private_tempdir();
+    seed_clean(c.path());
+    std::fs::remove_file(c.path().join("page-token.key")).unwrap();
+    let o = audit_with(c.path(), &guard_on(INPROC));
+    assert_eq!(o.code, 0, "{}", o.dump());
+    assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
+}
+
+#[test]
+fn an_offline_checkpoint_snapshot_audits_and_carries_no_key() {
+    let d = private_tempdir::private_tempdir();
+    seed_claim_after(d.path(), INPROC, false);
+    let out = private_tempdir::private_tempdir();
+    let snap = out.path().join("snap");
+    let cp = run(&["checkpoint", "--out", snap.to_str().unwrap()], Some(d.path()), &[]);
+    assert_eq!(cp.code, 0, "checkpoint: {}", cp.dump());
+    assert!(!snap.join("page-token.key").exists(), "control: a snapshot never carries the key");
+    let before = tree(&snap);
+    let o = audit_with(&snap, &guard_on(INPROC));
+    assert_eq!(o.code, 3, "a snapshot is auditable: {}", o.dump());
+    assert!(o.finding("area/x").is_some(), "{}", o.dump());
+    assert_eq!(before, tree(&snap), "the audit changed the snapshot");
+}
+
+// PostgreSQL: host/tests has no database harness (the PG legs are scripts/postgres-test.sh), so
+// the `host_keys`-row-absent cell cannot live here; the same `worker_key` call is what both
+// backends share, and the two filesystem cells above pin it.
+
+// R5: read-only by construction.
+
+#[test]
+fn the_audit_takes_no_cross_process_lock_whatever_isolation_env_it_inherits() {
+    for (what, env) in [("RESTACT_ISOLATION=process", ("RESTACT_ISOLATION", "process")), ("RESTACT_WORKER=1", ("RESTACT_WORKER", "1"))] {
+        let d = private_tempdir::private_tempdir();
+        seed_clean(d.path());
+        let before = tree(d.path());
+        let e = guard_on(&[env]);
+        let o = audit_with(d.path(), &e);
+        assert_eq!(o.code, 0, "[{what}] control: {}", o.dump());
+        assert_same_tree(&format!("[{what}] the audit touched the store (locks/ included)"), &before, &tree(d.path()));
+    }
+}
+
+#[test]
+fn the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them() {
+    for gone in ["blobs", "state"] {
+        let d = private_tempdir::private_tempdir();
+        seed_clean(d.path());
+        std::fs::remove_dir_all(d.path().join(gone)).unwrap();
+        let before = tree(d.path());
+        let o = audit_with(d.path(), &guard_on(INPROC));
+        assert!(o.code == 0 || o.code == 2, "[{gone} missing] {}", o.dump());
+        assert_same_tree(&format!("[{gone} missing]"), &before, &tree(d.path()));
+        assert!(!d.path().join(gone).exists(), "[{gone} missing] the audit created {gone}/");
+    }
+}
+
+// R6: the precedence count is bounded and never blocks serving.
+
+/// Boot until healthy; seconds taken.
+fn boot_seconds(dir: &Path) -> f64 {
+    let t = Instant::now();
+    let h = boot(dir, &[]);
+    assert!(h.healthy());
+    let s = t.elapsed().as_secs_f64();
+    h.stop();
+    s
+}
+
+/// Rewrite `deployments.json` of a store holding one JS verb into `n` verbs, cloning its record.
+fn fan_out_deployments(dir: &Path, routes: &[String]) {
+    let p = dir.join("deployments.json");
+    let recs: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    let t = recs.iter().find(|r| r["route"] == "seed:v").expect("the seed verb").clone();
+    let out: Vec<serde_json::Value> = routes
+        .iter()
+        .map(|r| {
+            let mut c = t.clone();
+            c["route"] = serde_json::Value::String(r.clone());
+            c
+        })
+        .collect();
+    std::fs::write(&p, serde_json::to_vec(&out).unwrap()).unwrap();
+}
+
+fn store_with_one_js_verb(dir: &Path) {
+    let h = boot(dir, &[]);
+    assert_eq!(h.put(None, "/v1/seed") / 100, 2);
+    assert_eq!(h.deploy(None, "seed:v"), 201);
+    h.stop();
+}
+
+#[test]
+fn thousands_of_crossed_patterns_do_not_hold_up_serving() {
+    require_js!();
+    let n = 2000; // `r/a<i>/{id}:v` x n and `r/{id}/b<i>:v` x n: n*n = 4M crossed pairs, all listed
+    let crossed: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("r/{{id}}/b{i}:v")]).collect();
+    // The same count of entries that never cross (literal first segments differ): the baseline.
+    let apart: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("s{i}/{{id}}/b:v")]).collect();
+    let base = private_tempdir::private_tempdir();
+    store_with_one_js_verb(base.path());
+    fan_out_deployments(base.path(), &apart);
+    let cross = private_tempdir::private_tempdir();
+    store_with_one_js_verb(cross.path());
+    fan_out_deployments(cross.path(), &crossed);
+    let (b, c) = (boot_seconds(base.path()), boot_seconds(cross.path()));
+    eprintln!("boot to healthy: uncrossed {b:.2}s, crossed {c:.2}s");
+    assert!(c < b + 4.0, "serving waited for the precedence count: crossed {c:.2}s vs uncrossed {b:.2}s");
+}
+
+// R7: output nits.
+
+#[test]
+fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_crossed_pair(d.path(), true);
+    // Make the tie certain: both records carry the same deploy second.
+    let p = d.path().join("deployments.json");
+    let mut recs: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    for r in recs.iter_mut() {
+        r["created_at_unix"] = serde_json::json!(1_700_000_000u64);
+    }
+    std::fs::write(&p, serde_json::to_vec(&recs).unwrap()).unwrap();
+    let o = audit(d.path(), INPROC);
+    let f = o.finding("deploy-order").unwrap_or_else(|| panic!("no precedence line\n{}", o.dump()));
+    assert!(f.contains("deploy-order tie (deployed in the same second)"), "host text is printed as written: {f}");
+    assert!(!f.contains("\\x20"), "no escape in host-authored text: {f}");
+}
+
+// ==== R9: exact-match bootstrap classification (Chris, 2026-10-27) ====================================
+
+/// The env a stock host's startup bootstrap reads, pointed at the checkout's built artifacts and the
+/// fixture docs tree. The audit is given the SAME values so it can recompute what bootstrap writes.
+fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("RESTACT_DOCS_DIR".to_string(), docs.to_string_lossy().into_owned()),
+        ("RESTACT_SITE_DIR".to_string(), manifest().join("../site").to_string_lossy().into_owned()),
+    ];
+    for (k, rel) in [
+        ("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
+        ("RESTACT_RENDER_WASM", "examples/render-html/target/wasm32-wasip1/release/render_html.wasm"),
+        ("RESTACT_RENDER_PDF_WASM", "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"),
+    ] {
+        if let Some(p) = example(rel) {
+            v.push((k.to_string(), p.to_string_lossy().into_owned()));
+        }
+    }
+    v
+}
+
+fn fixture_docs() -> PathBuf {
+    manifest().join("../scripts/fixtures/docs")
+}
+
+fn refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(k, x)| (k.as_str(), x.as_str())).collect()
+}
+
+/// Boot a stock host (default bootstrap) with `extra` env, then stop it.
+fn seed_stock(dir: &Path, extra: &[(&str, &str)]) {
+    let be = bootstrap_env(&fixture_docs());
+    let mut env = refs(&be);
+    env.extend_from_slice(extra);
+    let h = boot(dir, &env);
+    assert!(h.healthy());
+    assert!(h.output().contains("bootstrapped docs"), "control: the docs bootstrap ran:\n{}", h.output());
+    h.stop();
+}
+
+fn audit_stock(dir: &Path, docs: &Path, extra: &[(&str, &str)]) -> Out {
+    let be = bootstrap_env(docs);
+    let mut env = refs(&be);
+    env.extend_from_slice(extra);
+    audit(dir, &env)
+}
+
+const HS: &[(&str, &str)] = &[("RESTACT_JWT_SECRET", SECRET)];
+
+#[test]
+fn a_stock_hs256_host_audits_clean_and_lists_its_bootstrap_as_host_bootstrap() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = private_tempdir::private_tempdir();
+        let env: Vec<(&str, &str)> = HS.iter().chain(backend.iter()).copied().collect();
+        seed_stock(d.path(), &env);
+        let o = audit_stock(d.path(), &fixture_docs(), &env);
+        assert_eq!(o.code, 0, "[{name}] {}", o.dump());
+        assert_eq!(o.last(), DONE_CLEAN, "[{name}] {}", o.dump());
+        assert!(
+            audit_lines(&o).iter().any(|l| l.contains("host-bootstrap") && l.contains("docs")),
+            "[{name}] the docs tree is listed with class host-bootstrap\n{}",
+            o.dump()
+        );
+    }
+}
+
+/// The stock HS256 store (audited clean as a control), then an open host restarted over it writes
+/// `path` anonymously, the way a pre-auth deployment would have.
+fn seed_stock_then_open_write(dir: &Path, path: &str, body: &[u8]) {
+    seed_stock(dir, HS);
+    assert_eq!(audit_stock(dir, &fixture_docs(), HS).code, 0, "control: the stock HS256 store audits clean first");
+    let be = bootstrap_env(&fixture_docs());
+    let h = boot(dir, &refs(&be));
+    assert_eq!(h.call(None, "PUT", path, "application/json", body) / 100, 2, "anonymous write {path}");
+    h.stop();
+}
+
+/// A counted finding that is not a host-bootstrap line, and a done line that is not clean.
+fn assert_counted(o: &Out) {
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
+    let counted = audit_lines(o).into_iter().filter(|l| !l.contains("done (") && !l.contains("host-bootstrap")).count();
+    assert!(counted >= 1, "a finding that is not host-bootstrap must remain\n{}", o.dump());
+}
+
+#[test]
+fn an_extra_anonymous_docs_object_is_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_stock_then_open_write(d.path(), "/v1/docs/extra", br#"{"k":"v"}"#);
+    assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
+}
+
+#[test]
+fn an_edited_bootstrap_doc_is_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_stock_then_open_write(d.path(), "/v1/docs/README", br#"{"document":"tampered","title":"x"}"#);
+    assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
+}
+
+#[test]
+fn an_unreadable_docs_dir_is_the_fail_safe_case() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_stock(d.path(), HS);
+    // Control: with the real docs dir the same store audits clean.
+    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control");
+    let empty = private_tempdir::private_tempdir();
+    let o = audit_stock(d.path(), empty.path(), HS);
+    assert_eq!(o.code, 3, "nothing to match against, so the bootstrap objects are reported: {}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap without the files:\n{}", o.dump());
 }
