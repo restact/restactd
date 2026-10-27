@@ -21,12 +21,18 @@ const manifestOf = (d, entries) => {
   fs.writeFileSync(f, JSON.stringify(entries));
   return f;
 };
+const llms = (dist, text = '# restactd\n\n> Documentation for restactd.\n') => {
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, 'llms.txt'), text);
+  if (text.startsWith('# restactd')) for (const f of ['llms-full.txt', 'llms-small.txt']) fs.writeFileSync(path.join(dist, f), 'x');
+};
 const GEN = { src: 'generated:c4-all-views', slug: 'architecture/c4-all-views' };
 
 test('a diagram file with two lit elements breaks the one-light rule; one lit element passes', () => {
   const d = tmp();
   const m = manifestOf(d, [GEN]);
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'architecture/c4-all-views');
   fs.mkdirSync(path.join(dist, 'diagrams'));
   const lit = '<rect style="fill:#fff !important;stroke:#56d5c9 !important"/>';
@@ -53,6 +59,7 @@ test('an empty or missing dist is a violation before anything else', () => {
 test('a manifest slug missing from dist is named; the c4 page is required even if the manifest drops it', () => {
   const d = tmp();
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'a/one');
   const v = checkSiteBuild({ dist, manifest: manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, { src: 'docs/b.md', slug: 'a/two' }]) });
   assert.deepEqual(v, ['dist missing manifest slug: a/two', 'dist missing hardcoded page: architecture/c4-all-views']);
@@ -61,6 +68,7 @@ test('a manifest slug missing from dist is named; the c4 page is required even i
 test('a complete dist passes', () => {
   const d = tmp();
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'a/one');
   page(dist, 'architecture/c4-all-views');
   assert.deepEqual(checkSiteBuild({ dist, manifest: manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, GEN]) }), []);
@@ -69,6 +77,7 @@ test('a complete dist passes', () => {
 test('build log: errors and unknown collisions are violations; the known 404 line is waived; a missing log is one', () => {
   const d = tmp();
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'architecture/c4-all-views');
   const m = manifestOf(d, [GEN]);
   const log = path.join(d, 'build.log');
@@ -87,6 +96,7 @@ test('build log: errors and unknown collisions are violations; the known 404 lin
 test('minimum body: a page rendered as a bare title fails when --repo-root is given; generated sources are skipped', () => {
   const d = tmp();
   const dist = path.join(d, 'dist');
+  llms(dist);
   fs.mkdirSync(path.join(d, 'repo/docs'), { recursive: true });
   fs.writeFileSync(path.join(d, 'repo/docs/a.md'), `---\ntitle: A\n---\n${'word '.repeat(200)}`);
   page(dist, 'a/one', 'tiny');
@@ -103,6 +113,7 @@ test('minimum body: a page rendered as a bare title fails when --repo-root is gi
 test('CLI: exit 1 with the violations on stderr, 0 when clean, 1 for a missing argument', () => {
   const d = tmp();
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'architecture/c4-all-views');
   const m = manifestOf(d, [GEN, { src: 'docs/z.md', slug: 'z' }]);
   const bad = spawnSync(process.execPath, [CLI, '--dist', dist, '--manifest', m], { encoding: 'utf8' });
@@ -117,8 +128,26 @@ test('a diagram canvas with an inline min-width is a violation', () => {
   const d = tmp();
   const m = manifestOf(d, [GEN]);
   const dist = path.join(d, 'dist');
+  llms(dist);
   page(dist, 'architecture/c4-all-views');
   assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
   page(dist, 'architecture/c4-all-views', '<div class="ta-diagram-canvas" style="min-width: 1109px"></div>');
   assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /inline min-width/);
+});
+
+test('llms.txt must exist in dist and name the project', () => {
+  const d = tmp();
+  const m = manifestOf(d, [GEN]);
+  const dist = path.join(d, 'dist');
+  page(dist, 'architecture/c4-all-views');
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms\.txt/);
+  llms(dist, '# Something else\n\n[a](/restactd/start/install/)\n');
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /llms\.txt.*restactd/);
+  llms(dist);
+  for (const f of ['llms-full.txt', 'llms-small.txt']) fs.rmSync(path.join(dist, f));
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms-full\.txt/);
+  fs.writeFileSync(path.join(dist, 'llms-full.txt'), 'x');
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /missing llms-small\.txt/);
+  fs.writeFileSync(path.join(dist, 'llms-small.txt'), 'x');
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
 });

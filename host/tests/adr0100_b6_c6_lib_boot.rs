@@ -1693,7 +1693,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict",
+        fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",

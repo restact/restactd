@@ -145,7 +145,7 @@ run_against "in-process executor" \
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
 
@@ -154,8 +154,8 @@ rm -rf "$DATA"
 # require the `object-binding` token so a leg that stops advertising it fails instead of skipping.
 # strict runs in-process and auto-create under process isolation: each mode and each backend once.
 if [ -n "$ALICE" ]; then
-  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,CORE/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE' RESTACT_CONFORMANCE_NO_SETUP=1
-  CONF_REQUIRE=object-binding
+  export RESTACT_CONFORMANCE_ONLY='OPT/OBJBIND,CORE/OBJBIND,AUTHZ/FRESHKEY,AUTHZ/CASCADE,AUTHZ/ANCESTOR-CLAIM' RESTACT_CONFORMANCE_NO_SETUP=1
+  CONF_REQUIRE=object-binding,ancestor-creation-guard
   run_against "strict binding, in-process executor" \
     env RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"

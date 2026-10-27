@@ -51,6 +51,9 @@ impl Executor for WasmtimeExecutor {
     fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_create_held(self, object_path, principal)
     }
+    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_create_held_origin(self, object_path, principal, origin)
+    }
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         WasmtimeExecutor::object_fire_created(self, object_path, principal)
     }
@@ -230,6 +233,16 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put(self, object_path, principal, incoming, pre)
     }
+    fn object_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_put_origin(self, object_path, principal, incoming, pre, origin)
+    }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
         &self,
@@ -254,6 +267,17 @@ impl Executor for WasmtimeExecutor {
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_put_blob(self, object_path, principal, content_type, bytes, pre)
+    }
+    fn object_put_blob_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_put_blob_origin(self, object_path, principal, content_type, bytes, pre, origin)
     }
     fn object_get_blob(
         &self,
@@ -332,6 +356,17 @@ impl Executor for WasmtimeExecutor {
         pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::secret_mount_put(self, object_path, principal, value, other, pre)
+    }
+    fn secret_mount_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::secret_mount_put_origin(self, object_path, principal, value, other, pre, origin)
     }
     fn secret_mount_delete(
         &self,

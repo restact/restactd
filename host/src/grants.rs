@@ -304,6 +304,7 @@ async fn gate(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     mutating: bool,
+    body: &[u8],
 ) -> Result<(Principal, String), Response> {
     let (principal, deleg) = crate::authenticate_in_span(state, headers)
         .await
@@ -316,6 +317,11 @@ async fn gate(
             ROUTE,
         )));
     };
+    // A JSON body that repeats a member name is refused after authentication, before any
+    // authority decision.
+    if let Some(resp) = crate::strict_json::repeat_refusal(body, ROUTE) {
+        return Err(ns(resp));
+    }
     // A delegated token is bound (D7, PX-3): every method of the grants API.
     if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
         return Err(ns(resp));
@@ -373,7 +379,7 @@ const PREFIXES_REFUSED: &str = "workspace prefixes are not supported by this ser
 
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 fn parse_object(body: &[u8]) -> Result<Map<String, Value>, Response> {
-    match serde_json::from_slice::<Value>(body) {
+    match crate::strict_json::from_slice(body) {
         Ok(Value::Object(m)) => Ok(m),
         Ok(_) => Err(bad("the request body must be a JSON object")),
         Err(e) => Err(bad(format!("invalid JSON: {e}"))),
@@ -478,7 +484,7 @@ async fn create_grant(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let (principal, subject) = match gate(&state, &headers, true).await {
+    let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -596,7 +602,7 @@ async fn list_grants(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -689,7 +695,7 @@ async fn get_grant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -712,7 +718,7 @@ async fn patch_grant(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let (principal, subject) = match gate(&state, &headers, true).await {
+    let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -760,7 +766,7 @@ async fn delete_grant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1243,11 +1249,19 @@ fn is_pkce_verifier(v: &str) -> bool {
 /// guessed online; every failure past that is the same `401`.
 async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
     let source = source_of(&req);
+    let (headers, body) = match read_body(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // A JSON body that repeats a member name is refused before the bearer is looked at.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     // No limiter check up front: a valid single-use code succeeds from a limited
     // source, and `429` replaces only a failure (ruling 34).
     // A sub-token or a delegated token on the request is refused (D7). This is
     // BEFORE the code is touched, so the refusal does not spend it.
-    if let Some(tok) = bearer_of(req.headers()) {
+    if let Some(tok) = bearer_of(&headers) {
         if let Bearer::Confined(_) = classify_bearer(&state, tok).await {
             if failure_is_limited(&REDEEM_SOURCE_FAILS, &source, None) {
                 return quota_exceeded();
@@ -1257,11 +1271,7 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
             );
         }
     }
-    let (_, body) = match read_body(req).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let (code, verifier) = match serde_json::from_slice::<Value>(&body) {
+    let (code, verifier) = match crate::strict_json::from_slice(&body) {
         Ok(Value::Object(m)) => match (
             m.get("code").and_then(Value::as_str),
             m.get("code_verifier").and_then(Value::as_str),

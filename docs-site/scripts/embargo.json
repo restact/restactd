@@ -25,19 +25,19 @@
   ],
   "allow": [
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"
     },
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"
     },
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"

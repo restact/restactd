@@ -1,0 +1,492 @@
+#!/usr/bin/env bash
+# test-restact-bootstrap.sh — fixture-driven, network-free tests for the
+# restact-client plugin's MCP bootstrap decision logic
+# (mcp/restact-bootstrap.sh): which branch it takes (RESTACT_MCP_BOOTSTRAP_BIN
+# short-circuit / cached release / pinned download / cargo fallback) and that
+# it never `exec`s a binary that failed sha256 verification.
+#
+# `curl`/`cargo`/`uname` are faked via a PATH shim (scripts under a scratch
+# bin/ dir, prepended to PATH) so no real network call or Rust build ever
+# happens and the target platform is deterministic regardless of the host
+# this runs on. Each scenario gets its own scratch copy of the bootstrap
+# script + a scenario-specific restact-pins.env (never the real one).
+#
+# Run directly, or via `make plugins-check` (wired from tools/lint-skills.sh).
+#
+# Exit: 0 all assertions passed; 1 a failure was reported (details on stderr).
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BOOTSTRAP_SRC="$REPO_ROOT/plugins/restact-client/mcp/restact-bootstrap.sh"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+FAILURES=0
+fail() { FAILURES=$((FAILURES + 1)); printf 'FAIL  %s\n' "$1" >&2; }
+pass() { printf 'ok    %s\n' "$1"; }
+
+[ -f "$BOOTSTRAP_SRC" ] || { echo "error: bootstrap script not found: $BOOTSTRAP_SRC" >&2; exit 1; }
+
+# --- a fully-controlled PATH: only our stubs + core utils, never the real
+# --- network or a real cargo/rustup toolchain -------------------------------
+STUBBIN="$TMP/stubbin"
+mkdir -p "$STUBBIN"
+STUB_PATH="$STUBBIN:/usr/bin:/bin"
+
+# uname: reports a deterministic, controllable (os, arch) pair regardless of
+# the host actually running this test.
+cat >"$STUBBIN/uname" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  -s) printf '%s\n' "${FAKE_UNAME_S:-Linux}" ;;
+  -m) printf '%s\n' "${FAKE_UNAME_M:-x86_64}" ;;
+  *) /usr/bin/uname "$@" ;;
+esac
+STUB
+chmod +x "$STUBBIN/uname"
+
+# curl: never touches the network. Honors "-o <path>" by writing
+# $CURL_FIXTURE_CONTENT there; records every invocation to $CURL_LOG; fails
+# with a curl-like exit code when $CURL_SHOULD_FAIL=1 (simulated download
+# failure, e.g. a 404 or network error).
+cat >"$STUBBIN/curl" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${CURL_LOG:-}" ] && printf 'curl %s\n' "$*" >>"$CURL_LOG"
+if [ "${CURL_SHOULD_FAIL:-0}" = "1" ]; then
+  echo "curl: simulated download failure" >&2
+  exit 22
+fi
+out="" prev="" url=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && out="$a"
+  case "$a" in https://*) url="$a" ;; esac
+  prev="$a"
+done
+# GitHub API (private-repo path): release JSON on stdout, asset bytes via -o.
+case "$url" in
+  */releases/tags/*)
+    printf '{"assets":[{"name":"%s","id":4242}]}' "${CURL_ASSET_NAME:-nope}"
+    exit 0 ;;
+esac
+[ -n "$out" ] && printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$out"
+exit 0
+STUB
+chmod +x "$STUBBIN/curl"
+
+# gh: stands in for the real /usr/bin/gh (never touches the network or the
+# user's credentials). `gh release download TAG --repo R --pattern P --dir D`
+# writes $CURL_FIXTURE_CONTENT to D/P and logs to $GH_LOG; fails when
+# $GH_SHOULD_FAIL=1.
+cat >"$STUBBIN/gh" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${GH_LOG:-}" ] && printf 'gh %s\n' "$*" >>"$GH_LOG"
+if [ "${GH_SHOULD_FAIL:-0}" = "1" ]; then
+  echo "gh: simulated failure" >&2
+  exit 1
+fi
+pat="" dir="" prev=""
+for a in "$@"; do
+  [ "$prev" = "--pattern" ] && pat="$a"
+  [ "$prev" = "--dir" ] && dir="$a"
+  prev="$a"
+done
+printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$dir/$pat"
+exit 0
+STUB
+chmod +x "$STUBBIN/gh"
+
+# cargo: never builds anything real. Records every invocation to $CARGO_LOG;
+# on success (the default) it drops a fake `restact` executable at
+# <--root>/bin/restact — the "binary" cargo_fallback then execs — so we can
+# observe the fallback actually completed. $CARGO_SHOULD_FAIL=1 simulates a
+# failed install.
+cat >"$STUBBIN/cargo" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${CARGO_LOG:-}" ] && printf 'cargo %s [CARGO_NET_GIT_FETCH_WITH_CLI=%s]\n' "$*" "${CARGO_NET_GIT_FETCH_WITH_CLI:-}" >>"$CARGO_LOG"
+if [ "${CARGO_SHOULD_FAIL:-0}" = "1" ]; then
+  echo "cargo: simulated install failure" >&2
+  exit 1
+fi
+root="" prev=""
+for a in "$@"; do
+  [ "$prev" = "--root" ] && root="$a"
+  prev="$a"
+done
+if [ -n "$root" ]; then
+  mkdir -p "$root/bin"
+  cat >"$root/bin/restact" <<'BIN'
+#!/usr/bin/env bash
+echo "cargo-fallback-restact-ran $*"
+BIN
+  chmod +x "$root/bin/restact"
+fi
+exit 0
+STUB
+chmod +x "$STUBBIN/cargo"
+
+# scratch_bootstrap <scenario-name> -> path to a private copy of the
+# bootstrap script (sibling of a scenario-local restact-pins.env, so
+# scenarios never share or mutate the real pins file).
+scratch_bootstrap() {
+  local dir="$TMP/$1/mcp"
+  mkdir -p "$dir"
+  cp "$BOOTSTRAP_SRC" "$dir/restact-bootstrap.sh"
+  chmod +x "$dir/restact-bootstrap.sh"
+  printf '%s' "$dir/restact-bootstrap.sh"
+}
+
+# write_pins <dir> <tag> [sha]  — a pins.env fixture with the SAME sha for
+# all three targets (tests fix the platform to x86_64-unknown-linux-gnu via
+# FAKE_UNAME_S/M, so only that one is ever consulted).
+write_pins() {
+  local dir="$1" tag="$2" sha="${3:-}"
+  cat >"$dir/restact-pins.env" <<EOF
+RESTACT_MCP_RELEASE_TAG="$tag"
+SHA256_X86_64_UNKNOWN_LINUX_GNU="$sha"
+SHA256_AARCH64_UNKNOWN_LINUX_GNU="$sha"
+SHA256_AARCH64_APPLE_DARWIN="$sha"
+EOF
+}
+
+# A fresh, private cache root per scenario (never the real
+# ~/.cache/restact/restact) — so "cache hit" fixtures are exact and
+# scenarios can't see each other's downloads.
+fresh_cache_home() {
+  local d="$TMP/$1/cache"
+  mkdir -p "$d"
+  printf '%s' "$d"
+}
+
+# ============================================================================
+# 1. RESTACT_MCP_BOOTSTRAP_BIN short-circuit — exec's it directly, no pins file
+#    needed at all (the sibling restact-pins.env is never even read).
+# ============================================================================
+S1="$(scratch_bootstrap s1-shortcircuit)"
+FAKE_BIN="$TMP/s1-shortcircuit/fake-restact"
+cat >"$FAKE_BIN" <<'BIN'
+#!/usr/bin/env bash
+echo "short-circuit-ran $*"
+BIN
+chmod +x "$FAKE_BIN"
+rm -f "$(dirname "$S1")/restact-pins.env"   # prove it's never consulted
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$FAKE_BIN" "$S1" mcp 2>"$TMP/s1.err")"
+if [ "$out" = "short-circuit-ran mcp" ]; then
+  pass "RESTACT_MCP_BOOTSTRAP_BIN short-circuit execs the override directly"
+else
+  fail "RESTACT_MCP_BOOTSTRAP_BIN short-circuit: expected 'short-circuit-ran mcp', got '$out' (stderr: $(cat "$TMP/s1.err"))"
+fi
+
+# Non-executable override -> clear failure, not a confusing exec error.
+NOT_EXEC="$TMP/s1-shortcircuit/not-executable"
+: >"$NOT_EXEC"
+if env -i PATH="$STUB_PATH" HOME="$TMP" RESTACT_MCP_BOOTSTRAP_BIN="$NOT_EXEC" "$S1" mcp >/dev/null 2>"$TMP/s1b.err"; then
+  fail "RESTACT_MCP_BOOTSTRAP_BIN pointing at a non-executable file should fail"
+else
+  if grep -q "not an executable file" "$TMP/s1b.err"; then
+    pass "RESTACT_MCP_BOOTSTRAP_BIN pointing at a non-executable file fails with a clear stderr message"
+  else
+    fail "expected a clear stderr diagnostic, got: $(cat "$TMP/s1b.err")"
+  fi
+fi
+
+# ============================================================================
+# 2. Empty RESTACT_MCP_RELEASE_TAG -> cargo fallback, WITHOUT ever calling curl
+#    (nothing to download yet), pinned to no --tag (plain HEAD).
+# ============================================================================
+S2="$(scratch_bootstrap s2-emptytag)"
+write_pins "$(dirname "$S2")" ""
+CACHE2="$(fresh_cache_home s2-emptytag)"
+CARGO_LOG2="$TMP/s2-cargo.log"
+CURL_LOG2="$TMP/s2-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE2" \
+  CARGO_LOG="$CARGO_LOG2" CURL_LOG="$CURL_LOG2" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S2" mcp 2>"$TMP/s2.err")"
+
+if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
+  pass "empty RESTACT_MCP_RELEASE_TAG falls back to cargo install --git and execs the result"
+else
+  fail "empty-tag cargo fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s2.err"))"
+fi
+if [ -f "$CURL_LOG2" ]; then
+  fail "empty-tag cargo fallback: curl should never be invoked (nothing to download), but it was: $(cat "$CURL_LOG2")"
+else
+  pass "empty-tag cargo fallback: curl was never invoked"
+fi
+if [ -f "$CARGO_LOG2" ] && ! grep -q -- '--tag' "$CARGO_LOG2"; then
+  pass "empty-tag cargo fallback: cargo install omits --tag (plain HEAD)"
+else
+  fail "empty-tag cargo fallback: expected a --tag-less cargo invocation, got: $(cat "$CARGO_LOG2" 2>/dev/null)"
+fi
+# The package installed is `restact` (the CLI with its default features, which carry the bridge), the
+# last argument before the log's trailing marker, and never the retired bridge package.
+if [ -f "$CARGO_LOG2" ] && grep -qE '^cargo install .* restact \[CARGO_NET' "$CARGO_LOG2" \
+  && ! grep -q 'restact''-mcp' "$CARGO_LOG2" && ! grep -q -- '--no-default-features' "$CARGO_LOG2"; then
+  pass "empty-tag cargo fallback: installs the package restact with its default features"
+else
+  fail "empty-tag cargo fallback: expected 'cargo install ... restact' (default features), got: $(cat "$CARGO_LOG2" 2>/dev/null)"
+fi
+
+# ============================================================================
+# 3. sha256 mismatch on a downloaded release -> NEVER execs the bad binary;
+#    falls through to the cargo fallback (pinned to the release tag this
+#    time, since RESTACT_MCP_RELEASE_TAG is non-empty).
+# ============================================================================
+S3="$(scratch_bootstrap s3-shamismatch)"
+write_pins "$(dirname "$S3")" "v1.2.3" "0000000000000000000000000000000000000000000000000000000000000000"
+CACHE3="$(fresh_cache_home s3-shamismatch)"
+CARGO_LOG3="$TMP/s3-cargo.log"
+CURL_LOG3="$TMP/s3-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE3" \
+  CARGO_LOG="$CARGO_LOG3" CURL_LOG="$CURL_LOG3" \
+  CURL_FIXTURE_CONTENT="totally-not-the-pinned-release" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S3" mcp 2>"$TMP/s3.err")"
+
+if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
+  pass "sha256 mismatch never execs the unverified download; falls back to cargo"
+else
+  fail "sha256-mismatch fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s3.err"))"
+fi
+if grep -q "sha256 mismatch" "$TMP/s3.err"; then
+  pass "sha256 mismatch is diagnosed on stderr"
+else
+  fail "expected a 'sha256 mismatch' diagnostic on stderr, got: $(cat "$TMP/s3.err")"
+fi
+if [ -f "$CARGO_LOG3" ] && grep -q -- '--tag v1.2.3' "$CARGO_LOG3"; then
+  pass "sha256-mismatch fallback pins cargo install to the release tag (v1.2.3)"
+else
+  fail "expected cargo install --tag v1.2.3, got: $(cat "$CARGO_LOG3" 2>/dev/null)"
+fi
+# The downloaded (bad) tarball must not be left executable/mistaken for the real thing.
+downloaded_tarball="$CACHE3/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+if [ -e "$downloaded_tarball" ] && [ -x "$downloaded_tarball" ]; then
+  fail "the failed-verification download was left executable: $downloaded_tarball"
+else
+  pass "the failed-verification download is not left as an executable artifact"
+fi
+
+# ============================================================================
+# 4. Unsupported platform -> cargo fallback (no curl call: nothing to
+#    download for a target the pins file doesn't cover at all).
+# ============================================================================
+S4="$(scratch_bootstrap s4-unsupported)"
+write_pins "$(dirname "$S4")" "v1.2.3" "deadbeef"
+CACHE4="$(fresh_cache_home s4-unsupported)"
+CARGO_LOG4="$TMP/s4-cargo.log"
+CURL_LOG4="$TMP/s4-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4" \
+  CARGO_LOG="$CARGO_LOG4" CURL_LOG="$CURL_LOG4" \
+  FAKE_UNAME_S=FreeBSD FAKE_UNAME_M=riscv64 \
+  "$S4" mcp 2>"$TMP/s4.err")"
+
+if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
+  pass "unsupported platform (FreeBSD riscv64) falls back to cargo"
+else
+  fail "unsupported-platform fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s4.err"))"
+fi
+if [ -f "$CURL_LOG4" ]; then
+  fail "unsupported-platform fallback: curl should never be invoked, but it was: $(cat "$CURL_LOG4")"
+else
+  pass "unsupported-platform fallback: curl was never invoked"
+fi
+
+# ============================================================================
+# 4b. Intel macOS (Darwin x86_64) has no prebuilt -> cargo fallback, never a
+#     download, even if a stale pins file carries a sha for that triple.
+# ============================================================================
+S4B="$(scratch_bootstrap s4b-intel-mac)"
+write_pins "$(dirname "$S4B")" "v1.2.3" "deadbeef"
+printf 'SHA256_X86_64_APPLE_DARWIN="deadbeef"\n' >>"$(dirname "$S4B")/restact-pins.env"
+CACHE4B="$(fresh_cache_home s4b-intel-mac)"
+CARGO_LOG4B="$TMP/s4b-cargo.log"
+CURL_LOG4B="$TMP/s4b-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4B" \
+  CARGO_LOG="$CARGO_LOG4B" CURL_LOG="$CURL_LOG4B" \
+  FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 \
+  "$S4B" mcp 2>"$TMP/s4b.err")"
+
+if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
+  pass "Darwin x86_64 falls back to cargo (stdout is only the exec'd binary's)"
+else
+  fail "Darwin x86_64 fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s4b.err"))"
+fi
+if [ -f "$CURL_LOG4B" ]; then
+  fail "Darwin x86_64 fallback: curl should never be invoked, but it was: $(cat "$CURL_LOG4B")"
+else
+  pass "Darwin x86_64 fallback: curl was never invoked"
+fi
+# The reason must be the platform, not a failed download attempt: without gh or a token the
+# download path also lands in cargo, so only the logged reason tells the two apart.
+if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4b.err"; then
+  pass "Darwin x86_64 fallback: reason is the unsupported platform"
+else
+  fail "Darwin x86_64 fallback: expected the 'unsupported platform' reason, stderr: $(cat "$TMP/s4b.err")"
+fi
+
+# ============================================================================
+# 5. Cache hit (a previously-verified extract already sits in the cache) ->
+#    execs straight from cache, skipping curl AND cargo entirely.
+# ============================================================================
+S5="$(scratch_bootstrap s5-cachehit)"
+write_pins "$(dirname "$S5")" "v1.2.3" "irrelevant-when-cached"
+CACHE5="$(fresh_cache_home s5-cachehit)"
+CARGO_LOG5="$TMP/s5-cargo.log"
+CURL_LOG5="$TMP/s5-curl.log"
+CACHED_DIR="$CACHE5/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu"
+mkdir -p "$CACHED_DIR"
+cat >"$CACHED_DIR/restact" <<'BIN'
+#!/usr/bin/env bash
+echo "cache-hit-ran $*"
+BIN
+chmod +x "$CACHED_DIR/restact"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE5" \
+  CARGO_LOG="$CARGO_LOG5" CURL_LOG="$CURL_LOG5" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S5" mcp 2>"$TMP/s5.err")"
+
+if [ "$out" = "cache-hit-ran mcp" ]; then
+  pass "a cached, previously-verified extract execs directly (no re-download, no re-verify)"
+else
+  fail "cache-hit: expected 'cache-hit-ran mcp', got '$out' (stderr: $(cat "$TMP/s5.err"))"
+fi
+if [ -f "$CURL_LOG5" ] || [ -f "$CARGO_LOG5" ]; then
+  fail "cache-hit should skip both curl and cargo entirely; curl log: $(cat "$CURL_LOG5" 2>/dev/null), cargo log: $(cat "$CARGO_LOG5" 2>/dev/null)"
+else
+  pass "cache-hit invokes neither curl nor cargo"
+fi
+
+# ============================================================================
+# 6. No cargo on PATH at all, with a fallback triggered -> exits nonzero with
+#    a clear stderr message (never hangs, never crashes obscurely).
+# ============================================================================
+NOCARGO_BIN="$TMP/nocargo-bin"
+mkdir -p "$NOCARGO_BIN"
+cp "$STUBBIN/uname" "$STUBBIN/curl" "$NOCARGO_BIN/"
+S6="$(scratch_bootstrap s6-nocargo)"
+write_pins "$(dirname "$S6")" ""
+CACHE6="$(fresh_cache_home s6-nocargo)"
+
+if env -i PATH="$NOCARGO_BIN:/usr/bin:/bin" HOME="$TMP" XDG_CACHE_HOME="$CACHE6" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S6" mcp >/dev/null 2>"$TMP/s6.err"; then
+  fail "no cargo on PATH should exit nonzero, not succeed"
+else
+  if grep -q "cargo not found" "$TMP/s6.err"; then
+    pass "no cargo on PATH: clear stderr diagnostic + nonzero exit"
+  else
+    fail "expected a 'cargo not found' diagnostic, got: $(cat "$TMP/s6.err")"
+  fi
+fi
+
+# ============================================================================
+# 7. Downloaded tarball passes sha256 verification but isn't valid gzip (e.g.
+#    a truncated download or a CDN hiccup that still lands on the pinned
+#    byte-for-byte content) -> `tar -xzf` fails; NEVER execs a
+#    partially-unpacked binary, diagnoses the failure on stderr, cleans up
+#    the bad tarball, and falls back to cargo (M6 hardening: this used to
+#    abort under `set -e` with no diagnostic and no fallback).
+# ============================================================================
+S7="$(scratch_bootstrap s7-badtar)"
+CORRUPT_CONTENT="not-a-real-gzip-tarball-just-plain-text"
+if command -v sha256sum >/dev/null 2>&1; then
+  CORRUPT_SHA="$(printf '%s' "$CORRUPT_CONTENT" | sha256sum | awk '{print $1}')"
+else
+  CORRUPT_SHA="$(printf '%s' "$CORRUPT_CONTENT" | shasum -a 256 | awk '{print $1}')"
+fi
+write_pins "$(dirname "$S7")" "v1.2.3" "$CORRUPT_SHA"
+CACHE7="$(fresh_cache_home s7-badtar)"
+CARGO_LOG7="$TMP/s7-cargo.log"
+CURL_LOG7="$TMP/s7-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE7" \
+  CARGO_LOG="$CARGO_LOG7" CURL_LOG="$CURL_LOG7" \
+  CURL_FIXTURE_CONTENT="$CORRUPT_CONTENT" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 \
+  "$S7" mcp 2>"$TMP/s7.err")"
+
+if [ "$out" = "cargo-fallback-restact-ran mcp" ]; then
+  pass "a sha256-verified but non-gzip (corrupt) download falls back to cargo, not a silent abort"
+else
+  fail "corrupt-tarball fallback: expected 'cargo-fallback-restact-ran mcp', got '$out' (stderr: $(cat "$TMP/s7.err"))"
+fi
+if grep -q "sha256 verified" "$TMP/s7.err"; then
+  pass "corrupt-tarball fallback: sha256 verification itself passed (proving extraction, not verification, is what failed)"
+else
+  fail "expected the sha256-verified log line before the extraction attempt, got: $(cat "$TMP/s7.err")"
+fi
+if grep -q "extraction of .* failed" "$TMP/s7.err"; then
+  pass "tar extraction failure is diagnosed on stderr"
+else
+  fail "expected an extraction-failure diagnostic on stderr, got: $(cat "$TMP/s7.err")"
+fi
+downloaded_tarball7="$CACHE7/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+if [ -e "$downloaded_tarball7" ]; then
+  fail "the failed-extraction tarball was left behind: $downloaded_tarball7"
+else
+  pass "the failed-extraction tarball is cleaned up"
+fi
+if [ -f "$CARGO_LOG7" ] && grep -q -- '--tag v1.2.3' "$CARGO_LOG7"; then
+  pass "corrupt-tarball fallback pins cargo install to the release tag (v1.2.3)"
+else
+  fail "expected cargo install --tag v1.2.3, got: $(cat "$CARGO_LOG7" 2>/dev/null)"
+fi
+
+# ============================================================================
+# 8. Private-repo auth. gh fails + GITHUB_TOKEN -> GitHub API with a Bearer
+#    header (token never logged); gh fails + no token -> cargo fallback with a
+#    clear stderr line, curl never invoked; the cargo fallback always sets
+#    CARGO_NET_GIT_FETCH_WITH_CLI=true.
+# ============================================================================
+S8="$(scratch_bootstrap s8-auth)"
+FIX8="fixture-tarball-bytes"
+write_pins "$(dirname "$S8")" "v1.2.3" "$(printf '%s' "$FIX8" | sha256sum | awk '{print $1}')"
+CACHE8="$(fresh_cache_home s8-auth)"
+CURL_LOG8="$TMP/s8-curl.log"
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE8" \
+  GH_SHOULD_FAIL=1 GITHUB_TOKEN="s3cret-token-value" CURL_LOG="$CURL_LOG8" \
+  CURL_ASSET_NAME="restact-v1.2.3-x86_64-unknown-linux-gnu.tar.gz" CURL_FIXTURE_CONTENT="$FIX8" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S8" mcp 2>"$TMP/s8.err")" || true
+if grep -q 'sha256 verified' "$TMP/s8.err" && grep -q 'Authorization: Bearer s3cret-token-value' "$CURL_LOG8" \
+  && grep -q 'releases/assets/4242' "$CURL_LOG8"; then
+  pass "gh failure + GITHUB_TOKEN: asset fetched via the API asset endpoint with a Bearer header"
+else
+  fail "expected API download with Bearer token; stderr: $(cat "$TMP/s8.err"); curl log: $(cat "$CURL_LOG8" 2>/dev/null)"
+fi
+if grep -q 's3cret-token-value' "$TMP/s8.err"; then
+  fail "the token leaked to stderr"
+else
+  pass "the token is never echoed"
+fi
+
+S9="$(scratch_bootstrap s9-notoken)"
+write_pins "$(dirname "$S9")" "v1.2.3" "0000000000000000000000000000000000000000000000000000000000000000"
+CACHE9="$(fresh_cache_home s9-notoken)"
+CURL_LOG9="$TMP/s9-curl.log"
+CARGO_LOG9="$TMP/s9-cargo.log"
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE9" \
+  GH_SHOULD_FAIL=1 CURL_LOG="$CURL_LOG9" CARGO_LOG="$CARGO_LOG9" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S9" mcp 2>"$TMP/s9.err")" || true
+if [ "$out" = "cargo-fallback-restact-ran mcp" ] && grep -q 'GITHUB_TOKEN' "$TMP/s9.err" && [ ! -s "$CURL_LOG9" ]; then
+  pass "no gh success and no token: clear stderr line, straight to cargo, curl never invoked"
+else
+  fail "no-credential path wrong; out='$out' stderr: $(cat "$TMP/s9.err")"
+fi
+if grep -q 'CARGO_NET_GIT_FETCH_WITH_CLI=true' "$CARGO_LOG9"; then
+  pass "cargo fallback sets CARGO_NET_GIT_FETCH_WITH_CLI=true"
+else
+  fail "cargo fallback must set CARGO_NET_GIT_FETCH_WITH_CLI=true: $(cat "$CARGO_LOG9" 2>/dev/null)"
+fi
+
+if [ "$FAILURES" -gt 0 ]; then
+  echo "test-restact-bootstrap: $FAILURES failure(s)" >&2
+  exit 1
+fi
+echo "test-restact-bootstrap: all checks passed"

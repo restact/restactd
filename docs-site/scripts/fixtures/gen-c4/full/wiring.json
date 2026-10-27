@@ -342,94 +342,94 @@
    "path": "host/src/util.rs"
   },
   {
-   "id": "mcp/src/client.rs#s0",
+   "id": "cli/src/mcp/client.rs#s0",
    "name": "s0",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#s1",
+   "id": "cli/src/mcp/client.rs#s1",
    "name": "s1",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#s2",
+   "id": "cli/src/mcp/client.rs#s2",
    "name": "s2",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#s3",
+   "id": "cli/src/mcp/client.rs#s3",
    "name": "s3",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#s4",
+   "id": "cli/src/mcp/client.rs#s4",
    "name": "s4",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#t0",
+   "id": "cli/src/mcp/client.rs#t0",
    "name": "t0",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/client.rs#t1",
+   "id": "cli/src/mcp/client.rs#t1",
    "name": "t1",
    "kind": "function",
-   "path": "mcp/src/client.rs"
+   "path": "cli/src/mcp/client.rs"
   },
   {
-   "id": "mcp/src/main.rs#s0",
+   "id": "cli/src/mcp/mod.rs#s0",
    "name": "s0",
    "kind": "function",
-   "path": "mcp/src/main.rs"
+   "path": "cli/src/mcp/mod.rs"
   },
   {
-   "id": "mcp/src/main.rs#s1",
+   "id": "cli/src/mcp/mod.rs#s1",
    "name": "s1",
    "kind": "function",
-   "path": "mcp/src/main.rs"
+   "path": "cli/src/mcp/mod.rs"
   },
   {
-   "id": "mcp/src/main.rs#s2",
+   "id": "cli/src/mcp/mod.rs#s2",
    "name": "s2",
    "kind": "function",
-   "path": "mcp/src/main.rs"
+   "path": "cli/src/mcp/mod.rs"
   },
   {
-   "id": "mcp/src/tools.rs#s0",
+   "id": "cli/src/mcp/tools.rs#s0",
    "name": "s0",
    "kind": "function",
-   "path": "mcp/src/tools.rs"
+   "path": "cli/src/mcp/tools.rs"
   },
   {
-   "id": "mcp/src/tools.rs#s1",
+   "id": "cli/src/mcp/tools.rs#s1",
    "name": "s1",
    "kind": "function",
-   "path": "mcp/src/tools.rs"
+   "path": "cli/src/mcp/tools.rs"
   },
   {
-   "id": "mcp/src/tools.rs#s2",
+   "id": "cli/src/mcp/tools.rs#s2",
    "name": "s2",
    "kind": "function",
-   "path": "mcp/src/tools.rs"
+   "path": "cli/src/mcp/tools.rs"
   },
   {
-   "id": "mcp/src/tools.rs#t0",
+   "id": "cli/src/mcp/tools.rs#t0",
    "name": "t0",
    "kind": "function",
-   "path": "mcp/src/tools.rs"
+   "path": "cli/src/mcp/tools.rs"
   },
   {
-   "id": "mcp/src/tools.rs#t1",
+   "id": "cli/src/mcp/tools.rs#t1",
    "name": "t1",
    "kind": "function",
-   "path": "mcp/src/tools.rs"
+   "path": "cli/src/mcp/tools.rs"
   }
  ],
  "edges": [
@@ -788,67 +788,67 @@
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/main.rs#s0",
-   "target": "mcp/src/tools.rs#t0",
+   "source": "cli/src/mcp/mod.rs#s0",
+   "target": "cli/src/mcp/tools.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/main.rs#s1",
-   "target": "mcp/src/tools.rs#t1",
+   "source": "cli/src/mcp/mod.rs#s1",
+   "target": "cli/src/mcp/tools.rs#t1",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/main.rs#s2",
-   "target": "mcp/src/tools.rs#t0",
+   "source": "cli/src/mcp/mod.rs#s2",
+   "target": "cli/src/mcp/tools.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/tools.rs#s0",
-   "target": "mcp/src/client.rs#t0",
+   "source": "cli/src/mcp/tools.rs#s0",
+   "target": "cli/src/mcp/client.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/tools.rs#s1",
-   "target": "mcp/src/client.rs#t1",
+   "source": "cli/src/mcp/tools.rs#s1",
+   "target": "cli/src/mcp/client.rs#t1",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/tools.rs#s2",
-   "target": "mcp/src/client.rs#t0",
+   "source": "cli/src/mcp/tools.rs#s2",
+   "target": "cli/src/mcp/client.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/client.rs#s0",
+   "source": "cli/src/mcp/client.rs#s0",
    "target": "host/src/lib.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/client.rs#s1",
+   "source": "cli/src/mcp/client.rs#s1",
    "target": "host/src/lib.rs#t1",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/client.rs#s2",
+   "source": "cli/src/mcp/client.rs#s2",
    "target": "host/src/lib.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/client.rs#s3",
+   "source": "cli/src/mcp/client.rs#s3",
    "target": "host/src/lib.rs#t1",
    "relation": "calls",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/client.rs#s4",
+   "source": "cli/src/mcp/client.rs#s4",
    "target": "host/src/lib.rs#t0",
    "relation": "calls",
    "confidence": "extracted"
@@ -938,14 +938,14 @@
    "confidence": "inferred"
   },
   {
-   "source": "mcp/src/main.rs",
-   "target": "mcp/src/tools.rs",
+   "source": "cli/src/mcp/mod.rs",
+   "target": "cli/src/mcp/tools.rs",
    "relation": "imports",
    "confidence": "extracted"
   },
   {
-   "source": "mcp/src/tools.rs",
-   "target": "mcp/src/client.rs",
+   "source": "cli/src/mcp/tools.rs",
+   "target": "cli/src/mcp/client.rs",
    "relation": "imports",
    "confidence": "extracted"
   }

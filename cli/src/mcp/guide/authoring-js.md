@@ -1,0 +1,109 @@
+## JavaScript verbs
+
+The host interprets JavaScript source at invoke time (no build step, no toolchain) —
+write a single file defining the entry point:
+
+```js
+function invoke(input) {
+  // ... your logic ...
+  return "some text or an object";
+}
+```
+
+`invoke(input)` is the ONLY thing the host looks for: `input` is the request's UTF-8
+string body (see "Input delivery" above); a common idiom is to parse it as JSON up
+front:
+
+```js
+function invoke(input) {
+  const args = JSON.parse(input || "{}");
+  // ...
+}
+```
+
+### Globals
+
+Every JS verb runs with the same `runs-as-caller` authority as any other verb tier —
+these globals are the host capabilities available to your script, each gated the same
+way (declared `calls`, property ACLs, grants, policy) regardless of language:
+
+| Global | What it does |
+|---|---|
+| `log(msg)` / `console.log(msg)` | structured logging |
+| `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`) |
+| `publish(topic, name, data?)` | publish an event; `data` is empty or a JSON object with no top-level `$` member, the name is not `onCreate`/`onChange`/`onDelete`/`gap`, and the host adds `$publisher` (this verb's route) |
+| `obj.get(name)` | read a property of `this` object; `undefined` if absent OR read-denied — the two cases are indistinguishable, by design (no oracle) |
+| `obj.set(name, value)` | write a property of `this`; buffered until the call commits (not visible via `obj.get`/`obj.shape` until then); throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
+| `obj.getAt(path, name)` | read a property of ANOTHER object at `path` (ACL-gated as the caller) |
+| `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits IMMEDIATELY, not buffered |
+| `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |
+| `obj.shapeAt(path)` | same shape summary for another object at `path` |
+| `caller.subject()` | the caller's id, or `null` if anonymous |
+| `caller.isAnonymous()` | `true` when unauthenticated |
+| `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
+| `caller.claim(name)` | a single scalar claim value, or `null` |
+| `caller.actor()` | feature `identity-actor`: the delegation actor's id when a delegated token bounds this frame, else `null` |
+
+### Gotchas
+
+- **`obj.shape()`/`obj.shapeAt(path)` children are ONE segment deep, and children are
+  full object paths** — not bare segment names. If you want the shape of
+  `library/book/1`, you must call `shapeAt("library/book")` and look at its
+  `children` — `shapeAt("library")` alone won't reach two levels down. But once you
+  have a child entry (e.g. `library/book/1`), it's already the COMPLETE path: pass it
+  straight to `getAt`/`shapeAt` as-is — never concatenate it onto the parent path
+  yourself (confirmed against the reference host's own `object_shape`,
+  `host/src/wasm_exec/data.rs` ~line 830: `children` is built by filtering
+  every stored FULL object path by prefix, then collecting the untruncated path
+  itself, not the stripped suffix).
+- **`obj.get`/`obj.getAt` can't distinguish "absent" from "read-denied".** Both return
+  `undefined`. Don't use a missing value as an authorization oracle.
+- **`obj.set` is buffered; `obj.setAt` commits immediately.** A property you `obj.set`
+  on `this` isn't visible to `obj.get`/`obj.shape` (yours or anyone else's, in the same
+  call) until the whole invocation commits. A property you `obj.setAt` on another
+  object writes through right away.
+- **`obj.shape`/`obj.shapeAt` reflect committed state only** — they never see your own
+  in-flight buffered `obj.set` writes from this same call.
+
+### Examples
+
+**Hello (string echo):**
+
+```js
+function invoke(input) {
+  return `hello, ${input}`;
+}
+```
+
+**Counter (get/set + JSON out):**
+
+```js
+function invoke(input) {
+  const n = Number(obj.get("views") ?? "0") + 1;
+  obj.set("views", String(n));
+  return JSON.stringify({ views: n });
+}
+```
+
+**Aggregate over `shapeAt` (sum a numeric property across a parent's children):**
+
+```js
+function invoke(input) {
+  const parent = input; // e.g. "library/book"
+  const shape = obj.shapeAt(parent);
+  let total = 0;
+  for (const child of shape.children) {
+    // child is already the full object path (e.g. "library/book/1") — pass it to
+    // getAt as-is, never concatenate it onto parent (see the gotchas above).
+    const raw = obj.getAt(child, "pages");
+    if (raw !== undefined) {
+      total += Number(raw);
+    }
+  }
+  return JSON.stringify({ pages: total });
+}
+```
+
+This walks one level of `shapeAt`'s children — each one already a full object
+path — reads each child's `pages` via `getAt`, and sums them; to sum a deeper
+level, call `shapeAt` again on each child path.

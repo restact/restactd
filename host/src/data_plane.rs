@@ -37,6 +37,23 @@ fn is_json_media_type(ct: &str) -> bool {
     is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
 }
 
+/// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
+/// is refused here. Call it after authentication, before any authority or lookup decision.
+pub(crate) fn refuse_repeated_member(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    path: &str,
+) -> Option<Response> {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(is_json_media_type);
+    if body.is_empty() || !json {
+        return None;
+    }
+    crate::strict_json::repeat_refusal(body, path)
+}
+
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
 /// A served blob of such a type is forced to download rather than render inline, to
 /// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
@@ -119,6 +136,7 @@ pub(crate) fn data_plane_op(
     pre: Preconditions,
     content_type: Option<String>,
     delegated: bool,
+    origin: crate::ancestry_guard::CreateOrigin,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
@@ -327,12 +345,13 @@ pub(crate) fn data_plane_op(
                     return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                 }
                 let ct = content_type.clone().unwrap_or_default();
-                return match state.exec.object_put_blob(
+                return match state.exec.object_put_blob_origin(
                     object_path,
                     principal,
                     &ct,
                     body.to_vec(),
                     (pre != Preconditions::default()).then_some(pre),
+                    origin,
                 ) {
                     Ok(_created) => {
                         state.exec.quota_debit(tenant, 0); // one metered write (call count)
@@ -342,7 +361,7 @@ pub(crate) fn data_plane_op(
                     Err(e) => write_error_to_problem(object_path, e),
                 };
             }
-            let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+            let parsed: serde_json::Value = match crate::strict_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
                     return problem(
@@ -439,12 +458,13 @@ pub(crate) fn data_plane_op(
                         return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
                     }
                     let value_bytes = zeroize::Zeroizing::new(value_str.as_bytes().to_vec());
-                    return match state.exec.secret_mount_put(
+                    return match state.exec.secret_mount_put_origin(
                         object_path,
                         principal,
                         value_bytes,
                         other,
                         &pre,
+                        origin,
                     ) {
                         Ok(_was_created) => {
                             state.exec.quota_debit(tenant, 0);
@@ -552,11 +572,12 @@ pub(crate) fn data_plane_op(
             if let Some(hit) = state.exec.quota_exceeded(tenant) {
                 return invoke_error_to_problem(object_path, InvokeError::Quota(hit));
             }
-            match state.exec.object_put(
+            match state.exec.object_put_origin(
                 object_path,
                 principal,
                 incoming,
                 (pre != Preconditions::default()).then_some(pre),
+                origin,
             ) {
                 // The create-vs-change classification and the `on{Create,Change}`
                 // hook (registrant authority + event auto-publish, ADR-0035/0039)

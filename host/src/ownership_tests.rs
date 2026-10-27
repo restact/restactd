@@ -876,12 +876,12 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         // Source path: mallory redeploys `lp/{id}:v`. Code path: a wasm verb `lp/{id}:w`
         // carrying the same legacy declarations is redeployed with different bytes.
         create_obj(&st, "/v1/lp/2", &alice, json!({})).await;
-        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &wat::parse_str("(component)").unwrap()).await;
+        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &crate::link_at_deploy_tests::verb_component("")).await;
         seed_dollar_declarations(&st, "lp/{id}:w");
         st.exec.reload_route("lp/{id}:w");
         deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
         assert_redeploy_inert(&st, &format!("{} source redeploy", be.name), "lp/{id}:v").await;
-        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &wat::parse_str("(component (core module))").unwrap()).await;
+        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &crate::link_at_deploy_tests::verb_component("(core module)")).await;
         assert_redeploy_inert(&st, &format!("{} code redeploy", be.name), "lp/{id}:w").await;
     }
 }

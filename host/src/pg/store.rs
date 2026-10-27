@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::store::{
     page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Query,
-    QueryRow, RegistrationRecord, Store,
+    Probe, QueryRow, RegistrationRecord, Store,
 };
 
 use super::{to_io, PgBackend};
@@ -70,6 +70,15 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
         to_io(e)
     }
 }
+
+/// The foreign-descendant probe (one bounded statement). `$1` = X + "/", `$2` = X + "0" (the
+/// byte after `/`), `$3` = the writer's subject (NULL = every descendant is foreign), `$4` = the
+/// bound. The pattern operators and `ORDER BY ... USING ~<~` keep the range on
+/// `object_attrs_path_pattern` and the order bytewise. A row is foreign when it has no `$owner`,
+/// is owned by `anonymous`, or by anyone but `$3`; the first foreign row (by path) wins, else the
+/// `n = $4` row means the bound was reached.
+#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
+pub(super) const PROBE_FOREIGN_DESCENDANT_SQL: &str = "SELECT n, is_foreign, object_path, owner FROM (SELECT row_number() OVER () AS n, object_path, attrs->>'$owner' AS owner, ($3::text IS NULL OR (attrs->>'$owner') IS NULL OR (attrs->>'$owner') = 'anonymous' OR (attrs->>'$owner') <> $3::text) AS is_foreign FROM (SELECT object_path, attrs FROM object_attrs WHERE object_path ~>=~ $1 AND object_path ~<~ $2 ORDER BY object_path USING ~<~ LIMIT $4) s) w WHERE is_foreign OR n = $4 ORDER BY n LIMIT 1";
 
 /// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +426,39 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             Ok(rows)
+        })
+    }
+
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<Probe> {
+        crate::store::check_probe_prefix(prefix)?;
+        if bound == 0 {
+            return Ok(Probe::BoundReached);
+        }
+        let pool = self.backend.pool();
+        let lo = format!("{prefix}/");
+        let hi = format!("{prefix}0");
+        let owner = owner.map(str::to_string);
+        let bound = i64::try_from(bound).unwrap_or(i64::MAX);
+        self.backend.block(async move {
+            let row: Option<(i64, bool, String, Option<String>)> =
+                sqlx::query_as(PROBE_FOREIGN_DESCENDANT_SQL)
+                    .bind(&lo)
+                    .bind(&hi)
+                    .bind(owner.as_deref())
+                    .bind(bound)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            Ok(match row {
+                None => Probe::None,
+                Some((_, true, path, owner)) => Probe::Foreign { path, owner },
+                Some(_) => Probe::BoundReached,
+            })
         })
     }
 
@@ -1697,5 +1739,273 @@ mod tests {
         want.sort_by(|a, b| b.1.cmp(a.1).then(b.0.cmp(a.0)));
         let want: Vec<String> = want.iter().map(|(n, _)| format!("{tag}/{n}")).collect();
         assert_eq!(got, want, "every row exactly once, value desc then path desc");
+    }
+
+    // ---- ADR-0118 D3: the foreign-descendant probe on PostgreSQL ----
+
+    use super::PROBE_FOREIGN_DESCENDANT_SQL;
+    use crate::store::Probe;
+    use std::collections::BTreeMap;
+
+    fn ancestry_tag(kind: &str) -> String {
+        format!(
+            "{kind}{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )
+    }
+
+    fn ancestry_url(name: &str) -> Option<String> {
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+        if url.is_none() {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {name}: RESTACT_DATABASE_URL unset");
+        }
+        url
+    }
+
+    fn owned(owner: Option<&str>) -> BTreeMap<String, String> {
+        let mut a = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        if let Some(o) = owner {
+            a.insert("$owner".to_string(), o.to_string());
+        }
+        a
+    }
+
+    /// Seed `paths` (each with `owner`), run `f`, always delete them again.
+    fn with_rows<R>(
+        pg: &crate::pg::PgBackends,
+        rows: &[(String, Option<&str>)],
+        f: impl FnOnce() -> R,
+    ) -> R {
+        for (p, o) in rows {
+            pg.store.put_attrs(p, &owned(*o)).unwrap();
+        }
+        let r = f();
+        for (p, _) in rows {
+            let _ = pg.store.delete_attrs(p);
+        }
+        r
+    }
+
+    /// The collation rows on the stock image: every one of these is a foreign descendant of
+    /// `ws`, and none of the look-alikes outside the subtree is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_collation_rows_are_found_bytewise() {
+        let Some(url) = ancestry_url("pg_a_ancestry_collation_rows_are_found_bytewise") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let tag = ancestry_tag("anc");
+        let x = format!("{tag}/ws");
+        for name in ["1", "A", "-x", " x", ".x", "\u{e9}", "~", "1/2", "%", "_", "\\", "zeta"] {
+            let row = format!("{x}/{name}");
+            let got = with_rows(&pg, &[(row.clone(), Some("bob"))], || {
+                pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+            });
+            match got {
+                Probe::Foreign { path, .. } => assert_eq!(path, row),
+                other => panic!("descendant {name:?}: expected Foreign, got {other:?}"),
+            }
+        }
+        for outside in [format!("{tag}/WS/a"), format!("{tag}/ws-a"), format!("{tag}/wsx"), format!("{tag}/ws")] {
+            let got = with_rows(&pg, &[(outside.clone(), Some("bob"))], || {
+                pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+            });
+            assert!(matches!(got, Probe::None), "{outside:?} is not a descendant: {got:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_ownerless_row_is_foreign() {
+        let Some(url) = ancestry_url("pg_a_ancestry_ownerless_row_is_foreign") else { return };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        let got = with_rows(&pg, &[(row.clone(), None)], || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+        });
+        assert!(matches!(got, Probe::Foreign { ref path, owner: None } if *path == row), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_foreign_result_carries_path_and_owner() {
+        let Some(url) = ancestry_url("pg_a_ancestry_foreign_result_carries_path_and_owner") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        let got = with_rows(&pg, &[(row.clone(), Some("bob"))], || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+        });
+        assert!(
+            matches!(got, Probe::Foreign { ref path, owner: Some(ref o) } if *path == row && o == "bob"),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_no_owner_makes_every_descendant_foreign() {
+        let Some(url) = ancestry_url("pg_a_ancestry_no_owner_makes_every_descendant_foreign") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        let got = with_rows(&pg, &[(row.clone(), Some("alice"))], || {
+            pg.store.probe_foreign_descendant(&x, None, 10_000).unwrap()
+        });
+        assert!(matches!(got, Probe::Foreign { ref path, .. } if *path == row), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_an_internal_prefix_is_refused() {
+        let Some(url) = ancestry_url("pg_a_ancestry_an_internal_prefix_is_refused") else { return };
+        let pg = lp_connect(&url);
+        let e = pg.store.probe_foreign_descendant("@shared", Some("alice"), 100).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// D1/D3: anonymous-owned and ownerless rows are foreign even to a writer whose `sub`
+    /// is the literal string `anonymous` (the `$3` binding), and own rows are not foreign.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_sub_anonymous_binding() {
+        let Some(url) = ancestry_url("pg_a_ancestry_sub_anonymous_binding") else { return };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let row = format!("{x}/a");
+        for owner in [Some("anonymous"), None] {
+            let got = with_rows(&pg, &[(row.clone(), owner)], || {
+                pg.store.probe_foreign_descendant(&x, Some("anonymous"), 10_000).unwrap()
+            });
+            assert!(matches!(got, Probe::Foreign { .. }), "owner {owner:?}: {got:?}");
+        }
+        let got = with_rows(&pg, &[(row.clone(), Some("alice"))], || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap()
+        });
+        assert!(matches!(got, Probe::None), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_bound_and_internal_keys() {
+        let Some(url) = ancestry_url("pg_a_ancestry_bound_and_internal_keys") else { return };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let own: Vec<(String, Option<&str>)> =
+            (0..6).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
+        let got = with_rows(&pg, &own, || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
+        });
+        assert!(matches!(got, Probe::BoundReached), "{got:?}");
+        let got = with_rows(&pg, &own[..4], || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
+        });
+        assert!(matches!(got, Probe::None), "{got:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_exactly_the_bound_of_own_rows_reaches_it() {
+        let Some(url) = ancestry_url("pg_a_ancestry_exactly_the_bound_of_own_rows_reaches_it") else {
+            return;
+        };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anc"));
+        let own: Vec<(String, Option<&str>)> =
+            (0..5).map(|i| (format!("{x}/a{i}"), Some("alice"))).collect();
+        let got = with_rows(&pg, &own, || {
+            pg.store.probe_foreign_descendant(&x, Some("alice"), 5).unwrap()
+        });
+        assert!(matches!(got, Probe::BoundReached), "{got:?}");
+    }
+
+    /// Bench for the bound: one probe walking K own rows. `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn pg_a_ancestry_bench_ten_thousand_own_rows() {
+        let Some(url) = ancestry_url("pg_a_ancestry_bench") else { return };
+        let pg = lp_connect(&url);
+        let x = format!("{}/ws", ancestry_tag("anb"));
+        let own: Vec<(String, Option<&str>)> = (0..10_000)
+            .map(|i| (format!("{x}/a{i:05}"), Some("alice")))
+            .collect();
+        with_rows(&pg, &own, || {
+            let t = std::time::Instant::now();
+            let p = pg.store.probe_foreign_descendant(&x, Some("alice"), 10_000).unwrap();
+            eprintln!("BENCH pg probe K=10000: {:?} -> {p:?}", t.elapsed());
+        });
+    }
+
+    /// Plan shape: with ~20k of the writer's own rows under the prefix, the statement the
+    /// store issues is an Index Scan on `object_attrs_path_pattern` with the range in
+    /// `Index Cond`, both as a literal execution and under a generic plan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_a_ancestry_plan_is_the_pattern_index_range() {
+        use sqlx::{Connection, Row};
+        let Some(url) = ancestry_url("pg_a_ancestry_plan_is_the_pattern_index_range") else {
+            return;
+        };
+        let _pg = lp_connect(&url);
+        let tag = ancestry_tag("anp");
+        let x = format!("{tag}/ws");
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let run = async {
+            sqlx::raw_sql("BEGIN").execute(&mut conn).await?;
+            // 2,000 rows inside the prefix and ~20k outside, with `$4 = 100`: the walk that stops
+            // at the bound is a plain Index Scan on the pattern index only when `ORDER BY ...
+            // USING ~<~` is present. Everything rolls back, so nothing is left behind.
+            let seed = format!(
+                "INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{x}/' || n, '{{\"$owner\":\"alice\"}}'::jsonb FROM generate_series(1, 2000) n; \
+                 INSERT INTO object_attrs (object_path, attrs) \
+                   SELECT '{tag}/o/' || n, '{{\"$owner\":\"bob\"}}'::jsonb FROM generate_series(1, 20000) n"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut conn).await?;
+            sqlx::raw_sql("ANALYZE object_attrs").execute(&mut conn).await?;
+            let mut plans = Vec::new();
+            for mode in ["force_custom_plan", "force_generic_plan"] {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET plan_cache_mode = {mode}")))
+                    .execute(&mut conn)
+                    .await?;
+                let name = format!("anp_{}", mode);
+                let prepare = format!(
+                    "PREPARE {name}(text, text, text, bigint) AS {}",
+                    PROBE_FOREIGN_DESCENDANT_SQL
+                );
+                sqlx::raw_sql(sqlx::AssertSqlSafe(prepare)).execute(&mut conn).await?;
+                let explain = format!(
+                    "EXPLAIN (FORMAT JSON) EXECUTE {name}('{x}/', '{x}0', 'alice', 100)"
+                );
+                let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut conn).await?;
+                let plan: serde_json::Value = rows[0].try_get(0)?;
+                plans.push((mode, plan));
+            }
+            Ok::<_, sqlx::Error>(plans)
+        }
+        .await;
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+        for (mode, plan) in run.expect("seed + explain") {
+            let root = plan.get(0).and_then(|p| p.get("Plan")).expect("plan shape");
+            let mut nodes = Vec::new();
+            plan_nodes(root, &mut nodes);
+            assert!(
+                !nodes.iter().any(|n| n["Node Type"] == "Seq Scan"),
+                "({mode}) seq scan: {plan}"
+            );
+            let scan = nodes
+                .iter()
+                .find(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+                .unwrap_or_else(|| panic!("({mode}) no object_attrs node: {plan}"));
+            assert_eq!(scan["Node Type"], "Index Scan", "({mode}) {plan}");
+            assert_eq!(scan["Index Name"], "object_attrs_path_pattern", "({mode}) {plan}");
+            let cond = scan["Index Cond"].as_str().unwrap_or("");
+            assert!(cond.contains("~>=~") && cond.contains("~<~"), "({mode}) cond {cond:?}");
+        }
     }
 }

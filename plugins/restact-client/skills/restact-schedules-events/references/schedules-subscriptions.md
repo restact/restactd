@@ -36,6 +36,8 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   reserved host topic like `@host/checkpoint` (consume-only).
 - `target` (required): a deployed action, run with the event delivered as its
   input payload (JSON: topic, event name, subject, …).
+- The delivered `data` carries the event's `$publisher` stamp, but anyone who may execute the target can
+  call it with forged data, so it is only as trustworthy as the target's execute policy.
 - `event` (optional): filter to one event name; omit for all. A data-plane
   write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
   (the names a lifecycle hook verb uses); a name nothing publishes,

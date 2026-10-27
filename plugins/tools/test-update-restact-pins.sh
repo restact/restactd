@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# test-update-restact-pins.sh — fixture-driven dry-run test for update-restact-pins.sh
+# (no network access: it points --checksums-file at
+# tools/testdata/checksums-fixture.txt and --pins-file at a scratch temp
+# file). Run directly, or via `make plugins-check` (wired from lint-skills.sh).
+#
+# Exit: 0 all assertions passed; 1 a failure was reported (details on stderr).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+UPDATER="$REPO_ROOT/plugins/tools/update-restact-pins.sh"
+FIXTURE="$REPO_ROOT/plugins/tools/testdata/checksums-fixture.txt"
+TAG="v9.9.9-fixture"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+PINS="$TMP/restact-pins.env"
+
+FAILURES=0
+fail() {
+  FAILURES=$((FAILURES + 1))
+  printf 'FAIL  %s\n' "$1" >&2
+}
+pass() {
+  printf 'ok    %s\n' "$1"
+}
+
+# --- 1. write mode: rewrites the pins file from the fixture -----------------
+"$UPDATER" "$TAG" --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null
+
+if grep -qF 'RESTACT_MCP_RELEASE_TAG="v9.9.9-fixture"' "$PINS"; then
+  pass "write mode: RESTACT_MCP_RELEASE_TAG set"
+else
+  fail "write mode: RESTACT_MCP_RELEASE_TAG missing/wrong in $PINS"
+fi
+
+declare -A EXPECT=(
+  [SHA256_X86_64_UNKNOWN_LINUX_GNU]=8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8
+  [SHA256_AARCH64_UNKNOWN_LINUX_GNU]=d188e75d11c4f62ca5aa6982c36ed8897389449846c727274aa0f6a88b7e6d6d
+  [SHA256_AARCH64_APPLE_DARWIN]=716000d64f841f85056da4ca4c733c14a69c0ac22064c75a4ab285861a5fad81
+)
+for var in "${!EXPECT[@]}"; do
+  if grep -qF "${var}=\"${EXPECT[$var]}\"" "$PINS"; then
+    pass "write mode: $var"
+  else
+    fail "write mode: $var not '${EXPECT[$var]}' in $PINS"
+  fi
+done
+
+if [ -x "$PINS" ] || [ ! -f "$PINS" ]; then
+  fail "write mode: pins file not a regular file at $PINS"
+fi
+
+# --- 2. --check positive: freshly written pins file matches the fixture -----
+if "$UPDATER" "$TAG" --check --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null 2>"$TMP/check-ok.err"; then
+  pass "--check: matches (exit 0)"
+else
+  fail "--check: expected exit 0 on a matching pins file; stderr: $(cat "$TMP/check-ok.err")"
+fi
+
+# --- 3. --check negative: a hand-edited (stale) sha is caught ---------------
+sed 's/^SHA256_X86_64_UNKNOWN_LINUX_GNU=.*/SHA256_X86_64_UNKNOWN_LINUX_GNU="0000000000000000000000000000000000000000000000000000000000000000"/' \
+  "$PINS" >"$TMP/stale-pins.env"
+
+if "$UPDATER" "$TAG" --check --checksums-file "$FIXTURE" --pins-file "$TMP/stale-pins.env" >/dev/null 2>"$TMP/check-stale.err"; then
+  fail "--check: expected nonzero exit on a stale sha, got 0"
+else
+  pass "--check: detects a stale sha (nonzero exit)"
+fi
+
+# --- 4. fails loudly on an unknown/missing target ---------------------------
+grep -v 'aarch64-apple-darwin' "$FIXTURE" >"$TMP/missing-target.txt"
+if "$UPDATER" "$TAG" --checksums-file "$TMP/missing-target.txt" --pins-file "$TMP/missing.env" \
+  >/dev/null 2>"$TMP/missing.err"; then
+  fail "write mode: expected nonzero exit when a known target is absent from checksums.txt"
+elif ! grep -q 'no entry for' "$TMP/missing.err"; then
+  fail "write mode: missing-target error message not as expected: $(cat "$TMP/missing.err")"
+else
+  pass "write mode: fails loudly on a missing target"
+fi
+
+# --- 5. fails loudly on a malformed checksums line --------------------------
+printf 'not-a-sha  restact-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$TAG" >"$TMP/malformed.txt"
+if "$UPDATER" "$TAG" --checksums-file "$TMP/malformed.txt" --pins-file "$TMP/malformed.env" \
+  >/dev/null 2>"$TMP/malformed.err"; then
+  fail "write mode: expected nonzero exit on a malformed checksums.txt line"
+elif ! grep -q 'not a sha256sum line' "$TMP/malformed.err"; then
+  fail "write mode: malformed-line error message not as expected: $(cat "$TMP/malformed.err")"
+else
+  pass "write mode: fails loudly on a malformed line"
+fi
+
+# --- 6. gh PATH-shim: exercises the `gh` happy path end-to-end -------------
+# (regression test for the `fetch_checksums` same-file `mv` bug: `gh release
+# download --dir "$dest_dir"` already writes `$dest_dir/checksums.txt`, which
+# IS `dest` for every real caller — the old code's unconditional `mv` of a
+# file onto itself failed and, under `set -e`, killed the whole script after
+# a successful download.) Faked via a PATH shim (following
+# test-restact-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
+# the real PATH that "downloads" by copying the fixture checksums.txt into
+# whatever `--dir` it's told, so no network call happens and `command -v gh`
+# still resolves to something.
+GHBIN="$TMP/ghbin"
+mkdir -p "$GHBIN"
+cat >"$GHBIN/gh" <<STUB
+#!/usr/bin/env bash
+# Simulates: gh release download <tag> --repo <repo> --pattern checksums.txt --dir <dir> --clobber
+dir=""
+prev=""
+for a in "\$@"; do
+  [ "\$prev" = "--dir" ] && dir="\$a"
+  prev="\$a"
+done
+[ -n "\$dir" ] || { echo "gh stub: no --dir given: \$*" >&2; exit 1; }
+mkdir -p "\$dir"
+cp "$FIXTURE" "\$dir/checksums.txt"
+exit 0
+STUB
+chmod +x "$GHBIN/gh"
+
+GH_PINS="$TMP/gh-pins.env"
+if out="$(PATH="$GHBIN:$PATH" "$UPDATER" "$TAG" --repo example/example --pins-file "$GH_PINS" 2>"$TMP/gh.err")"; then
+  if grep -qF "RESTACT_MCP_RELEASE_TAG=\"$TAG\"" "$GH_PINS" \
+    && grep -qF 'SHA256_X86_64_UNKNOWN_LINUX_GNU="8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8"' "$GH_PINS"; then
+    pass "gh PATH-shim: happy path fetches via gh and writes the pins file"
+  else
+    fail "gh PATH-shim: pins file missing expected content: $(cat "$GH_PINS" 2>/dev/null)"
+  fi
+else
+  fail "gh PATH-shim: expected exit 0 (gh path succeeds, no same-file mv failure); stdout: $out; stderr: $(cat "$TMP/gh.err")"
+fi
+
+if [ "$FAILURES" -gt 0 ]; then
+  echo "test-update-restact-pins: $FAILURES failure(s)" >&2
+  exit 1
+fi
+echo "test-update-restact-pins: all checks passed"

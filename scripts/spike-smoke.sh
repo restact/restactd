@@ -952,6 +952,22 @@ else
       -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/ro"
     check_code "unreadable object: still there for the owner" 200 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/priv"
     check_code "readable object: GET is 200" 200 "${BH[@]}" "$DB/v1/dgspike/ro"
+    # A JSON body that repeats a member name, at any depth, is refused 400 after authentication
+    # and before the caller's authority is looked at (so a caller who may not write gets 400, not
+    # 403); an anonymous mutation on this auth-configured host is 401 with the body unread. Nothing
+    # is stored.
+    IJ_CT=(-H 'Content-Type: application/json')
+    check_body "repeated member: top-level repeat is invalid-input" '"restact_code":"invalid-input"' -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: nested repeat is 400" 400 -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","$policy":{"read":["owner"],"read":["public"]}}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: an anonymous caller gets 401 (body not read)" 401 -X PUT \
+      "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: an authenticated caller who may not write gets 400, not 403" 400 -X PUT "${BH[@]}" \
+      "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ro"
+    check_code "repeated member: nothing was stored" 404 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/ijson"
+    check_code "repeated member: the control without a repeat is stored" 204 -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","$policy":{"read":["owner"]}}' "$DB/v1/dgspike/ijson"
     check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
     check_code "readable but not writable: PUT is 403" 403 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
       --data-binary '{"s":"mine"}' "$DB/v1/dgspike/ro"
@@ -1017,6 +1033,26 @@ else
   kill "$DHOST" 2>/dev/null; wait "$DHOST" 2>/dev/null; DHOST=
 fi
 # ---- END delegated tokens ---------------------------------------------------------------
+
+# ---- Events: a verb publishes only on topics it has authority over, and every frame says who published it ----
+say "Events: publisher stamp and reserved names (restact#311)"
+if [ -f "$RUNNER" ]; then
+  EVPUB='function invoke(i){ var a = JSON.parse(i); publish("evsmk/t", a.n, a.d); return "ok"; }'
+  check_code "deploy evsmk:pub (js action) -> 201" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$EVPUB" "$B/v1/modules?verb=evsmk:pub&kind=action&lang=text/javascript&$WALL"
+  check_code "create the topic object -> 204" 204 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/evsmk/t"
+  check_code "a verb publishing ping -> 200" 200 -X POST -d '{"n":"ping","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a forged onDelete is refused -> 403" 403 -X POST -d '{"n":"onDelete","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a name with a newline is refused -> 422" 422 -X POST -d '{"n":"a\nb","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a non-object payload is refused -> 422" 422 -X POST -d '{"n":"ping","d":"[]"}' "$B/v1/evsmk:pub"
+  EVS="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/v1/evsmk/t" 2>/dev/null || true)"
+  case "$EVS" in *"event: ping"*) ok "events: the ping frame is on the stream (the stream is live)";; *) bad "events: no ping frame (got: $EVS)";; esac
+  case "$EVS" in *'"$publisher":{"kind":"verb","verb":"evsmk:pub"}'*) ok "events: a verb's frame carries its route pattern";; *) bad "events: no verb stamp (got: $EVS)";; esac
+  case "$EVS" in *'event: onCreate'*'"$publisher":{"kind":"host"}'*) ok "events: the PUT's onCreate frame carries the host stamp";; *) bad "events: no host stamp on onCreate (got: $EVS)";; esac
+  case "$EVS" in *"event: onDelete"*) bad "events: a forged onDelete reached the stream";; *) ok "events: the forged onDelete never reached the stream";; esac
+else
+  skip_or_fail "events publisher stamp — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
 
 echo
 say "Results: $PASS passed, $FAIL failed"

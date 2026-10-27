@@ -59,6 +59,7 @@ impl Store for CountingStore {
     fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
@@ -109,7 +110,7 @@ fn opts(media: &str) -> DeployOptions {
 
 /// A valid, distinct (per `i`) empty-ish component.
 fn component(i: usize) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (core module (func (export "f{i}"))))"#)).unwrap()
+    crate::link_at_deploy_tests::verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
 }
 
 fn runner_or_skip() -> Option<Vec<u8>> {
@@ -303,4 +304,55 @@ fn blob_read_no_import_component_is_not_recompiled_per_route() {
     }
     assert_eq!(counts[0], counts[1], "compile work must not grow with the number of routes: {counts:?}");
     assert_eq!(counts[1], 0, "loading an index compiles nothing: {counts:?}");
+}
+
+fn py_runner_or_skip() -> Option<Vec<u8>> {
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm");
+    match std::fs::read(&p) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            if std::env::var("RESTACT_REQUIRE_PY").as_deref() == Ok("1") {
+                panic!("RESTACT_REQUIRE_PY=1 but py-runner unavailable at {}", p.display());
+            }
+            eprintln!("  (skip) py-runner unavailable");
+            None
+        }
+    }
+}
+
+/// One process-isolation call rebuilds the index in a worker, so the blob reads of ONE load
+/// are the per-call cost. With JavaScript, Python and Rust verbs deployed, adding more script
+/// verbs (which share their tier's runner blob) must add no blob reads at all: the total for
+/// 20 script verbs of each tier equals the total for 2.
+#[test]
+fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
+    let (Some(js), Some(py)) = (runner_or_skip(), py_runner_or_skip()) else { return };
+    let mut totals = Vec::new();
+    for n in [2usize, 20] {
+        let store = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).unwrap();
+        let js_sha = exec.register_script_runtime("text/javascript", &js).unwrap();
+        let py_sha = exec.register_script_runtime("text/x-python", &py).unwrap();
+        for i in 0..n {
+            exec.deploy_source(&format!("blob:js{i}"), format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(), opts("text/javascript"))
+                .unwrap();
+            exec.deploy_source(&format!("blob:py{i}"), format!("def invoke(x):\n    return \"{i}\"\n").as_bytes(), opts("text/x-python"))
+                .unwrap();
+        }
+        for i in 0..2 {
+            exec.deploy(&format!("blob:rs{i}"), &component(i), opts("application/wasm")).unwrap();
+        }
+        drop(exec);
+
+        let counting = CountingStore::new(store);
+        let exec = WasmtimeExecutor::new(counting.clone()).unwrap();
+        assert!(exec.verb_info(&format!("blob:js{}", n - 1)).is_some(), "n={n}: a JS verb is indexed");
+        assert!(exec.verb_info(&format!("blob:py{}", n - 1)).is_some(), "n={n}: a Python verb is indexed");
+        assert!(exec.verb_info("blob:rs1").is_some(), "n={n}: a Rust verb is indexed");
+        assert!(counting.reads_of(&js_sha) <= 1 && counting.reads_of(&py_sha) <= 1, "n={n}: each runner is read at most once");
+        assert_each_blob_read_at_most_once(&counting, &format!("load with {n} script verbs per tier"));
+        totals.push(counting.snapshot().values().sum::<usize>());
+    }
+    assert_eq!(totals[0], totals[1], "blob reads per load must not grow with the script verb count: {totals:?}");
 }

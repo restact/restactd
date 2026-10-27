@@ -810,8 +810,8 @@ fn auto_create_governed_creation_denied(route: &str, stem: &str) -> String {
     ]);
     assert_eq!(
         host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
-        201,
-        "the deploy itself lands (auto-create failure is best-effort, never blocks the deploy)"
+        403,
+        "a refused auto-create materialization rolls the deploy back and returns its error"
     );
     host.stderr_when(record_seen(stem))
 }
@@ -1297,8 +1297,8 @@ fn auto_create_failure(route: &str, stem: &str) -> String {
     block_the_object_index(&host.data_dir);
     assert_eq!(
         host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
-        201,
-        "the deploy itself lands"
+        503,
+        "a failed auto-create materialization rolls the deploy back and returns its error"
     );
     host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"))
 }

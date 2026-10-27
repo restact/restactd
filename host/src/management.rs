@@ -430,6 +430,8 @@ fn object_binding_gate_decide(
 enum GateOrDeploy {
     Gate { status: StatusCode, code: &'static str, detail: String },
     Deploy(DeployError),
+    /// A refusal by the engine (the auto-create materialization), rendered by its own code.
+    Invoke(InvokeError),
 }
 
 /// ADR-0108 D11: the per-verb critical section. One lock per canonical
@@ -888,6 +890,8 @@ async fn upload_module_inner(
     // capture layer) without carrying both explicitly.
     let carry_span = tracing::Span::current();
     let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
+    // The ancestor-creation guard's origin: a direct operator request may be exempt.
+    let create_origin = crate::ancestry_guard::operator_origin(&state, &headers, &principal, deleg.is_some());
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
@@ -1085,12 +1089,13 @@ async fn upload_module_inner(
         let mut created: Option<String> = None;
         if let Some(obj) = &auto_obj {
             let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
-                crate::delegation::with_request_actor(req_actor.clone(), || exec.object_create_held(obj, &who))
+                crate::delegation::with_request_actor(req_actor.clone(), || exec.object_create_held_origin(obj, &who, create_origin))
             });
             match put {
                 Ok(true) => created = Some(obj.clone()),
                 Ok(false) => {}
-                Err(e) => {
+                Err(err) => {
+                    let e = &err;
                     // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
                     // `obj` is the DEPLOYER's own route's object path
                     // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
@@ -1113,6 +1118,8 @@ async fn upload_module_inner(
                         target: crate::telemetry::facade::TARGET_MGMT,
                         "warning: auto-create object '{obj}' failed: {e}"
                     );
+                    // The backing object could not be materialized: nothing is deployed.
+                    return Err(GateOrDeploy::Invoke(err));
                 }
             }
         }
@@ -1184,6 +1191,10 @@ async fn upload_module_inner(
             resp
         }
         Err(GateOrDeploy::Gate { status, code, detail }) => problem(status, code, detail, &p.verb),
+        Err(GateOrDeploy::Invoke(e)) => {
+            let (status, code, detail) = crate::http_util::invoke_error_parts(e);
+            problem(status, &code, detail, &p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::InvalidComponent(e))) => problem(
             StatusCode::BAD_REQUEST,
             "invalid-component",
@@ -2303,7 +2314,7 @@ enum PolicyBodyError {
 /// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
 /// a different string is `OwnerChange`, any other JSON type is invalid.
 fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
-    let v: serde_json::Value = serde_json::from_slice(body)
+    let v: serde_json::Value = crate::strict_json::from_slice(body)
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
     // restact#221: an unknown top-level member is refused, never silently
     // dropped (a `deny` list or a typo would otherwise be stored as nothing).
@@ -2336,7 +2347,7 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
 /// declarations, or an object `{ "dataProperties": [...] }`.
 fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let arr = match v.get("dataProperties") {
         Some(a) => a.clone(),
         None => v,
@@ -2382,7 +2393,7 @@ struct RollbackTarget {
 /// silent partial match).
 fn parse_rollback_body(body: &[u8]) -> Result<RollbackTarget, String> {
     let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid rollback JSON: {e}"))?;
+        crate::strict_json::from_slice(body).map_err(|e| format!("invalid rollback JSON: {e}"))?;
     let sha256 = v
         .get("sha256")
         .and_then(|x| x.as_str())
@@ -2492,7 +2503,7 @@ mod store_error_tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
