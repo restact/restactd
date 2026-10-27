@@ -1359,6 +1359,11 @@ pub trait Store: Send + Sync {
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>>;
     /// Remove a registration record by id (no-op if absent).
     fn delete_registration(&self, id: &str) -> io::Result<()>;
+    /// Whether a registration row exists in a store SHARED by several nodes, read fresh
+    /// (one primary-key lookup), for the check made just before a firing starts. `None` when
+    /// the store belongs to one node, where the in-memory table (checked first, for both
+    /// schedules and subscriptions) is already exact.
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>>;
 
     /// Record (or replace) a delegation grant (ADR-0109 D1), keyed by id.
     /// Durable on `FsStore` (`grants.json`) and `PgStore` (the `grants` table);
@@ -1898,6 +1903,7 @@ impl Store for MemStore {
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
+    fn registration_present_shared(&self, _id: &str) -> io::Result<Option<bool>> { Ok(None) }
     fn delete_registration(&self, id: &str) -> io::Result<()> {
         self.registrations.lock_safe().remove(id);
         Ok(())
@@ -2772,6 +2778,7 @@ impl Store for FsStore {
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
+    fn registration_present_shared(&self, _id: &str) -> io::Result<Option<bool>> { Ok(None) }
     fn delete_registration(&self, id: &str) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
         if !map.contains_key(id) {

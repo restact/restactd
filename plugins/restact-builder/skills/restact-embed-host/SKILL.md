@@ -88,7 +88,7 @@ per-tenant quota.
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
 - **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
   `(object, verb)` key **shadows** — deploy an upload and it wins; un-deploy and the native
-  re-appears. This is how you ship a sensible built-in a user may replace.
+  re-appears. This is how you ship a sensible built-in a user may replace. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
 
 ## Custom routes — URLs the protocol doesn't define
 

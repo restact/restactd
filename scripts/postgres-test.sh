@@ -1148,6 +1148,71 @@ else
 fi
 
 # ============================================================================
+# Phase Q: every node converges on the stored schedules and subscriptions, whatever happens to its
+# registration LISTEN connection or to one notification (restact#595). As in Phase P, a change that
+# reaches the store with no notification is made by editing the `registrations` table directly:
+# here a subscription and a schedule are removed and a subscription is added behind node B's back.
+# Only a reconcile can bring B to it.
+say "Phase Q: nodes converge on the stored registrations after a lost notification (restact#595)"
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase Q needs docker or psql on PATH to edit the store directly"
+else
+  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  for sub in reconnect periodic; do
+    truncate_all
+    if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi
+    start_two RESTACT_PG_RESYNC_INTERVAL_SECS=$iv || exit 2
+    QH="Authorization: Bearer $ALICE"
+    hreq -X POST -H "$QH" -H 'Content-Type: text/javascript' --data-binary "$BUMP" "$A/v1/modules?verb=regq:bump&kind=action&lang=text/javascript&$WALL"
+    setup_ok "Phase Q ($sub) setup: regq:bump deploy" || continue
+    hreq -X PUT -H "$QH" -H 'content-type: application/json' -d '{"k":"v0"}' "$A/v1/bellq/1"
+    setup_ok "Phase Q ($sub) setup: bellq/1 PUT" || continue
+    hreq -X POST -H "$QH" -H 'Content-Type: application/json' -d '{"target":"regq:bump","topic":"bellq/1","event":"onChange"}' "$A/v1/subscriptions"
+    setup_ok "Phase Q ($sub) setup: subscription" || continue
+    qsub=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+    hreq -X POST -H "$QH" -H 'Content-Type: application/json' -d '{"target":"regq:bump","intervalSeconds":3600}' "$A/v1/schedules"
+    setup_ok "Phase Q ($sub) setup: schedule" || continue
+    qsch=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+    [ -n "$qsub" ] && [ -n "$qsch" ] || { bad "Q ($sub) setup: no subscription id '$qsub' or schedule id '$qsch'"; continue; }
+    qnew="q-added-$$-$sub"
+    # B sees what A registered (the notified path works), and its registration LISTEN is up.
+    seen() { # B's view: "<sub listed> <schedule listed> <added listed>"
+      local s c
+      s=$(curl -sf -m 10 -H "$QH" "$B/v1/subscriptions" | python3 -c "import sys,json;ids=[r.get('id') for r in json.load(sys.stdin).get('subscriptions',[])];print(('$qsub' in ids)+0,('$qnew' in ids)+0)" 2>/dev/null) || return 0
+      c=$(curl -sf -m 10 -H "$QH" "$B/v1/schedules" | python3 -c "import sys,json;print((('$qsch') in [r.get('id') for r in json.load(sys.stdin).get('schedules',[])])+0)" 2>/dev/null) || return 0
+      echo "${s% *} $c ${s#* }"
+    }
+    poll_eq "1 1 0" seen || { bad "Q ($sub) setup: B never listed A's subscription and schedule (got '$POLL_GOT')"; continue; }
+    ok "P/Q/$sub: B lists the subscription and the schedule A registered"
+    qlistening() { pg_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_registrations%'"; }
+    poll_ge 1 qlistening || { bad "P/Q/$sub: node B never showed a registration LISTEN backend (got '$POLL_GOT')"; continue; }
+    sleep 3
+    # Behind B's back: add a subscription, drop the original subscription and the schedule. No NOTIFY.
+    n=$(pg_sql "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) SELECT '$qnew', jsonb_set(record, '{id}', '\"$qnew\"'), kind, interval_seconds, last_fired_unix FROM registrations WHERE id = '$qsub'")
+    [ "$n" = "INSERT 0 1" ] && ok "P/Q/$sub: a subscription was added in the store ($n)" || { bad "P/Q/$sub: store insert did not add one row: '$n'"; continue; }
+    n=$(pg_sql "DELETE FROM registrations WHERE id IN ('$qsub', '$qsch')")
+    [ "$n" = "DELETE 2" ] && ok "P/Q/$sub: the subscription and the schedule were removed in the store ($n)" || { bad "P/Q/$sub: store delete did not remove two rows: '$n'"; continue; }
+    # The edits sent no notification, so B has not applied them (fails loudly if a later change
+    # makes the edit notify, which would turn the case into a vacuous pass).
+    sleep 1
+    got=$(seen)
+    [ "$got" = "1 1 0" ] && ok "P/Q/$sub: B has not applied the unnotified edits yet ($got)" \
+      || { [ "$sub" = reconnect ] && bad "P/Q/$sub: B applied the edits with no notification and no reconnect ($got); the case proves nothing"; }
+    if [ "$sub" = reconnect ]; then
+      killed=$(pg_sql "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_registrations%') t")
+      [ "${killed:-0}" -ge 1 ] 2>/dev/null && ok "P/Q/reconnect: terminated B's registration LISTEN backend ($killed)" \
+        || { bad "P/Q/reconnect: found no registration LISTEN backend for node B to terminate (got '$killed')"; continue; }
+    fi
+    if poll_eq "0 0 1" seen; then
+      ok "P/Q/$sub: B converged on the stored registrations (subscription and schedule gone, the added one listed)"
+    else
+      bad "P/Q/$sub: B still serves '$(seen)' after ${POLL_CAP}s (sub, schedule, added); a node must converge on the stored registrations"
+    fi
+    c=$(code_of -H "$QH" "$B/v1/schedules/$qsch")
+    [ "$c" = 404 ] && ok "P/Q/$sub: the removed schedule is 404 on B" || bad "P/Q/$sub: the removed schedule answers HTTP $c on B (want 404)"
+  done
+  PG_B_URL=""
+fi
 # Phase R: the per-owner object-count cap holds across nodes (restact#391). Both nodes run with
 # RESTACT_QUOTA_OBJECTS=3 over one database, so the count is the cluster's, not a node's, and of two
 # creations racing for the last slot, one on each node, exactly one wins. The database is shared with

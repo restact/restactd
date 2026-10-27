@@ -99,7 +99,7 @@ candidates it scans per call); only `next == None` means the collection is exhau
 
 **Default-vs-override:** a native verb is a *default* an uploaded verb at the same
 `(object, verb)` key shadows; a more-specific upload also outranks a native at a less
-specific pattern. Un-deploy the upload and the native re-appears.
+specific pattern. Un-deploy the upload and the native re-appears. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
 
 ## Custom routes
 

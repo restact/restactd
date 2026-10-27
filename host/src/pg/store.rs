@@ -772,6 +772,19 @@ impl Store for PgStore {
         })
     }
 
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        let pool = self.backend.pool();
+        let id = id.to_string();
+        self.backend.block(async move {
+            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM registrations WHERE id = $1)")
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(Some(present))
+        })
+    }
+
     fn delete_registration(&self, id: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let id = id.to_string();
