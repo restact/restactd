@@ -1,7 +1,7 @@
 # Guest SDKs
 
 Guidance and (eventually) libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component targeting the frozen [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
+component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
 minimal `plugin` world (host/log only) or `plugin-compose` (adds the gated `compose`).
 
 ## Authoring a verb in Rust (the current reference path)
@@ -98,7 +98,7 @@ the world — this is reported accurately and still grant-gated by the host (whi
 from the binary's real imports, not any guest claim), so it is never a silent escalation, but keep
 verb crates lean to keep the manifest minimal.
 
-The crate is **self-contained**: it vendors the frozen WIT under `sdk/rust/wit/` (kept in sync with
+The crate is **self-contained**: it vendors the WIT under `sdk/rust/wit/` (kept in sync with
 the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. It is not
 yet published to crates.io (the examples use a `path` dependency); that is a noted follow-up.
 

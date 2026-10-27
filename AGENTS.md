@@ -1,7 +1,7 @@
 # AGENTS.md
 
 **`CLAUDE.md` is this repository's authority.** It carries the toolchain gotchas, the threat model,
-the frozen-contract and discovery-gating rules, the port and process cautions, and the
+the WIT-package and discovery-gating rules, the port and process cautions, and the
 orchestration model. Read it first, follow it over anything below, and do not treat this file as a
 summary of it — nothing in CLAUDE.md is restated here, deliberately. (`cli/CLAUDE.md` adds the
 `restact mcp` bridge's own rules.)

@@ -105,13 +105,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-policy-read",
         "property-inheritance",
         "caller-identity",
-        // `identity.groups()` — added to the identity interface post-freeze
+        // `identity.groups()` — added to the identity interface later
         // (ADR-0027 addendum). A separate token because a component importing
         // `groups` cannot link on an older host that only has the original five.
         "caller-groups",
         // `identity.invoker()` — the frame originator of an authority-switched
         // invocation, under a deploy-time grant (ADR-0084). Also added to the
-        // identity interface post-freeze, so a component importing `invoker`
+        // identity interface later, so a component importing `invoker`
         // cannot link on an older host — the token says the server implements
         // the METHOD at all; the per-verb `?invoker=1` grant (descriptor field
         // `invoker: true`) separately says THIS verb may read a value through

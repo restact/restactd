@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://restact.dev/schema/openapi/x-restact/0.1.0.json",
   "title": "REST:ACT OpenAPI extension (x-restact-*) v0.1.0",
-  "description": "Specification extensions that describe REST:ACT ACT verbs inside an OpenAPI 3.1 document. Three placements are defined: `info.x-restact` (service-wide config + advertised features), operation-level `x-restact-verb` (one verb), and `components.x-restact-verbs` (reusable verb definitions). Field names align with the frozen `rest-act:plugin@0.1.0` WIT contract and with draft-byrd-restact-protocol-00. Applying this schema to a whole OpenAPI document validates only the x-restact-* keywords; everything else passes through.",
+  "description": "Specification extensions that describe REST:ACT ACT verbs inside an OpenAPI 3.1 document. Three placements are defined: `info.x-restact` (service-wide config + advertised features), operation-level `x-restact-verb` (one verb), and `components.x-restact-verbs` (reusable verb definitions). Field names align with the `rest-act:plugin@0.1.0` WIT contract and with draft-byrd-restact-protocol-00. Applying this schema to a whole OpenAPI document validates only the x-restact-* keywords; everything else passes through.",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -540,7 +540,7 @@
           "uniqueItems": true
         },
         "acceptedSourceLanguages": {
-          "description": "Source media types accepted on PUT/POST of verb code (draft §Verb code, ADR-0010). Always includes application/wasm; other entries are languages the server compiles or interprets to a frozen-world component (e.g. text/javascript via an embedded QuickJS interpreter, ADR-0024; text/x-python via an embedded monty interpreter, ADR-0025). Advertised together with the source-languages feature; an unsupported language returns 415.",
+          "description": "Source media types accepted on PUT/POST of verb code (draft §Verb code, ADR-0010). Always includes application/wasm; other entries are languages the server compiles or interprets to a component (e.g. text/javascript via an embedded QuickJS interpreter, ADR-0024; text/x-python via an embedded monty interpreter, ADR-0025). Advertised together with the source-languages feature; an unsupported language returns 415.",
           "type": "array",
           "items": { "type": "string" },
           "uniqueItems": true

@@ -42,7 +42,7 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
 - **The standard is not changed silently.** A change to normative behaviour — the Internet-Draft
   (`restact-specs/draft-byrd-restact-protocol-00.md`), the WIT package (`wit/`), the x-restact schema
   (`openapi/`) or a registry (`restact-specs/registries/`) — is called out as a spec change requiring
-  Chris's approval. `wit/world.wit` is frozen: new capabilities are additive in the same package.
+  Chris's approval. The WIT package is not frozen until outside adoption (ADR-0116), but any change to `wit/` needs Chris's approval and a breaking one is one coordinated change set; new capabilities are additive in the same package.
 - **New features are optional and discovery-gated** — a `service.features` token, a `501` when
   absent, conformance checks gated on the token. Design the off-switch and the absent-host
   behaviour, not only the happy path.
