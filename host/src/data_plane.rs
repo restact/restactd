@@ -6,6 +6,7 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
+use crate::preconditions::ReadPrecondition;
 
 /// The base media type (lowercased, parameters + whitespace stripped), e.g.
 /// `application/activity+json; charset=utf-8` → `application/activity+json`.
@@ -65,36 +66,6 @@ pub(crate) fn if_match_satisfied(
         }
         None => false,
     }
-}
-
-/// The outcome of a `GET`'s `If-Match` / `If-None-Match` against the current ETag
-/// (RFC 9110 13.2.2: `If-Match` first, then `If-None-Match`).
-enum GetCondition {
-    Proceed,
-    NotModified,
-    Failed,
-}
-
-fn eval_get_preconditions(pre: &Preconditions, etag: &str) -> GetCondition {
-    if let Some(m) = &pre.if_match {
-        if !m.admits_strong(etag) {
-            return GetCondition::Failed;
-        }
-    }
-    if let Some(n) = &pre.if_none_match {
-        if n.matches_weak(etag) {
-            return GetCondition::NotModified;
-        }
-    }
-    GetCondition::Proceed
-}
-
-/// The `400` for a malformed `If-Match` / `If-None-Match`, given only to a caller
-/// whose authority for the request has already been established.
-fn invalid_precondition(pre: &Preconditions, object_path: &str) -> Option<Response> {
-    pre.invalid.as_ref().map(|m| {
-        problem(StatusCode::BAD_REQUEST, "invalid-input", m.clone(), object_path)
-    })
 }
 
 /// `invoke_error_to_problem`, with a malformed precondition header answered `400`.
@@ -188,21 +159,21 @@ pub(crate) fn data_plane_op(
                     // to the next login within max-age.
                     let cache = HeaderValue::from_static("private, max-age=3600");
                     let vary = HeaderValue::from_static("authorization");
-                    if let Some(bad) = invalid_precondition(&pre, object_path) {
-                        return bad;
-                    }
-                    match eval_get_preconditions(&pre, &etag) {
-                        GetCondition::Failed => return get_precondition_failed(object_path),
-                        GetCondition::NotModified => {
-                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
-                        r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
-                        r.headers_mut().insert(axum::http::header::VARY, vary);
-                        if let Ok(hv) = HeaderValue::from_str(&etag) {
-                            r.headers_mut().insert(axum::http::header::ETAG, hv);
+                    match pre.evaluate_read(Some(&etag)) {
+                        Ok(()) => {}
+                        Err(ReadPrecondition::Invalid(m)) => {
+                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
                         }
-                        return r;
+                        Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
+                        Err(ReadPrecondition::NotModified) => {
+                            let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                            r.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
+                            r.headers_mut().insert(axum::http::header::VARY, vary);
+                            if let Ok(hv) = HeaderValue::from_str(&etag) {
+                                r.headers_mut().insert(axum::http::header::ETAG, hv);
+                            }
+                            return r;
                         }
-                        GetCondition::Proceed => {}
                     }
                     let mut resp = octet_response(StatusCode::OK, bytes);
                     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, cache);
@@ -240,19 +211,19 @@ pub(crate) fn data_plane_op(
                     // Conditional GET (ADR-0013 `conditional`): a weak ETag over the
                     // representation; an `If-None-Match` hit is a 304 (cache revalidation).
                     let etag = object_etag(&attrs);
-                    if let Some(bad) = invalid_precondition(&pre, object_path) {
-                        return bad;
-                    }
-                    match eval_get_preconditions(&pre, &etag) {
-                        GetCondition::Failed => return get_precondition_failed(object_path),
-                        GetCondition::NotModified => {
+                    match pre.evaluate_read(Some(&etag)) {
+                        Ok(()) => {}
+                        Err(ReadPrecondition::Invalid(m)) => {
+                            return problem(StatusCode::BAD_REQUEST, "invalid-input", m, object_path)
+                        }
+                        Err(ReadPrecondition::Failed) => return get_precondition_failed(object_path),
+                        Err(ReadPrecondition::NotModified) => {
                             let mut r = empty_response(StatusCode::NOT_MODIFIED);
                             if let Ok(hv) = HeaderValue::from_str(&etag) {
                                 r.headers_mut().insert(axum::http::header::ETAG, hv);
                             }
                             return r;
                         }
-                        GetCondition::Proceed => {}
                     }
                     let map: serde_json::Map<String, serde_json::Value> = attrs
                         .into_iter()

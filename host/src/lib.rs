@@ -4487,8 +4487,10 @@ async fn handle_v1_inner(
                 // An action's writes are buffered and committed by the verb, not
                 // checked against a stored tag, so a precondition on it can't be
                 // honoured: refuse it rather than run the action unconditionally.
-                if Preconditions::any_header(&headers) {
-                    return precondition_refused(&route, &route);
+                if Preconditions::any_header(&headers)
+                    && state.exec.resolve_kind(&route) == Some(VerbKind::Action)
+                {
+                    return precondition_refused(&format!("/v1/{route}"), &route);
                 }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers

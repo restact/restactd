@@ -204,7 +204,12 @@ ran_present() { body "$1" '"ran"' "$2"; }
 suite_precond() {
   local m="$1"
   say "[$m] Preconditions are refused or evaluated, never ignored (restact#576, restact#659)"
-  if [ ! -f "$JSR" ]; then bad "[$m] JS runner missing ($JSR): build it with scripts/build-js-runner.sh"; return; fi
+  if [ ! -f "$JSR" ]; then
+    # RESTACT_REQUIRE_JS=1 (CI) turns a missing runner into a failure, not a skip.
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$m] JS runner missing ($JSR) but RESTACT_REQUIRE_JS=1: build it with scripts/build-js-runner.sh"
+    else say "[$m] skip: JS runner not built ($JSR)"; fi
+    return
+  fi
   local i
   for i in c1 c2 c3 c4 c5 c6 c7 ok_put; do
     code "[$m] seed pc/$i" 204 -X PUT -H "$JA" -d '{"v":"0"}' "$B/v1/pc/$i"

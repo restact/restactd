@@ -153,8 +153,9 @@ pub(crate) async fn invoke_op(
     let override_ct = reqctx.response_content_type();
     match result {
         Ok(Ok(bytes)) => {
-            // A function (GET) is safe + cacheable: emit a weak `ETag` over the
-            // output and honor `If-None-Match` with a `304` (review M-perf3).
+            // A function (GET) is safe + cacheable: emit a strong `ETag` over the
+            // output and evaluate `If-Match` / `If-None-Match` against it: `412`,
+            // `304` or `400` (review M-perf3, restact#659).
             if required == VerbKind::Function {
                 let etag = format!("\"{}\"", store::sha256_hex(&bytes));
                 match pre.evaluate_read(Some(&etag)) {
@@ -175,6 +176,15 @@ pub(crate) async fn invoke_op(
                         if let Ok(hv) = HeaderValue::from_str(&etag) {
                             r.headers_mut().insert(ETAG, hv);
                         }
+                        // The same cache marking as the 200 below.
+                        r.headers_mut().insert(
+                            axum::http::header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, no-cache"),
+                        );
+                        r.headers_mut().insert(
+                            axum::http::header::VARY,
+                            HeaderValue::from_static("Authorization"),
+                        );
                         return r;
                     }
                 }
