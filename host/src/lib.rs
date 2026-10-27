@@ -41,6 +41,7 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
 mod app_state;
@@ -1537,6 +1538,15 @@ async fn serve(
     // `AppState`, and `run_worker` never reaches this function at all).
     let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
+    // ADR-0118 D11: one boot line, from the registry alone, when same-level pairs resolve
+    // differently since D8. The audit (`restactd audit ancestry`) lists them.
+    let flipped = wexec.registry().precedence_changes().len();
+    if flipped > 0 {
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "{flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+        );
+    }
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).

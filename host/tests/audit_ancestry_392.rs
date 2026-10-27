@@ -418,7 +418,7 @@ fn clean_store_exits_zero_with_the_done_line_and_opens_no_listener() {
         let mut se = String::new();
         child.stderr.take().unwrap().read_to_string(&mut se).unwrap();
         assert_eq!(status.code(), Some(0), "[{name}] clean store\nstdout: {so:?}\nstderr: {se:?}");
-        assert_eq!(so.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or(""), DONE_CLEAN, "[{name}] stdout: {so:?}");
+        assert_eq!(so.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(""), DONE_CLEAN, "[{name}] stdout: {so:?}");
         assert!(!served, "[{name}] the audit opened a listener on RESTACT_BIND");
         assert!(std::net::TcpStream::connect("127.0.0.1:9318").is_err(), "[{name}] a listener is up after the audit");
     }

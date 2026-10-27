@@ -141,6 +141,8 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/cli.rs", r#"eprintln!("restactd token mint: {msg}")"#, "token mint refusal line (restact#505), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd checkpoint: {msg}")"#, "checkpoint failure line (restact#522), a one-shot subcommand with no subscriber"),
     ("src/cli.rs", r#"eprintln!("restactd restore: {msg}")"#, "restore failure line (restact#522), a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd audit: {w}")"#, "audit ancestry warning line (restact#392), a one-shot subcommand with no subscriber"),
+    ("src/cli.rs", r#"eprintln!("restactd audit: {msg}")"#, "audit ancestry failure line (restact#392), a one-shot subcommand with no subscriber"),
     (
         "src/lib.rs",
         r#"eprintln!("fatal: telemetry initialization failed: {e}")"#,
@@ -323,6 +325,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/cli.rs", r#"print!("{}", e.render())"#, "clap help and version output"),
     ("src/cli.rs", r#"println!("{token}")"#, "token mint output: the token alone on stdout (restact#505)"),
     ("src/cli.rs", r#"println!("{json}")"#, "token mint --json output (restact#505)"),
+    ("src/cli.rs", r#"println!("{l}")"#, "audit ancestry findings and done line, escaped (restact#392)"),
     ("src/cli.rs", r#"println!("{snapshot}")"#, "checkpoint output: the snapshot path alone on stdout (restact#522)"),
     ("src/cli.rs", r#"println!("{checkpoint_json}")"#, "checkpoint --json output (restact#522)"),
     ("src/cli.rs", r#"println!("{previous}")"#, "restore output: the previous state's path alone on stdout (restact#522)"),
@@ -889,7 +892,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 44, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 45, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

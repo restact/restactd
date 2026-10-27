@@ -129,6 +129,6 @@ impl ExecCtx {
             .store
             .get_attrs(anchor)
             .map_err(|e| super::data::store_fault(anchor, "read", &e))?;
-        Ok(attrs.get("$owner").map(String::as_str) != Some(def_owner))
+        Ok(!crate::ancestry_guard::anchor_owned_by(&attrs, def_owner))
     }
 }

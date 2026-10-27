@@ -3485,6 +3485,11 @@ impl WasmtimeExecutor {
         &self.store
     }
 
+    /// The verb registry, for the boot line and the ancestry audit (ADR-0118 D11).
+    pub(crate) fn registry(&self) -> &Arc<Registry> {
+        &self.ctx.registry
+    }
+
     /// Set whether delegation is live on this node (ADR-0109 D12: the switch is
     /// not off AND the node can sign). `serve()` passes its once-computed value;
     /// `new()` otherwise derives it from the env, which is what a

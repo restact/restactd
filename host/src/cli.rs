@@ -7,6 +7,7 @@
 
 use clap::{Parser, Subcommand};
 
+mod audit;
 mod checkpoint;
 mod duration;
 mod healthcheck;
@@ -89,11 +90,30 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Audits
+    Audit {
+        #[command(subcommand)]
+        command: AuditCmd,
+    },
     /// Token commands
     Token {
         #[command(subcommand)]
         command: TokenCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// List what the ancestor-claim guard (ADR-0118) would leave in place in the store
+    ///
+    /// Read-only: it opens the store without a lock and starts no listener, so it runs beside a
+    /// live server. It reads RESTACT_DATA_DIR (or RESTACT_DATABASE_URL on a PostgreSQL build) and
+    /// RESTACT_ADMIN_REOWN. It prints ancestry-audit: lines on stdout (claimed ancestors,
+    /// same-level pattern pairs whose winner changed, orphan definitions) and ends with a done
+    /// line. Exit codes: 0 no findings; 3 findings; 1 the audit could not complete, including a
+    /// data directory that holds an interrupted restore; 2 usage, or a data directory that is not
+    /// a store root.
+    Ancestry,
 }
 
 #[derive(Subcommand)]
@@ -195,6 +215,26 @@ fn run_restore(args: restore::Args, json: bool) -> std::process::ExitCode {
     }
 }
 
+/// Run `audit ancestry`: the lines on stdout, a refusal as one stderr line.
+fn run_audit_ancestry() -> std::process::ExitCode {
+    match audit::run() {
+        Ok(d) => {
+            for w in &d.warnings {
+                eprintln!("restactd audit: {w}");
+            }
+            for l in &d.lines {
+                println!("{l}");
+            }
+            std::process::ExitCode::from(if d.findings { 3 } else { 0 })
+        }
+        Err(f) => {
+            let msg = crate::datadir_lock::one_line(&f.msg);
+            eprintln!("restactd audit: {msg}");
+            std::process::ExitCode::from(f.code)
+        }
+    }
+}
+
 /// Run `token mint`: the token (or the JSON object) alone on stdout, a refusal as one stderr line.
 fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
     match token::mint(args) {
@@ -217,7 +257,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
-/// parse succeeds. The `healthcheck`, `token`, `checkpoint` and `restore` subcommands run to completion without starting
+/// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore` and `audit` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -228,6 +268,7 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
         Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))
         }

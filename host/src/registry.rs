@@ -110,6 +110,19 @@ impl Binding {
     }
 }
 
+/// A same-level pattern pair whose winner ADR-0118 D8 may have changed
+/// ([`Registry::precedence_changes`]). Both fields are routes, `first` sorting before `second`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecedencePair {
+    pub first: String,
+    pub second: String,
+    /// The route that wins under D8: the leftmost literal.
+    pub d8: String,
+    /// The route the earlier literal-count rule picked, or `None` when the counts tie and the
+    /// registry order decided.
+    pub earlier_rule: Option<String>,
+}
+
 /// A read-only view of a deployed verb, for the discovery document.
 pub struct VerbInfo {
     pub route: String,
@@ -538,6 +551,65 @@ impl Registry {
                 (anchor == want || anchor.starts_with(&below)).then(|| (route, anchor, e.dv.policy.owner.clone()))
             })
             .collect()
+    }
+
+    /// Every uploaded definition, as `(route, anchor, owner)` with `anchor` the
+    /// [`concrete_ancestor`] of the route (definitions with no anchor are left out) and `owner` the
+    /// definition's policy owner. Native defaults are excluded. The ancestry audit (ADR-0118 D11)
+    /// reads it; [`definitions_at_or_below`](Self::definitions_at_or_below) is its prefix filter.
+    pub fn all_definitions(&self) -> Vec<(String, String, String)> {
+        self.inner
+            .read_safe()
+            .iter()
+            .filter(|e| !e.is_native)
+            .filter_map(|e| {
+                let route = render_route(&e.path, &e.verb);
+                let anchor = concrete_ancestor(&route)?;
+                Some((route, anchor, e.dv.policy.owner.clone()))
+            })
+            .collect()
+    }
+
+    /// Every same-level pair of distinct patterns for one verb name that match a common path and
+    /// whose winner is not fixed by the rule ADR-0118 replaced (ADR-0118 D11 item 2). That rule
+    /// ranked by literal count and left a tie to registry order, so a pair is listed when the
+    /// counts are equal, or when the leftmost-literal winner (D8) has fewer literals. Natives are
+    /// included. Sorted by the pair's routes.
+    pub fn precedence_changes(&self) -> Vec<PrecedencePair> {
+        let r = self.inner.read_safe();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (i, a) in r.iter().enumerate() {
+            for b in r.iter().skip(i + 1) {
+                if a.verb != b.verb || a.path == b.path || a.path.len() != b.path.len() {
+                    continue;
+                }
+                let overlap = a.path.iter().zip(&b.path).all(|(x, y)| match (x, y) {
+                    (Seg::Lit(l), Seg::Lit(m)) => l == m,
+                    _ => true,
+                });
+                if !overlap {
+                    continue;
+                }
+                let lit = |e: &Entry| e.path.iter().filter(|s| matches!(s, Seg::Lit(_))).count();
+                let (la, lb) = (lit(a), lit(b));
+                let d8_is_a = rank(&a.path) > rank(&b.path);
+                let changes = la == lb || (la > lb) != d8_is_a;
+                if !changes {
+                    continue;
+                }
+                let (ra, rb) = (render_route(&a.path, &a.verb), render_route(&b.path, &b.verb));
+                let earlier_rule = (la != lb).then(|| if la > lb { ra.clone() } else { rb.clone() });
+                let d8 = if d8_is_a { ra.clone() } else { rb.clone() };
+                let (first, second) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+                if !seen.insert((first.clone(), second.clone())) {
+                    continue;
+                }
+                out.push(PrecedencePair { first, second, d8, earlier_rule });
+            }
+        }
+        out.sort_by(|x, y| (&x.first, &x.second).cmp(&(&y.first, &y.second)));
+        out
     }
 
     /// Distinct verb names invokable on the concrete `object_path` — every verb
@@ -1222,6 +1294,32 @@ mod tests {
 
     fn who(dv: Option<Arc<DeployedVerb>>) -> String {
         dv.and_then(|d| d.description.clone()).unwrap_or_else(|| "<none>".to_string())
+    }
+
+    #[test]
+    fn precedence_changes_lists_only_pairs_the_literal_count_rule_left_open() {
+        let r = Registry::new();
+        // Crossed, equal literal counts: the registry order used to decide.
+        r.insert("px/{id}", "v", dv(VerbKind::Action));
+        r.insert("{id}/leaf", "v", dv(VerbKind::Action));
+        // More literals on the right, the leftmost literal on the left: the winner moved.
+        r.insert("a/{id}/{id}", "w", dv(VerbKind::Action));
+        r.insert("{id}/b/c", "w", dv(VerbKind::Action));
+        // The count and D8 agree (b/c beats {id}/c): nothing changed. Disjoint literals: no overlap.
+        r.insert("b/c", "x", dv(VerbKind::Action));
+        r.insert("{id}/c", "x", dv(VerbKind::Action));
+        r.insert("q/{id}", "y", dv(VerbKind::Action));
+        r.insert("z/{id}", "y", dv(VerbKind::Action));
+        // A different verb name is a different pair.
+        r.insert("px/{id}", "other", dv(VerbKind::Action));
+        let got: Vec<_> = r.precedence_changes().into_iter().map(|p| (p.first, p.second, p.d8, p.earlier_rule)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a/{id}/{id}:w".to_string(), "{id}/b/c:w".to_string(), "a/{id}/{id}:w".to_string(), Some("{id}/b/c:w".to_string())),
+                ("px/{id}:v".to_string(), "{id}/leaf:v".to_string(), "px/{id}:v".to_string(), None),
+            ]
+        );
     }
 
     #[test]
