@@ -268,6 +268,13 @@ grep -q 'RESTACT_MCP_HOST_URL' "$WORK/u.err" && ok "$U_LABEL: the message is on 
 usage_row "--json mcp --bogus (clap parse error)" -- --json mcp --bogus-flag
 [ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC"
 [ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout" || bad "$U_LABEL: the parse error went to stdout: $(head -c 200 "$WORK/u.out")"
+# The ALLOW_* switches parse strictly: a value outside 1/true/on/yes, 0/false/off/no is a startup
+# error naming the variable, never a silently open (or closed) gate (restact#650).
+usage_row "RESTACT_MCP_ALLOW_DEPLOY=maybe" RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=maybe -- mcp
+[ "$U_RC" = 2 ] && ok "$U_LABEL: exit 2" || bad "$U_LABEL: wanted exit 2, got $U_RC ($(head -c 200 "$WORK/u.err"))"
+[ ! -s "$WORK/u.out" ] && ok "$U_LABEL: nothing on stdout" || bad "$U_LABEL: stdout not empty: $(head -c 200 "$WORK/u.out")"
+grep -q 'RESTACT_MCP_ALLOW_DEPLOY' "$WORK/u.err" && ok "$U_LABEL: stderr names the variable" || bad "$U_LABEL: stderr does not name the variable: $(head -c 200 "$WORK/u.err")"
+grep -q 'maybe' "$WORK/u.err" && bad "$U_LABEL: stderr echoes the value" || ok "$U_LABEL: stderr does not echo the value"
 # Control: other subcommands keep the --json contract (one envelope on stdout).
 usage_row "--json get --bogus (not mcp)" -- --json get --bogus-flag
 if [ "$U_RC" = 2 ] && [ -s "$WORK/u.out" ]; then ok "$U_LABEL: other subcommands still print the --json envelope on stdout"

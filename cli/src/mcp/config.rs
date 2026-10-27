@@ -469,6 +469,52 @@ mod tests {
         assert!(config.allow_deploy);
     }
 
+    // --- the four ALLOW_* switches parse strictly (restact#650) -------------------------
+
+    const SWITCHES: [&str; 4] = [
+        "RESTACT_MCP_ALLOW_DEPLOY",
+        "RESTACT_MCP_ALLOW_DATA_WRITES",
+        "RESTACT_MCP_ALLOW_VERB_ADMIN",
+        "RESTACT_MCP_ALLOW_REGISTRATIONS",
+    ];
+
+    fn switch_value(cfg: &Config, key: &str) -> bool {
+        match key {
+            "RESTACT_MCP_ALLOW_DEPLOY" => cfg.allow_deploy,
+            "RESTACT_MCP_ALLOW_DATA_WRITES" => cfg.allow_data_writes,
+            "RESTACT_MCP_ALLOW_VERB_ADMIN" => cfg.allow_verb_admin,
+            _ => cfg.allow_registrations,
+        }
+    }
+
+    #[test]
+    fn every_switch_accepts_the_full_boolean_spellings() {
+        for key in SWITCHES {
+            for raw in ["1", "true", "on", "yes", "YES", " On "] {
+                let cfg = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())])).unwrap();
+                assert!(switch_value(&cfg, key), "{key}={raw:?} must be on");
+            }
+            for raw in ["0", "false", "off", "no", "NO", " Off "] {
+                let cfg = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())])).unwrap();
+                assert!(!switch_value(&cfg, key), "{key}={raw:?} must be off");
+            }
+        }
+    }
+
+    #[test]
+    fn every_switch_rejects_other_values_naming_the_variable_not_the_value() {
+        for key in SWITCHES {
+            for raw in ["maybe", "2", "enabled", "tru"] {
+                let err = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())]))
+                    .expect_err("an unrecognised switch value must be a configuration error");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(key), "message must name {key}: {msg}");
+                assert!(msg.contains("1/true/on/yes"), "message must list the spellings: {msg}");
+                assert!(!msg.contains(raw), "message must not echo the value {raw:?}: {msg}");
+            }
+        }
+    }
+
     // --- M7: RESTACT_MCP_ALLOW_DATA_WRITES ----------------------------------------------
 
     #[test]
