@@ -40,7 +40,7 @@ Without them the server still starts. It prints a `warning:` line for each examp
 
 | You want | Run | Notes |
 |---|---|---|
-| Python verbs | `make build-py-runner` | Pure Rust; fetches the pinned `monty` crate from crates.io. |
+| Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` 1.1.0 from crates.io, pinned to that exact version. |
 | The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
 | The browser playground | `make run` | Serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
