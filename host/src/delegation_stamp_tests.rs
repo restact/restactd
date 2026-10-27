@@ -3287,7 +3287,7 @@ async fn deleg_stamp_check_reads_liveness_in_a_worker_per_invocation() {
 /// `cargo build --bin restactd` once, then locate the binary. Copied from
 /// `process_exec::tests::build_and_locate_host_binary` (that helper is private to
 /// its module), minus the freshness diagnostic.
-fn host_binary() -> Option<PathBuf> {
+pub(crate) fn host_binary() -> Option<PathBuf> {
     static BUILT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {

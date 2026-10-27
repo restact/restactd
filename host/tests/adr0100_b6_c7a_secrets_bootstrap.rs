@@ -125,7 +125,7 @@
 //! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM is identical to what a hostile verb upload would produce, and it carries MORE than a source-derived line/column (corrected per review-B6-c7a.md m-5, live-confirmed below): the JS interpreter echoes the source's own guest-chosen identifiers and string literals VERBATIM, raw newlines included -- `"Error: expecting ';'\n    at verb:1:9\n"` for a broken-syntax fixture, and, for a source whose string literal itself contains a raw `\n`, that byte reaches stderr unescaped too (`"Error: could not load module 'x\nfatal: forged'\n"`). Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
 //! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message, verbatim identifiers/literals and all (the same m-5 correction). **Now driven live (m-1, review-B6-c7a.md)**: `register_script_runtime`/`deploy_source` never inspect the wasm's own declared language, only the caller-supplied media-type parameter, so `RESTACT_PY_RUNNER_WASM` accepts the already-mandated JS runner artifact -- a `hello.py` source then runs through the JS parser (confirmed live below: `"invalid source: Error: expecting ';'\n    at verb:1:1\n"`). |
 //! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`), but the SAME `DisallowedImport` correction as `:133` applies here too (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`, both for the docs renderer and, separately, `RESTACT_JS_RUNNER_WASM`/`RESTACT_PY_RUNNER_WASM`/`RESTACT_RENDER_WASM` itself). |
-//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Now driven live (m-1, review-B6-c7a.md)**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to succeed first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- a hand-built EMPTY component (`wat::parse_str("(component)")`, no imports/exports) passes wasmtime's COMPONENT validation with nothing to reject, which is enough (confirmed live below: `"could not seed docs/@evil: Forbidden(\"object path is empty or uses the reserved '@' namespace\")"`). |
+//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a markdown filename stem from the operator's `RESTACT_DOCS_DIR` listing; `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Now driven live (m-1, review-B6-c7a.md)**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to succeed first (`bootstrap_docs` returns early at the `if !deploy_renderer(...) { return; }` gate, `:326-328`), which needs a genuinely valid wasm COMPONENT at `RESTACT_RENDER_WASM` -- a hand-built component with only the `invoke` export (`VERB_COMPONENT`, no imports) passes the deploy-time link and export checks with nothing to reject, which is enough (confirmed live below: `"could not seed docs/@evil: Forbidden(\"object path is empty or uses the reserved '@' namespace\")"`). |
 //! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error`. **On the DEFAULT boot (no `demo.wasm` built in any of this task's environments) it is always a plain `std::fs::read` `io::Error`** (host text) -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. **But `bootstrap_demo` calls the SAME `state.exec.deploy(...)` path as `:319` (`compile_code`-only, never `run_runtime`)** -- the FOURTH `compile_code`-only call site m-6's correction named a count for but did not list (review-B6-c7a.md round 2, R2-m3(b)): with a genuine component present, `{e}` can equally carry `DisallowedImport` (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`). |
 //!
 //! ## Ruling -- `TARGET_GUEST_AUDIT_SECRETS` (orchestrator, brief-B6-c7a-impl.md)
@@ -175,10 +175,10 @@
 //!   inspect the wasm's own declared language, only the caller-supplied
 //!   media-type parameter. A `hello.py` source then runs through the JS
 //!   parser, producing the same `InvokeError::Guest` shape `:209` does.
-//! - `bootstrap.rs:351` (the docs seed): a hand-built EMPTY component
-//!   (`wat::parse_str("(component)")`, the `wat` dev-dependency already in
-//!   `host/Cargo.toml`) passes `deploy()`'s wasmtime COMPONENT validation
-//!   with no imports to reject, which is enough to reach the docs-seeding
+//! - `bootstrap.rs:351` (the docs seed): a hand-built component with
+//!   only the `invoke` export (`VERB_COMPONENT`, built with the `wat`
+//!   dev-dependency already in `host/Cargo.toml`) passes `deploy()`'s link
+//!   and export checks with no imports to reject, which is enough to reach the docs-seeding
 //!   loop and drive its `@`-namespace refusal.
 //!
 //! Every driven site now also has a JSON twin (three were previously
@@ -2176,17 +2176,6 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
     assert_json_line(&stderr, expected, "restact.boot", "WARN");
 }
 
-/// m-1: the header called `bootstrap.rs:351`'s "could not seed docs/{stem}"
-/// site undrivable ("needs a genuinely valid wasm COMPONENT at
-/// RESTACT_RENDER_WASM this worktree does not have"), but a trivial
-/// hand-built component -- `wat::parse_str("(component)")`, no imports or
-/// exports at all -- passes `deploy()`'s wasmtime COMPONENT validation just
-/// fine (the JS runner itself would be REFUSED as a Function here, since it
-/// imports `rest-act:plugin/llm@0.1.0`; the empty component has no such
-/// import to reject). That's enough to reach `bootstrap_docs`'s
-/// docs-seeding loop, where a `docs/` entry named with the reserved `@`
-/// prefix is refused deterministically -- host text throughout, `{stem}` a
-/// filename from the operator's own `RESTACT_DOCS_DIR` listing.
 /// A valid verb component: the world's `invoke` export on a trivial core module.
 const VERB_COMPONENT: &str = r#"(component
   (core module $m
@@ -2200,6 +2189,17 @@ const VERB_COMPONENT: &str = r#"(component
   (func (export "invoke") (type $f)
     (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#;
 
+/// m-1: the header called `bootstrap.rs:351`'s "could not seed docs/{stem}"
+/// site undrivable ("needs a genuinely valid wasm COMPONENT at
+/// RESTACT_RENDER_WASM this worktree does not have"), but a trivial
+/// hand-built component (`VERB_COMPONENT`: the world's `invoke` export and no
+/// imports) passes `deploy()`'s link and export checks (the JS runner itself
+/// would be REFUSED as a Function here, since it imports
+/// `rest-act:plugin/llm@0.1.0`; this component has no such import to reject;
+/// a component without the `invoke` export is refused outright). That's enough to reach `bootstrap_docs`'s
+/// docs-seeding loop, where a `docs/` entry named with the reserved `@`
+/// prefix is refused deterministically -- host text throughout, `{stem}` a
+/// filename from the operator's own `RESTACT_DOCS_DIR` listing.
 #[test]
 fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
     let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");

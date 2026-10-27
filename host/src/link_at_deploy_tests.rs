@@ -89,6 +89,27 @@ fn missing_export() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     ]
 }
 
+/// Two plugin imports, only the second of which the host fails to provide.
+const SECOND_IMPORT_UNPROVIDED: &str = r#"(component
+  (import "rest-act:plugin/host@0.1.0" (instance))
+  (import "rest-act:plugin/identity@0.1.0" (instance (export "no-such-fn" (func)))))"#;
+
+#[test]
+fn the_refusal_names_the_import_the_linker_rejected_not_an_earlier_one() {
+    let bytes = wasm(SECOND_IMPORT_UNPROVIDED);
+    for (backend, exec, _keep) in executors(Arc::new(MemStore::new())) {
+        match exec.deploy("link:second", &bytes, opts(VerbKind::Function, false, false)) {
+            Err(DeployError::DisallowedImport(m)) => {
+                assert!(m.contains("rest-act:plugin/identity"), "{backend}: {m}");
+                assert!(!m.contains("rest-act:plugin/host"), "{backend}: named the wrong interface: {m}");
+                assert!(m.contains("no-such-fn"), "{backend}: names the function: {m}");
+            }
+            Err(other) => panic!("{backend}: expected DisallowedImport, got {other:?}"),
+            Ok(_) => panic!("{backend}: must be refused"),
+        }
+    }
+}
+
 /// A short alphanumeric tag, unique per call: object names carry it so concurrent tests that
 /// share one PostgreSQL database never see each other's routes.
 fn tag() -> String {
@@ -157,9 +178,11 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
     let dir = tempfile::tempdir().expect("tempdir");
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     // The worker opens the data directory as its own store, which needs the server's key.
     FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    // An unknown route is answered by a worker, which must be the real host binary, not the libtest harness.
+    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
     let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]
 }
@@ -379,6 +402,8 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
             let sha = crate::store::sha256_hex(&bytes);
             assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the bytes are not stored");
 
+            let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
             let (s, _, disc) = req(&st, "GET", "/.well-known/restact", None, None).await;
             assert_eq!(s, StatusCode::OK, "{ctx}");
             assert!(!disc.contains(&route), "{ctx}: absent from discovery");
@@ -400,6 +425,8 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
             assert_names(&text, names, &ctx);
             assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
             assert!(store.get_blob(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: the bytes are not stored");
+            let (s, _, text) = req(&st, "GET", &format!("/v1/{route}"), Some(&alice), None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
         }
     }
 }

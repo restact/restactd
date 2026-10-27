@@ -12,6 +12,24 @@ use super::*;
 /// actions. A non-accessor (application) verb name is unconstrained. This is what
 /// makes on-by-default accessor dispatch safe — a `get` verb is guaranteed to be
 /// the GET-safe function the dispatcher invokes.
+/// The import a link failure names: the backticked instance after "component imports instance",
+/// plus the member after "instance export" when the linker names one. The whole message when it
+/// has neither.
+fn unlinked_import(text: &str) -> String {
+    fn quoted<'a>(text: &'a str, after: &str) -> Option<&'a str> {
+        let rest = &text[text.find(after)? + after.len()..];
+        let rest = rest.strip_prefix(" `")?;
+        rest.split('`').next()
+    }
+    match quoted(text, "component imports instance") {
+        Some(iface) => match quoted(text, "instance export") {
+            Some(f) => format!("{iface} (function '{f}')"),
+            None => iface.to_string(),
+        },
+        None => text.to_string(),
+    }
+}
+
 fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<(), DeployError> {
     let (_object_path, verb) = split_route(route);
     if let Some(required) = accessor_required_kind(verb) {
@@ -412,9 +430,10 @@ impl WasmtimeExecutor {
             }
         }
         let ip = self.ctx.linker.instantiate_pre(component).map_err(|e| {
-            // Name the import the linker could not satisfy; fall back to its own message.
+            // The linker names the instance it could not satisfy (and the function, when the
+            // instance exists but a member does not match) in backticks.
             let text = format!("{e:#}");
-            DeployError::DisallowedImport(imports.iter().find(|i| text.contains(i.split('@').next().unwrap_or(i))).cloned().unwrap_or(text))
+            DeployError::DisallowedImport(unlinked_import(&text))
         })?;
         let pre = PluginObjectComposeEventLlmPre::new(ip)
             .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
