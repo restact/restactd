@@ -1336,6 +1336,129 @@ mod tests {
         .await;
     }
 
+    /// Claims racing the operator reset never deadlock with it: every reset completes and no claim logs a
+    /// failure. Subscriptions are re-registered between rounds so there are always live ones to claim.
+    /// Kills: a claim that locks `subscription_cursors` then `registrations` against a TRUNCATE that takes
+    /// them in the other order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_wipe_races_claims_without_deadlock() {
+        use std::sync::atomic::AtomicU64;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        const ROUNDS: usize = 10;
+        scratch(|url| async move {
+            let mut admin = conn(&url).await;
+            // Make a deadlock show up in milliseconds rather than after the default second.
+            sqlx::query("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET deadlock_timeout = ''20ms''', current_database()); END $$")
+                .execute(&mut admin)
+                .await
+                .expect("deadlock_timeout");
+            let pg = node(&url, big_bounds());
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let stop = Arc::new(AtomicBool::new(false));
+            let next = Arc::new(AtomicU64::new(1));
+            let started = std::time::Instant::now();
+            let claimers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (co, stop, next, layer) = (pg.coordinator.clone(), stop.clone(), next.clone(), layer.clone());
+                    std::thread::spawn(move || {
+                        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+                        let mut n = 0u64;
+                        while !stop.load(Ordering::SeqCst) {
+                            let seq = next.fetch_add(1, Ordering::SeqCst);
+                            co.claim_subscription_fire(&format!("s683k{}", seq % 4), seq);
+                            n += 1;
+                        }
+                        n
+                    })
+                })
+                .collect();
+            let store = pg.store.clone();
+            let wipes = tokio::task::spawn_blocking(move || {
+                let mut failed = Vec::new();
+                for r in 0..ROUNDS {
+                    for i in 0..4 {
+                        store.put_registration(&sub_rec(&format!("s683k{i}"), "pgev/race")).expect("register");
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                    if let Err(e) = store.wipe_all() {
+                        failed.push(format!("round {r}: {e}"));
+                    }
+                }
+                failed
+            })
+            .await
+            .expect("wipes");
+            stop.store(true, Ordering::SeqCst);
+            let claims: u64 = claimers.into_iter().map(|h| h.join().expect("claimer")).sum();
+            assert!(claims > 100, "the claimers ran ({claims} claims)");
+            assert!(wipes.is_empty(), "every reset completes: {wipes:?}");
+            let text = layer.all_text();
+            assert!(!text.contains("claim failed"), "a claim failed during a reset: {}", &text[..text.len().min(600)]);
+            assert!(started.elapsed() < Duration::from_secs(25), "took {:?}", started.elapsed());
+        })
+        .await;
+    }
+
+    /// After a reset with nothing published since, a new subscription starts at the ledger's `trimmed_to`
+    /// (above every pre-reset seq), not at 0, so a pre-reset event still held by a lagging node loses.
+    /// Kills: a head taken from `max(event_log.seq)` alone (0 on an emptied log).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_head_after_a_reset_is_the_ledger_floor() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            t.publish("pgev/head", "a", "{}");
+            let b = t.publish("pgev/head", "b", "{}");
+            pg.store.wipe_all().expect("wipe");
+            let floor = ledger(&mut c).await.trimmed_to;
+            assert!(floor as u64 > b, "fixture: the reset spent a seq above every old event ({floor} vs {b})");
+            pg.store.put_registration(&sub_rec("s683f", "pgev/head")).expect("put");
+            assert_eq!(cursor(&mut c, "s683f").await, Some(floor), "the cursor starts at the floor, with no publish since the reset");
+            assert!(!claim(&pg, "s683f", b), "a pre-reset event loses");
+            let x = t.publish("pgev/head", "x", "{}");
+            assert!(claim(&pg, "s683f", x), "a post-reset event wins");
+        })
+        .await;
+    }
+
+    /// Migration 0011 starts a subscription at the ledger floor when the log has been emptied by a reset.
+    /// Kills: a migration head taken from `max(event_log.seq)` alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_migration_0011_head_after_a_reset_is_the_ledger_floor() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            crate::pg::MIGRATOR.run_to(10, &mut c).await.expect("migrate through 0010");
+            sqlx::query("INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ('s683mf', '{\"id\":\"s683mf\",\"kind\":\"subscription\",\"owner\":\"alice\",\"target\":\"root:act\",\"topic\":\"t\"}'::jsonb, 'subscription', NULL, 0)")
+                .execute(&mut c)
+                .await
+                .expect("seed");
+            // The state a reset leaves: no rows, the floor above every seq ever issued.
+            sqlx::query("UPDATE event_log_ledger SET trimmed_to = 42, marks_floor = 42").execute(&mut c).await.expect("floor");
+            crate::pg::MIGRATOR.run(&mut c).await.expect("migrate to the latest");
+            assert_eq!(cursor(&mut c, "s683mf").await, Some(42));
+        })
+        .await;
+    }
+
+    /// A live subscription whose cursor row is missing (an out-of-band edit) still claims: the claim recreates
+    /// the row at the claimed seq instead of silently never firing.
+    /// Kills: an UPDATE-only claim.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_claim_recreates_a_missing_cursor() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            pg.store.put_registration(&sub_rec("s683i", "pgev/ins")).expect("put");
+            assert!(claim(&pg, "s683i", 1));
+            sqlx::query("DELETE FROM subscription_cursors WHERE sub_id = 's683i'").execute(&mut c).await.expect("delete");
+            assert_eq!(cursor(&mut c, "s683i").await, None, "fixture: the row is gone");
+            assert!(claim(&pg, "s683i", 5), "the claim wins and recreates the cursor");
+            assert_eq!(cursor(&mut c, "s683i").await, Some(5));
+            assert!(!claim(&pg, "s683i", 5));
+            assert!(claim(&pg, "s683i", 6));
+        })
+        .await;
+    }
+
     /// Migration 0011 replaces the per-event markers with cursors and starts every existing subscription at the
     /// log head, never at 0 or at its highest marker; a schedule gets none.
     /// Kills: an init of 0 or `max(ev_seq)`; a cursor for a schedule; the marker table left behind.
