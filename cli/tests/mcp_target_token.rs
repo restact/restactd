@@ -284,13 +284,17 @@ async fn listen_run(
     // The port comes from `free_port` (bind, read, drop), so another process can take it before
     // the bridge binds. A connect that succeeds then proves only that SOMETHING listens, not that
     // it is this bridge. So the bridge counts as up only once it has answered an MCP initialize
-    // with a session id; if the answer is missing and the bridge has exited, it lost the port
-    // and the run starts over on a fresh one. A bridge still alive that does not answer is a
-    // real failure and panics with what came back.
+    // with a session id. The one failure that starts the run over on a fresh port is a bridge that
+    // exited with its bind error on stderr. Any other exit, before or after a connect, is a real
+    // bridge failure and panics with the exit status and what it wrote to stderr.
+    //
+    // Each attempt waits at most 8 s for readiness, under `testing::bounded`'s 15 s on the whole
+    // run, so a stuck listener fails with the message here rather than as the generic timeout.
     let mut attempts = 0;
     let (mut child, port, sid) = loop {
         attempts += 1;
         let port = free_port();
+        let err_path = work.0.join(format!("listen-{attempts}.stderr"));
         let mut cmd = base_cmd(&args, &work.config());
         cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"));
         for (k, v) in envs {
@@ -299,21 +303,26 @@ async fn listen_run(
         let mut child = KillOnDrop(
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(std::fs::File::create(&err_path).unwrap())
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut lost_port = false;
+        let stderr_of = || std::fs::read_to_string(&err_path).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut exited = None;
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the listener never came up");
-            if child.try_wait().unwrap().is_some() {
-                lost_port = true;
+            assert!(
+                Instant::now() < deadline,
+                "the listener never came up; stderr: {}",
+                stderr_of()
+            );
+            if let Some(status) = child.try_wait().unwrap() {
+                exited = Some(status);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if !lost_port {
+        if exited.is_none() {
             let (head, body) = post(
                 port,
                 r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
@@ -325,21 +334,21 @@ async fn listen_run(
                     .strip_prefix("mcp-session-id:")
                     .map(|v| v.trim().to_string())
             });
-            if let Some(sid) = sid {
-                if child.try_wait().unwrap().is_none() {
-                    break (child, port, sid);
-                }
-            } else if child.try_wait().unwrap().is_none() {
-                panic!(
+            exited = child.try_wait().unwrap();
+            match (sid, exited) {
+                (Some(sid), None) => break (child, port, sid),
+                (None, None) => panic!(
                     "initialize must return an mcp-session-id; the bridge is alive on {port}, \
                      head={head:?} body={body:?}"
-                );
+                ),
+                _ => {}
             }
-            // The bridge exited while something else answered on its port.
         }
+        let status = exited.expect("the bridge is still running here");
+        let stderr = stderr_of();
         assert!(
-            attempts < 5,
-            "the bridge could not hold a free port in {attempts} attempts"
+            stderr.contains("binding RESTACT_MCP_LISTEN address") && attempts < 5,
+            "the bridge exited ({status}) after {attempts} attempt(s); stderr: {stderr}"
         );
     };
     post(
@@ -670,12 +679,13 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut code = None;
     while Instant::now() < deadline {
@@ -685,15 +695,18 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if code.is_none() {
-        let _ = child.kill();
-    }
-    let out = child.wait_with_output().unwrap();
-    (
-        code.flatten(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let _ = child.kill();
+    let _ = child.wait();
+    let read = |pipe: Option<&mut dyn std::io::Read>| {
+        let mut text = String::new();
+        if let Some(p) = pipe {
+            let _ = p.read_to_string(&mut text);
+        }
+        text
+    };
+    let stdout = read(child.stdout.as_mut().map(|p| p as &mut dyn std::io::Read));
+    let stderr = read(child.stderr.as_mut().map(|p| p as &mut dyn std::io::Read));
+    (code.flatten(), stdout, stderr)
 }
 
 /// The plaintext refusal: exit 2, nothing on the MCP wire, names the exposed host and the
@@ -731,6 +744,14 @@ fn assert_started(label: &str, r: &(Option<i32>, String, String)) {
     assert!(
         !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"),
         "{label}: {}",
+        r.2
+    );
+    // Still running at the deadline (probing an unroutable address), or it reported itself up
+    // before stdin closed. An early exit by any other code is a failure, not a start.
+    assert!(
+        r.0.is_none() || r.2.contains("bridging ["),
+        "{label}: the bridge exited {:?} without reporting it was up: {}",
+        r.0,
         r.2
     );
 }
@@ -943,4 +964,68 @@ fn the_opt_out_accepts_the_hosts_truthy_spellings_and_false_keeps_the_rule() {
         );
         assert_plaintext_refused(no, &r, "192.0.2.1");
     }
+}
+
+// ---- review round 1, I1: an unusable target URL fails closed, token or not -----------------------
+
+/// A rejected target URL: exit 2, nothing on stdout, names the variable (or the HOSTS entry), says
+/// the URL is invalid, and never echoes `secret`.
+fn assert_url_refused(label: &str, r: &(Option<i32>, String, String), names: &str, secret: &str) {
+    assert_eq!(r.0, Some(2), "{label}: wanted exit 2; stderr: {}", r.2);
+    assert!(r.1.is_empty(), "{label}: nothing may reach stdout: {}", r.1);
+    assert!(r.2.contains(names), "{label}: must name {names}: {}", r.2);
+    assert!(
+        r.2.contains("invalid server URL"),
+        "{label}: must say the URL is invalid: {}",
+        r.2
+    );
+    assert!(
+        !r.2.contains("plain http"),
+        "{label}: wrong message: {}",
+        r.2
+    );
+    if !secret.is_empty() {
+        assert!(!r.2.contains(secret), "{label}: echoed the value: {}", r.2);
+    }
+}
+
+#[test]
+fn host_url_without_a_host_and_with_a_bearer_is_refused() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOST_URL", "http://"),
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+        ],
+        false,
+    );
+    assert_url_refused("http:// + BEARER", &r, "RESTACT_MCP_HOST_URL", EXPLICIT);
+}
+
+#[test]
+fn host_url_without_a_host_and_no_token_is_refused() {
+    let r = probe(&[("RESTACT_MCP_HOST_URL", "http:///")], false);
+    assert_url_refused("http:///", &r, "RESTACT_MCP_HOST_URL", "");
+}
+
+#[test]
+fn a_hosts_entry_without_a_host_is_refused_by_name() {
+    let r = probe(
+        &[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1,beta=http://")],
+        false,
+    );
+    assert_url_refused("HOSTS beta", &r, "beta", "");
+}
+
+#[test]
+fn credentials_in_an_https_target_get_the_url_message_and_are_not_echoed() {
+    let r = probe(
+        &[("RESTACT_MCP_HOST_URL", "https://u:pw-secret@192.0.2.1:9")],
+        false,
+    );
+    assert_url_refused("userinfo", &r, "RESTACT_MCP_HOST_URL", "pw-secret");
+    let r = probe(
+        &[("RESTACT_MCP_HOSTS", "gamma=http://u:pw-secret@127.0.0.1:9")],
+        false,
+    );
+    assert_url_refused("userinfo HOSTS", &r, "gamma", "pw-secret");
 }
