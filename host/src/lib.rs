@@ -1282,11 +1282,14 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
 }
 
 /// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
-/// the refusal text when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1`.
-fn governed_creation_refusal() -> Option<&'static str> {
-    (wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()).then_some(
-        r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#,
-    )
+/// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
+/// refusal and returns true; the caller exits.
+pub(crate) fn governed_creation_refused() -> bool {
+    if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
+        return false;
+    }
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
+    true
 }
 
 /// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
@@ -1320,8 +1323,7 @@ async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
-    if let Some(m) = governed_creation_refusal() {
-        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+    if governed_creation_refused() {
         std::process::exit(1);
     }
     // A custom route under `/v1` would shadow the object plane: refuse to start.
@@ -3122,9 +3124,6 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
 /// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
 /// server would refuse to boot on.
 pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
-    if let Some(m) = governed_creation_refusal() {
-        return Err(m.trim_start_matches("fatal: ").to_string());
-    }
     let secret = check_auth_env()?;
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();

@@ -166,7 +166,7 @@ fn open_pg() -> Result<Opened, Failure> {
 
 /// Warnings the store and coordinator raise reach the operator on stderr, in the server's text
 /// form; no exporter starts whatever `OTEL_*` says (D6).
-fn install_stderr_log() {
+pub(super) fn install_stderr_log() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     let _ = tracing_subscriber::registry()

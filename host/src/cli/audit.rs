@@ -34,6 +34,10 @@ pub(super) fn run() -> Result<Done, Failure> {
         super::checkpoint::check_offline_root(Path::new(&dir), "auditing", "the audit")?;
     }
     // ADR-0118 D2's switch, from this process's own environment through the server's own parsing.
+    super::reown::install_stderr_log();
+    if crate::governed_creation_refused() {
+        return Err(fail(2, "the server would refuse this environment"));
+    }
     let (auth_configured, guard) = crate::audit_guard_env().map_err(|e| fail(2, format!("the server would refuse this environment: {e}")))?;
     // The operator matchers, as the server reads them; a refused value leaves the exemption off.
     let raw = crate::env_opt("RESTACT_ADMIN_REOWN");
