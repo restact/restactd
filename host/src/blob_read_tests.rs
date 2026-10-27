@@ -63,6 +63,7 @@ impl Store for CountingStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
     fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {

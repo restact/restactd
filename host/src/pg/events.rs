@@ -84,6 +84,23 @@ impl PgEventTransport {
         });
     }
 
+    /// Run `reload` on a blocking thread every `resync_interval`, whatever the LISTEN
+    /// connection did: the periodic half of the convergence bound for the deployment
+    /// registry and for the registrations alike.
+    fn spawn_resync_tick(&self, reload: impl Fn() + Send + Sync + 'static) {
+        let interval = self.resync_interval;
+        let reload = Arc::new(reload);
+        self.backend.spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let reload = reload.clone();
+                let _ = tokio::task::spawn_blocking(move || reload()).await;
+            }
+        });
+    }
+
     /// Spawn the deployment LISTEN loop (ADR-0050 cross-node control plane): tail
     /// `restact_deployments`. Each notification's payload is one route a peer node
     /// changed (deploy / remove / policy / props) — this node reloads just that route
@@ -100,17 +117,8 @@ impl PgEventTransport {
     /// within one interval.
     pub(crate) fn spawn_deployment_listener(&self, exec: Arc<dyn crate::executors::Executor>) {
         let pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
-        let interval = self.resync_interval;
         let periodic = exec.clone();
-        self.backend.spawn(async move {
-            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let exec = periodic.clone();
-                let _ = tokio::task::spawn_blocking(move || exec.reload_all()).await;
-            }
-        });
+        self.spawn_resync_tick(move || periodic.reload_all());
         self.backend.spawn(async move {
             loop {
                 let mut listener = match PgListener::connect_with(&pool).await {
@@ -181,7 +189,7 @@ impl PgEventTransport {
     /// over (review 1B-H1). Full reconcile on every (re)connect covers a missed
     /// notification. The (sync, store-bridging) reload runs on a blocking thread.
     ///
-    /// This loop's three diagnostics target `restact.registrations`, not
+    /// This loop's four diagnostics target `restact.registrations`, not
     /// `restact.store.pg` (this file's usual cluster default) — target-coherence
     /// ruling (2026-09-23): this is the RECEIVE side of the same registrations
     /// reload/notify path whose SEND side (`PgCoordinator::notify_registration_change`)
@@ -192,17 +200,8 @@ impl PgEventTransport {
         regs: Arc<crate::registrations::RegState>,
     ) {
         let pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
-        let interval = self.resync_interval;
         let periodic = regs.clone();
-        self.backend.spawn(async move {
-            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let regs = periodic.clone();
-                let _ = tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
-            }
-        });
+        self.spawn_resync_tick(move || periodic.reload_from_store());
         self.backend.spawn(async move {
             loop {
                 let mut listener = match PgListener::connect_with(&pool).await {
