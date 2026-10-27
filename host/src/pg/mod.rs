@@ -284,6 +284,42 @@ pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result
     })
 }
 
+/// STUB (restact#669 test-engineer): the event log's byte and row bounds.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EventLogBounds {
+    pub max_bytes: u64,
+    pub max_rows: u64,
+}
+
+/// STUB (restact#669 test-engineer): parse `RESTACT_PG_EVENT_LOG_MAX_BYTES` / `RESTACT_PG_EVENT_LOG_CAP`.
+#[allow(dead_code)]
+pub(crate) fn parse_event_log_bounds(
+    _max_bytes: Option<&str>,
+    _max_rows: Option<&str>,
+    _max_data: usize,
+) -> Result<EventLogBounds, String> {
+    unimplemented!("restact#669: parse_event_log_bounds")
+}
+
+/// STUB (restact#669 test-engineer): the bounds from the environment; `Err` on a bad value.
+#[allow(dead_code)]
+pub(crate) fn event_log_bounds_from_env() -> io::Result<EventLogBounds> {
+    unimplemented!("restact#669: event_log_bounds_from_env")
+}
+
+/// STUB (restact#669 test-engineer): `connect` with explicit bounds (the test seam). Ignores them today.
+#[allow(dead_code)]
+pub(crate) fn connect_with_event_bounds(url: &str, _bounds: EventLogBounds) -> io::Result<PgBackends> {
+    connect_with_object_cap(url, None)
+}
+
+/// STUB (restact#669 test-engineer): one leader prune tick on the held connection.
+#[allow(dead_code)]
+pub(crate) async fn prune_tick(_conn: &mut sqlx::PgConnection, _cutoff: i64) {
+    unimplemented!("restact#669: prune_tick")
+}
+
 /// The minimal PostgreSQL backends the process-isolation worker needs (ADR-0050
 /// Phase 8): the [`Store`](crate::store::Store) + [`Coordinator`](crate::coordinator::Coordinator)
 /// over a small, migration-skipping [`PgBackend`]. There is deliberately NO prune
@@ -666,6 +702,53 @@ pub(crate) mod tests {
             }
         }
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
+    const E_MIN: usize = 64 + 64 * 1024 + 1024 + 128; // the largest verb event at the default data cap
+
+    /// restact#669: both bounds default (64 MiB, 10 000 rows) and parse as positive whole numbers.
+    /// Kills a changed default and a parser that accepts a sign or a fraction.
+    #[test]
+    fn event_log_bounds_default_and_parse() {
+        let d = super::parse_event_log_bounds(None, None, 64 * 1024).expect("defaults");
+        assert_eq!((d.max_bytes, d.max_rows), (64 * 1024 * 1024, 10_000));
+        let b = super::parse_event_log_bounds(Some("1048576"), Some("50"), 64 * 1024).expect("explicit");
+        assert_eq!((b.max_bytes, b.max_rows), (1_048_576, 50));
+        assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 64 * 1024).is_ok(), "exactly the largest event is allowed");
+    }
+
+    /// restact#669: a zero, empty, signed, fractional or junk value is refused naming its variable, and so is a
+    /// byte bound below the largest verb event (it could not hold one). Kills silently falling back on junk
+    /// and `<` / `<=` at the minimum.
+    #[test]
+    fn event_log_bounds_refuse_bad_values_naming_the_variable() {
+        for bad in ["0", "", "-1", "1.5", "+5", "junk", "99999999999999999999999"] {
+            let e = super::parse_event_log_bounds(Some(bad), None, 64 * 1024).expect_err(&format!("max bytes {bad:?}"));
+            assert!(e.contains("RESTACT_PG_EVENT_LOG_MAX_BYTES"), "{bad:?}: {e}");
+            let e = super::parse_event_log_bounds(None, Some(bad), 64 * 1024).expect_err(&format!("cap {bad:?}"));
+            assert!(e.contains("RESTACT_PG_EVENT_LOG_CAP"), "{bad:?}: {e}");
+        }
+        let e = super::parse_event_log_bounds(Some(&(E_MIN - 1).to_string()), None, 64 * 1024).expect_err("below the largest event");
+        assert!(e.contains("RESTACT_PG_EVENT_LOG_MAX_BYTES"), "{e}");
+        // The minimum follows the configured data cap.
+        assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 128 * 1024).is_err());
+    }
+
+    /// restact#669: the environment form refuses at boot (an `Err`, so the host does not start).
+    #[test]
+    fn event_log_bounds_from_env_refuses_a_bad_value() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (var, val) in [("RESTACT_PG_EVENT_LOG_CAP", "0"), ("RESTACT_PG_EVENT_LOG_CAP", "junk"), ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000")] {
+            let saved = std::env::var_os(var);
+            std::env::set_var(var, val);
+            let r = super::event_log_bounds_from_env();
+            match saved {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+            let e = r.expect_err(&format!("{var}={val} must be refused"));
+            assert!(e.to_string().contains(var), "{e}");
+        }
     }
 
     /// SEC-H2/P-H5 regression guard: a wedged future does not park the calling thread

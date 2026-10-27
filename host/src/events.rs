@@ -324,6 +324,19 @@ fn event_bytes(ev: &Event) -> usize {
     EVENT_OVERHEAD + ev.data.len() + ev.name.len() + ev.topic.len() + snapshot
 }
 
+/// STUB (restact#669 test-engineer): the charge of an event without a delete snapshot. The implementer
+/// makes `event_bytes` call this.
+#[allow(dead_code)]
+pub(crate) fn event_charge(_topic: &str, _name: &str, _data: &str) -> usize {
+    unimplemented!("restact#669: event_charge")
+}
+
+/// STUB (restact#669 test-engineer): SHA-256 of the topic's UTF-8 bytes.
+#[allow(dead_code)]
+pub(crate) fn topic_key(_topic: &str) -> [u8; 32] {
+    unimplemented!("restact#669: topic_key")
+}
+
 /// The longest topic a verb may publish to.
 pub const MAX_TOPIC_BYTES: usize = 1024;
 
@@ -1517,5 +1530,25 @@ mod tests {
         drop(outer);
         let _again = InvocationEventScope::enter();
         charge_invocation_event("t", "n", &"x".repeat(ring_max_bytes() / 2)).expect("a fresh outer scope starts at zero");
+    }
+
+    /// restact#669: the durable log's charge is the ring's charge without a delete snapshot, so one
+    /// figure bounds both. Kills a charge that drifts from `event_bytes` (a different overhead, a missed field).
+    #[test]
+    fn event_charge_equals_event_bytes_without_a_snapshot() {
+        for (t, n, d) in [("", "", ""), ("a/b", "onChange", "{}"), ("h\u{e9}llo/\u{65e5}\u{672c}", "n", "x\u{1f600}yz")] {
+            let ev = Event { topic: t.into(), name: n.into(), data: d.into(), ..Default::default() };
+            assert_eq!(event_charge(t, n, d), event_bytes(&ev), "{t:?} {n:?} {d:?}");
+        }
+        assert_eq!(event_charge("ab", "c", "def"), 64 + 2 + 1 + 3);
+    }
+
+    /// restact#669: the prune-mark key is the SHA-256 of the topic's UTF-8 bytes (the migration computes the
+    /// same in SQL; a PG test pins that).
+    #[test]
+    fn topic_key_is_sha256_of_the_topic() {
+        let hex = |k: [u8; 32]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(topic_key("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(topic_key("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }
