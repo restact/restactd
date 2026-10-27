@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages, stripRefs } = await import(pathToFileURL(SYNC).href);
 
 const REPO = 'https://github.com/stackumi/restactd';
 const PAGES = [
@@ -322,4 +322,52 @@ test('dropSystemBoundary: the restactd box goes, its children and the other node
   assert.equal(out.split('\n').filter((l) => /^\s*end$/.test(l)).length, 1, 'only the diagram end is left');
   assert.equal(dropSystemBoundary('graph TB\n  a-->b'), 'graph TB\n  a-->b');
   assert.throws(() => dropSystemBoundary('subgraph 10 ["restactd"]\n  subgraph 11 ["Host"]\n  end\nend'), /nested subgraph/);
+});
+
+// ---- stripRefs (manifest flag stripRefs: true)
+test('stripRefs: a parenthesised list of issue refs and decision ids goes, with the space before it', () => {
+  assert.equal(stripRefs('Locks the directory (#522). Next.\n', 'CHANGELOG.md'), 'Locks the directory. Next.\n');
+  assert.equal(stripRefs('as bytes (#558, #559, #561).\n', 'CHANGELOG.md'), 'as bytes.\n');
+  assert.equal(stripRefs('A rule (ADR-0126) here.\n', 'CHANGELOG.md'), 'A rule here.\n');
+  assert.equal(stripRefs('create-only(#182) write\n', 'CHANGELOG.md'), 'create-only write\n');
+  assert.equal(stripRefs('both (#12, ADR-0034) end\n', 'CHANGELOG.md'), 'both end\n');
+});
+
+test('stripRefs: a trailing ref inside a parenthesis that has other words is trimmed, nothing else', () => {
+  assert.equal(stripRefs('reads (capped at 6 MiB, ADR-0126) ok\n', 'CHANGELOG.md'), 'reads (capped at 6 MiB) ok\n');
+  assert.equal(stripRefs('reads (capped at 6 MiB, #123) ok\n', 'CHANGELOG.md'), 'reads (capped at 6 MiB) ok\n');
+  assert.equal(stripRefs('reads (capped, #1, ADR-0002) ok\n', 'CHANGELOG.md'), 'reads (capped) ok\n');
+  assert.equal(stripRefs('Plain prose, with (parens) and a [link](#setup).\n', 'CHANGELOG.md'), 'Plain prose, with (parens) and a [link](#setup).\n');
+});
+
+test('stripRefs: code spans and fenced code keep their text', () => {
+  const md = 'Use `(#12)` and `ADR-0001` here (#9).\n\n```sh\necho "(#5)" # ADR-0003\n```\n';
+  assert.equal(stripRefs(md, 'CHANGELOG.md'), 'Use `(#12)` and `ADR-0001` here.\n\n```sh\necho "(#5)" # ADR-0003\n```\n');
+  assert.equal(stripRefs('x (`a`, #3) y\n', 'CHANGELOG.md'), 'x (`a`) y\n');
+});
+
+test('stripRefs: a ref that is left over throws naming the file and the text', () => {
+  assert.throws(() => stripRefs('Fixed in #77 for good.\n', 'CHANGELOG.md'), /CHANGELOG\.md.*#77/);
+  assert.throws(() => stripRefs('Per ADR-0126 the cap holds.\n', 'CHANGELOG.md'), /CHANGELOG\.md.*ADR-0126/);
+  assert.throws(() => stripRefs('Closes (see #5 and more).\n', 'CHANGELOG.md'), /#5/);
+});
+
+test('CLI: a stripRefs entry is cleaned and a leftover fails the run; an unflagged entry is left as written', () => {
+  const { root, out } = setup([
+    { src: 'docs/ref-changes.md', slug: 'p/ref', group: 'G', order: 1, label: 'Ref', stripRefs: true },
+    { src: 'docs/plain-page.md', slug: 'p/plain', group: 'G', order: 2, label: 'Plain' },
+  ]);
+  fs.writeFileSync(path.join(root, 'docs/ref-changes.md'), '# Changes\n\nIntro line (#5).\n\n- Item (capped, ADR-0126) ok (#1, #2).\n');
+  fs.writeFileSync(path.join(root, 'docs/plain-page.md'), '# Plain\n\nKeeps (#5) and ADR-0126 as written.\n');
+  const r = run(root, out);
+  assert.equal(r.status, 0, r.stderr);
+  const ref = fs.readFileSync(path.join(out, 'p/ref.md'), 'utf8');
+  assert.match(ref, /description: "Intro line\."/);
+  assert.match(ref, /\n- Item \(capped\) ok\.\n/);
+  assert.doesNotMatch(ref, /#\d|ADR-/);
+  assert.match(fs.readFileSync(path.join(out, 'p/plain.md'), 'utf8'), /Keeps \(#5\) and ADR-0126 as written\.\n$/);
+  fs.writeFileSync(path.join(root, 'docs/ref-changes.md'), '# Changes\n\nSee #5 now.\n');
+  const bad = run(root, out);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /docs\/ref-changes\.md.*#5/);
 });

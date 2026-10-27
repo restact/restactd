@@ -87,7 +87,7 @@ Layout (tests parse this with regexes, so keep it):
 
 ## sync-content.mjs
 
-Manifest file = JSON ARRAY of `{src, slug, group, order, label}`. `src: "generated:c4-all-views"` marks the
+Manifest file = JSON ARRAY of `{src, slug, group, order, label}` (plus the optional `stripRefs: true`, below). `src: "generated:c4-all-views"` marks the
 generated page (never read from disk; counted in the sidebar and as a link target).
 CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir DIR] [--c4-missing
 fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag `--base` (default env
@@ -97,7 +97,7 @@ fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag 
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 
-Pipeline per page: `stripOmitted` -> `toStarlight` -> `convertAlerts` -> `rewriteLinks` -> `rewriteImages` -> `embedC4`. Output `<out>/<slug>.md`:
+Pipeline per page: `stripOmitted` -> (`stripRefs`, flagged entries only) -> `toStarlight` -> `convertAlerts` -> `rewriteLinks` -> `rewriteImages` -> `embedC4`. Output `<out>/<slug>.md`:
 ```
 ---
 title: "<JSON-quoted>"
@@ -141,6 +141,13 @@ Helpers (exported, pure unless noted):
   `<!-- /site:omit -->`, markers included, for passages that must not be public. Markers match case-insensitively,
   with or without inner spaces, and behind blockquote prefixes (`> `). Unclosed, stray-close and nested markers
   throw; after stripping, any line outside a code fence that still mentions `site:omit` throws (fail closed).
+- `stripRefs(md, srcPath)`: the transform behind the manifest flag `stripRefs: true`, set only on `CHANGELOG.md`,
+  which keeps its issue numbers and decision ids as the repo's record while the site shows neither. Outside code
+  spans and fences it removes a parenthesised list made only of refs (`#n`, `ADR-nnnn`), with the space before it
+  (` (#522)`, ` (#558, #559)`, ` (ADR-0126)`), and a trailing `, #n` / `, ADR-nnnn` inside a parenthesis that has
+  other words (`(capped at 6 MiB, ADR-0126)` -> `(capped at 6 MiB)`). Nothing else changes. Fails closed: a ref or
+  decision id still left outside code throws, naming the file and the text, so such prose never publishes. An entry
+  without the flag is byte-identical to its source.
 - `rewriteImages(md, {srcPath, base, root}) -> {md, assets}` re-points relative markdown images to
   `<base>/docs-assets/<repo-relative path>`; `sync` copies them to `<public>/docs-assets/` (flag `--public`,
   default `<root>/docs-site/public`; the directory is wiped and rebuilt each run, so it is gitignored). A
@@ -165,7 +172,7 @@ entity `&#N;`, and a heading anchor `#N-slug`. Any design-record id (`ADR` or
 `max` (default all) occurrences of `text` in a file whose DIST-relative path matches `^(?:file)$` (the code adds the
 anchors). `text` is an exact, case-sensitive match on the raw output, not tag-stripped, so it must fit in one
 text run of the built HTML. `file`, `text` and `why` must be non-empty strings, `max` a positive integer, `file` a valid regex (else exit 2). An entry whose `text` occurs in no scanned file matching `file` is stale: exit 1 with `allow entry … matched nothing in <file>; remove it`. The shipped entries are the three server
-messages quoted on the troubleshooting page; each `why` names #425, which removes them. Known limit: an id split
+messages quoted on the troubleshooting page, and in `llms-full.txt`, which repeats every page (`llms-small.txt` leaves that page out, see `astro.config.mjs`); each `why` names #425, which removes them. Known limit: an id split
 by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not strip tags.
 
 ## CI

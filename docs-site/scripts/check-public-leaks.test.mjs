@@ -100,7 +100,9 @@ test('allow: the three quoted server messages pass on the troubleshooting page o
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
   assert.equal(SHIPPED_ALLOW.length, 3);
-  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^operate/troubleshooting/index\\.html$'));
+  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$'));
+  for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
+  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
 });
 
 test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {

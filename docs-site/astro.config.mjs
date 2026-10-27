@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+import starlightLlmsTxt from 'starlight-llms-txt';
 import { unified } from '@astrojs/markdown-remark';
 import rehypeMermaid from 'rehype-mermaid';
 import rehypeDiagramFigure from './src/plugins/rehype-diagram-figure.mjs';
@@ -107,6 +108,15 @@ export default defineConfig({
            double it. Both targets are manifest slugs and sync-content fails if one is missing. */
         starlightLinksValidator({
           exclude: ['/start/quickstart', '/concepts/overview', '/start/quickstart/', '/concepts/overview/'],
+        }),
+        /* Emits llms.txt, llms-small.txt and llms-full.txt from the built pages. The files repeat the
+           whole docs text, so the leak scan covers them like any page. The troubleshooting page is left
+           out: it quotes server messages verbatim with their decision ids, which the leak scan allows
+           on that page's own HTML only (see embargo.json). Drop the exclude when that allow list goes. */
+        starlightLlmsTxt({
+          projectName: 'restactd',
+          description: SITE_DESCRIPTION,
+          exclude: ['operate/troubleshooting'],
         }),
       ],
       logo: {
