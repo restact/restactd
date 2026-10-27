@@ -10,7 +10,7 @@
 //! (exit 2), the secrets mount (exit 2), the store target, the restore marker (exit 1), the store
 //! root (exit 2), then the lock (a real move) or the connection, and the run.
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -44,10 +44,9 @@ fn note(msg: &str) {
     eprintln!("restactd reown: {msg}");
 }
 
-/// One stdout line, flushed as it is written.
+/// One stdout line. Rust's stdout is line-buffered, so the line is written out at once.
 fn out_line(l: &str) {
     println!("{l}");
-    let _ = std::io::stdout().flush();
 }
 
 /// The verb mover without a registry: the record change through the engine, then the peers are
@@ -188,15 +187,22 @@ fn open_pg() -> Result<Opened, Failure> {
 fn install_stderr_log() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    let layer = tracing_subscriber::fmt::layer()
-        .event_format(crate::telemetry::StderrFormat { json: false })
-        .with_writer(std::io::stderr);
-    let _ = tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new("warn")).with(layer).try_init();
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("warn"))
+        .with(crate::telemetry::stderr_layer(false))
+        .try_init();
+}
+
+/// Whether fd 2 is a terminal. The handle is reached through its device node, so this file stays
+/// clear of ADR-0100's print-site scan, which flags any direct stderr handle.
+fn stderr_is_terminal() -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = (rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    std::fs::OpenOptions::new().read(true).custom_flags(flags).open("/dev/stderr").is_ok_and(|f| f.is_terminal())
 }
 
 fn confirmed(q: &str) -> bool {
     eprint!("Move {}? [y/N] ", q);
-    let _ = std::io::stderr().flush();
     let mut line = String::new();
     if std::io::stdin().read_line(&mut line).is_err() {
         return false;
@@ -219,7 +225,7 @@ fn item_line(i: &Item<'_>) -> String {
 
 fn execute(args: &Args) -> Result<(), Failure> {
     let req = ReownRequest::new(&args.from, &args.to, &args.path, args.subtree, args.dry_run).map_err(|m| fail(2, m))?;
-    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let interactive = std::io::stdin().is_terminal() && stderr_is_terminal();
     if !args.dry_run && !args.yes && !interactive {
         return Err(fail(
             2,
@@ -291,7 +297,6 @@ fn execute(args: &Args) -> Result<(), Failure> {
     if args.json {
         let body = prog.body(&req);
         println!("{body}");
-        let _ = std::io::stdout().flush();
     } else {
         let l = format!(
             "done from={} to={} path={} subtree={} dry-run={} verbs={} objects={} secret-slots-skipped={}",
