@@ -637,7 +637,7 @@ Returns a running host to its **post-bootstrap state** — equivalent to stoppin
 deleting the data dir, and starting again, without restarting. Wipes all tenant state:
 deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
 durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
-same idempotent startup bootstrap. The SSE event-id counter deliberately survives, so a client
+same idempotent startup bootstrap (which seeds the example content only with `RESTACT_EXAMPLES=1`, and always registers the script runners). The SSE event-id counter deliberately survives, so a client
 reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
 end and `EventSource` clients auto-reconnect.
 

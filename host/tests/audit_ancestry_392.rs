@@ -1219,6 +1219,16 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
 /// anonymous `counters` backing object that bootstrap created. With `tamper`, an open host restarted
 /// over it then adds an attribute to `counters`, so it no longer matches what bootstrap writes.
 fn seed_counters_claim(dir: &Path, tamper: bool) {
+    seed_counters_claim_with(dir, &[], |h| {
+        if tamper {
+            assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100, 2, "tamper");
+        }
+    });
+}
+
+/// `seed_counters_claim` with alice also writing each of `deeper` (paths below `counters`), and `open`
+/// run against an open host restarted over the store afterwards.
+fn seed_counters_claim_with(dir: &Path, deeper: &[&str], open: impl Fn(&Host)) {
     seed_stock(dir, HS);
     let be = bootstrap_env(&fixture_docs());
     let mut env = refs(&be);
@@ -1226,12 +1236,13 @@ fn seed_counters_claim(dir: &Path, tamper: bool) {
     let h = boot(dir, &env);
     let alice = mint("alice");
     assert_eq!(h.put(Some(&alice), "/v1/counters/alice1") / 100, 2, "alice writes below the anonymous counters");
-    h.stop();
-    if tamper {
-        let h = boot(dir, &refs(&be));
-        assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"extra":"attr"}"#) / 100, 2, "tamper");
-        h.stop();
+    for p in deeper {
+        assert_eq!(h.put(Some(&alice), p) / 100, 2, "alice writes {p}");
     }
+    h.stop();
+    let h = boot(dir, &refs(&be));
+    open(&h);
+    h.stop();
 }
 
 /// The audit with the stock bootstrap env but the switch removed (the host would seed nothing).
@@ -1280,6 +1291,11 @@ fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted
         "the claim is listed with class host-bootstrap, naming counters\n{}",
         o.dump()
     );
+    assert!(
+        claim.iter().all(|l| !l.contains("written by this host's bootstrap") && l.contains("instances under the bootstrap object counters")),
+        "an instance claim is not worded as bootstrap's own write\n{}",
+        o.dump()
+    );
 }
 
 #[test]
@@ -1293,4 +1309,40 @@ fn with_examples_on_a_tampered_counters_claim_is_counted() {
     let claim = counters_claim_lines(&o);
     assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
     assert!(claim.iter().any(|l| !l.contains("host-bootstrap")), "the tampered claim is not host-bootstrap\n{}", o.dump());
+}
+
+#[test]
+fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim_with(d.path(), &["/v1/counters/alice1/x"], |_| {});
+    let o = audit_stock(d.path(), &fixture_docs(), HS);
+    assert_eq!(o.code, 3, "a descendant below counters/<id> is not an instance of the binding: {}", o.dump());
+    let claim = counters_claim_lines(&o);
+    assert!(claim.iter().any(|l| !l.contains("host-bootstrap")), "the counters line is not host-bootstrap\n{}", o.dump());
+    assert!(claim.iter().any(|l| l.contains("differs") && l.contains("counters/alice1/x")), "names the deeper object\n{}", o.dump());
+}
+
+#[test]
+fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim_with(d.path(), &[], |h| {
+        assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100, 2, "policy");
+    });
+    let o = audit_stock(d.path(), &fixture_docs(), HS);
+    assert_eq!(o.code, 3, "counters carries a policy bootstrap does not write: {}", o.dump());
+    assert!(counters_claim_lines(&o).iter().any(|l| !l.contains("host-bootstrap")), "{}", o.dump());
+}
+
+#[test]
+fn with_examples_on_a_redeployed_counters_verb_makes_the_claim_counted() {
+    require_js!();
+    let d = private_tempdir::private_tempdir();
+    seed_counters_claim_with(d.path(), &[], |h| {
+        assert_eq!(h.deploy(None, "counters/{id}:increment") / 100, 2, "redeploy with other code");
+    });
+    let o = audit_stock(d.path(), &fixture_docs(), HS);
+    assert_eq!(o.code, 3, "the bound verb no longer matches bootstrap: {}", o.dump());
+    assert!(counters_claim_lines(&o).iter().any(|l| !l.contains("host-bootstrap")), "{}", o.dump());
 }

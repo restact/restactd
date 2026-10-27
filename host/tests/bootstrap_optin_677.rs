@@ -46,6 +46,10 @@ macro_rules! require_artifacts {
             require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
             return;
         }
+        if example("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm").is_none() {
+            require_artifact::missing(require_artifact::Artifact::Py, "py_runner.wasm");
+            return;
+        }
         if example("examples/demo/target/wasm32-wasip1/release/demo.wasm").is_none()
             || example("examples/render-html/target/wasm32-wasip1/release/render_html.wasm").is_none()
         {
@@ -110,6 +114,10 @@ impl Host {
     fn deploy_js(&self, verb: &str) -> u16 {
         let q = format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000");
         self.call("POST", &q, "text/javascript", JS_HELLO.as_bytes())
+    }
+    fn deploy_py(&self, verb: &str) -> u16 {
+        let q = format!("/v1/modules?verb={verb}&kind=function&lang=text/x-python&wall_ms=30000");
+        self.call("POST", &q, "text/x-python", b"def invoke(input):\n    return 'hello'\n")
     }
     fn reset(&self) -> u16 {
         self.call("POST", "/admin/reset", "application/json", b"")
@@ -223,6 +231,7 @@ fn default_off_seeds_no_example_content_but_registers_the_runner() {
         // The JS runner is the scripting tier, not example content: a deploy still works.
         assert_eq!(h.deploy_js("mine:hello"), 201, "[{name}] the runner is registered with the switch off");
         assert_eq!(h.call("POST", "/v1/mine:hello", "application/json", b"{}"), 200, "[{name}] the deployed verb runs");
+        assert_eq!(h.deploy_py("minepy:hello"), 201, "[{name}] the Python runner is registered with the switch off");
     }
 }
 
@@ -271,6 +280,7 @@ fn admin_reset_with_the_switch_off_reseeds_nothing_and_with_it_on_reseeds() {
         assert_eq!(h.reset(), 200, "[{name}] reset is reachable (control: the route is configured)");
         assert_examples_absent(&format!("{name} off, after reset"), &h);
         assert_eq!(h.deploy_js("mine:hello"), 201, "[{name}] the runner is registered again after the reset");
+        assert_eq!(h.deploy_py("minepy:hello"), 201, "[{name}] the Python runner is registered again after the reset");
 
         let d = private_tempdir::private_tempdir();
         let h = boot(d.path(), Some("1"), &admin);

@@ -65,7 +65,7 @@ run: ## Run the host (debug) on :8080, with the built-in site and the example co
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site
+run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
 	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill

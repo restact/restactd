@@ -234,7 +234,7 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
-  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it.
+  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` too (also set by `make docker-run`) and return 404 without it.
 
 There are no hosted demos yet.
 

@@ -70,6 +70,8 @@ pub(crate) struct Claim {
     /// The first item (the ancestor, else a descendant) that is not what bootstrap writes, named
     /// when some other member of the claim is.
     pub mismatch: Option<String>,
+    /// Foreign descendants that are callers' instances of a bootstrap action's binding.
+    pub instances: usize,
 }
 
 impl Claim {
@@ -127,7 +129,9 @@ impl Claim {
         if self.verbs > 0 {
             l.push_str(&format!(", hosts {} verbs", self.verbs));
         }
-        if self.class == Class::HostBootstrap {
+        if self.class == Class::HostBootstrap && self.instances > 0 {
+            l.push_str(&format!(", {} of them instances under the bootstrap object {a} (not counted)", self.instances));
+        } else if self.class == Class::HostBootstrap {
             l.push_str(", written by this host's bootstrap (not counted)");
         } else if self.exempt {
             l.push_str(", exempt (operator-owned, not counted)");
@@ -277,8 +281,10 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, Strin
 
 /// Is `path` a direct child of `ancestor`, an object a bootstrap action verb is bound to
 /// (`counters/{id}:increment`), so that a caller's own instance of it is bootstrap's claim?
-fn is_bootstrap_instance(seeds: &Seeds, ancestor: &str, path: &str) -> bool {
-    seeds.instances.contains(ancestor) && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
+fn is_bootstrap_instance(seeds: &Seeds, map: &HashMap<String, DeploymentRecord>, ancestor: &str, path: &str) -> bool {
+    // The bound verb must be stored exactly as bootstrap deploys it.
+    seeds.instances.get(ancestor).is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
+        && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
 }
 
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
@@ -322,8 +328,11 @@ pub(crate) fn audit(
             stray: Option<String>,
             /// Some descendant is what bootstrap writes.
             seeded: bool,
+            /// Foreign descendants that are instances of a bootstrap binding.
+            instances: usize,
         }
         let mut acc: BTreeMap<&str, Acc> = BTreeMap::new();
+        let bound = stored_map(&mut stored, store)?;
         for (path, row) in &rows {
             let mut end = 0;
             while let Some(i) = path[end..].find('/') {
@@ -337,7 +346,8 @@ pub(crate) fn audit(
                     e.owners.insert(row.owner.clone());
                     if row.bootstrap {
                         e.seeded = true;
-                    } else if is_bootstrap_instance(seeds, ancestor, path) {
+                    } else if is_bootstrap_instance(seeds, bound, ancestor, path) {
+                        e.instances += 1;
                         // An instance of a bootstrap action's binding (`counters/alice1`): the claim
                         // of an exact bootstrap ancestor is bootstrap's own (ADR-0132 D2).
                     } else if e.stray.is_none() {
@@ -367,6 +377,7 @@ pub(crate) fn audit(
                 verbs: defs.iter().filter(|(_, anchor, _)| anchor == ancestor).count(),
                 exempt,
                 mismatch: if some_seeded { stray } else { None },
+                instances: e.instances,
             });
         }
         for c in &claims {
@@ -480,6 +491,7 @@ mod tests {
             verbs: 0,
             exempt,
             mismatch: None,
+            instances: 0,
         };
         assert!(claim(true).line().contains("exempt"));
         assert!(!claim(true).counted());

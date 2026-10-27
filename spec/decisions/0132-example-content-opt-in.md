@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [24, 25, 47, 118]
+amends: [24, 25, 47, 106, 118]
 summary: >-
   The example content startup seeds (demo verbs, JS and Python example verbs and their backing
   objects, docs objects, renderers) is off by default everywhere, including the image. One switch,
@@ -10,7 +10,7 @@ summary: >-
 # ADR-0132 — Example content is opt-in: `RESTACT_EXAMPLES` (restact#677)
 
 Accepted 2026-10-27 (Chris). Driven by restact#677. Amends ADR-0024 and ADR-0025 (the example
-verbs those tiers bootstrapped by default), ADR-0047 (what `POST /admin/reset` re-runs) and
+verbs those tiers bootstrapped by default), ADR-0106 (D2/D3 say the bootstrap runs on every host), ADR-0047 (what `POST /admin/reset` re-runs) and
 ADR-0118 D11 (what the audit counts). No feature token, no discovery change, and nothing here
 changes the draft, the WIT package, the x-restact schema or a registry.
 
@@ -46,6 +46,13 @@ naming the ancestor and not counted, when the claiming ancestor matches the obje
 by the same exact rule the audit already applies to bootstrap objects, and every foreign descendant is
 a direct child (`counters/<id>`) of an object that a bootstrap action verb is bound to by a `{id}`
 segment.
+
+The direct-child, `{id}`-bound condition is what reconciles this with ADR-0118 D11, which counts an
+extra anonymous object under a bootstrap object: `docs` has no bound action, so a foreign object
+there stays counted, and only the instance space a bootstrap action creates by design is exempt. The
+bound verb must also be stored exactly as bootstrap deploys it; a redeployed `counters/{id}:increment`
+makes the claim count. The line says the instances sit under the bootstrap object; it does not say
+bootstrap wrote them.
 
 Anything else counts as before: an ancestor with an extra attribute, another owner or a policy, an
 ancestor bootstrap would not write (the switch is off), a deeper descendant, or a foreign object under

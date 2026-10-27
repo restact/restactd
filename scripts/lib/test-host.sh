@@ -25,7 +25,7 @@ export RESTACT_DOCS_DIR
 
 # Example content (demo verbs, JS/Python example verbs, docs objects, docs:renderHTML) is off by default
 # (restact#677); the suites assert on it, so their hosts opt in. A suite that tests the default
-# unsets it explicitly. An explicit RESTACT_EXAMPLES wins.
+# unsets it explicitly AFTER sourcing this file. An explicit RESTACT_EXAMPLES wins.
 RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
 export RESTACT_EXAMPLES
 

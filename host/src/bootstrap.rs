@@ -308,9 +308,9 @@ pub(crate) struct Seeds {
     /// Canonical route to the bootstrap verb and the sha256 of its file's content.
     pub(crate) verbs: std::collections::BTreeMap<String, (BootVerb, String)>,
     /// Objects a bootstrap action verb is bound to by a `{id}` segment directly below them
-    /// (`counters` for `counters/{id}:increment`): a caller's own `counters/<id>` is an instance
+    /// (`counters` for `counters/{id}:increment`), with the canonical routes of those verbs: a caller's own `counters/<id>` is an instance
     /// of that binding, not a stray write.
-    pub(crate) instances: std::collections::BTreeSet<String>,
+    pub(crate) instances: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl BootPaths {
@@ -338,7 +338,7 @@ impl BootPaths {
                 let bound_by_id = v.kind == VerbKind::Action
                     && v.route.strip_prefix(anchor.as_str()).is_some_and(|r| r.starts_with("/{") && r.matches('/').count() == 1);
                 if bound_by_id {
-                    seeds.instances.insert(anchor.clone());
+                    seeds.instances.entry(anchor.clone()).or_default().push(crate::registry::canonical_route(&v.route));
                 }
                 seeds.objects.entry(anchor).or_default();
             }
