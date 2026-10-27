@@ -347,7 +347,7 @@ fn path_param_collision_message(route: &str) -> String {
     // The route comes from discovery: clean it before it reaches the terminal.
     let route = restact::output::sanitize_line(route);
     format!(
-        "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
+        "restact mcp: route '{route}''s OpenAPI-derived input schema already declares a \
          '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
          name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
          consumed for routing and stripped, never reaching the verb as input"
@@ -1412,7 +1412,7 @@ fn dedupe_name(
         let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
         if used_names.insert(candidate.clone()) {
             eprintln!(
-                "restact-mcp: tool name collision for route '{}': '{}' taken, using '{}'",
+                "restact mcp: tool name collision for route '{}': '{}' taken, using '{}'",
                 restact::output::sanitize_line(route),
                 restact::output::sanitize_line(&base_name),
                 restact::output::sanitize_line(&candidate)

@@ -160,7 +160,7 @@ impl SchemaIndex {
                     };
                     if declared_kind.is_some_and(|k| k != method_kind) {
                         eprintln!(
-                            "restact-mcp: openapi path '{}' x-restact-verb declares \
+                            "restact mcp: openapi path '{}' x-restact-verb declares \
                              kind '{}' but is nested under '{method}' — skipping \
                              derived schemas for this operation",
                             sanitize_line(path),
@@ -216,7 +216,7 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "restact-mcp: openapi path '{}': requestBody schema has an unresolvable \
+            "restact mcp: openapi path '{}': requestBody schema has an unresolvable \
              $ref — skipping derived input schema for this operation",
             sanitize_line(path)
         );
@@ -224,7 +224,7 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
     })?;
     if !resolved_schema_is_object(&resolved) {
         eprintln!(
-            "restact-mcp: openapi path '{}': requestBody schema is not a JSON object \
+            "restact mcp: openapi path '{}': requestBody schema is not a JSON object \
              schema — MCP tool arguments must be an object, skipping derived input \
              schema for this operation",
             sanitize_line(path)
@@ -282,7 +282,7 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "restact-mcp: openapi path '{}': 200 response schema has an unresolvable \
+            "restact mcp: openapi path '{}': 200 response schema has an unresolvable \
              $ref — skipping derived output schema for this operation",
             sanitize_line(path)
         );
@@ -467,7 +467,7 @@ pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc
             })),
             Err(err) => {
                 eprintln!(
-                    "restact-mcp: fetching/parsing OpenAPI document {} (from {env_var}) \
+                    "restact mcp: fetching/parsing OpenAPI document {} (from {env_var}) \
                      failed: {} — continuing without derived schemas for this host",
                     redact_url(value.trim()),
                     sanitize_line(&err.to_string())
@@ -610,7 +610,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
     let reference = discovery_doc.service.openapi.as_deref()?;
     let Some(url) = join_against_discovery_url(host_base_url, reference) else {
         eprintln!(
-            "restact-mcp: discovery-advertised OpenAPI reference could not be \
+            "restact mcp: discovery-advertised OpenAPI reference could not be \
              resolved against the discovery URL — falling back to conventional probing"
         );
         return None;
@@ -619,7 +619,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
         Ok(doc) => Some(doc),
         Err(err) => {
             eprintln!(
-                "restact-mcp: fetching discovery-advertised OpenAPI document {} failed: \
+                "restact mcp: fetching discovery-advertised OpenAPI document {} failed: \
                  {} — falling back to conventional probing",
                 redact_url(&url),
                 sanitize_line(&err.to_string())
@@ -655,11 +655,11 @@ pub async fn resolve_from_discovery(
     discovery_doc: &DiscoveryDoc,
 ) -> Option<LoadedDoc> {
     if let Some(doc) = resolve_advertised(host_base_url, discovery_doc).await {
-        eprintln!("restact-mcp: host '{host_name}' OpenAPI document source: discovery-advertised");
+        eprintln!("restact mcp: host '{host_name}' OpenAPI document source: discovery-advertised");
         return Some(doc);
     }
     if let Some(doc) = resolve_probed(host_base_url).await {
-        eprintln!("restact-mcp: host '{host_name}' OpenAPI document source: conventional probe");
+        eprintln!("restact mcp: host '{host_name}' OpenAPI document source: conventional probe");
         return Some(doc);
     }
     None
@@ -682,7 +682,7 @@ pub async fn resolve(
     if let Some(value) = env_value {
         let doc = load(value, env_var).await?;
         eprintln!(
-            "restact-mcp: host '{host_name}' OpenAPI document source: env override{}",
+            "restact mcp: host '{host_name}' OpenAPI document source: env override{}",
             if doc.is_some() { "" } else { " (degraded, no document)" }
         );
         return Ok(doc);
@@ -692,7 +692,7 @@ pub async fn resolve(
         Ok(doc) => doc,
         Err(_) => {
             eprintln!(
-                "restact-mcp: host '{host_name}' OpenAPI document source: none yet (host \
+                "restact mcp: host '{host_name}' OpenAPI document source: none yet (host \
                  unreachable at startup — will retry on the first successful tools/list)"
             );
             return Ok(None);
@@ -702,7 +702,7 @@ pub async fn resolve(
     let doc = resolve_from_discovery(host_name, host.base_url(), &discovery_doc).await;
     if doc.is_none() {
         eprintln!(
-            "restact-mcp: host '{host_name}' OpenAPI document source: none (no discovery \
+            "restact mcp: host '{host_name}' OpenAPI document source: none (no discovery \
              advertisement and no conventional probe hit)"
         );
     }

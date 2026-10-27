@@ -1283,7 +1283,7 @@ impl ServerHandler for BridgeServer {
                 }
                 if let Err(err) = context.peer.notify_tool_list_changed().await {
                     eprintln!(
-                        "restact-mcp: tools/list_changed notification after '{name}' failed: {err}"
+                        "restact mcp: tools/list_changed notification after '{name}' failed: {err}"
                     );
                 }
             }
@@ -1417,7 +1417,7 @@ impl ServerHandler for BridgeServer {
 /// text comes from the host, so it is cleaned before it reaches the terminal.
 fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
     format!(
-        "restact-mcp: resource-template discovery failed for host '{host}': {} \
+        "restact mcp: resource-template discovery failed for host '{host}': {} \
          — omitting its template",
         restact::output::sanitize_line(err_text)
     )
@@ -1426,7 +1426,7 @@ fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
 /// The stderr line for a catalog refresh that failed after a deploy or delete.
 fn catalog_refresh_failure_message(tool: &str, err_text: &str) -> String {
     format!(
-        "restact-mcp: catalog refresh after '{tool}' failed: {}",
+        "restact mcp: catalog refresh after '{tool}' failed: {}",
         restact::output::sanitize_line(err_text)
     )
 }
