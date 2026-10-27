@@ -1,7 +1,7 @@
 //! restact#551 / ADR-0125 D5: `POST /admin/reset` and a checkpoint never run at the same time.
 //! Black-box: the real `restactd`, on both executor backends.
 //!
-//! TEST HOOK (the implementer builds exactly this, in `copy_store_root` / the `FsStore` live copy,
+//! TEST HOOK (in the `FsStore` live copy only, never the offline `checkpoint`/`restore` copies,
 //! compiled only into debug or test builds): when `RESTACT_TEST_CHECKPOINT_PAUSE_DIR=<dir>` is set,
 //! the live copy, after it has copied the index files and `state/` and BEFORE it copies `blobs/`,
 //! (1) creates the file `<dir>/reached`, then (2) polls every 20 ms until `<dir>/release` exists
@@ -14,6 +14,10 @@
 //!
 //! "Restores cleanly" is checked with `restactd restore --from`, which runs `verify_store_root`
 //! and refuses a snapshot that fails it.
+//!
+//! The same file pins the other D5 properties: the request timeout does not cut a checkpoint, the
+//! copy outlives a client that gave up, a reset whose client went away still reseeds before the lock
+//! frees, and an anonymous caller is refused 401 even while a reset holds the lock.
 //!
 //! Run with `cargo test -p restactd --test admin_lock_551`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -73,12 +77,15 @@ fn agent() -> ureq::Agent {
 }
 
 fn send(base: &str, method: &str, path: &str, ctype: &str, body: &[u8]) -> (u16, String) {
-    let r = ureq::http::Request::builder()
-        .method(method)
-        .uri(format!("{base}{path}"))
-        .header("Content-Type", ctype)
-        .body(body.to_vec())
-        .unwrap();
+    send_h(base, method, path, ctype, body, &[])
+}
+
+fn send_h(base: &str, method: &str, path: &str, ctype: &str, body: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
+    let mut b = ureq::http::Request::builder().method(method).uri(format!("{base}{path}")).header("Content-Type", ctype);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let r = b.body(body.to_vec()).unwrap();
     let mut resp = agent().run(r).expect("request");
     (resp.status().as_u16(), resp.body_mut().read_to_string().unwrap_or_default())
 }
@@ -260,4 +267,201 @@ fn checkpoint_during_a_reset_is_refused_inprocess() {
 #[test]
 fn checkpoint_during_a_reset_is_refused_process_isolation() {
     checkpoint_during_reset(PROCESS);
+}
+
+fn wait_for(file: &Path, h: &Host, what: &str) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !file.exists() {
+        assert!(Instant::now() < end, "{what}\n{}", text(&h.stderr));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Snapshots named `checkpoint-*` in `ckpt`, waiting up to 30 s for at least one.
+fn wait_for_snapshot(ckpt: &Path) -> PathBuf {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snaps: Vec<PathBuf> = std::fs::read_dir(ckpt)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("checkpoint-"))
+            .collect();
+        if let Some(s) = snaps.first() {
+            return s.clone();
+        }
+        assert!(Instant::now() < end, "no checkpoint-* directory appeared in {}", ckpt.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Poll `POST /admin/checkpoint` until it stops answering 409; returns that status.
+fn checkpoint_until_not_busy(base: &str) -> u16 {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (st, body) = send(base, "POST", "/admin/checkpoint", "application/json", b"{}");
+        if st != 409 {
+            return st;
+        }
+        assert!(body.contains("conflict"));
+        assert!(Instant::now() < end, "the admin lock never freed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// D5: the request timeout does not apply to `POST /admin/checkpoint`: a copy parked past the
+/// deadline still answers 200 with a snapshot that verifies.
+fn checkpoint_outlives_request_timeout(backend: &[(&str, &str)]) {
+    let data = private_tempdir::private_tempdir();
+    let ckpt = private_tempdir::private_tempdir();
+    let pause = private_tempdir::private_tempdir();
+    let mut env: Vec<(&str, &str)> = backend.to_vec();
+    env.push(("RESTACT_REQUEST_TIMEOUT_MS", "1000"));
+    let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    seed_blob(&h);
+    let base = h.base.clone();
+    let cp = std::thread::spawn(move || send(&base, "POST", "/admin/checkpoint", "application/json", b"{}"));
+    wait_for(&pause.path().join("reached"), &h, "the checkpoint never reached the test pause");
+    std::thread::sleep(Duration::from_millis(2200));
+    std::fs::write(pause.path().join("release"), b"").unwrap();
+    let (st, body) = cp.join().unwrap();
+    assert_eq!(st, 200, "a checkpoint parked 2 s under a 1 s request timeout: {body}");
+    let (code, err) = restore_into_fresh_dir(&only_snapshot(ckpt.path()));
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn checkpoint_is_exempt_from_the_request_timeout_inprocess() {
+    checkpoint_outlives_request_timeout(INPROC);
+}
+
+#[test]
+fn checkpoint_is_exempt_from_the_request_timeout_process_isolation() {
+    checkpoint_outlives_request_timeout(PROCESS);
+}
+
+/// D5: the copy runs in a detached task that owns the lock. A client that gives up at 1 s does not
+/// cancel it: a reset is still refused, the snapshot completes and verifies, and the lock frees.
+fn checkpoint_survives_a_client_that_gave_up(backend: &[(&str, &str)]) {
+    let data = private_tempdir::private_tempdir();
+    let ckpt = private_tempdir::private_tempdir();
+    let pause = private_tempdir::private_tempdir();
+    let h = boot(data.path(), ckpt.path(), pause.path(), backend);
+    seed_blob(&h);
+    let base = h.base.clone();
+    let cp = std::thread::spawn(move || {
+        let short: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(1)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let r = ureq::http::Request::builder()
+            .method("POST")
+            .uri(format!("{base}/admin/checkpoint"))
+            .header("Content-Type", "application/json")
+            .body(b"{}".to_vec())
+            .unwrap();
+        short.run(r).is_err()
+    });
+    wait_for(&pause.path().join("reached"), &h, "the checkpoint never reached the test pause");
+    assert!(cp.join().unwrap(), "the client should have timed out while the copy was parked");
+    let (st, body) = send(&h.base, "POST", "/admin/reset", "application/json", b"{}");
+    assert_eq!(st, 409, "the abandoned checkpoint still holds the lock: {body}");
+    assert!(body.to_lowercase().contains("checkpoint"), "{body}");
+    std::fs::write(pause.path().join("release"), b"").unwrap();
+    let snap = wait_for_snapshot(ckpt.path());
+    let (code, err) = restore_into_fresh_dir(&snap);
+    assert_eq!(code, 0, "the detached copy must finish a whole snapshot: {err}");
+    assert_eq!(checkpoint_until_not_busy(&h.base), 200, "the lock frees once the copy is done");
+}
+
+#[test]
+fn checkpoint_survives_a_client_that_gave_up_inprocess() {
+    checkpoint_survives_a_client_that_gave_up(INPROC);
+}
+
+#[test]
+fn checkpoint_survives_a_client_that_gave_up_process_isolation() {
+    checkpoint_survives_a_client_that_gave_up(PROCESS);
+}
+
+fn bootstrap_runs(h: &Host) -> usize {
+    text(&h.stderr).matches("could not bootstrap demo").count()
+}
+
+/// D5: the reset is one task that owns the lock and the quiesce permits. A client that disconnects
+/// while the wipe is parked does not strand a wiped store: the reseed runs, and the lock frees
+/// only after it.
+fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
+    use std::io::Write;
+    let data = private_tempdir::private_tempdir();
+    let ckpt = private_tempdir::private_tempdir();
+    let pause = private_tempdir::private_tempdir();
+    let rpause = private_tempdir::private_tempdir();
+    std::fs::write(pause.path().join("release"), b"").unwrap();
+    let rp = rpause.path().to_str().unwrap().to_string();
+    let mut env: Vec<(&str, &str)> = backend.to_vec();
+    env.push(("RESTACT_TEST_RESET_PAUSE_DIR", &rp));
+    let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    let boot_runs = bootstrap_runs(&h);
+    assert!(boot_runs >= 1, "the boot bootstrap leaves its marker line on stderr:\n{}", text(&h.stderr));
+
+    let addr = h.base.trim_start_matches("http://").to_string();
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
+    s.write_all(b"POST /admin/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+    wait_for(&rpause.path().join("reached"), &h, "the reset never reached its pause");
+    drop(s);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let (st, body) = send(&h.base, "POST", "/admin/checkpoint", "application/json", b"{}");
+    assert_eq!(st, 409, "the reset still holds the lock after its client left: {body}");
+    std::fs::write(rpause.path().join("release"), b"").unwrap();
+    let after = checkpoint_until_not_busy(&h.base);
+    assert_eq!(after, 200);
+    assert_eq!(
+        bootstrap_runs(&h),
+        boot_runs + 1,
+        "the lock freed before the post-reset bootstrap ran (a wiped, unseeded store):\n{}",
+        text(&h.stderr)
+    );
+}
+
+#[test]
+fn reset_whose_client_left_still_reseeds_inprocess() {
+    reset_whose_client_left_still_reseeds(INPROC);
+}
+
+#[test]
+fn reset_whose_client_left_still_reseeds_process_isolation() {
+    reset_whose_client_left_still_reseeds(PROCESS);
+}
+
+/// N8: auth runs before the lock, so an anonymous checkpoint is refused 401, not 409, while a
+/// reset holds the lock.
+#[test]
+fn anonymous_checkpoint_during_a_reset_is_401_not_409() {
+    let data = private_tempdir::private_tempdir();
+    let ckpt = private_tempdir::private_tempdir();
+    let pause = private_tempdir::private_tempdir();
+    let rpause = private_tempdir::private_tempdir();
+    std::fs::write(pause.path().join("release"), b"").unwrap();
+    let rp = rpause.path().to_str().unwrap().to_string();
+    let env: Vec<(&str, &str)> = vec![
+        ("RESTACT_TEST_RESET_PAUSE_DIR", &rp),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", "x-test-user"),
+    ];
+    let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    let base = h.base.clone();
+    let reset = std::thread::spawn(move || {
+        send_h(&base, "POST", "/admin/reset", "application/json", b"{}", &[("x-test-user", "alice")])
+    });
+    wait_for(&rpause.path().join("reached"), &h, "the reset never reached its pause");
+    let (st, body) = send(&h.base, "POST", "/admin/checkpoint", "application/json", b"{}");
+    let (st_authed, body_authed) =
+        send_h(&h.base, "POST", "/admin/checkpoint", "application/json", b"{}", &[("x-test-user", "alice")]);
+    std::fs::write(rpause.path().join("release"), b"").unwrap();
+    let (rst, rbody) = reset.join().unwrap();
+    assert_eq!(st, 401, "anonymous checkpoint under auth while a reset runs: {body}");
+    assert_eq!(st_authed, 409, "the authenticated caller sees the lock: {body_authed}");
+    assert_eq!(rst, 200, "{rbody}");
 }

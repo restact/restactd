@@ -4926,3 +4926,32 @@ mod sse_exemption_tests {
         assert!(!is_sse_subscribe(&req("GET", "/.well-known/restact", sse)));
     }
 }
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::single_bind_address;
+    use std::net::SocketAddr;
+
+    fn a(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn no_address_is_an_error() {
+        let e = single_bind_address("nowhere.invalid:80", &[]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND") && e.contains("nowhere.invalid:80"), "{e}");
+    }
+
+    #[test]
+    fn one_address_is_bound() {
+        assert_eq!(single_bind_address("localhost:80", &[a("127.0.0.1:80")]).unwrap(), a("127.0.0.1:80"));
+    }
+
+    #[test]
+    fn two_addresses_are_refused_naming_both_and_asking_for_a_literal() {
+        let e = single_bind_address("localhost:80", &[a("127.0.0.1:80"), a("[::1]:80")]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND=localhost:80") && e.contains("2 addresses"), "{e}");
+        assert!(e.contains("127.0.0.1:80") && e.contains("[::1]:80"), "{e}");
+        assert!(e.contains("IP literal"), "{e}");
+    }
+}

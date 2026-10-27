@@ -154,6 +154,34 @@ fn isolation_process_with_a_data_dir_still_boots() {
     assert!(listening(format!("127.0.0.1:{P568}").parse().unwrap()));
 }
 
+/// An unknown `RESTACT_ISOLATION` value is refused at boot (exit 1, one line naming the variable
+/// and the accepted value) instead of silently running in-process.
+#[test]
+fn unknown_isolation_value_is_refused_at_boot() {
+    let _g = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = private_tempdir::private_tempdir();
+    let bind = format!("127.0.0.1:{P568}");
+    for bogus in ["Process", "processs", "inproc"] {
+        let mut p = spawn(&[
+            ("RESTACT_ISOLATION", bogus),
+            ("RESTACT_BIND", &bind),
+            ("RESTACT_DATA_DIR", d.path().to_str().unwrap()),
+        ]);
+        let outcome = settle(&mut p);
+        let err = text(&p.stderr);
+        match outcome {
+            Result_::Serving => panic!("RESTACT_ISOLATION={bogus} booted and served in-process instead of exiting 1\nstderr: {err}"),
+            Result_::Exited(code) => assert_eq!(code, Some(1), "exit code for {bogus}; stderr: {err}"),
+        }
+        let line = err
+            .lines()
+            .find(|l| l.contains("RESTACT_ISOLATION") && l.contains("process"))
+            .unwrap_or_else(|| panic!("no stderr line names RESTACT_ISOLATION and the accepted value `process`:\n{err}"));
+        assert!(line.contains(bogus), "the line should echo the refused value: {line}");
+        assert!(!text(&p.stdout).contains("REST:ACT host on"));
+    }
+}
+
 // ---- #555 ---------------------------------------------------------------------------------------
 
 fn localhost_addrs(port: u16) -> Vec<SocketAddr> {
