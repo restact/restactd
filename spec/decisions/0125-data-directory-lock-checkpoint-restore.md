@@ -10,13 +10,12 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
-The lock (restact#508) and the commands (restact#522) are built; the admin-operation lock (D5,
-restact#551) is not. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line (argv
-rules, the version line, `healthcheck`, `token mint`, `audit ancestry`). Amends ADR-0048 (the live
-copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it is
-written; D2, D5) and ADR-0047 (a reset is refused while a checkpoint runs; D5). No feature token and
-no discovery change: the commands run on the server's machine, and the two admin endpoints change
-only behind their existing gates and tokens.
+The lock (restact#508) and the commands (restact#522) are built; D5's admin-operation lock (restact#551)
+is not. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
+(the live copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it
+is written; D2, D5) and ADR-0047 (a reset is refused while a checkpoint runs; D5). No feature token and
+no discovery change: the commands run on the server's machine, and the two admin endpoints change only
+behind their existing gates and tokens.
 
 ## Context
 
@@ -181,11 +180,10 @@ goes into `<dir>/.partial-<name>`, writes `CHECKPOINT.json` inside, is fsynced, 
 `<name>`. `--out DIR` uses a sibling `.DIR.partial-<pid>` the same way. A `checkpoint-*` directory
 is therefore always complete and stamped. Prune's `checkpoint-` filter does not match `.partial-*`,
 which also stops a cut-off copy from counting against `RESTACT_CHECKPOINT_KEEP`. Stale `.partial-*`
-directories in the checkpoint directory are removed at boot by a filesystem-store host, and by
-`restactd checkpoint` before it writes into that directory (a stale `--out` sibling is left where
-it is). A live checkpoint does not sweep: until the admin-operation lock (D5, restact#551) lands, a
-sweep there could delete a concurrent copy still running. With the lock, the server also sweeps at
-each checkpoint. The endpoint replies only after the rename.
+directories in the checkpoint directory are removed at boot by a filesystem-store host and by
+`restactd checkpoint` before it writes there (a stale `--out` sibling is left). A live checkpoint does not
+sweep until the admin-operation lock (D5, restact#551) lands, since a sweep could delete a copy still
+running. The endpoint replies only after the rename.
 
 ### D3. restactd restore
 
@@ -397,8 +395,7 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   reference-closed, not a transaction across artifacts. A write that lands mid-copy can appear in
   the object index but not in `state/`, or the reverse (restact#223). The offline path has no such
   gap.
-- restact#551 stays open until D5 lands with the checkpoint and restore commands (restact#522),
-  which closes it.
+- restact#551 stays open until D5, the admin-operation lock, is built.
 - Two hosts that share one `RESTACT_CHECKPOINT_DIR` remove each other's `.partial-*` directories at
   boot and prune each other's snapshots; the storage guide says each host needs its own.
 

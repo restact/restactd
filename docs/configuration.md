@@ -1,7 +1,8 @@
 # Configuration
 
 The reference host is configured entirely through **environment variables**. This document lists
-every variable, explains the security posture, and gives a production checklist.
+every variable, explains the security posture, and gives a production checklist. The variables
+the `restact` client reads are in [the command line reference](cli.md#environment-variables).
 
 ## Environment variables
 

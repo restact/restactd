@@ -2,7 +2,7 @@
 
 `restact` is the client for any REST:ACT server. It reads the server's discovery document, builds the URL for you, and turns the server's answer into an exit code. It never expands braces in a route, so `items/{id}:get` needs no `curl -g`. The server side is `restactd`, which has its own commands (see [Configuration](configuration.md) and [Operate](operate/production.md)).
 
-Build it from a checkout; there is no prebuilt binary yet:
+Build it from source:
 
 ```sh
 cargo build -p restact          # target/debug/restact
@@ -74,7 +74,7 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | `--update` | Replace the code of an existing verb. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
 
-`--update` and `--create-only` cannot be combined. A route with `{id}` is passed as written.
+`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses every other deploy option with exit 2. A route with `{id}` is passed as written.
 
 ### Call
 
@@ -86,7 +86,7 @@ restact call greeter:hello -o greeting.txt
 
 The method comes from the server's discovery document, matched against the route the way a client would. When discovery gives the route no single kind, the command stops with exit 2 and asks for `--get` or `--post`. A `GET` takes no body: pass parameters with `--query K=V`. For an action, the input is `--input TEXT`, `--input-file FILE`, or `-` for stdin. `--accept TYPE` and `--idempotency-key KEY` set the matching headers, and `-o FILE` writes the response body to a file.
 
-The response body goes to stdout as the server sent it, with no added newline. On a terminal, control characters are replaced, and a binary body is refused unless you give `-o`.
+When stdout is piped or redirected, the response body goes out byte for byte, with no newline added. On a terminal, control characters are replaced, a newline is added if the body lacks one, and a binary body is refused unless you give `-o`.
 
 ### Objects
 
@@ -97,7 +97,7 @@ restact ls objects --prefix notes/ --limit 20
 restact rm notes/x --yes
 ```
 
-`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects --prefix` needs the server to advertise `object-listing-prefix`.
+`put` takes its type from `--content-type`; without it, a `.json` file is `application/json` and anything else is `application/octet-stream`. `rm` asks for confirmation on a terminal and needs `--yes` everywhere else. `ls objects --prefix` needs the server to advertise `object-listing-prefix`, and `--filter` needs `object-query`.
 
 ## Choosing the server
 
@@ -159,7 +159,7 @@ restactd token mint --sub alice --ttl 1h | restact context add local --url http:
 | 2 | Usage or local configuration error: a bad flag, a bad config file, an unsafe credentials file, a refused plaintext token, a missing `--yes`. |
 | 3 | The server does not support what you asked: a required feature is not advertised, a `501`, or a `404`/`405` where absence is not proof (deploy, verb properties), or a source language the server does not accept. |
 | 4 | Authentication or authorization: `401` or `403`. |
-| 5 | Transport: connect, TLS, timeout, a body over `--max-bytes`, or an unreadable response. |
+| 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, or an unreadable response. A request body over `--max-bytes` (`put`, `deploy --lib`, stdin) is a usage error, exit 2. |
 | 130 | Interrupted. |
 
 The server's problem document is printed on stderr, or inside the `--json` error object.
@@ -176,7 +176,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
 | `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
 
-`restactd` reads none of these, with one exception it owns: `RESTACT_MCP` (exactly that name) switches on the server's own MCP facet. `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
+`restactd` reads none of these. The one name it shares in spirit is `RESTACT_MCP` (exactly that name), which switches on the server's own MCP facet and is documented in [Configuration](configuration.md). `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
 
 ## restact mcp
 
@@ -188,4 +188,3 @@ The MCP server still reports its name as `restact-mcp`, and the `restact-mcp:` r
 
 - [HTTP API](http-api.md) for the requests `restact` sends.
 - [Quickstart](start/quickstart.md) for the commands in use.
-- [Decision record](../spec/decisions/0128-the-restact-client.md) for why the client is built this way.

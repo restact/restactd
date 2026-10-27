@@ -9,8 +9,9 @@ summary: >-
 ---
 # ADR-0124 — The restactd command line (restact#478, restact#505)
 
-Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27. D1 to D3 describe
-the binary as built for restact#478, except the parts they mark as not built yet. Driven by restact#478, restact#505 and restact#392.
+Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
+D1 to D3 describe the binary as built for restact#478, except the parts they mark as not built yet.
+Driven by restact#478, restact#505 and restact#392.
 [ADR-0125](0125-data-directory-lock-checkpoint-restore.md) holds the `checkpoint` and `restore`
 commands and the data-directory lock they rely on. Amends ADR-0118 D11 (the ancestry audit is a
 command, not an env mode; D1). No feature token, no discovery change, and nothing here is reachable

@@ -102,7 +102,7 @@ Minting a token is a server-side task (`restactd token mint`); the client does n
 | 2 | Usage or local configuration error, including each refusal in D3. |
 | 3 | The server does not support it: a feature not advertised, a 501, or a 404/405 where absence is not proof (deploy, verb properties), or a source language it does not accept. |
 | 4 | 401 or 403. |
-| 5 | Transport: connect, TLS, timeout, a body over `--max-bytes`, an unreadable response. |
+| 5 | Transport: connect, TLS, timeout, a response over `--max-bytes`, an unreadable response. A request body over the cap is a usage error, exit 2. |
 | 130 | Interrupted. |
 
 The helper scripts used 0, 1 and 2. The client keeps those meanings and splits 1 so a script can tell
@@ -139,7 +139,22 @@ percent-encoded once.
 - **Keep the CLI as shell scripts.** The traps (`-g`, argv tokens, terminal output) are the reason for a
   binary. Rejected; the scripts are deleted.
 - **JSON for the config.** Zero new crates, but TOML reads and edits better by hand and matches the Rust
-  tooling users already run. About five client-only crates; nothing in `restactd`.
+  tooling users already run. Rejected; TOML costs one direct dependency (`toml`, behind the `cli` feature)
+  and its few transitive crates, none in `restactd`.
+- **Generating the script-verb editor types from `wit/`** (restact#483). A generator would keep the `.d.ts`
+  and `.pyi` files in step with the WIT for free. Rejected, because the runners' script bindings are not a
+  1:1 projection of the WIT: names change (`get-at` is `obj.getAt` in JS and `obj.get_at` in Python),
+  shapes change (string payloads, options objects, `null` against `undefined`), some WIT functions have
+  no binding in one tier, and the runners add names the WIT lacks (`console.log`). A generator would need
+  a hand-kept override table covering most entries, so the table plus hand-written types is simpler and
+  reads better in an editor. The types are `sdk/js/restact.d.ts`, `sdk/python/restact.pyi` and
+  `sdk/python/__builtins__.pyi`. The cost is a gate, `make check-verb-types`
+  (`scripts/check-verb-types.py`), that compares `sdk/bindings.json` with the guest-imported `wit/`
+  interfaces, the two runners' sources and the type files in both directions. It fails on a WIT function
+  without a row, a declared name the runner does not install, an invented name, or an exemption that has gone
+  stale, and each null side needs an issue number or a stated reason. It matches runner source text, so a
+  refactor of how the runners register names can fool it until its patterns are updated; its self-test
+  limits that.
 - **A `--token` flag.** Easier in one-liners, and visible in the process list. Rejected for
   `RESTACT_TOKEN`, `--token-stdin` and the credentials file.
 - **A stored token for ad hoc targets.** `restact --url https://other.example get x` would send the
@@ -156,28 +171,29 @@ percent-encoded once.
 - The bridge has one name in every place a user sees it, and one fewer binary to ship. Plugin hosts that ran
   `restact-mcp` run `restact mcp`; the bootstrap script fetches a `restact` release asset.
 - The `restact` library is an internal API. It is not promised to third parties.
-- The `mcp` feature drags tokio, rmcp and axum into a default build of the CLI. `--no-default-features
-  --features cli` builds the binary without them.
+- The `mcp` feature drags rmcp, axum and tokio's multi-thread runtime into a default build of the CLI.
+  `--no-default-features --features cli` builds the binary without them; it still links tokio, with a
+  current-thread runtime.
 - Where the shipped command line differs from the approved design, the shipped behavior is the reference
   and `docs/cli.md` describes it:
-  - `deploy` has `--lib FILE` (repeatable). It puts each file, followed by a newline, in front of a `.js` or
-    `.py` source.
-  - `deploy` has no `--lang` and does not accept `.mjs`. The language comes from `.wasm`, `.js` or `.py`;
-    any other extension is exit 2.
-  - `discover` prints `url`, `version`, `binding`, `features`, `languages` and a verb count, then one line
-    per verb (route, kind, the first 80 characters of the description) for the first 50 verbs. The
-    retired `discover.sh` was longer: it also printed `consistency`, `accessorDispatch` and `lifecycleHooks`,
-    sorted the features one per line with a count, and showed each verb's binding. `discover --json` prints
-    the whole document, the same as `--raw`.
+  - `discover` adds a `url` line and lists up to 50 verbs (route, kind, the first 80 characters of the
+    description) after the count. `discover --json` prints the whole document, the same as `--raw`.
   - `context add` takes `--allow-plaintext`; the design set `allow-plaintext` only in the file.
+  - `context add` drops the stored token when the URL's origin changes.
+  - `--update` refuses every other deploy option with exit 2.
+  - `ls objects --filter` needs the server to advertise `object-query`.
+  - Plain-`http://` targets bypass ambient proxies (`HTTP_PROXY` and the like), which would see the bearer.
   - `--json` takes an optional `=BOOL` (`--json=false`) and does not take a separate value.
   - `--timeout SECS` and `--max-bytes N` are global flags. `-V` is `--version`.
   - `admin reown` has `--yes`: a real move asks, a dry run does not.
   - `restact mcp` is a command in the table, with the context rules of D1.
   - The config-file trust check (D3) is not in the design.
   - `make check-env-namespaces` is not built (D2).
-  - Every other §3.1 row agrees with `--help`: `context`, `ls verbs|objects`, `get`, `put`, `rm`, `history`,
-    `rollback`, `events tail`, `admin reset|checkpoint|reown`, and `call` with its `--get`/`--post` rule.
+  - Every other §3.1 row agrees with `--help`, `--lib` included.
+  - The retired plugin scripts did two things the CLI does not: `discover.sh` printed `consistency`,
+    `accessorDispatch` and `lifecycleHooks` and sorted the features one per line, and `deploy-verb.sh`
+    took `--lang` and accepted `.mjs`. `deploy` takes `.wasm`, `.js` and `.py` only; any other extension is
+    exit 2.
 
 ## Channel reach
 

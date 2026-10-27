@@ -207,6 +207,7 @@ restact deploy bad.js --verb greeter:bad --kind function
 ```text
 restact: invalid-source (HTTP 422): Error: unexpected token in expression: ''
       at verb:2:1
+
 ```
 
 ## 7. Clean up
@@ -219,7 +220,7 @@ restact rm 'notes/{id}:save' --yes
 restact rm notes/groceries --yes
 ```
 
-On the wire a verb's code is its `/code` resource, and each of these is a `DELETE` that returns `204`. A call to the removed verb now returns `404`:
+On the wire a verb's code is its `/code` resource, and each of these is a `DELETE` that returns `204`. A call to the removed verb now returns `404`. Discovery no longer lists the route, so `--post` picks the method:
 
 ```sh
 restact call notes/todo:save --post --input '{"text":"x"}'
