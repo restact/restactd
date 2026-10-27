@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # classify-event.sh EVENT BASE_SHA HEAD_SHA [DRAFT [REF]] — the `classify` job's decision: `heavy=true|false`
 # then the per-job gates `otel= postgres= plugins_e2e= mcp=` (classify-jobs.sh).
-# Manual runs, a push to any ref but refs/heads/main, a missing SHA, an all-zero BASE_SHA (new branch
-# or force push) and a failed diff are all heavy with every gate true. Light (heavy=false, every gate
-# false, like a draft) is a pull_request, or a push to refs/heads/main (BASE_SHA = the push's `before`),
-# whose every changed path is on classify-changes.sh's skip-list; a PR diffs BASE...HEAD (merge base),
-# a push diffs BASE..HEAD (restact#675). A draft PR
+# Manual runs, a push to any ref but refs/heads/main, a missing or all-zero BASE_SHA, a push base that
+# is not an ancestor of HEAD_SHA and a failed diff are all heavy with every gate true. Light
+# (heavy=false, every gate false, like a draft) is a pull_request, or a push to refs/heads/main, whose
+# every changed path is on classify-changes.sh's skip-list. A PR diffs BASE...HEAD (merge base). For a
+# push, BASE_SHA is the head_sha of the newest SUCCESSFUL main push run (last-green-main.sh), never the
+# push's `before`: a docs-only merge that replaces a queued code merge must still be diffed against the
+# last tree a heavy run vouched for (restact#675). A draft PR
 # (DRAFT is exactly `true`; anything else is NOT draft) is heavy=false with every gate false, so heavy
 # CI starts at ready_for_review. Never exits non-zero on a classification problem: the answer
 # degrades to everything running.
@@ -24,6 +26,10 @@ if [ "$event" = push ] && [ "$ref" = refs/heads/main ]; then range="$base..$head
 elif [ "$event" != pull_request ]; then echo "heavy=true"; echo "$ALL"; exit 0; fi
 case "$base" in ''|*[!0-9a-fA-F]*|0000000000000000000000000000000000000000|0000000000000000000000000000000000000000000000000000000000000000) base="" ;; esac
 if [ -z "$base" ] || [ -z "$head" ]; then
+  echo "heavy=true"; echo "$ALL"; exit 0
+fi
+if [ "$event" = push ] && ! git merge-base --is-ancestor "$base" "$head" 2>/dev/null; then
+  echo "::warning::push base is not an ancestor of HEAD (or unfetchable); treating the change as heavy" >&2
   echo "heavy=true"; echo "$ALL"; exit 0
 fi
 # --no-renames: a file moved out of a heavy path lists both ends. quotepath=off: no git-quoting.

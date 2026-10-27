@@ -124,13 +124,23 @@ ev "true false false false false" pull_request "$base" "$code" ""
 ev "$HF" pull_request "$base" "$docs" false
 ev "$HT" push "$base" "$lock" true                      # nonsense: push ignores draft
 ev "$HT" workflow_dispatch "$base" "$lock" true
-# restact#675: a push to refs/heads/main is classified over before..after (5th argument = ref).
+# restact#675: a push to refs/heads/main is classified over last-green..HEAD (5th argument = ref).
 M=refs/heads/main; Z=0000000000000000000000000000000000000000
 ev "$HF" push "$base" "$docs" "" "$M"                   # docs-only push to main: light, every gate false
 ev "$HT" push "$base" "$code" "" "$M"                   # mixed docs+code: heavy, every gate true
-ev "$HT" push "$Z" "$docs" "" "$M"                      # new branch / force push
+ev "$HT" push "$Z" "$docs" "" "$M"                      # no base (zero sha)
+ev "$HT" push "$Z${Z:0:24}" "$docs" "" "$M"                 # 64-zero form
 ev "$HT" push "" "$docs" "" "$M"                        # empty before
-ev "$HT" push deadbeefdeadbeef "$docs" "" "$M"          # before not fetchable
+ev "$HT" push deadbeefdeadbeef "$docs" "" "$M"          # base not fetchable
+# Diverged history: a base that is not an ancestor of HEAD is heavy, even though the two-dot diff is docs-only.
+( cd "$T0" && git checkout -q -b side "$base" && echo s >>docs/x/a.md && git commit -qam side && git checkout -q - ) >/dev/null
+side="$(git -C "$T0" rev-parse side)"
+ev "$HT" push "$side" "$docs" "" "$M"
+# The zero case is a quiet heavy, not a failed diff.
+for z in "$Z" "$Z${Z:0:24}"; do
+  zwarn="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" push "$z" "$docs" "" "$M" 2>&1 >/dev/null)"
+  case "$zwarn" in *"::warning"*) echo "FAIL zero base warns: '$zwarn'"; fail=1 ;; *) echo "ok   zero base: a quiet heavy, no warning" ;; esac
+done
 ev "$HT" push "$base" "$docs" "" refs/heads/feature     # any other ref stays heavy
 ev "$HT" push "$base" "$docs" "" ""
 ev "$HT" workflow_dispatch "$base" "$docs" "" "$M"      # manual run stays heavy

@@ -72,12 +72,14 @@ ev true  pull_request "" ""
 ev false pull_request "$base" "$docs"
 ev true  pull_request "$base" "$code"
 ev true  pull_request deadbeefdeadbeef "$docs"
-# restact#675: a push to refs/heads/main is classified over before..after (5th argument = ref).
+# restact#675: a push to refs/heads/main is classified over last-green..HEAD (5th argument = ref).
 M=refs/heads/main
 ev false push "$base" "$docs" "" "$M"
 ev true  push "$base" "$code" "" "$M"
 ev true  push 0000000000000000000000000000000000000000 "$docs" "" "$M"
 ev true  push deadbeefdeadbeef "$docs" "" "$M"
+( cd "$T" && git checkout -q -b side "$base" && echo s >>docs/x/a.md && git commit -qam side && git checkout -q - ) >/dev/null
+ev true  push "$(git -C "$T" rev-parse side)" "$docs" "" "$M"   # not an ancestor
 ev true  push "$base" "$docs" "" refs/heads/other
 ev true  workflow_dispatch "$base" "$docs" "" "$M"
 exit "$fail"
