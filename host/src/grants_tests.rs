@@ -90,7 +90,7 @@ fn backends_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
                 } else {
                     PgGuard::Shared(PG_SHARED.read().unwrap_or_else(|e| e.into_inner()))
                 };
-                let pg = crate::pg::connect(&url).expect("connect the PostgreSQL test backend");
+                let pg = crate::pg::tests::connect_serialized(&url).expect("connect the PostgreSQL test backend");
                 v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard) });
             }
             _ => {

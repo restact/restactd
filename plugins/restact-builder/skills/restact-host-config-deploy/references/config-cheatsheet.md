@@ -50,7 +50,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. Lifetime cumulative unless windowed (below). |
+| `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. Every deploy-time validation is charged, success or refusal, for the fuel it consumed (flat floor); a request refused before validation runs is free. Lifetime cumulative unless windowed (below). |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage is never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream is exempt, its request body is not. |
@@ -151,7 +151,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
-| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. |
+| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. Schedules and subscriptions reload on the same interval and on every LISTEN reconnect, and each firing re-reads its registration row, so one deleted on a peer node never fires after the `204`. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
 
 ## Secrets (ADR-0087; OpenBao needs `--features openbao`)

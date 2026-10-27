@@ -1013,7 +1013,7 @@ async fn control_deleg_traces_a_delegated_create_is_owned_by_the_subject() {
 fn second_pg_store() -> Option<Arc<dyn Store>> {
     match std::env::var("RESTACT_DATABASE_URL") {
         Ok(url) if !url.is_empty() => Some(
-            crate::pg::connect(&url)
+            crate::pg::tests::connect_serialized(&url)
                 .expect("second PostgreSQL connection")
                 .store,
         ),
