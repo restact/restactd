@@ -14,7 +14,8 @@ An optional behaviour is advertised as a token in `service.features`, and a new 
 
 ## What can change before 1.0
 
-- The HTTP management and admin routes and the shape of verb descriptors, outside the protocol's core.
+- The HTTP management and admin routes.
+- The shape of verb descriptors, except the fields the draft requires: `kind`, and `runsAs` when a verb runs as its owner. Other descriptor fields can change.
 - The Rust embedding API that [Embed restactd in a Rust app](../building-applications.md) describes.
 - Environment variable names and defaults in [Configuration](../configuration.md).
 
@@ -32,7 +33,7 @@ The schema migrations are embedded in the binary and run at boot, once, under a 
 
 ### Downgrades
 
-Downgrades are not supported. Take a backup before you upgrade (see [Storage and scaling](../operate/storage.md#back-up)), and restore it if you need to go back to an older release.
+Downgrades are not supported. Take a backup before you upgrade (see [Storage and scaling](../operate/storage.md#backup-and-restore)), and restore it if you need to go back to an older release.
 
 ## Which releases get fixes
 
