@@ -20,7 +20,7 @@ All notable changes to this project are recorded here. The format follows
 ### Changed
 
 - `POST /admin/reset` and every checkpoint share one admin-operation lock: one that finds the other running is refused `409` (`conflict`) instead of a reset deleting blobs under a live copy, an interval tick that finds the lock held is skipped, `POST /admin/checkpoint` is exempt from `RESTACT_REQUEST_TIMEOUT_MS`, a checkpoint's copy finishes even when its client gives up, and shutdown waits for a running copy (#551).
-- A `RESTACT_ISOLATION` value other than `process` (unset and empty run in-process) refuses to start (exit 1).
+- A `RESTACT_ISOLATION` value other than `process`, an empty one included, refuses to start (exit 1); only an unset variable runs in-process (#568).
 - `RESTACT_ISOLATION=process` with neither `RESTACT_DATA_DIR` nor `RESTACT_DATABASE_URL` refuses to start (exit 1), with one line naming all three variables (#568).
 - A `RESTACT_BIND` host name that resolves to more than one address, such as `localhost` on a dual-stack machine, refuses to start (exit 1) and asks for an IP literal; a name with one address and every IP literal bind as before (#555).
 - Requests to an `http://` server no longer go through `HTTP_PROXY`, `http_proxy`, `ALL_PROXY` or `all_proxy`, for both the `restact` command and the MCP bridge, so a proxy never sees the bearer token in the clear. An `https://` server keeps the proxy settings.

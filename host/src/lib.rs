@@ -1510,8 +1510,14 @@ async fn serve(
     let pg_active = cfg!(feature = "postgres") && pg_url.is_some();
     let isolate = match std::env::var("RESTACT_ISOLATION") {
         Ok(v) if v == "process" => true,
-        Ok(v) if v.is_empty() => false,
         Err(std::env::VarError::NotPresent) => false,
+        Ok(v) if v.is_empty() => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
         Ok(v) => {
             tracing::error!(
                 target: telemetry::facade::TARGET_BOOT,

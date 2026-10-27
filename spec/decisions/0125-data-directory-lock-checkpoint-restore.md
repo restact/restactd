@@ -354,14 +354,14 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   (`RESTACT_CHECKPOINT_INTERVAL_SECS`) or stops and takes the offline path.
 - A large store's `POST /admin/checkpoint` holds one connection and one `RESTACT_MAX_INFLIGHT`
   permit for the copy's length; a reset or checkpoint sent meanwhile gets a 409.
-- A restore invalidates outstanding page tokens, and `pre-restore-<ts>` directories, each a full
-  store copy, accumulate until an operator removes them.
+- A restore invalidates outstanding page tokens; `pre-restore-<ts>` directories, each a full store
+  copy, accumulate until an operator removes them.
 - Coverage: `host/tests/data_dir_lock_508.rs` (D1); `host/tests/checkpoint_restore_522.rs` and
-  `store.rs` unit tests for the artifact list, copy order, partial-name rename, verifier and
-  rollback (D2, D3); `host/tests/admin_lock_551.rs` for the 409 in both orders, a checkpoint that
+  `store.rs` unit tests for the copy order, rename, verifier and rollback (D2, D3); `host/tests/admin_lock_551.rs` for the 409 in both orders, a checkpoint that
   outlives the request timeout or its caller, a reset whose caller left, and the 401 before the
   409 (D5), plus unit tests for the interval loop's stop. Each black-box test runs under both
-  executors, except the control test and the 401 test, which run in-process only.
+  executors (a restored directory boots under the leg's), except the control test and the 401
+  test, which run in-process only.
 
 ## Channel reach
 

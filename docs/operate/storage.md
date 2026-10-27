@@ -178,7 +178,7 @@ RESTACT_CHECKPOINT_KEEP=24 \
 
 `RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
 
-Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots.
+Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A stopping host finishes a checkpoint that is already copying, with no cap; see [Containers and Kubernetes](#containers-and-kubernetes) for the grace period. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots.
 
 #### Copy by hand
 
@@ -214,6 +214,8 @@ docker start restactd
 ```
 
 On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 10001 (see [Run with Docker](docker.md#run-it)).
+
+A stopping host finishes a checkpoint that is already copying, with no cap, and starts no new interval checkpoint. If the grace period is shorter than the copy, the container is killed mid-copy: that snapshot is lost, the store is untouched, and the next boot removes the `.partial-*` directory. Size the grace period for your store: `docker stop -t <seconds>`, Compose `stop_grace_period`, or Kubernetes `terminationGracePeriodSeconds`.
 
 ### What a snapshot leaves out
 
