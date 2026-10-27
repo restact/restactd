@@ -20421,10 +20421,16 @@ impl crate::store::Store for R5FailPut {
     fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
     fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
     fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
@@ -20467,10 +20473,16 @@ impl crate::store::Store for R5FailDel {
     fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
     fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
     fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
@@ -21061,9 +21073,8 @@ async fn hb_key_cap(atomic: bool, foreign: bool) {
     let put = put_json_as(&st, "/v1/capobj", &tok("alice"), br#"{"newkey":"v"}"#).await;
     assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
     assert!(
-        s != StatusCode::OK && b.contains("object-too-large"),
-        "the verb's write must be refused with the cap error (the PUT's 413 surfaces from a verb as \
-         422 object-too-large, as a foreign set-at already does), got {s}: {b}"
+        s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+        "the verb's write must be refused with the PUT's 413 object-too-large, got {s}: {b}"
     );
     use crate::store::Store as _;
     assert!(
@@ -21086,8 +21097,8 @@ async fn hb_byte_cap(atomic: bool, foreign: bool) {
     let put = put_json_as(&st, "/v1/capobj", &tok("alice"), big.as_bytes()).await;
     assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
     assert!(
-        s != StatusCode::OK && b.contains("object-too-large"),
-        "one byte over the cap must be refused with the cap error (422 object-too-large from a verb), got {s}: {b}"
+        s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+        "one byte over the cap must be refused with 413 object-too-large from a verb, got {s}: {b}"
     );
     use crate::store::Store as _;
     assert!(
@@ -21116,7 +21127,7 @@ fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
 /// restact#450: a verb's `set` of a SHARED-scope declared property skips the per-object
 /// size caps that the bound object's own `set` runs. The shared state is a stored object
 /// like any other, so over either cap the write is refused in the bound object's shape
-/// (422 `object-too-large`) and nothing is stored.
+/// (413 `object-too-large`) and nothing is stored.
 async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key: &str, refused: bool) {
     let obj = read_artifact(OBJ).expect("obj_probe.wasm");
     let (st, store) = hb_state_with_store(atomic);
@@ -21131,8 +21142,8 @@ async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key
     let stored = store.get_attrs("@shared/capobj").unwrap();
     if refused {
         assert!(
-            s != StatusCode::OK && b.contains("object-too-large"),
-            "a shared-scope write over the cap must be refused with the cap error, got {s}: {b}"
+            s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+            "a shared-scope write over the cap must be refused with 413 object-too-large, got {s}: {b}"
         );
         assert!(!stored.contains_key(key), "the refused shared write stored nothing");
     } else {

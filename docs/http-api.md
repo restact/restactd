@@ -220,7 +220,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
-  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect.
+  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
+  whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
+  per-topic byte or across-topic byte bound) starts with the same `gap`, `missed` counting the evicted events
+  after the cursor (an upper bound when many have been evicted, when the topic was dropped and recreated meanwhile, or when the PostgreSQL log pruned rows after the cursor). A fresh subscribe gets none, and a host that
+  has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
   and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
@@ -236,7 +240,10 @@ also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASC
 anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). `onCreate`, `onChange`,
 `onDelete` and `gap` are the server's own names: a verb publishing one gets `403 forbidden`. The data is empty or
 one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
-`$publisher` member and leaves the rest of the text as the verb wrote it. A verb that publishes to a topic
+`$publisher` member and leaves the rest of the text as the verb wrote it. The topic is at most 1024 bytes
+(else `invalid-input`, `422` from a verb); the stored data, stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`, and one
+invocation publishes at most `RESTACT_EVENT_RING_MAX_BYTES` in total, over either being `413 object-too-large`
+with nothing stored or broadcast. A verb that publishes to a topic
 others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
 ## Management plane
@@ -489,7 +496,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `415` | unsupported source language |
 | `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
 | `429` | quota / rate / fuel budget exhausted |
-| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), or the store failed (`store-error`) |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), the store failed (`store-error`), or a stored verb no longer links against this host (`verb-unlinkable`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |

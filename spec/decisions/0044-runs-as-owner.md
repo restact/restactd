@@ -42,6 +42,9 @@ compose, accessor dispatch, and both executor backends, since the worker runs th
    caller to bill, while a runs-as-owner invocation is still the caller's request — billing the
    owner would let any caller drain the owner's quota by hammering a public runs-as-owner verb
    (denial-of-wallet). Authority switches; cost does not.
+   *Amended 2026-10-27 by [ADR-0129](0129-object-count-quota.md) D1:* the object count is the
+   exception. An object created in a runs-as-owner frame counts against its `$owner`, the verb's
+   owner, because the owner holds and can delete it. Fuel and calls stay the caller's.
 
 Discovery: the verb descriptor carries `runsAs: "owner"` (absent = caller); feature token
 **`runs-as-owner`**. The flag is deploy-time only (re-deploy to change); it persists on the

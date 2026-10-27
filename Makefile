@@ -224,6 +224,7 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 	./scripts/ci/test-classify-changes.sh
 	./scripts/ci/test-classify-jobs.sh
 	./scripts/ci/test-pr-draft.sh
+	./scripts/ci/test-last-green-main.sh
 
 .PHONY: ci-workdir-test
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
@@ -286,6 +287,10 @@ persistence-test: ## Durable store: an uploaded verb survives a host restart
 .PHONY: quota-test
 quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 	./scripts/quota-test.sh
+
+.PHONY: quota-deploy-test
+quota-deploy-test: ## A deploy refused after validation work is debited like an accepted one (restact#541)
+	./scripts/quota-deploy-test.sh
 
 .PHONY: isolation-test
 isolation-test: ## Per-request process-isolation backend (RESTACT_ISOLATION=process)
@@ -394,6 +399,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh
 	./scripts/quota-test.sh
+	./scripts/quota-deploy-test.sh
 	./scripts/isolation-test.sh
 	./scripts/egress-test.sh
 	./scripts/cli-test.sh

@@ -34,6 +34,14 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // all (lifetime caps, the storage dimension) — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
+        // The object-count refusal as a verb frame carries it (a guest that let the call's
+        // `quota` error through, or a worker's relayed answer): it keeps its meaning, so it
+        // keeps the absence of a retry time too.
+        InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
+            if code == "quota" && *text == crate::quota::QuotaHit::objects().detail() =>
+        {
+            Some(None)
+        }
         _ => None,
     };
     let (status, code, detail) = invoke_error_parts(e);
@@ -121,7 +129,11 @@ fn restact_status(code: &str) -> StatusCode {
         | "delegation-bound" => {
             StatusCode::FORBIDDEN
         } // 403
+        // A stored verb that no longer links against this host: a host-side fault the operator
+        // fixes by redeploying or deleting it.
+        "verb-unlinkable" => StatusCode::INTERNAL_SERVER_ERROR,       // 500
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
+        "object-too-large" => StatusCode::PAYLOAD_TOO_LARGE,          // 413
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
         // amendment, 2026-08-08): the level/feature is not admitted, same
@@ -337,6 +349,15 @@ mod tests {
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");
+    }
+
+    /// restact#626: a stored verb that no longer links is a host fault the operator has to fix
+    /// (redeploy or remove it), so 500 and not a retryable 503 or the 422 fallback.
+    #[test]
+    fn restact_status_maps_verb_unlinkable_to_500() {
+        assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
     }
 
     #[test]

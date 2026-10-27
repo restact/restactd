@@ -29,7 +29,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
-use crate::policy::{parse_verb_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
+use crate::policy::{render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
@@ -56,6 +56,7 @@ mod clocks;
 mod data;
 mod deploy;
 pub use deploy::{PreparedDeploy, PreparedReplace};
+pub(crate) use deploy::{begin_validation_ledger, take_validation_spend};
 mod executor_impl;
 mod lifecycle;
 pub use lifecycle::StoreRole;
@@ -147,6 +148,16 @@ pub(crate) struct ExecCtx {
     page_token_key: Arc<PageTokenKey>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// Component content hash -> the import that does not link, for a stored verb the host can no
+    /// longer link. Consulted before `pre_cache` so a repeat call neither loads nor links again;
+    /// its insertion is also the once-per-hash guard for the operator log line. Keyed by the
+    /// stored hashes, so it never outgrows the deployed set.
+    unlinkable: Arc<Mutex<HashMap<String, String>>>,
+    /// Routes whose boot-time line was already written, so a reload does not repeat it.
+    unlinkable_logged: Arc<Mutex<HashSet<(String, String)>>>,
+    /// In a worker: every `(route pattern, component hash, import)` its own link step refused
+    /// during the request, reported to the parent on the wire.
+    unlinkable_reports: Arc<Mutex<Vec<(String, String, String)>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
     /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
@@ -393,24 +404,81 @@ impl ExecCtx {
     /// component from its stored bytes on first use (lazy; PERF-C2) and caches
     /// the `InstancePre` by content hash, so identical components share one and
     /// the hot path only instantiates.
-    fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
-        self.pre_for_sha(&dv.sha256)
+    fn verb_pre(&self, route: &str, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
+        // Script verbs run on a shared runner that the host registers itself; only a stored
+        // component can have gone stale.
+        if dv.source_sha256.is_some() {
+            return self.pre_for_sha(&dv.sha256);
+        }
+        let known = self.unlinkable.lock_safe().get(&dv.sha256).cloned();
+        if let Some(import) = known {
+            self.report_unlinkable(route, &dv.sha256, &import);
+            return Err(unlinkable_error(route, &import));
+        }
+        if let Some(import) = undefined_host_interface(&dv.imports) {
+            self.remember_unlinkable(&dv.sha256, route, &import);
+            self.report_unlinkable(route, &dv.sha256, &import);
+            return Err(unlinkable_error(route, &import));
+        }
+        self.pre_for_sha_linked(&dv.sha256).map_err(|e| match e {
+            PreError::Link(e) => {
+                let import = deploy::unlinked_import(&format!("{e:#}"));
+                self.remember_unlinkable(&dv.sha256, route, &import);
+                self.report_unlinkable(route, &dv.sha256, &import);
+                unlinkable_error(route, &import)
+            }
+            PreError::Other(e) => e,
+        })
+    }
+
+    /// In a worker, note a link refusal for the wire report (once per route and hash).
+    fn report_unlinkable(&self, route: &str, sha: &str, import: &str) {
+        if !crate::telemetry::is_worker() {
+            return;
+        }
+        let mut r = self.unlinkable_reports.lock_safe();
+        if !r.iter().any(|(p, h, _)| p == route && h == sha) {
+            r.push((route.to_string(), sha.to_string(), import.to_string()));
+        }
+    }
+
+    /// Remember that the component `sha` does not link, and log it the first time only.
+    fn remember_unlinkable(&self, sha: &str, route: &str, import: &str) {
+        let mut cache = self.unlinkable.lock_safe();
+        if cache.insert(sha.to_string(), import.to_string()).is_none() {
+            log_unlinkable(route, import);
+        }
+    }
+
+    /// Boot-time form of [`remember_unlinkable`](Self::remember_unlinkable): every verb whose
+    /// stored import names show a removed interface is logged (several verbs can share one
+    /// component), and the hash is remembered so a call answers without loading it.
+    fn note_unlinkable_at_boot(&self, sha: &str, route: &str, import: &str) {
+        if self.unlinkable_logged.lock_safe().insert((route.to_string(), sha.to_string())) {
+            log_unlinkable(route, import);
+        }
+        self.unlinkable.lock_safe().insert(sha.to_string(), import.to_string());
     }
 
     /// Like [`verb_pre`](Self::verb_pre) but keyed directly on a content hash —
     /// used to run the shared script runtime (which has no `DeployedVerb` of its
     /// own) for compile-only source validation (ADR-0024).
     fn pre_for_sha(&self, sha: &str) -> std::result::Result<VerbPre, InvokeError> {
+        self.pre_for_sha_linked(sha).map_err(|e| match e {
+            PreError::Link(e) => InvokeError::Trap(e.to_string()),
+            PreError::Other(e) => e,
+        })
+    }
+
+    /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
+    fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
             return Ok(p.clone());
         }
         let bytes = self.load_blob(sha)?;
         let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self
-            .linker
-            .instantiate_pre(&component)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.into()))?;
         let pre = Arc::new(
             PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
@@ -428,6 +496,50 @@ impl ExecCtx {
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
     }
+}
+
+/// Why a component's pre-instantiation could not be built.
+enum PreError {
+    /// The linker rejected the component; the error names the import.
+    Link(anyhow::Error),
+    Other(InvokeError),
+}
+impl From<InvokeError> for PreError {
+    fn from(e: InvokeError) -> Self {
+        PreError::Other(e)
+    }
+}
+
+/// The first stored import naming a `rest-act:plugin/` interface the host does not define.
+pub(crate) fn undefined_host_interface(imports: &[String]) -> Option<String> {
+    imports.iter().find_map(|i| {
+        let iface = i.split('@').next().unwrap_or(i);
+        let n = iface.strip_prefix("rest-act:plugin/")?;
+        (!HOST_INTERFACES.contains(&n)).then(|| i.clone())
+    })
+}
+
+pub(crate) fn unlinkable_error(route: &str, import: &str) -> InvokeError {
+    InvokeError::Refused {
+        code: "verb-unlinkable".to_string(),
+        detail: format!(
+            "the stored verb '{route}' no longer links against this host (import {import}); redeploy it against this host or delete it"
+        ),
+    }
+}
+
+/// The one operator line for an unlinkable verb (stderr through the log layer, never stdout).
+fn log_unlinkable(route: &str, import: &str) {
+    // A worker is spawned per request; the parent writes the line once for the verb.
+    if crate::telemetry::is_worker() {
+        return;
+    }
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "verb-unlinkable: route={} import={}",
+        crate::egress::escape_field(route),
+        crate::egress::escape_field(import)
+    );
 }
 
 /// Composition guard rails.
@@ -894,9 +1006,9 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard refused the commit's creation of an
-/// object (the race backstop for the call-time check): the invocation's writes are then
-/// discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks): the
+/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
@@ -1214,6 +1326,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if let Err(e) = put_result {
                     // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
+                    if crate::store::object_quota_refusal(&e).is_some() {
+                        // The store's count check is the authoritative one: a creation that
+                        // landed since the call-time check discards the invocation, like an
+                        // ancestor-claim at commit.
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' (object count cap reached)",
+                            object_path_esc
+                        );
+                        claim = Some(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+                        return Ok(());
+                    }
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: object-data persist failed for '{}': {e}",
@@ -1247,6 +1371,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The operator log line of a commit the object-count cap discarded.
+fn log_object_cap_discard(what: &str) {
+    let what = crate::egress::escape_field(what);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "warning: object count cap discarded the invocation's writes: {what} would carry an owner past RESTACT_QUOTA_OBJECTS"
+    );
 }
 
 /// The operator log line of a commit the ancestor-creation guard discarded.
@@ -1423,6 +1556,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_ancestry_discard(&p.key);
                         return Err(e);
                     }
+                    if matches!(&e, InvokeError::Quota(_)) {
+                        log_object_cap_discard(&format!("creating {}", p.key));
+                        return Err(e);
+                    }
                     // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
                     // B-2(b)): `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
@@ -1507,6 +1644,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
             // lifecycle hooks below must NOT fire for a write that isn't there.
+            // The store's count check is the authoritative one: a creation past the cap discards the
+            // whole set, and the invocation answers as the ancestor-claim refusal does.
+            if crate::store::object_quota_refusal(&e).is_some() {
+                log_object_cap_discard("the invocation's creations");
+                return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+            }
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
@@ -1527,6 +1670,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     }
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
+        Err(e @ InvokeError::Quota(_)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -1866,6 +2010,14 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        // Creations this invocation has already staged under this principal: the owner's count
+        // has not seen them, so the call-time count check adds them.
+        let pending_creates = d
+            .foreign
+            .iter()
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .count() as u64
+            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -1924,7 +2076,7 @@ impl HostState {
                     )
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
-                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, e))
+                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, pending_creates, e))
                 })
                 // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
                 // secrets-mount object; refused here, at the call (the commit-time
@@ -1953,12 +2105,13 @@ impl HostState {
                     if buf.ancestry_admitted {
                         return Ok(());
                     }
-                    ctx.admit_creation(
+                    ctx.admit_creation_pending(
                         &path,
                         &self.principal,
                         buf.pending_create,
                         crate::ancestry_guard::CreateOrigin::VerbFrame,
                         "verb set-at",
+                        pending_creates,
                     )?;
                     buf.ancestry_admitted = true;
                     Ok(())
@@ -2135,12 +2288,15 @@ impl rest_act::plugin::object::Host for HostState {
                     let verdict = match &d.ancestry_checked {
                         Some(v) => v.clone(),
                         None => {
-                            let v = match self.ctx.admit_creation(
+                            // Foreign creations already staged count against the owner too.
+                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+                            let v = match self.ctx.admit_creation_pending(
                                 &d.object_path,
                                 &self.principal,
                                 true,
                                 crate::ancestry_guard::CreateOrigin::VerbFrame,
                                 "verb set",
+                                staged,
                             ) {
                                 Ok(()) => None,
                                 Err(InvokeError::Refused { detail, .. }) => Some(detail),
@@ -2234,8 +2390,11 @@ impl rest_act::plugin::object::Host for HostState {
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
+        // The bound object's buffered create is not in the owner's count yet; the call-time
+        // count check adds it.
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
         self.ctx
-            .object_set_at(&path, &name, value, &self.principal)
+            .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
     }
 
@@ -2458,6 +2617,12 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("function '{}' may not publish events", self.verb),
             ));
         }
+        if topic.len() > crate::events::MAX_TOPIC_BYTES {
+            return Err(ie(
+                "invalid-input",
+                format!("event topic is {} bytes; limit is {}", topic.len(), crate::events::MAX_TOPIC_BYTES),
+            ));
+        }
         if !is_addressable_object_path(&topic) {
             return Err(ie(
                 "invalid-input",
@@ -2476,8 +2641,16 @@ impl rest_act::plugin::event::Host for HostState {
                 "this event name is reserved for the server".to_string(),
             ));
         }
-        let data = crate::events::stamp_publisher(&data, &crate::events::verb_publisher(&self.route_pattern))
+        let publisher = crate::events::verb_publisher(&self.route_pattern);
+        // The payload plus the stamp it will carry is already a floor on the stored size, so an
+        // oversized payload is refused before it is parsed or copied.
+        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("object-too-large", m))?;
+        let data = crate::events::stamp_publisher(&data, &publisher)
             .map_err(|m| ie("invalid-input", m.to_string()))?;
+        // The cap counts the data as stored, `$publisher` included.
+        crate::events::check_event_data_len(&data).map_err(|m| ie("object-too-large", m))?;
+        // What one invocation publishes in total is bounded too.
+        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("object-too-large", m))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
@@ -2486,7 +2659,7 @@ impl rest_act::plugin::event::Host for HostState {
         if !self.ctx.events_enabled {
             return Ok(());
         }
-        self.ctx.event_bus.publish(&topic, &name, &data);
+        self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
         Ok(())
     }
 }
@@ -2697,7 +2870,17 @@ impl HostState {
 }
 
 /// restact#266: see `HostState::delegation_refusal`.
-type DelegationRefusal = Arc<Mutex<Option<String>>>;
+type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
+
+/// What the host itself refused in one request tree, so a verb that propagates a refusal can be
+/// told from one that forges the code. First refusal of each kind wins.
+#[derive(Default)]
+struct TreeRefusals {
+    /// The `delegation-bound` detail.
+    delegation: Option<String>,
+    /// The detail of the first stored verb in the tree that did not link.
+    unlinkable: Option<String>,
+}
 
 /// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266, ruling 61).
 /// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
@@ -2709,8 +2892,16 @@ fn gate_guest_delegation_bound(
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
+        // `verb-unlinkable` is the host's own code for a stored component that does not link; a
+        // guest that returns it is reporting an application error like any other.
+        Err(InvokeError::Guest { code, message }) if code == "verb-unlinkable" => {
+            Err(match refusal.lock_safe().unlinkable.clone() {
+                Some(detail) => InvokeError::Guest { code, message: detail },
+                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
+            })
+        }
         Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
-            Err(match refusal.lock_safe().clone() {
+            Err(match refusal.lock_safe().delegation.clone() {
                 Some(detail) => InvokeError::Guest { code, message: detail },
                 None => InvokeError::Guest { code: "invalid-input".to_string(), message },
             })
@@ -3040,7 +3231,7 @@ fn invoke_core(
                     .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so
                 // a guest that propagates this refusal can be told from one that forges it.
-                delegation_refusal.lock_safe().get_or_insert_with(|| detail.clone());
+                delegation_refusal.lock_safe().delegation.get_or_insert_with(|| detail.clone());
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
                     detail,
@@ -3133,8 +3324,17 @@ fn invoke_core(
 
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
-    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&dv) {
-        Err(e) => Err(e),
+    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&route_pattern, &dv) {
+        Err(e) => {
+            // The host's own link refusal, kept for the tree (first wins), so a verb that
+            // passes it on is told from one that forges the code.
+            if let InvokeError::Refused { code, detail } = &e {
+                if code == "verb-unlinkable" {
+                    delegation_refusal.lock_safe().unlinkable.get_or_insert_with(|| detail.clone());
+                }
+            }
+            Err(e)
+        }
         Ok(pre) => {
             // Reserve this frame's fuel slice from the shared pool (C3): take
             // min(remaining, this verb's limit) OUT of the pool now, so a composed
@@ -3437,8 +3637,14 @@ fn invoke_native(
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
-                if let Err(InvokeError::Refused { code, detail }) = persist_object_data_checked(ctx, d, principal) {
-                    result = Err(ie(&code, detail));
+                // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
+                // guard's and the object-count cap's (`Quota` keeps its code and its detail).
+                if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                    result = Err(match e {
+                        InvokeError::Refused { code, detail } => ie(&code, detail),
+                        InvokeError::Quota(h) => ie("quota", h.detail()),
+                        other => ie("trap", other.to_string()),
+                    });
                 }
             }
         }
@@ -3815,9 +4021,11 @@ fn run_tree(
     actor: Option<String>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
+    // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
+    let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(None));
+    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -4159,7 +4367,7 @@ mod llm_call_site_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            delegation_refusal: Arc::new(Mutex::new(None)),
+            delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
@@ -4320,7 +4528,7 @@ mod script_blob_read_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            delegation_refusal: Arc::new(Mutex::new(None)),
+            delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),

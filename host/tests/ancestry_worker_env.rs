@@ -12,6 +12,7 @@ fn worker(guard: Option<&str>) -> std::process::Output {
     std::fs::create_dir_all(&dir).expect("data dir");
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_DATA_DIR", &dir)
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ANCESTRY_GUARD");

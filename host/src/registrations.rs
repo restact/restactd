@@ -42,7 +42,7 @@ pub(crate) struct RegState {
     counter: AtomicU64,
     /// Per-subscription last-firing instants (the min-gap rate limit, the
     /// publish→fire→publish loop bound).
-    sub_last_fired: Mutex<HashMap<String, std::time::Instant>>,
+    pub(crate) sub_last_fired: Mutex<HashMap<String, std::time::Instant>>,
     /// `RESTACT_DISABLE_SCHEDULES` kill switch: registration → 501, no timer,
     /// discovery token omitted. (Subscriptions are killed by the existing
     /// `RESTACT_DISABLE_EVENTS`, which already stops all publishes.)
@@ -236,6 +236,10 @@ impl RegState {
     // Driven by the PostgreSQL registration listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) fn reload_from_store(&self) {
+        // The live table is held from before the store read through the swap (read-your-writes,
+        // as the verb registry applies it): a create or delete persists, then takes this lock to
+        // update the table, so a reload that read earlier cannot swap an older snapshot over it.
+        let mut live = self.live.write_safe();
         let recs = match self.store.registrations() {
             Ok(r) => r,
             Err(e) => {
@@ -252,7 +256,7 @@ impl RegState {
         self.sub_last_fired
             .lock_safe()
             .retain(|id, _| fresh.contains_key(id));
-        *self.live.write_safe() = fresh;
+        *live = fresh;
     }
 }
 
@@ -722,13 +726,26 @@ async fn fire(
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
-    // A schedule removed while this firing waited for its permit must not start: re-check
+    // A schedule or subscription removed while this firing waited for its permit must not start: re-check
     // once the permit is held (a read lock, released before the invoke).
     let regs = state.regs.clone();
-    let (is_schedule, rec_id) = (rec.kind == "schedule", rec.id.clone());
+    let (kind, rec_id) = (rec.kind.clone(), rec.id.clone());
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        if is_schedule && !regs.live.read_safe().contains_key(&rec_id) {
+        if !regs.live.read_safe().contains_key(&rec_id) {
             return None;
+        }
+        // On a store shared by several nodes the in-memory table can lag a peer's DELETE, so
+        // the shared row decides (one primary-key read per firing). A failed read fails closed.
+        match regs.store.registration_present_shared(&rec_id) {
+            Ok(Some(false)) => return None,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "[{kind} {rec_id}] not fired: its row could not be read: {e}"
+                );
+                return None;
+            }
         }
         Some(crate::delegation::with_invoke_actor(actor, || {
             exec.invoke(&route, Some(VerbKind::Action), &registrant, input)

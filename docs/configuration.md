@@ -53,7 +53,7 @@ tables; the `RESTACT_PG_*` knobs below tune it and the connection pools.
 | `RESTACT_PG_POOL_SIZE` | `16` | Query connection pool size (per node). |
 | `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock-holder pool size — the **per-node concurrent-object-write ceiling** (each write holds one lock connection for its critical section). Raise it for write-heavy clusters. |
 | `RESTACT_PG_RUNTIME_THREADS` | `4` | Worker threads on the backend's dedicated Tokio runtime. |
-| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Whole seconds, 1 to 86400. How often a node reconciles its verb registry with the stored deployments and policies, whatever its LISTEN connection did; it bounds how long a node can serve a stale verb or policy after a lost notification. A tick reads the deployments table once, plus one single-row read per in-memory verb the table lacks, plus the code of a verb whose code changed. A node also reconciles whenever its LISTEN connection is re-established. Any other value, `0` included, **refuses boot** naming the variable; there is no off switch. |
+| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Whole seconds, 1 to 86400. How often a node reconciles its verb registry with the stored deployments and policies, whatever its LISTEN connection did; it bounds how long a node can serve a stale verb or policy after a lost notification. A tick reads the deployments table once, plus one single-row read per in-memory verb the table lacks, plus the code of a verb whose code changed. A second timer on the same interval reloads the schedule and subscription registrations from the database, holding the live registration table's write lock across the read so a registration created while it runs is kept. A node also reconciles whenever its LISTEN connection is re-established, registrations included. Before each schedule or subscription firing a PostgreSQL node reads that registration's row by primary key (one indexed read per firing, not per sweep), so a registration deleted on a peer node does not fire once the delete has returned 204. Any other value, `0` included, **refuses boot** naming the variable; there is no off switch. |
 | `RESTACT_PG_STATEMENT_TIMEOUT_MS` | `30000` | Server `statement_timeout` — bounds a stuck write body OR a hot-key advisory-lock wait. `0` disables the server-side bound (the `with_locks` calling thread is still bounded by `RESTACT_PG_OP_TIMEOUT_MS`, but a contended lock can then tie up a lock-pool connection until it drops — **not recommended**). |
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout (the Nth concurrent writer past the lock pool fails fast instead of parking). |
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt timeout + 5000)* | Hard ceiling on how long a sync store call parks the calling thread waiting on the dedicated runtime/DB. Also backstops the `with_locks` advisory-lock acquire (the one PG path that doesn't flow through the generic sync bridge). |
@@ -167,10 +167,11 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative **compute** (fuel) cap. Enforced on **both** backends — fuel is debited under process isolation too. |
+| `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative **compute** (fuel) cap. Enforced on **both** backends — fuel is debited under process isolation too. Every deploy-time validation is charged to the caller, whatever the outcome: a deploy, a code replace, a rollback, or a policy write that re-validates the stored code is debited the flat deploy cost, or the fuel the validation consumed when that is more, whether it succeeds or is refused (bad component, source that does not compile, a validation timeout, a failed precondition or a write refusal decided after the upload was checked). A request refused before any validation runs costs nothing: no credential (`401`), over quota (`429`), a malformed request or precondition header (`400`), an unsupported language (`415`), a bad verb name, accessor kind or call graph, a source over the size cap, a body over the module limit (`413`). A refusal decided after the upload was validated (`403` on a verb the caller may not write, `412` on a failed precondition) is charged. |
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting **window** for the fuel/calls quotas: a tenant's tally expires this many seconds after its window opened, turning the lifetime circuit breaker into a per-window budget. `86400` gives each tenant a **rolling daily budget measured from its first debit** (each tenant rolls over independently — not a global midnight reset), and a full-budget burst at a window boundary can briefly reach ~2× the cap (the soft-cap overshoot semantics). Unset/`0` → lifetime cumulative (a tripped tenant stays tripped until a restart or admin reset). The reset is **lazy** (an expired tally reads as zero; the next debit restarts the window) — no sweeper. On PostgreSQL the rollover is judged by the **DB clock**, so all nodes agree. **Storage is not windowed** — stored bytes are a level, not a rate. A windowed 429 carries an honest `Retry-After` (the tenant's actual remaining window) and a `detail` naming the tripped dimension; startup echoes the resolved posture and **warns if the value doesn't parse** (whole seconds only — `1h` is not accepted) instead of silently falling back to lifetime. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant cumulative **storage** cap for binary object values. A separate dimension from fuel/calls — blobs live off the size-capped attribute map, so without this a loop of media `PUT`s is unmetered storage (denial-of-wallet). Checked **before** a blob `PUT` writes (an over-cap `PUT` → `429`, not a rollback); `RESTACT_MAX_BLOB_BYTES` separately bounds a *single* blob. **Note:** the tally is in-process **per node**, so on a PostgreSQL cluster the effective cap is N× the configured value (like the documented best-effort fuel/calls degradation under a DB error); there is no cross-node-exact storage accounting. |
+| `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset, empty or `off` means no cap; a whole number is the cap, and `0` is a cap of zero. Any other value refuses boot, naming the variable. Isolation workers receive it from the parent. It counts the objects each owner (`$owner`) holds, across the whole cluster on PostgreSQL; a filesystem host rebuilds the counts at every boot, so a restore that leaves a stale counts file is corrected on the next start. A creation over the cap answers `429` with code `quota` and no `Retry-After`, because the count frees only when the owner deletes. Updates and deletes are never refused, and an owner change (reown) moves the count and is never refused. With no authentication configured every caller is anonymous and shares one count, so the cap is deployment-wide and one caller can use it up for everyone; per-user caps need authentication. The boot summary ends its quota line with `objects=off` or the cap. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout (`408` on elapse). `0` disables both this timeout and the body deadline below. The SSE subscribe path (a bare-object `GET` with `Accept: text/event-stream`) is exempt and is bounded instead by `RESTACT_SSE_MAX_SECS`; it is exempt only while eventing is on (with `RESTACT_DISABLE_EVENTS` set it is an ordinary request). The exemption is scoped to the real subscribe path, so a verb invocation that spoofs the `Accept` header cannot bypass the deadline. The same value is also a hard deadline on the whole request-BODY transfer on every route, the SSE subscribe shape included (`408` `timeout` problem when it elapses mid-body), so a client that declares a large `Content-Length` and trickles bytes cannot hold a `RESTACT_MAX_INFLIGHT` permit past it. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
@@ -185,6 +186,9 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | *(off)* | Set `1`/`true`/`on`/`yes` (trimmed, case-insensitive; `0`/`false`/`off`/`no` leave eventing on) to turn eventing OFF; any other value refuses to start. One parse serves discovery, the event bus and lifecycle auto-publish — the complete kill-switch: the discovery `event-subscriptions`, `verb-subscriptions` and `targeted-invalidation` tokens are omitted, host auto-publish, the guest `event.publish` capability publishes nothing (its input checks still apply) and the subscription-delivery loop goes inert (subscription registration answers `501`), and the SSE endpoint falls through to the data-plane representation. |
 | `RESTACT_DURABLE_EVENTS` | *(off)* | Set `1`/`true` to persist a bounded global event log to the durable store (needs `RESTACT_DATA_DIR`), so the SSE replay ring survives a restart; absent → in-memory only. **Ignored under `RESTACT_DATABASE_URL`** — the PostgreSQL `event_log` is the cross-node transport, so durability is always-on. |
+| `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` (64 KiB) | Cap on one published event's data, counted as stored, so the `$publisher` stamp the host adds is included. `event.publish` (from any verb tier or a native verb) refuses a larger event with `413` `object-too-large`; nothing is stored or broadcast. A positive whole number of bytes; zero, negative, fractional, empty or non-numeric refuses to start. |
+| `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` (4 MiB) | Byte budget of each topic's replay ring, alongside the 256-event count cap; the oldest events go first. The durable log (`RESTACT_DURABLE_EVENTS`) obeys the same bound, as one global log rather than per topic. The budget counts each event's data, name, topic and delete snapshot plus a small fixed charge. It is also the most one invocation (its whole call tree, lifecycle hooks its writes fire included, on either executor backend) may publish in total: the publish that would pass it answers `413` `object-too-large` and is not stored. A subscriber resuming with a `Last-Event-ID` older than the oldest retained event receives a `gap` event (with `missed`, the number of events evicted after its cursor; an upper bound when more than 4096 have been evicted, when the topic was dropped and recreated since, or, on PostgreSQL, when the log's row-count prune removed rows after the cursor, since those may belong to other topics) before the replay, on every backend (on PostgreSQL the replay itself reads at most the newest 256 events within this budget). A host that restarts without the durable log has no memory of what it dropped and sends none. On PostgreSQL the event log is bounded by rows (`RESTACT_PG_EVENT_LOG_CAP`), not bytes. A positive whole number of bytes; any other value refuses to start. |
+| `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` (64 MiB) | Byte budget across every topic's replay ring, counted as for `RESTACT_EVENT_RING_MAX_BYTES`. Each topic entry also costs the budget a fixed amount. Past the budget the globally oldest events are evicted, and a topic left empty with no subscriber is dropped, so neither the retained bytes nor the number of topics can grow the host's memory without bound. A topic's broadcast channels are created on subscribe and released when its last subscriber leaves; their memory is not part of this budget (evicting rings would not free it) and is bounded instead by `RESTACT_MAX_SSE_STREAMS`, so leave that cap set. A verb may publish to a topic of at most 1024 bytes. A positive whole number of bytes; any other value refuses to start. |
 | `RESTACT_DISABLE_SCHEDULES` | *(off)* | Kills the schedule timer: schedule registration answers `501` and the `schedules` discovery token is omitted. Set `1`/`true`/`on`/`yes` (trimmed, case-insensitive). Topic subscriptions are switched off by `RESTACT_DISABLE_EVENTS`, not by this. |
 | `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` | `10` | Registration floor for a schedule's `intervalSeconds`. A value that does not parse as a whole number falls back to the default. |
 | `RESTACT_MAX_SCHEDULES` | `32` | Per-tenant cap on live schedule registrations. |
@@ -531,7 +535,8 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   execute-policy-gated action invocation stay open. With no auth configured the deployment is
   intentionally open.
 - **Quotas.** Per-tenant fuel/call caps, fail-closed — lifetime cumulative, or a per-window
-  budget with `RESTACT_QUOTA_WINDOW_SECS`.
+  budget with `RESTACT_QUOTA_WINDOW_SECS`. `RESTACT_QUOTA_OBJECTS` caps the objects each owner
+  holds; with no auth configured all callers share one anonymous count.
 - **Composition safety.** Declared call graph, single shared budget, depth/fan-out/cycle bounds,
   attenuation.
 - **Process isolation.** `RESTACT_ISOLATION=process` runs each request in a worker subprocess for
@@ -669,38 +674,25 @@ and the others are deleted with a warning. `DELETE` by the canonical route remov
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
 disables lifecycle hooks (`RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks).
 
-<!-- site:omit -->
+Seed your collection roots (`ws` for `ws/{id}:…`) with an operator credential before users can reach the port. The first writer owns a root that does not exist yet, and the owner of a root may define verbs that resolve on every entity beneath it.
 
-The authenticated-host default of `strict` closes the non-root case; it protects only ancestors that already exist, so create every collection root (`ws` for `ws/{id}:…`) before users reach the host.
-
-<!-- /site:omit -->
-
-Seed your collection roots (`ws` for `ws/{id}:…`) with an operator credential before users can reach the port.
-
-Two consequences to plan for before switching a live deployment to a coupled mode:
+Three consequences to plan for before switching a live deployment to a coupled mode:
 
 1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first**.
 2. The gate reads `$owner`, **not** the object's `$policy`: granting someone `write` on an object
    (directly or through a governed anchor) does not let them define verbs on it.
+3. Creating an object under an existing collection root accepts that root owner's verbs, accessors and
+   hooks for it. A create that would sit above objects or verb definitions owned by someone else is
+   refused `409` (`ancestor-claim`) unless one of the `RESTACT_ADMIN_REOWN` subjects makes it directly
+   with `X-Restact-Operator-Exempt: ancestor-claim`.
 
-<!-- site:omit -->
-
-A third consequence, for maintainers: **collection roots are land-grabbable.** The data plane is
-first-writer-owns, so on a fresh auth host any authenticated caller can `PUT /v1/ws` and own the root
-every entity hangs under, and that owner may then define wildcard verbs which resolve on *every*
-principal's entity. Seed your roots, credentialed, **before** users can
-reach the port.
-
-<!-- /site:omit -->
-
-<!-- site:omit -->
-
-Still open in every mode: an entity's owner may deploy a more-specific verb that shadows an inherited
-one *on their own object*. Because verbs are run-as-caller, on a **shared** object that substituted
-code executes with each visitor's authority. Deploy engine verbs `?runs_as=owner` where that matters, and treat verb output as
-untrusted at the client.
-
-<!-- /site:omit -->
+An object's owner may deploy a more specific verb that takes precedence over an inherited one on that
+object. Verbs run as the caller, so a visitor who invokes a verb on someone else's object runs code that
+object's owner chose, with the visitor's authority. Deploying the inherited verb with `?runs_as=owner`
+does not change this, because the owner's verb is a separate definition. Treat verb output as untrusted
+at the client. A visitor who only needs to read can use a short-lived read-only
+[path-scoped token](http-api.md#schedules-subscriptions-and-tokens) where the host offers one: it reads
+the stored representation and never runs a verb or an accessor.
 
 ## Production checklist
 
@@ -728,6 +720,8 @@ Before exposing a host beyond localhost:
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set (denial-of-wallet defense), plus
       `RESTACT_QUOTA_WINDOW_SECS` on any long-running host — without it the caps are lifetime
       cumulative and every active tenant eventually trips permanently.
+- [ ] `RESTACT_QUOTA_OBJECTS` set (for example `10000`) when the deployment accepts writes from
+      untrusted principals. It needs authentication to be per-user; without it all callers share one count.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS`
       reviewed for your load.
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
