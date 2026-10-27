@@ -1,9 +1,8 @@
-//! restact#486 (T10a): `restact deploy --lib FILE` (repeatable), the replacement for
-//! `deploy-verb.sh --lib`. Each lib, in the order given, is followed by one `\n`, then the source;
+//! restact#486 (T10a): `restact deploy --lib FILE` (repeatable): script libraries are sent ahead of the
+//! source. Each lib, in the order given, is followed by one `\n`, then the source;
 //! script tiers have no module system server-side, so the upload is the concatenation.
 //!
 //! Drives the real binary against a request-capturing mock host and checks the exact body sent.
-//! Expected to fail until `--lib` exists (clap refuses the unknown flag, exit 2, no request).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use restact::testing::{json_reply, mock_router, MockHost};
@@ -166,4 +165,48 @@ async fn lib_with_a_wasm_file_exits_2_and_sends_nothing() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("script tiers only"), "{err}");
     assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn libs_and_source_together_over_max_bytes_exit_2_and_send_nothing() {
+    let w = Work::new("combined-over");
+    let a = w.file("a.js", b"var A = 1234567;"); // 16 bytes
+    let src = w.file("v.js", b"function f() {}"); // 15 bytes: each file fits 20, the pair does not
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &a, &src],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--max-bytes"), "{err}");
+    assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combined_body_of_exactly_max_bytes_is_sent() {
+    let w = Work::new("combined-exact");
+    // The cap also bounds the discovery response (about 5 KB), so the limit sits above that.
+    let a = w.file("a.js", &vec![b'a'; 3000]);
+    let src = w.file("v.js", &vec![b'b'; 2999]); // 3000 + 1 + 2999 = 6000
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--lib", &a, &src],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let up = uploads(&h);
+    assert_eq!(up.len(), 1, "{up:?}");
+    assert_eq!(up[0].body.len(), 6000);
 }
