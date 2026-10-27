@@ -516,48 +516,29 @@ impl WasmtimeExecutor {
         from: &str,
         to: &str,
     ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
-        // A point read of the one record. A read error is reported, never skipped as "absent".
-        let mut rec = match self.store.deployment(route) {
-            Ok(Some(r)) => r,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(DeployError::Io(format!("could not read the deployment record: {e}")))),
-        };
-        if rec.owner != from {
-            return None;
+        use crate::reown::RecordMove;
+        match crate::reown::reown_verb_record(self.store.as_ref(), route, from, to) {
+            RecordMove::NotSelected => None,
+            RecordMove::Refused(e) => Some(Err(e)),
+            // The write was attempted: reload this node's registry from the store and tell peers,
+            // so the registry and the store agree and a retry moves the verb. (`reload_route` is
+            // best-effort: it keeps the old entry if the store read fails.)
+            RecordMove::Uncertain(e) => {
+                self.reload_route(route);
+                self.ctx.coordinator.notify_registry_change(route);
+                Some(Err(e))
+            }
+            RecordMove::Moved { record, blob, outcome } => {
+                if let Err(e) = self.index_record(&record, &blob) {
+                    self.reload_route(route);
+                    self.ctx.coordinator.notify_registry_change(route);
+                    return Some(Err(e));
+                }
+                // Tell peer nodes to reload this route (ADR-0050).
+                self.ctx.coordinator.notify_registry_change(route);
+                Some(Ok(outcome))
+            }
         }
-        // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
-        // leave the store and this node's registry disagreeing.
-        let bytes = match self.store.get_blob(&rec.sha256) {
-            Ok(Some(b)) => b,
-            Ok(None) => return Some(Err(DeployError::Io("code blob missing".into()))),
-            Err(e) => return Some(Err(DeployError::Io(format!("could not read the code blob: {e}")))),
-        };
-        let outcome = crate::executors::ReownVerbOutcome::for_record(&rec);
-        rec.owner = to.to_string();
-        rec.runs_as_owner = false;
-        rec.invoker_grant = false;
-        rec.paused = outcome.paused;
-        // ADR-0111 D8 item 5: the stamp binds authority the verb no longer lends
-        // (`runs_as` is off and the hook is paused); keeping it would leave a
-        // `boundVia` naming `from`'s actor on `to`'s verb.
-        rec.delegation.stamp = None;
-        // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
-        // commit and then error, e.g. a lost COMMIT ack). Reload this node's registry from the
-        // store and tell peers, so the registry and the store agree and a retry moves the verb.
-        // (`reload_route` is best-effort: it keeps the old entry if the store read fails.)
-        if let Err(e) = self.store.put_deployment(&rec) {
-            self.reload_route(route);
-            self.ctx.coordinator.notify_registry_change(route);
-            return Some(Err(DeployError::Io(e.to_string())));
-        }
-        if let Err(e) = self.index_record(&rec, &bytes) {
-            self.reload_route(route);
-            self.ctx.coordinator.notify_registry_change(route);
-            return Some(Err(e));
-        }
-        // Tell peer nodes to reload this route (ADR-0050).
-        self.ctx.coordinator.notify_registry_change(route);
-        Some(Ok(outcome))
     }
 
     /// Verb descriptors for the discovery document.

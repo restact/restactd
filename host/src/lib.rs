@@ -41,6 +41,7 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod reown;
 mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
@@ -154,6 +155,8 @@ mod hook_read_gate_tests;
 mod publish_integrity_tests;
 #[cfg(test)]
 mod admin_reown_tests;
+#[cfg(test)]
+mod reown_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
