@@ -100,7 +100,7 @@ The reference host's behaviour, covered by tests on both executor backends:
   longer provides gets one `verb-unlinkable:` operator line. The verb stays listed in discovery.
 - **Call.** A stored verb that no longer links answers `500` `verb-unlinkable`, naming the deployed
   route pattern and the import; no guest code runs. The failure is remembered per component hash,
-  so later calls neither load nor link it again. ADR-0128 records the details, including how a
+  so later calls neither load nor link it again. ADR-0130 records the details, including how a
   process-isolation worker reports the failure to its parent.
 - **Script verbs.** A script verb's record names the runner blob it was deployed with, so a stored
   JavaScript or Python verb keeps its old runner. After a breaking change that runner fails to link

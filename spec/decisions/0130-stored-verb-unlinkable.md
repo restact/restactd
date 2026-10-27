@@ -7,7 +7,7 @@ summary: >-
   component hash, logged once per route and hash as an operator line, and discovery is unchanged. A
   worker can report it only through a host-typed wire field.
 ---
-# ADR-0128 — A stored verb that no longer links answers 500 `verb-unlinkable` (restact#626)
+# ADR-0130 — A stored verb that no longer links answers 500 `verb-unlinkable` (restact#626)
 
 Accepted 2026-10-27 (Chris approved the 500 and the rule). Driven by restact#626, the second
 follow-up of [ADR-0116](0116-wit-freeze-scope.md) D4; the first, #625, refuses a component that
