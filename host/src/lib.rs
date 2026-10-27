@@ -144,6 +144,9 @@ mod paused_hook_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 mod hook_read_gate_tests;
+/// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
+#[cfg(test)]
+mod publish_integrity_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]

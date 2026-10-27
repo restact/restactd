@@ -171,7 +171,7 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
         stream.write_all(req.as_bytes()).expect("write SSE subscribe request");
         subs.push(stream);
     }
-    let publish_js = r#"function invoke(i){ publish("c9b4b", "onChange", "{}"); return "ok"; }"#;
+    let publish_js = r#"function invoke(i){ publish("c9b4b", "invalidate", "{}"); return "ok"; }"#;
     assert_eq!(deploy_js(&host, who, "c9b4pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
     let kick = call(&host, "POST", "/v1/c9b4pub:kick", who, None, "x");
     assert_eq!(kick, 200, "kick publish on topic B: {kick}");
@@ -271,7 +271,7 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
         .header("Content-Type", "application/json")
         .send(r#"{"target":"c9b5target:kick","topic":"c9b5topic"}"#);
     assert_eq!(c7a_host::status_of(sub_resp), 201, "register subscription");
-    let publish_js = r#"function invoke(i){ publish("c9b5topic", "onChange", "{}"); return "ok"; }"#;
+    let publish_js = r#"function invoke(i){ publish("c9b5topic", "invalidate", "{}"); return "ok"; }"#;
     assert_eq!(deploy_js(&a, who, "c9b5pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
     let kick = call(&a, "POST", "/v1/c9b5pub:kick", who, None, "x");
     assert_eq!(kick, 200, "kick publish (drives the subscription): {kick}");

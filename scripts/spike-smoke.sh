@@ -1010,6 +1010,26 @@ else
 fi
 # ---- END delegated tokens ---------------------------------------------------------------
 
+# ---- Events: a verb publishes only on topics it has authority over, and every frame says who published it ----
+say "Events: publisher stamp and reserved names (restact#311)"
+if [ -f "$RUNNER" ]; then
+  EVPUB='function invoke(i){ var a = JSON.parse(i); publish("evsmk/t", a.n, a.d); return "ok"; }'
+  check_code "deploy evsmk:pub (js action) -> 201" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$EVPUB" "$B/v1/modules?verb=evsmk:pub&kind=action&lang=text/javascript&$WALL"
+  check_code "create the topic object -> 204" 204 -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' "$B/v1/evsmk/t"
+  check_code "a verb publishing ping -> 200" 200 -X POST -d '{"n":"ping","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a forged onDelete is refused -> 403" 403 -X POST -d '{"n":"onDelete","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a name with a newline is refused -> 422" 422 -X POST -d '{"n":"a\nb","d":"{}"}' "$B/v1/evsmk:pub"
+  check_code "a verb publishing a non-object payload is refused -> 422" 422 -X POST -d '{"n":"ping","d":"[]"}' "$B/v1/evsmk:pub"
+  EVS="$(curl -gsN -m 3 -H 'Accept: text/event-stream' "$B/v1/evsmk/t" 2>/dev/null || true)"
+  case "$EVS" in *"event: ping"*) ok "events: the ping frame is on the stream (the stream is live)";; *) bad "events: no ping frame (got: $EVS)";; esac
+  case "$EVS" in *'"$publisher":{"kind":"verb","verb":"evsmk:pub"}'*) ok "events: a verb's frame carries its route pattern";; *) bad "events: no verb stamp (got: $EVS)";; esac
+  case "$EVS" in *'event: onCreate'*'"$publisher":{"kind":"host"}'*) ok "events: the PUT's onCreate frame carries the host stamp";; *) bad "events: no host stamp on onCreate (got: $EVS)";; esac
+  case "$EVS" in *"event: onDelete"*) bad "events: a forged onDelete reached the stream";; *) ok "events: the forged onDelete never reached the stream";; esac
+else
+  skip_or_fail "events publisher stamp — JS runner unavailable (run scripts/build-js-runner.sh)"
+fi
+
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
