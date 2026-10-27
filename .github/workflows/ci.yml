@@ -31,7 +31,7 @@
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
 #                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
-#                              restact-mcp bridge suites (`make mcp-black-box`, only when `mcp` is true).
+#                              `restact mcp` bridge suites (`make mcp-black-box`, only when `mcp` is true).
 #   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
@@ -48,9 +48,9 @@
 # cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
 #
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
-# formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
-# every file). clippy is the enforced style/lint gate. Reformatting is a separate
-# deliberate decision, not a CI gate.
+# formatted (rustfmt.toml sets disable_all_formatting; default rustfmt would rewrite
+# ~every function in every file). clippy is the enforced style/lint gate. Reformatting
+# is a separate deliberate decision, not a CI gate.
 
 name: CI
 
@@ -68,13 +68,12 @@ on:
 permissions:
   contents: read
 
-# A new push to the same ref cancels the in-flight run, main included (Chris, 2026-10-17): the
-# five heavy jobs share ONE arc-restact runner and take ~60 min end to end, so a run that is
-# already superseded only delays the one that matters. The cost is that a main push can be
-# cancelled by the next merge before it finishes; the latest main commit always runs to the end.
+# A new push to a PR branch cancels that branch's in-flight run. A main run always finishes
+# (Chris, 2026-10-27): a merge waits behind it, and a newer merge replaces the waiting run, so
+# every merge's code is checked by a completed run, at a cost of at most one extra run per burst.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -188,6 +187,8 @@ jobs:
         run: make quickjs-watch-selftest
       - name: persistent workdir self-test
         run: make ci-workdir-test
+      - name: bootstrap static check
+        run: make bootstrap-test
       - name: docker release-version static check
         run: make docker-release-version-test
       # Last on purpose: an ADR typo must never hide the guard results above.
@@ -487,11 +488,11 @@ jobs:
       # black-box coverage of the egress surface.
       - name: mediated egress (ADR-0094) black-box suite
         run: bash scripts/egress-test.sh
-      # restact-mcp (the MCP bridge, vendored at mcp/): thirteen milestone black-box suites (m0..m10)
+      # `restact mcp` (the MCP bridge, cli/src/mcp/): fourteen milestone black-box suites (m0..m11)
       # driving the bridge as an MCP client over stdio against a real host. Needs the
       # JS runner (already built above) since every suite deploys JavaScript verbs;
       # jq is preinstalled on ubuntu-latest.
-      - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
+      - name: mcp bridge black-box suites (cli/scripts/mcp/m0..m11)
         if: ${{ needs.classify.outputs.mcp != 'false' }}
         run: make mcp-black-box
       - name: cpu throttling probe (end)
@@ -515,8 +516,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install shellcheck and PyYAML
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck python3-yaml
+      - name: Install shellcheck (pinned like mise.toml)
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: shellcheck@0.11.0
+      - name: Install PyYAML
+        run: sudo apt-get update -q && sudo apt-get install -y -q python3-yaml
       - name: plugins-check
         run: make plugins-check
 
@@ -663,7 +668,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

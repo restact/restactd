@@ -130,7 +130,7 @@ fn restact_status(code: &str) -> StatusCode {
         // amendment, 2026-08-08): the level/feature is not admitted, same
         // family as `unsupported-feature`.
         "unsupported-consistency" => StatusCode::NOT_IMPLEMENTED,     // 501
-        "conflict" | "property-final" => StatusCode::CONFLICT,        // 409
+        "conflict" | "property-final" | "ancestor-claim" => StatusCode::CONFLICT, // 409
         "precondition-failed" => StatusCode::PRECONDITION_FAILED,     // 412 (If-Match)
         "not-found" => StatusCode::NOT_FOUND,                          // 404
         // ADR-0087 R5: the mediated secrets mount's backend was unreachable.

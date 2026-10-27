@@ -252,6 +252,10 @@ impl WasmtimeExecutor {
             // unconditional first-writer-owns, byte-identical to before this ADR.
             // The same env reaches the isolation worker (not stripped at spawn).
             governed_creation: governed_creation_from_env(),
+            // The ancestor-creation guard (restact#292): a server overrides this with its
+            // computed value; an isolation worker sets the one its parent handed it
+            // (`run_worker`). The constructor reads no environment variable for it.
+            ancestry_guard: crate::ancestry_guard::AncestryGuard::Off,
             // ADR-0087 D3: the secrets mount PATTERN, read from the SAME env pair
             // (both-or-neither) in the parent and a RESTACT_ISOLATION=process
             // worker — mirrors `governed_creation` above. The backend handle
@@ -383,6 +387,9 @@ impl WasmtimeExecutor {
     // Driven by the PostgreSQL deployment listener; unused in a default build.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_route(&self, route: &str) {
+        // Reconciles run one at a time; the floor is taken before the store read, so anything
+        // this node writes or removes after it is newer than the read.
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         // Indexed single-row fetch (review P-H1): a per-route reload must not full-table-
         // scan `deployments` once per node per deploy.
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
@@ -402,23 +409,34 @@ impl WasmtimeExecutor {
         };
         match rec {
             Some(rec) => {
-                self.index_one(&rec, &mut BlobMemo::new());
+                self.ctx.registry.with_floor(floor, || self.index_one(&rec, &mut BlobMemo::new()));
             }
             None => {
                 // Removed on the peer → drop locally (exact pattern, not an ancestor walk).
                 let (object_path, verb) = split_route(route);
-                self.ctx.registry.remove_exact(object_path, verb);
+                self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
             }
         }
     }
 
     /// Full registry reconcile from the durable store (ADR-0050): re-index every stored
     /// deployment and DROP any in-memory entry the store no longer has. Run by the
-    /// deployment listener on each (re)connect, so a NOTIFY missed during a disconnect
-    /// can't leave a route permanently stale (the control-plane analogue of the event
-    /// catch-up drain).
+    /// deployment listener on each (re)connect and periodically, so a NOTIFY missed
+    /// during a disconnect can't leave a route permanently stale (the control-plane
+    /// analogue of the event catch-up drain).
+    ///
+    /// Reconciles are serialized, so a snapshot is never older than an earlier reconcile's
+    /// result. Read-your-writes: the snapshot is older than anything this node writes or removes
+    /// while the reconcile runs. An entry written after the snapshot began (see
+    /// `Registry::mark`) is neither replaced nor dropped, a removal made after it is not undone
+    /// (the registry keeps a tombstone until the next reconcile), and a drop candidate is
+    /// re-checked against the store. A verb that is in the store is never dropped.
+    /// Per tick this reads the deployments table once, plus one indexed single-row read per
+    /// registry entry the snapshot lacks, plus each distinct changed code blob once, however many
+    /// records point at it (a record whose registered code is unchanged reads none).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub fn reload_all(&self) {
+        let (_reconcile, floor) = self.ctx.registry.begin_reconcile();
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
@@ -434,20 +452,45 @@ impl WasmtimeExecutor {
             Err(_) => return, // unreachable: the Worker role never writes
         };
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
-        // Drop entries the store no longer carries (a peer removed them during a gap).
+        // Drop entries the store no longer carries (a peer removed them during a gap), each
+        // re-checked against the store with an indexed single-row read first.
         for d in self.ctx.registry.descriptors() {
-            if !want.contains(&d.route) {
-                let (object_path, verb) = split_route(&d.route);
-                self.ctx.registry.remove_exact(object_path, verb);
+            let (object_path, verb) = split_route(&d.route);
+            if want.contains(&d.route) || !self.ctx.registry.exists_exact_uploaded(object_path, verb) {
+                continue; // in the store, or a native default (never stored)
+            }
+            match self.store.deployment(&crate::registry::canonical_route(&d.route)) {
+                Ok(None) => {
+                    self.ctx.registry.remove_exact_unless_newer(object_path, verb, floor);
+                }
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    let route = crate::egress::escape_field(&d.route);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
+                        "warning: registry reconcile kept '{route}': store re-check failed: {e}"
+                    );
+                }
             }
         }
         let mut blobs = BlobMemo::new();
         for rec in &recs {
-            self.index_one(rec, &mut blobs);
+            self.ctx.registry.with_floor(floor, || self.index_one(rec, &mut blobs));
         }
     }
 
-    /// Index a single deployment record into the registry: read its blob, index it, and
+    /// Record, for a component verb, a stored import naming an interface the host no longer
+    /// defines. The stored import NAMES alone show it; no compile is needed.
+    fn note_if_unlinkable(&self, rec: &DeploymentRecord) {
+        if rec.source_sha256.is_none() {
+            if let Some(import) = undefined_host_interface(&rec.imports) {
+                self.ctx.note_unlinkable_at_boot(&rec.sha256, &rec.route, &import);
+            }
+        }
+    }
+
+    /// Index a single deployment record into the registry: read its blob (unless the registered
+    /// entry already runs this code, which needs no read), index it, and
     /// (for a source-language verb) ensure its interpreter runtime is registered. The
     /// per-record core shared by startup ([`load_from_store`](Self::load_from_store)) AND
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
@@ -457,40 +500,59 @@ impl WasmtimeExecutor {
         // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
         // 201) -- escaped once for all three rehydration warnings below.
         let route_esc = crate::egress::escape_field(&rec.route);
-        let indexed = match blobs.get(self.store.as_ref(), &rec.sha256) {
-            Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
-                Ok(()) => {
-                    // The stored import NAMES alone show a removed interface; no compile needed.
-                    if rec.source_sha256.is_none() {
-                        if let Some(import) = undefined_host_interface(&rec.imports) {
-                            self.ctx.note_unlinkable_at_boot(&rec.sha256, &rec.route, &import);
-                        }
+        let warn_key = format!("{}|{}", rec.route, rec.sha256);
+        // A record whose registered entry already runs this code needs no blob read: the code
+        // was read and checked when that entry was indexed, and only the record's other fields
+        // (policy, limits, properties) can differ.
+        let (object_path, verb) = split_route(&rec.route);
+        let same_code = self.ctx.registry.uploaded_sha(object_path, verb).as_deref() == Some(rec.sha256.as_str());
+        let indexed = if same_code {
+            let ok = self.index_record_checked(rec, true).is_ok();
+            if ok {
+                self.note_if_unlinkable(rec);
+            }
+            ok
+        } else {
+            match blobs.get(self.store.as_ref(), &rec.sha256) {
+                Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
+                    Ok(()) => {
+                        // The stored import NAMES alone show a removed interface; no compile needed.
+                        self.note_if_unlinkable(rec);
+                        true
                     }
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                        "warning: skip '{}': {e:?}", route_esc
-                    );
+                    Err(e) => {
+                        if self.ctx.registry.warn_first(warn_key.clone()) {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                "warning: skip '{}': {e:?}", route_esc
+                            );
+                        }
+                        false
+                    }
+                },
+                Ok(None) => {
+                    if self.ctx.registry.warn_first(warn_key.clone()) {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: blob {} missing for '{}'", rec.sha256, route_esc
+                        );
+                    }
                     false
                 }
-            },
-            Ok(None) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: blob {} missing for '{}'", rec.sha256, route_esc
-                );
-                false
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "warning: blob read failed for '{}': {e}", route_esc
-                );
-                false
+                Err(e) => {
+                    if self.ctx.registry.warn_first(warn_key.clone()) {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: blob read failed for '{}': {e}", route_esc
+                        );
+                    }
+                    false
+                }
             }
         };
+        if indexed {
+            self.ctx.registry.warned_clear(&warn_key);
+        }
         // A source verb's runtime is registered by every node at startup, but re-affirm it
         // from the record (idempotent) so a reload is self-contained (a process-isolation
         // worker never runs bootstrap; a restart whose runner file is gone still has the

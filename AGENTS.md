@@ -3,13 +3,13 @@
 **`CLAUDE.md` is this repository's authority.** It carries the toolchain gotchas, the threat model,
 the WIT-package and discovery-gating rules, the port and process cautions, and the
 orchestration model. Read it first, follow it over anything below, and do not treat this file as a
-summary of it — nothing in CLAUDE.md is restated here, deliberately. (`mcp/CLAUDE.md` adds the
-restact-mcp bridge's own rules.)
+summary of it — nothing in CLAUDE.md is restated here, deliberately. (`cli/CLAUDE.md` adds the
+`restact mcp` bridge's own rules.)
 
 This file exists only so non-Claude agents pick up the Graft section below.
 
 **What Graft can and cannot see in this repo:** the graph is built by tree-sitter from
-`.rs`/`.js`/`.ts`/`.py` sources only. Shell scripts (`scripts/*.sh`, `mcp/scripts/*.sh` — every
+`.rs`/`.js`/`.ts`/`.py` sources only. Shell scripts (`scripts/*.sh`, `cli/scripts/mcp/*.sh` — every
 black-box suite), Markdown (the ADRs in `spec/decisions/`, and `docs/`), the WIT
 contract (`wit/*.wit`), the OpenAPI/x-restact schema (`openapi/`), the `Makefile` and the CI
 workflows are **not parsed** — a "no hits" result over that material means *unindexed*, not
@@ -19,7 +19,7 @@ workflows are **not parsed** — a "no hits" result over that material means *un
 hand-authored concept nodes — `restact-execution-engine`, `capability-confinement`,
 `executor-backends`, `discovery-gated-features`, `http-surface`, `mcp-bridge` — carry the
 seams the wiring graph cannot see (the WIT import boundary into guest code, the worker-subprocess
-wire, restact-mcp's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
+wire, the `restact mcp` bridge's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
 `graft ask` ranks them (tagged `[concept]`); `graft grep` does not search them. Use
 `callers`/`grep`/`skeleton` for symbols and call edges, the concept nodes for architecture, and
 CLAUDE.md and `spec/decisions/` as the authority.

@@ -65,7 +65,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + `event.publish` + subscriptions inert); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
+| `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
@@ -115,7 +115,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
-| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root; `restactd restore --from <snapshot>` restores one into a stopped host). |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |
@@ -148,6 +148,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
+| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
 
 ## Secrets (ADR-0087; OpenBao needs `--features openbao`)

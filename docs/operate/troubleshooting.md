@@ -138,7 +138,7 @@ If you do send a token and still get `401`, the body says why:
 {"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
 ```
 
-Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. A token that fails verification is rejected with `401`.
+Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. Custom routes give a token that fails verification the same `401` as `/v1`; it is never served as anonymous.
 
 ### `409 object-binding` when deploying a verb
 

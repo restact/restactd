@@ -88,7 +88,7 @@ test('context: persons and externals appear when their sources exist', () => {
 test('context: externals and agent vanish when their source is absent', () => {
   const d = variant((r) => {
     rm(r, 'host/src/pg'); rm(r, 'host/src/oidc.rs'); rm(r, 'host/src/egress.rs');
-    rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml'); rm(r, 'mcp');
+    rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml'); rm(r, 'cli/src/mcp');
   });
   const dsl = gen(d);
   for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'mcp']) {
@@ -262,7 +262,7 @@ test('edges naming a module that is not on disk are ignored', () => {
 
 test('views: exact key set', () => {
   assert.deepEqual(viewKeys(gen(FULL)).sort(), [
-    'BridgeComponents', 'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
+    'BridgeComponents', 'ClientCoreComponents', 'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
     'HostExecutionEngine', 'HostExecutorBackends', 'HostHttpSurface', 'HostSupport', 'SystemContext',
   ]);
 });
@@ -310,24 +310,18 @@ test('a group over 12 members splits into numbered views by sorted module name',
   assert.ok(!viewKeys(dsl).includes('HostSupport'));
 });
 
-test('restact-mcp components come from mcp/src', () => {
+test('restact mcp components come from cli/src/mcp, without the module root', () => {
   const dsl = gen(FULL);
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();
-  assert.deepEqual(names, ['client', 'main', 'tools']);
-  assert.match(dsl, /mcp\.bridge\.main -> mcp\.bridge\.tools "uses"(?: "" "Minor")?$/m);
+  assert.deepEqual(names, ['client', 'tools']);
   assert.match(dsl, /mcp\.bridge\.tools -> mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
 });
 
-test('client core: with cli/, the bridge builds on the core and still calls the host itself', () => {
-  const d = variant((r) => {
-    fs.mkdirSync(path.join(r, 'cli/src'), { recursive: true });
-    fs.writeFileSync(path.join(r, 'cli/Cargo.toml'), '[package]\nname = "fixture-restact"\nversion = "0.1.0"\n\n[workspace]\n');
-    for (const f of ['lib', 'testing', 'route', 'host']) fs.writeFileSync(path.join(r, `cli/src/${f}.rs`), `//! The ${f} module.\n`);
-  });
-  const dsl = gen(d);
+test('client core: the bridge builds on the core and still calls the host itself', () => {
+  const dsl = gen(FULL);
   const m = /^\s*core = container/m.exec(dsl);
-  assert.deepEqual(comps(block(dsl, m.index)).map((c) => c.name).sort(), ['host', 'route']);
+  assert.deepEqual(comps(block(dsl, m.index)).map((c) => c.name).sort(), ['host', 'route'], 'the bridge module and lib.rs are not core components');
   assert.match(dsl, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" "HTTP"$/m);
   assert.match(dsl, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
   assert.match(dsl, /^\s*mcp\.bridge -> cli\.core\.host "Makes its HTTP calls through" "Rust crate"$/m);
@@ -335,19 +329,14 @@ test('client core: with cli/, the bridge builds on the core and still calls the 
   assert.ok(viewKeys(dsl).includes('ClientCoreComponents'));
   assert.doesNotMatch(viewBody(dsl, 'ClientCoreComponents'), /exclude/, 'core edges are never hidden as Minor');
   assert.match(viewBody(dsl, 'SystemContext'), /^\s*include agent$/m, 'the agent is shown beside the bridge');
-  assert.match(viewBody(gen(FULL), 'SystemContext'), /^\s*include agent$/m);
-  const noHost = variant((r) => {
-    fs.mkdirSync(path.join(r, 'cli/src'), { recursive: true });
-    fs.writeFileSync(path.join(r, 'cli/Cargo.toml'), '[package]\nname = "fixture-restact"\nversion = "0.1.0"\n\n[workspace]\n');
-    fs.writeFileSync(path.join(r, 'cli/src/route.rs'), '//! The route module.\n');
-  });
+  const noHost = variant((r) => rm(r, 'cli/src/host.rs'));
   const nh = gen(noHost);
   assert.match(nh, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
   assert.doesNotMatch(nh, /cli\.core\.host/, 'no edge to a host module the core does not have');
-  const plain = gen(FULL);
-  assert.match(plain, /^\s*mcp\.bridge -> restactd\.host "Calls verbs" "HTTP"$/m);
-  assert.doesNotMatch(plain, /cli\.core/);
-  assert.ok(!viewKeys(plain).includes('ClientCoreComponents'));
+  const noBridge = gen(variant((r) => rm(r, 'cli/src/mcp')));
+  assert.match(noBridge, /^\s*cli = softwareSystem/m);
+  assert.doesNotMatch(noBridge, /mcp\.bridge|agent/);
+  assert.ok(!viewKeys(noBridge).includes('BridgeComponents'));
 });
 
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
@@ -377,7 +366,7 @@ test('deterministic and sorted', () => {
 test('missing required sources: exit 2 naming the path', () => {
   for (const [rmPath, needle] of [
     ['README.md', 'README.md'], ['host/Cargo.toml', 'host/Cargo.toml'], ['host/src', 'host/src'],
-    ['docs/graft-concepts', 'graft-concepts'], ['mcp/src', 'mcp/src'],
+    ['docs/graft-concepts', 'graft-concepts'],
   ]) {
     const d = variant((r) => rm(r, rmPath));
     const r = cli('--root', d, '--wiring', path.join(d, 'wiring.json'), '--stdout');

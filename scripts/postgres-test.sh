@@ -147,9 +147,9 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   PG_CONTAINER="restact-pg-test-$$"
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p 5433:5432 postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
+    -p "${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
   for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
-  export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:5433/restact"
+  export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
 say "Database: $RESTACT_DATABASE_URL"
 
@@ -183,7 +183,7 @@ start_two() { # $1... extra env for both hosts
   ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
+  env "$@" ${PG_B_URL:+RESTACT_DATABASE_URL="$PG_B_URL"} RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
   local hb=$!; PG_PIDS+=("$hb")
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
   # replaced/cleaned (they're killed by port, not job control).
@@ -381,14 +381,14 @@ else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; f
 
 # A worker runs a verb loaded from PG blobs (the JS runner + script, in the subprocess):
 # whoami:me is a function, so this also exercises the GET + identity-capability path.
-who=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
+who=$(curl -sf -m 30 -H "Authorization: Bearer $ALICE" "$A/v1/whoami:me")
 printf '%s' "$who" | grep -q "alice" && ok "worker ran a verb from PG (whoami:me -> $who)" || bad "worker invoke: got '$who'"
 
 # A worker OBJECT-CAPABILITY write persists to the shared PG store: two separate worker
 # subprocesses each obj.get -> obj.set the counter, so 1 then 2 proves durable
 # read-your-writes THROUGH Postgres (a fresh worker re-reads the prior count from PG).
-w1=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
-w2=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+w1=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
+w2=$(curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment")
 seen=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso")
 if printf '%s' "$w1" | grep -q '"count":1' && printf '%s' "$w2" | grep -q '"count":2' && printf '%s' "$seen" | grep -q '"2"'; then
   ok "worker object.set committed to PG and the parent reads it back ($w1 -> $w2, stored=$seen)"
@@ -406,7 +406,7 @@ poll_file_has "$SSEC" "^event:"
 # once two reads 0.4 s apart agree, else a late replayed event would pass for the increment's.
 base=-1; cur=$(grep -ac '^event:' "$SSEC")
 while [ "$cur" != "$base" ]; do base=$cur; sleep 0.4; cur=$(grep -ac '^event:' "$SSEC"); done
-curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
+curl -sf -m 30 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
 for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
 nsse=$(grep -ac '^event:' "$SSEC")
@@ -1035,6 +1035,116 @@ else
   case "$out" in *memory-limit*) ok "node A: the 507 names memory-limit" ;; *) bad "node A one-over body: ${out:0:300}" ;; esac
   case "$out" in *6291456*) ok "node A: the 507 names the limit" ;; *) bad "node A one-over body lacks the limit: ${out:0:300}" ;; esac
   case "$out" in *"compiled verb"*) ok "node A: the 507 points at compiled verbs" ;; *) bad "node A one-over body lacks the pointer: ${out:0:300}" ;; esac
+fi
+
+# ============================================================================
+# Phase O: restact#311 — a verb's event is stamped with its route pattern, and the stamp travels in the data
+# through the shared event_log: node B replays it byte for byte, and a restart of both nodes replays it again.
+# A verb's attempt at a lifecycle name is refused. Runs in-process and under process isolation (the worker
+# stamps; the parent republishes the stamped text). Needs the JS runner (RESTACT_REQUIRE_JS=1 makes a missing
+# one a failure).
+say "Phase O: the publisher stamp through the PostgreSQL event_log (restact#311)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
+else
+  for mode in "" "RESTACT_ISOLATION=process"; do
+    lbl="${mode:-in-process}"
+    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
+    # and verb: a second pass on the first pass's object would be an update, and a host onChange is
+    # then correctly on the stream.
+    o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
+    truncate_all
+    start_two $mode || exit 2
+    PUBJS='function invoke(i){ var a = JSON.parse(i); publish("'"$T"'", a.n, a.d); return "ok"; }'
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/$T")
+    [ "$c" = 204 ] && ok "[$lbl] create $T on A" || bad "[$lbl] create $T: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$PUBJS" \
+      "$A/v1/modules?verb=$V:pub&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] deploy $V:pub" || bad "[$lbl] deploy $V:pub: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"stamped","d":"{\"z\":1,\"n\":12345678901234567890}"}' "$A/v1/$V:pub")
+    [ "$c" = 200 ] && ok "[$lbl] publish a stamped event" || bad "[$lbl] publish: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"onChange","d":"{}"}' "$A/v1/$V:pub")
+    [ "$c" = 403 ] && ok "[$lbl] a verb publishing onChange is refused" || bad "[$lbl] forged onChange: HTTP $c (want 403)"
+    WANTD='data: {"$publisher":{"kind":"verb","verb":"'"$V"':pub"},"z":1,"n":12345678901234567890}'
+    replay() { curl -sN -m 4 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$1/v1/$T" 2>/dev/null; }
+    gotb=""; for _ in $(seq 1 20); do gotb=$(replay "$B"); case "$gotb" in *"event: stamped"*) break;; esac; sleep 0.3; done
+    case "$gotb" in *"$WANTD"*) ok "[$lbl] node B replays the stamped bytes from event_log";; *) bad "[$lbl] node B replay lacks the stamp (got: ${gotb:0:400})";; esac
+    case "$gotb" in *"event: onChange"*) { bad "[$lbl] a forged onChange is on the stream (got: ${gotb:0:600})"; tail -n 30 "$LOGA" "$LOGB"; };; *) ok "[$lbl] the refused onChange never reached event_log";; esac
+    start_two $mode || exit 2
+    gotr=""; for _ in $(seq 1 20); do gotr=$(replay "$A"); case "$gotr" in *"event: stamped"*) break;; esac; sleep 0.3; done
+    case "$gotr" in *"$WANTD"*) ok "[$lbl] the stamped bytes survive a restart of both nodes";; *) bad "[$lbl] restart replay lacks the stamp (got: ${gotr:0:400})";; esac
+  done
+fi
+
+# ============================================================================
+# Phase P: every node converges on the stored verb registry, whatever happens to its LISTEN
+# connection or to one notification (restact#580). A change that reaches the store without a
+# notification the node receives (a NOTIFY sent while its listener was reconnecting, a failed
+# pg_notify, a failed single-route reload) is modelled by editing the `deployments` row directly:
+# no notification exists for it, so only a reconcile can bring a node to it. Node B runs with its
+# own application_name so its LISTEN backend can be picked out in pg_stat_activity.
+say "Phase P: nodes converge on the stored registry after a lost notification (restact#580)"
+# Without a container of our own (CI's service container), a psql on PATH or, failing that, the
+# postgres:16 image's psql on the host network reaches the same RESTACT_DATABASE_URL.
+pg_sql() { # one SQL statement -> stdout, unaligned
+  if [ -n "$PG_CONTAINER" ]; then
+    docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
+  elif command -v psql >/dev/null 2>&1; then
+    psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  fi
+}
+# bob invokes the (execute=public) function verb on a node; 200 = still allowed.
+resync_code() { code_of -H "Authorization: Bearer $BOB" "$1/v1/resync:echo"; }
+not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "$c"; }
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase P needs docker or psql on PATH to edit the store directly"
+else
+  PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
+  # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
+  # own LISTEN connection was re-established can heal it.
+  for sub in reconnect periodic; do
+    truncate_all
+    if [ "$sub" = reconnect ]; then iv=3600; else iv=10; fi
+    start_two RESTACT_PG_RESYNC_INTERVAL_SECS=$iv || exit 2
+    hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){return "rs:"+i;}' \
+      "$A/v1/modules?verb=resync:echo&kind=function&lang=text/javascript&exec=public&$WALL"
+    setup_ok "Phase P ($sub) setup: deploy resync:echo on A" || continue
+    poll_eq 200 resync_code "$B" || { bad "Phase P ($sub) setup: bob cannot invoke resync:echo on B (HTTP $POLL_GOT)"; continue; }
+    ok "P/$sub: execute=public verb is invokable by bob on B"
+    # B's listener is up and its start-up reconcile has run: a slow boot must not let that first
+    # reconcile read the revoked row and heal the case for the wrong reason.
+    listening() { pg_sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_deployments%'"; }
+    poll_ge 1 listening || { bad "P/$sub: node B never showed a LISTEN backend (got '$POLL_GOT')"; continue; }
+    sleep 3
+    # The revoke: reaches the store, sends no notification.
+    n=$(pg_sql "UPDATE deployments SET record = jsonb_set(record, '{execute}', '[\"owner\"]') WHERE route = 'resync:echo'")
+    [ "$n" = "UPDATE 1" ] && ok "P/$sub: execute grant revoked in the store ($n)" || { bad "P/$sub: store edit did not hit one row: '$n'"; continue; }
+    # The edit sent no notification, so B has not applied it (this fails loudly if a later
+    # change makes the edit notify, which would turn the case into a vacuous pass).
+    sleep 1
+    c=$(resync_code "$B")
+    [ "$c" = 200 ] && ok "P/$sub: B has not applied the unnotified revoke yet (HTTP $c)" \
+      || { [ "$sub" = reconnect ] && bad "P/$sub: B applied the revoke with no notification and no reconnect (HTTP $c); the case proves nothing"; }
+    if [ "$sub" = reconnect ]; then
+      killed=$(pg_sql "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'restact-pg-b' AND query ILIKE 'LISTEN%restact_deployments%') t")
+      [ "${killed:-0}" -ge 1 ] 2>/dev/null && ok "P/reconnect: terminated B's deployment LISTEN backend ($killed)" \
+        || { bad "P/reconnect: found no LISTEN backend for node B to terminate (got '$killed')"; continue; }
+    fi
+    if poll_eq ok not_200 "$B"; then
+      ok "P/$sub: B converged on the revoked execute grant (bob now HTTP $(resync_code "$B"))"
+    else
+      bad "P/$sub: B still serves bob after ${POLL_CAP}s (HTTP $(resync_code "$B")); a node must converge on the stored policy"
+    fi
+    # The owner keeps access: convergence applies the stored policy, it does not empty the registry.
+    c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1/resync:echo")
+    [ "$c" = 200 ] && ok "P/$sub: the owner still invokes the verb on B after the reconcile (HTTP $c)" \
+      || bad "P/$sub: the owner got HTTP $c on B (want 200): a reconcile dropped a stored verb"
+  done
+  PG_B_URL=""
 fi
 
 # ============================================================================

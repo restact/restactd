@@ -102,7 +102,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
   `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET` · `RESTACT_ADMIN_REOWN`. One feature has no
   switch at all: `openapi-document` (`service.openapi` / `GET /openapi.json`, ADR-0054) is generated
-  and served unconditionally by the reference host — useful for a client (or the `restact-mcp` MCP
+  and served unconditionally by the reference host — useful for a client (or the `restact mcp` MCP
   bridge) enriching tool/request schemas from your deployment's live surface. Point
   `RESTACT_OPENAPI_SPEC` at an OpenAPI 3.1 file (ADR-0055) to have that endpoint MERGE in your own
   base document — the only way to get the bare-object data plane documented there, since the

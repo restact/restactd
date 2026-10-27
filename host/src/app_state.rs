@@ -203,6 +203,11 @@ pub(crate) struct AppState {
     /// parallel test can't flip it mid-flight. Off by default → the token is
     /// omitted and discovery is byte-identical to before.
     pub(crate) governed_creation: bool,
+    /// The ancestor-creation guard (restact#292): `auth && (coupled binding || policy
+    /// inheritance)`, computed once by `serve()` and mirrored on the executor and handed to
+    /// isolation workers. Drives the `ancestor-creation-guard` discovery token, so the advert
+    /// cannot drift from the behaviour. Off in every host without it.
+    pub(crate) ancestry_guard: bool,
     /// The configured secrets mount's route PATTERN (ADR-0087 D3), or `None`
     /// when the feature does not exist (the default). Captured ONCE at
     /// construction from the SAME source (`secrets::secrets_mount_pattern_from_env`)

@@ -105,7 +105,60 @@ pub(crate) fn mount(
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    router.nest_service("/mcp", service)
+    router.merge(
+        axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(axum::middleware::from_fn(refuse_repeated_member)),
+    )
+}
+
+/// The largest `POST /mcp` body the facet reads. It is rmcp's own default
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.5.1 `streamable_http_server/tower.rs`, which is
+/// `pub(crate)`), set on the transport config as well so the two cannot drift.
+const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
+/// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
+/// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
+/// no value. It scans only a request that would reach rmcp's parse (`Content-Type:
+/// application/json`, an `Accept` naming both JSON and an event stream, a body within
+/// `MCP_MAX_BODY_BYTES`); anything else goes to rmcp unchanged, so it answers its own
+/// 406/415/413. A body that is not JSON at all is left to rmcp's own answer.
+async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::header;
+    let h = req.headers();
+    let text = |n| h.get(n).and_then(|v| v.to_str().ok());
+    let reaches_parse = req.method() == axum::http::Method::POST
+        && text(header::ACCEPT).is_some_and(|a| a.contains("application/json") && a.contains("text/event-stream"))
+        && text(header::CONTENT_TYPE).is_some_and(|c| c.starts_with("application/json"))
+        && text(header::CONTENT_LENGTH).and_then(|l| l.parse::<usize>().ok()).is_none_or(|l| l <= MCP_MAX_BODY_BYTES);
+    if !reaches_parse {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::http_util::problem(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "payload-too-large",
+                "request body too large".into(),
+                "mcp",
+            )
+        }
+    };
+    if let Some(detail) = crate::strict_json::repeat_detail(&bytes) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {"code": -32700, "message": format!("invalid JSON: {detail}")},
+        });
+        let mut resp = axum::response::Response::new(axum::body::Body::from(body.to_string()));
+        *resp.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+        resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+        return resp;
+    }
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
 }
 
 /// The facet's rmcp transport config. `StreamableHttpServerConfig` is `#[non_exhaustive]`
@@ -130,7 +183,8 @@ pub(crate) fn mcp_server_config(hosts: &crate::origin_guard::HostAllowlist) -> S
         // available — prefer it over an SSE stream for a one-shot MCP call
         // (still falls back to SSE automatically if that assumption is ever
         // violated; see the field's own doc comment upstream).
-        .with_json_response(true);
+        .with_json_response(true)
+        .with_max_request_body_bytes(MCP_MAX_BODY_BYTES);
     match hosts.rmcp_hosts() {
         Some(list) => config.with_allowed_hosts(list),
         None => config.disable_allowed_hosts(),
@@ -181,10 +235,9 @@ async fn response_to_tool_result(resp: axum::response::Response) -> CallToolResu
 
 /// `{"type":"object","properties":{...},"required":[...],"additionalProperties":false}` —
 /// a REAL (not permissive) input schema per tool, matching the house pattern
-/// `mcp/src/tools.rs`'s `exact_schema` already establishes for the restact-mcp
-/// bridge's own built-in tools (this facet does not depend on that crate — a
-/// separate binary target on a different `rmcp` major version — so the helper
-/// is duplicated here at this one small scale rather than shared).
+/// `cli/src/mcp/tools.rs`'s `exact_schema` already establishes for the `restact mcp`
+/// bridge's own built-in tools (the host does not depend on the `restact` crate,
+/// so the helper is duplicated here at this one small scale rather than shared).
 fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
@@ -405,7 +458,7 @@ impl RestactMcpServer {
 
         // ADR-0109 D7: the remote MCP facet is refused under delegation, for
         // every tool, whatever the grant (the consumer's agents use the
-        // restact-mcp bridge over HTTP instead).
+        // `restact mcp` bridge over HTTP instead).
         if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
             return Ok(response_to_tool_result(resp).await);
         }
@@ -580,6 +633,7 @@ impl RestactMcpServer {
             crate::Preconditions::default(),
             None,
             false,
+            crate::ancestry_guard::CreateOrigin::REQUEST,
         );
         response_to_tool_result(resp).await
     }

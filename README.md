@@ -16,7 +16,7 @@ GET  /v1/pages/home                 # the data stored on the object pages/home, 
 ```
 
 There is no tagged release yet and the HTTP surface may change. The
-`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release. The motivation
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
 in the specification repository.
@@ -25,7 +25,8 @@ in the specification repository.
 
 ### Build from source
 
-CI builds and tests restactd on Linux. Other platforms are untested, and Windows is not
+restactd runs on Linux, which is where CI builds and tests it. restactd is not built or tested on
+macOS yet; only the `restact-mcp` bridge is built for Apple silicon at release. Windows is not
 supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
@@ -223,16 +224,19 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
-[`restact-mcp`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
+[`restact mcp`](cli/docs/mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
 it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
 [Configuration](docs/configuration.md#environment-variables).
 
 ## Demos
 
-[`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
-library. Hosted demos and projects are listed in the
-[specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
+- [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
+  library.
+- The built-in site has a demo page at `/demos.html` when the server runs with
+  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it.
+
+There are no hosted demos yet.
 
 ## Embedding restactd
 

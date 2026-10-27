@@ -98,7 +98,7 @@ pub(crate) async fn run_checkpoint(
     state.event_bus.publish(
         HOST_CHECKPOINT_TOPIC,
         "checkpoint-started",
-        &serde_json::json!({ "at": started, "reason": reason }).to_string(),
+        &crate::events::with_host_publisher(serde_json::json!({ "at": started, "reason": reason })).to_string(),
     );
     let seq = state.checkpoint_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let name = format!("checkpoint-{started}-{seq}");
@@ -131,10 +131,10 @@ pub(crate) async fn run_checkpoint(
             state.event_bus.publish(
                 HOST_CHECKPOINT_TOPIC,
                 "checkpoint-finished",
-                &serde_json::json!({
+                &crate::events::with_host_publisher(serde_json::json!({
                     "at": now_unix(), "ok": true,
                     "durationMs": duration_ms, "snapshot": name,
-                })
+                }))
                 .to_string(),
             );
             Ok(SnapshotInfo { name, duration_ms })
@@ -143,7 +143,7 @@ pub(crate) async fn run_checkpoint(
             state.event_bus.publish(
                 HOST_CHECKPOINT_TOPIC,
                 "checkpoint-finished",
-                &serde_json::json!({ "at": now_unix(), "ok": false, "error": e }).to_string(),
+                &crate::events::with_host_publisher(serde_json::json!({ "at": now_unix(), "ok": false, "error": e })).to_string(),
             );
             Err(e)
         }

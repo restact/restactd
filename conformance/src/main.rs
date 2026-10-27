@@ -1771,7 +1771,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1902,6 +1902,53 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // A wildcard verb under a root bob does not own.
         status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
     });
+    // ADR-0118 D1: a create of X is refused 409 `ancestor-claim` when an object another principal owns
+    // lies below X. Gated on the discovery token; the refusal changes nothing, and the descendant's owner
+    // may still create the ancestor.
+    r.run("AUTHZ/ANCESTOR-CLAIM", "§Object binding", Level::Optional("ancestor-creation-guard"), |c| {
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/acgx/inner", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+        let refused = c.send("PUT", "/v1/acgx", &bj, Some(br#"{"k":"v"}"#))?;
+        status(&refused, 409)?;
+        contains(&refused.body, "ancestor-claim")?;
+        if refused.body.contains("alice") || refused.body.contains("acgx/inner") {
+            return Err(format!("the refusal must not name the other principal or their object: {}", truncate(&refused.body)));
+        }
+        status(&c.send("GET", "/v1/acgx", &[("authorization", ah.as_str())], None)?, 404)
+            .map_err(|e| format!("the refused create stored nothing: {e}"))?;
+        status(&c.send("PUT", "/v1/acgx", &aj, Some(br#"{"k":"v"}"#))?, 204)
+            .map_err(|e| format!("the descendant's owner may create the ancestor: {e}"))
+    });
+    // ADR-0118 D1: a verb frame is never exempt, whoever invokes it. An operator invoking a verb whose
+    // bound `set` would create an object above alice's is refused like anyone. (The operator signal
+    // itself is host-specific and is not tested here.)
+    match (
+        std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()),
+        std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()),
+    ) {
+        (Some(op), Some(counter)) => {
+            let oh = format!("Bearer {op}");
+            r.run("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "§Object binding", Level::Optional("ancestor-creation-guard"), |c| {
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                let aw = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+                // A coupled binding mode needs the verb's anchor object first.
+                status(&c.send("PUT", "/v1/acgv", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+                status(
+                    &c.send("POST", "/v1/modules?verb=acgv/%7Bid%7D:bump&kind=action&exec=public&lang=text/javascript&wall_ms=30000", &aw, Some(&counter))?,
+                    201,
+                )?;
+                status(&c.send("PUT", "/v1/acgv/%7Bid%7D:bump/props", &aj, Some(br#"[{"name":"count"}]"#))?, 204)?;
+                status(&c.send("PUT", "/v1/acgv/1/inner", &aj, Some(br#"{"k":"v"}"#))?, 204)?;
+                let refused = c.send("POST", "/v1/acgv/1:bump", &[("authorization", oh.as_str())], None)?;
+                status(&refused, 409).map_err(|e| format!("an operator invoking a verb that creates above alice's object: {e}"))?;
+                contains(&refused.body, "ancestor-claim")?;
+                status(&c.send("GET", "/v1/acgv/1", &[("authorization", ah.as_str())], None)?, 404)
+                    .map_err(|e| format!("the refused create stored nothing: {e}"))
+            });
+        }
+        _ => r.skip("AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "§Object binding", "RESTACT_TOKEN_OPERATOR or the RESTACT_FIX_COUNTER fixture not set"),
+    }
     r.run("AUTHZ/CASCADE-FAILCLOSED", "§Object binding", Level::Optional("object-binding"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];

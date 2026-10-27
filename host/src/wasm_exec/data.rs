@@ -6,6 +6,7 @@
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
 use super::*;
+use crate::ancestry_guard::CreateOrigin;
 use crate::policy::Subject;
 use zeroize::Zeroizing;
 
@@ -23,6 +24,14 @@ use zeroize::Zeroizing;
 fn observe_read(path: &str) {
     if let Some(r) = crate::request::current() {
         r.record_read(path);
+    }
+}
+
+/// The log label of a write's origin (the `at` field of the operator log line).
+fn origin_site(origin: CreateOrigin) -> &'static str {
+    match origin {
+        CreateOrigin::Request { .. } => "request write",
+        CreateOrigin::VerbFrame => "verb write",
     }
 }
 
@@ -118,7 +127,20 @@ impl WasmtimeExecutor {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    pub fn object_put_blob_origin(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
@@ -192,6 +214,18 @@ impl WasmtimeExecutor {
         incoming: BTreeMap<String, String>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_put_origin(object_path, principal, incoming, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
+    pub fn object_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
         // shared state, bypassing the declaring property's ACL/`final`).
@@ -209,7 +243,7 @@ impl WasmtimeExecutor {
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
         self.ctx
-            .write_object_props_pre(object_path, principal, incoming, pre.map(WritePrecondition::Http))
+            .write_object_props_as(object_path, principal, incoming, pre.map(WritePrecondition::Http), origin)
     }
 
     /// Create bare object `object_path` for `principal` while the CALLER holds the
@@ -223,13 +257,23 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_create_held_origin(object_path, principal, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_create_held`] with the request's operator-exemption status.
+    pub fn object_create_held_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
         let actor = crate::delegation::request_actor();
-        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref())
+        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref(), origin)
     }
 
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
@@ -688,6 +732,19 @@ impl WasmtimeExecutor {
         other: BTreeMap<String, String>,
         pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
+        self.secret_mount_put_origin(object_path, principal, value, other, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::secret_mount_put`] with the request's operator-exemption status.
+    pub fn secret_mount_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: Zeroizing<Vec<u8>>,
+        other: BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -825,6 +882,10 @@ filled: delete and recreate the slot as the anchor owner"
                 }
                 check_object_size(&candidate)?;
             }
+
+            // The ancestor-creation guard: after every authorization gate, precondition and size check,
+            // before any backend I/O, so a refused create leaves no backend value.
+            self.ctx.admit_creation(object_path, principal, was_created, origin, "secret mount write")?;
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -1500,6 +1561,7 @@ impl ExecCtx {
         incoming: &BTreeMap<String, String>,
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
+        origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
         let caller = principal.label();
         // Refusals independent of stored state come first, so they answer alike
@@ -1633,6 +1695,8 @@ impl ExecCtx {
                 .or_insert_with(|| caller.to_string());
         }
         check_object_size(&fresh)?;
+        // The ancestor-creation guard: after every authorization and size check, before commit.
+        self.admit_creation(object_path, principal, was_created, origin, origin_site(origin))?;
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -1678,6 +1742,19 @@ impl ExecCtx {
         incoming: BTreeMap<String, String>,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_as(object_path, principal, incoming, precondition, CreateOrigin::VerbFrame)
+    }
+
+    /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
+    /// native-verb write is a `VerbFrame`; only a direct request can carry an exemption.
+    pub(crate) fn write_object_props_as(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
@@ -1704,7 +1781,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref())?;
+            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref(), origin)?;
             Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
@@ -1735,6 +1812,7 @@ impl ExecCtx {
         content_type: &str,
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
@@ -1844,6 +1922,8 @@ impl ExecCtx {
                     detail: e.detail,
                 });
             }
+            // The ancestor-creation guard, before the blob lands.
+            self.admit_creation(path, principal, created, origin, "blob write")?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -4492,6 +4572,271 @@ mod tests {
         node_b.reload_all();
         assert_eq!(node_b.resolve_kind("gadgets:run"), Some(VerbKind::Action), "reload_all adds");
         assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
+    }
+
+    /// restact#580 (d): a reconcile converges the registry on the store, and a verb that
+    /// is in the store is never dropped from the registry. A deploy on this node that commits
+    /// and indexes after the reconcile read its snapshot must survive the reconcile; an entry
+    /// the store never had is still dropped.
+    #[test]
+    fn reload_all_keeps_a_verb_deployed_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("early:run", &demo, deploy_opts()).expect("early deploy");
+        node.ctx.registry.insert("ghost", "boo", verb_with_prop(inherit_pdef("x", "y")));
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.deploy("late:run", &racer_demo, deploy_opts()).expect("deploy racing the reconcile");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1, "the racing deploy must have run inside the reconcile");
+        assert!(
+            store.deployments().expect("store").iter().any(|r| r.route == "late:run"),
+            "the racing deploy is in the store"
+        );
+        assert_eq!(
+            node.resolve_kind("late:run"),
+            Some(VerbKind::Action),
+            "a verb that is in the store must not be dropped by a concurrent reconcile"
+        );
+        assert_eq!(node.resolve_kind("early:run"), Some(VerbKind::Action));
+        assert!(node.resolve_kind("ghost:boo").is_none(), "an entry the store never had is still dropped");
+    }
+
+    /// restact#579/#580: read-your-writes on the writing node. A policy change and a removal
+    /// that complete after a reconcile read its snapshot are not undone by that (older)
+    /// snapshot when the reconcile applies it.
+    #[test]
+    fn reload_all_does_not_undo_a_local_write_made_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("pol:run", &demo, deploy_opts()).expect("deploy pol");
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy gone");
+        assert!(!node.verb_policy("pol:run").expect("policy").execute.is_empty());
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let mut o = deploy_opts();
+            o.policy.execute.clear();
+            racer.deploy("pol:run", &racer_demo, o).expect("policy change racing the reconcile");
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(
+            node.verb_policy("pol:run").expect("policy").execute.is_empty(),
+            "an older snapshot must not restore a policy this node has since changed"
+        );
+        assert!(node.resolve_kind("gone:run").is_none(), "an older snapshot must not resurrect a removed verb");
+    }
+
+    /// A local removal is not undone by a reload that read the store before the removal
+    /// (the single-route reload path).
+    #[test]
+    fn reload_route_does_not_undo_a_local_removal() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let racer = node.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_route("gone:run");
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(node.resolve_kind("gone:run").is_none(), "a reload re-added a verb this node removed after its read");
+    }
+
+    /// A removal that lands between a reconcile's snapshot and its insert (during the code
+    /// blob read of a changed record) is not undone.
+    #[test]
+    fn reload_all_does_not_undo_a_removal_during_its_blob_read() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let other = match word_count_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_route("gone:run");
+        assert!(node_b.resolve_kind("gone:run").is_some());
+        // The peer ships new code, so B's reconcile must read the new blob.
+        node_a.deploy("gone:run", &other, deploy_opts()).expect("redeploy");
+        let racer = node_b.clone();
+        store.after_next_get_blob(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("gone:run").is_none(), "reload_all re-added a verb removed during the reconcile");
+    }
+
+    /// A reconcile of a record whose code the node already runs reads no blob, and still
+    /// applies the record's changed policy.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_code() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("same:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("same:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged record must not re-read its code");
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("same:run", &demo, o).expect("policy change");
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert!(node_b.verb_policy("same:run").unwrap().execute.is_empty(), "the policy change is applied");
+        assert_eq!(store.blob_reads(), reads, "a policy-only change must not re-read its code");
+    }
+
+    /// The same-code shortcut also covers a record whose persisted `imports` is empty (a
+    /// component with no imports): no blob read, and the route still resolves after reload.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_no_import_code() {
+        let bytes = crate::link_at_deploy_tests::verb_component("");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("noimp:run", &bytes, deploy_opts()).expect("deploy");
+        let rec = store.deployments().expect("records").into_iter().find(|r| r.route == "noimp:run").expect("record");
+        assert!(rec.imports.is_empty(), "the fixture component imports nothing");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("noimp:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged no-import record must not re-read its code");
+        assert!(node_b.resolve_kind("noimp:run").is_some(), "the route still resolves after reload");
+    }
+
+    /// Reconciles are serialized: a periodic reconcile that began with an older snapshot cannot
+    /// outrank, or be outranked by, a peer-notification reload of a newer record.
+    #[test]
+    fn a_concurrent_reconcile_does_not_suppress_a_peer_policy_change() {
+        use std::sync::mpsc::channel;
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("pol:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        assert!(!node_b.verb_policy("pol:run").unwrap().execute.is_empty());
+        let (snap_tx, snap_rx) = channel::<()>();
+        let (go_tx, go_rx) = channel::<()>();
+        // B's periodic reconcile: pause after its snapshot, until the route reload has read the
+        // newer record (or, if reconciles are serialized, a short wait elapses).
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let _ = snap_tx.send(());
+            let _ = go_rx.recv_timeout(std::time::Duration::from_millis(600));
+        }));
+        let periodic = node_b.clone();
+        let t = std::thread::spawn(move || periodic.reload_all());
+        snap_rx.recv().expect("snapshot taken");
+        // The peer revokes execute after the periodic snapshot.
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("pol:run", &demo, o).expect("peer revoke");
+        // B's NOTIFY-driven reload reads the new record; at that store read the periodic
+        // reconcile is released to apply its older snapshot. With reconciles serialized the
+        // reload waits for the lock and this hook runs only after the periodic one is done.
+        // Coupling: `reload_route` reads the record through the default `Store::deployment`, which
+        // filters `deployments()`, so this hook fires on that read. The count assert below keeps
+        // the test from passing vacuously if that path changes.
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let _ = go_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }));
+        node_b.reload_route("pol:run");
+        t.join().expect("periodic");
+        assert_eq!(store.snapshot_hooks_run(), 2, "both the periodic and the route reload hooks must have run");
+        assert!(store.deployment("pol:run").unwrap().unwrap().execute.is_empty());
+        assert!(
+            node_b.verb_policy("pol:run").unwrap().execute.is_empty(),
+            "the peer's revoke was suppressed by a concurrent reconcile's older snapshot"
+        );
+    }
+
+    /// The operator reset holds the reconcile lock from the registry clear through the wipe: a
+    /// reconcile started in between waits, so it cannot re-add a verb from the not-yet-wiped store.
+    #[test]
+    fn reset_shuts_out_a_reconcile_between_the_clear_and_the_wipe() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("wipe:run", &demo, deploy_opts()).expect("deploy");
+        let seen = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let (hook_node, hook_seen) = (node.clone(), seen.clone());
+        let reconciler = Arc::new(std::sync::Mutex::new(None));
+        let hook_slot = reconciler.clone();
+        store.before_next_wipe(Box::new(move || {
+            // The registry is cleared and the store is not yet wiped. Start a reconcile and give
+            // it time to read the store; it must not have re-added the verb.
+            let r = hook_node.clone();
+            *hook_slot.lock().unwrap() = Some(std::thread::spawn(move || r.reload_all()));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            *hook_seen.lock().unwrap() = Some(hook_node.resolve_kind("wipe:run").is_some());
+        }));
+        node.reset().expect("reset");
+        let handle = reconciler.lock().unwrap().take().expect("the wipe hook ran");
+        handle.join().expect("reconcile");
+        assert_eq!(*seen.lock().unwrap(), Some(false), "a reconcile re-added a verb between the clear and the wipe");
+        assert!(node.resolve_kind("wipe:run").is_none(), "the verb is back after the reset");
     }
 
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
@@ -7630,6 +7975,7 @@ mod tests {
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
             pending_create: true,
+            ancestry_admitted: false,
         };
         let commit = |bound: &str, foreign_path: &str| {
             exec.ctx.registry.insert(bound, "edit", mk());
@@ -8386,6 +8732,37 @@ mod tests {
         assert!(super::check_object_size(&after).is_ok(), "the shared commit overshot the per-object cap");
         assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
         assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
+    }
+
+    /// The ancestor-creation guard's commit-time refusal (restact#292) discards the whole
+    /// invocation: the `@shared` scope's buffered writes do not merge either, so a caller who
+    /// gets the `409` finds nothing of the invocation stored.
+    #[test]
+    fn a_commit_time_claim_leaves_the_shared_scope_unmerged() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::Objects);
+        put_protected(&exec, "m1/1/c", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with(
+            "carol",
+            vec![
+                acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public),
+                acl_pdef("sp", PropScope::Shared, Subject::Public, Subject::Public),
+            ],
+        );
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.instance_attrs.insert("ip".into(), "i".into());
+        d.wrote_instance.insert("ip".into());
+        d.shared_attrs.insert("sp".into(), "s".into());
+        d.wrote_shared.insert("sp".into());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        assert!(
+            matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
+            "the commit's creation is refused: {r:?}"
+        );
+        assert!(exec.ctx.store.get_attrs("m1/1").expect("attrs").is_empty(), "the refused create stored nothing");
+        let shared = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
+        assert!(!shared.contains_key("sp"), "the shared write must not merge after a claim: {shared:?}");
     }
 
     /// RED (#450): the same race under `RESTACT_CONSISTENCY=atomic-invocation`:

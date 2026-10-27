@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at the first public release. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at outside adoption, the first public release or earlier if the maintainer declares it. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 
@@ -53,7 +53,7 @@ Yes. The host is a library as well as a binary. You can add your own trusted nat
 
 ## How do AI agents use it?
 
-Through the same HTTP API, through a built-in MCP endpoint at `/mcp` that the operator can turn on, or through the `restact-mcp` bridge, which turns a host's discovery document into MCP tools. An agent can deploy a verb, call it, and read its descriptor. See [Use restactd from AI agents](../guides/ai-agents.md).
+Through the same HTTP API, through a built-in MCP endpoint at `/mcp` that the operator can turn on, or through the `restact mcp` bridge, which turns a host's discovery document into MCP tools. An agent can deploy a verb, call it, and read its descriptor. See [Use restactd from AI agents](../guides/ai-agents.md).
 
 ## How do I know a server behaves correctly?
 

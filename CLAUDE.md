@@ -48,13 +48,13 @@ one.
   kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
   to persist across steps. **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a
   local host on `RESTACT_BIND=127.0.0.1:9180` (the `run-host` skill). The black-box suites
-  (`scripts/*.sh`, `mcp/scripts/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
+  (`scripts/*.sh`, `cli/scripts/mcp/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` +
-  `cli` (the `restact` client core, the library the bridge builds on) + `mcp` (the vendored restact-mcp bridge, see
-  `mcp/CLAUDE.md`)).
+  `cli` (the `restact` client core, the command line, and the `restact mcp` bridge in `cli/src/mcp/`, see
+  `cli/CLAUDE.md`)).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -115,7 +115,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
-make mcp-black-box              # restact-mcp bridge's thirteen milestone black-box suites (mcp/scripts/m0..m10); needs the JS runner
+make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
@@ -127,7 +127,7 @@ the latest release). `workflow_dispatch` runs a build-only validation without pu
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's
-`RESTACT_MCP_*` variables are in [`mcp/README.md`](mcp/README.md). The postures
+`RESTACT_MCP_*` variables are in [`cli/docs/mcp/README.md`](cli/docs/mcp/README.md). The postures
 below are the ones a session can break by not knowing them:
 
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
@@ -206,12 +206,12 @@ features and runs against any compliant server.
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
   fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
-  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `restact-mcp` and
-  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-mcp-bootstrap.sh`) as an
-  MCP client over stdio. That bootstrap script `exec`s a resolved `restact-mcp` binary (a
+  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `restact` and
+  drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
+  MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
   `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`
-  fallback); the pinned release tag/shas live in `restact-mcp-pins.env`, updated per the release ritual
-  in `plugins/README.md` via `plugins/tools/update-mcp-pins.sh <tag>`. If you change the HTTP surface,
+  fallback); the pinned release tag/shas live in `restact-pins.env`, updated per the release ritual
+  in `plugins/README.md` via `plugins/tools/update-restact-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
 - **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
   rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
@@ -246,8 +246,9 @@ features and runs against any compliant server.
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
 - **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (`arc-restact` runs one heavy job at a time, and never beside an `arc-stackumi`
-  one: they split discovery's CPU). Iterate on the local tiers, then `gh pr ready` starts the
+  light CI jobs (heavy jobs run one per node on discovery and pathfinder, so at most two at once
+  across `arc-restact` and `arc-stackumi`, first come, first served; since 2026-10-26,
+  stackumi/infra `arc/README.md`). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR
@@ -283,8 +284,8 @@ features and runs against any compliant server.
 |---|---|---|
 | `architect` | Design, plans, ADR drafts, trade-offs; never code. | Before implementation of anything cross-cutting or ADR-worthy. |
 | `host-engineer` | `host/`, `conformance/`, `wit/` (additive), `sdk/`, `examples/` incl. the runner TCBs. | Any host, capability, store, auth or SDK change. |
-| `mcp-engineer` | `mcp/` (restact-mcp bridge). | Any bridge change. |
-| `test-engineer` | Failing tests first: cargo, `scripts/*-test.sh`, spike-smoke, conformance, `mcp/scripts/m*`. | Before every implementer dispatch. |
+| `mcp-engineer` | `cli/src/mcp/` (the `restact mcp` bridge). | Any bridge change. |
+| `test-engineer` | Failing tests first: cargo, `scripts/*-test.sh`, spike-smoke, conformance, `cli/scripts/mcp/m*`. | Before every implementer dispatch. |
 | `code-reviewer` | Diff vs invariants, the standard, the brief and test quality. | After every implementation, before done. |
 | `docs-keeper` | README, CLAUDE.md, `docs/`, ADRs, plugin cheat-sheets. | Every program close; after non-obvious decisions. |
 | `board-*` (6 experts + researcher) | The expert board. | Only via the `expert-board` skill. |

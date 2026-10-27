@@ -1,6 +1,6 @@
 # The forge loop, live
 
-This is the human-runnable version of what `mcp/scripts/m3-demo.sh` asserts over MCP: an agent
+This is the human-runnable version of what `cli/scripts/mcp/m3-demo.sh` asserts over MCP: an agent
 is asked an aggregate question no tool answers, forges a small verb that reads the data it
 needs, and answers — all inside one Claude Code session, talking to this repo's own host over
 its own generated OpenAPI document. Every non-interactive command below is one that was actually
@@ -11,7 +11,7 @@ run against a live host while writing this file; nothing here is aspirational.
 Build the host and the MCP bridge:
 
 ```sh
-cargo build -p restactd -p restact-mcp
+cargo build -p restactd -p restact
 ```
 
 The host needs its JS runner wasm on `RESTACT_JS_RUNNER_WASM` so `text/javascript` verbs can
@@ -89,7 +89,7 @@ document on its own and enriches `tools/list` schemas from it wherever it descri
 
 ## Install the plugin
 
-No `v*` release of `restact-mcp` exists yet on this checkout, so the bootstrap script's
+No `v*` release of `restact` exists yet on this checkout, so the bootstrap script's
 pinned-release download path has nothing to fetch, and its `cargo install --git` fallback would
 build from the default branch rather than this one. Point the bootstrap straight at the binary
 you just built — the same short-circuit `scripts/plugins-e2e.sh` uses — **before** launching
@@ -99,7 +99,7 @@ Claude Code:
 # run this INSIDE the restact checkout — the value must be the ABSOLUTE path to
 # the binary built above, and it must hold even if you launch Claude Code from
 # some other directory:
-export RESTACT_MCP_BOOTSTRAP_BIN="$(pwd)/target/debug/restact-mcp"
+export RESTACT_MCP_BOOTSTRAP_BIN="$(pwd)/target/debug/restact"
 ls -l "$RESTACT_MCP_BOOTSTRAP_BIN"   # sanity: must exist and be executable
 ```
 
@@ -146,12 +146,12 @@ fallback, not a bridge gap — the bridge emitted the notification either way.
 
 ## Scripted equivalent
 
-Everything above, asserted end to end with no human in the loop, is `mcp/scripts/m3-demo.sh` — a
+Everything above, asserted end to end with no human in the loop, is `cli/scripts/mcp/m3-demo.sh` — a
 self-contained black-box suite with its own small inlined seed, deliberately independent of the
 book corpus above:
 
 ```sh
-bash mcp/scripts/m3-demo.sh
+bash cli/scripts/mcp/m3-demo.sh
 ```
 
 ## Cleanup

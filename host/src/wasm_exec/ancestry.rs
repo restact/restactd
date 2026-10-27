@@ -1,0 +1,134 @@
+//! The ancestor-creation guard's decision (restact#292): one admission function every creating
+//! site calls, after its full write authorization and before its commit.
+
+use super::*;
+use crate::ancestry_guard::{claim_detail, AncestryGuard, CreateOrigin, CLAIM_CODE};
+use crate::store::{probe_row_is_foreign, Probe, FOREIGN_DESCENDANT_BOUND};
+use crate::telemetry::facade::TARGET_ANCESTRY;
+
+/// What the walks found.
+enum Finding {
+    Clear,
+    Foreign { kind: &'static str, path: String, owner: Option<String> },
+    Bound,
+    /// Something foreign lies below, but the operator exemption covers it.
+    Exempted,
+}
+
+impl ExecCtx {
+    /// Admit or refuse the creation of `path` by `principal`. `creates` is the site's own
+    /// "this write births the object" local. Off, or not a creation: always admitted.
+    ///
+    /// Called under the object's write lock, after the site's complete authorization.
+    pub(crate) fn admit_creation(
+        &self,
+        path: &str,
+        principal: &Principal,
+        creates: bool,
+        origin: CreateOrigin,
+        site: &str,
+    ) -> std::result::Result<(), InvokeError> {
+        if !creates || !self.ancestry_guard.is_on() {
+            return Ok(());
+        }
+        let exempt = matches!(origin, CreateOrigin::Request { operator_exempt: true, .. });
+        let finding = self.find_foreign_below(path, principal, exempt)?;
+        let who = principal.label();
+        let x = crate::egress::escape_field(path);
+        let at = crate::egress::escape_field(site);
+        let who_e = crate::egress::escape_field(who);
+        match finding {
+            Finding::Clear => Ok(()),
+            Finding::Exempted => {
+                tracing::info!(
+                    target: TARGET_ANCESTRY,
+                    "ancestor-claim: exempt create of '{x}' by sub:{who_e}"
+                );
+                Ok(())
+            }
+            Finding::Foreign { kind, path: p, owner } => {
+                let p = crate::egress::escape_field(&p);
+                let o = crate::egress::escape_field(owner.as_deref().unwrap_or("(none)"));
+                let note = match origin {
+                    CreateOrigin::Request { signal_absent: true, .. } => " (operator signal absent)",
+                    _ => "",
+                };
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "ancestor-claim: refused create of '{x}' by {who_e} at {at}: first foreign {kind} '{p}' owned by {o}{note}"
+                );
+                Err(InvokeError::Refused { code: CLAIM_CODE.into(), detail: claim_detail(path) })
+            }
+            Finding::Bound => {
+                let note = match origin {
+                    CreateOrigin::Request { signal_absent: true, .. } => " (operator signal absent)",
+                    _ => "",
+                };
+                tracing::warn!(
+                    target: TARGET_ANCESTRY,
+                    "ancestor-claim: refused create of '{x}' by {who_e} at {at}: check limit reached ({FOREIGN_DESCENDANT_BOUND} own objects and definitions visited, none foreign){note}"
+                );
+                Err(InvokeError::Refused { code: CLAIM_CODE.into(), detail: claim_detail(path) })
+            }
+        }
+    }
+
+    /// Definitions first (they sit in memory), then the stored objects with what is left of the
+    /// bound. Under the operator exemption only an orphan definition counts; the object walk
+    /// still runs so the exemption is logged only when it mattered.
+    fn find_foreign_below(
+        &self,
+        path: &str,
+        principal: &Principal,
+        exempt: bool,
+    ) -> std::result::Result<Finding, InvokeError> {
+        let owner = principal.subject.as_deref();
+        let mut visited = 0usize;
+        let mut exempted = false;
+        if self.ancestry_guard == AncestryGuard::ObjectsAndDefinitions {
+            let mut defs = self.registry.definitions_at_or_below(path);
+            defs.sort();
+            for (route, anchor, def_owner) in defs {
+                if visited >= FOREIGN_DESCENDANT_BOUND {
+                    return Ok(Finding::Bound);
+                }
+                visited += 1;
+                if !probe_row_is_foreign(Some(&def_owner), owner) {
+                    continue;
+                }
+                if exempt && !self.is_orphan_definition(&anchor, path, &def_owner)? {
+                    exempted = true;
+                    continue;
+                }
+                return Ok(Finding::Foreign { kind: "definition", path: route, owner: Some(def_owner) });
+            }
+        }
+        let left = FOREIGN_DESCENDANT_BOUND - visited;
+        let hit = |f: Finding| if exempt { Finding::Exempted } else { f };
+        match self.store.probe_foreign_descendant(path, owner, left) {
+            Ok(Probe::None) if exempted => Ok(Finding::Exempted),
+            Ok(Probe::None) => Ok(Finding::Clear),
+            Ok(Probe::Foreign { path, owner }) => Ok(hit(Finding::Foreign { kind: "object", path, owner })),
+            Ok(Probe::BoundReached) => Ok(hit(Finding::Bound)),
+            Err(e) => Err(super::data::store_fault(path, "read", &e)),
+        }
+    }
+
+    /// An orphan definition: its anchor object is absent (including the object being created) or
+    /// owned by someone other than the definition's owner.
+    fn is_orphan_definition(
+        &self,
+        anchor: &str,
+        creating: &str,
+        def_owner: &str,
+    ) -> std::result::Result<bool, InvokeError> {
+        if anchor == creating {
+            return Ok(true);
+        }
+        let attrs = self
+            .store
+            .get_attrs(anchor)
+            .map_err(|e| super::data::store_fault(anchor, "read", &e))?;
+        Ok(attrs.get("$owner").map(String::as_str) != Some(def_owner))
+    }
+}

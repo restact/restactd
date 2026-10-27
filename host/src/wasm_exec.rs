@@ -51,6 +51,7 @@ mod types;
 // `impl WasmtimeExecutor` over `super`'s items (`use super::*`). What stays in
 // this parent is the execution *engine*: the bindgen world, `HostState` + its
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
+mod ancestry;
 mod clocks;
 mod data;
 mod deploy;
@@ -238,6 +239,11 @@ pub(crate) struct ExecCtx {
     /// ungoverned branch byte-identical to before this ADR. Read once here (like
     /// `policy_inheritance`); the same env reaches the isolation worker at spawn.
     governed_creation: bool,
+    /// The ancestor-creation guard (restact#292): computed once by the server from
+    /// `auth && (coupled binding || policy inheritance)` and handed to every isolation worker
+    /// explicitly (`RESTACT_ANCESTRY_GUARD`), never re-derived, because a worker has neither
+    /// the signing secret nor the resolved binding mode. `Off` by default.
+    ancestry_guard: crate::ancestry_guard::AncestryGuard,
     /// ADR-0087 D3: the configured secrets mount's route PATTERN
     /// (`RESTACT_SECRETS_MOUNT`, present only when `RESTACT_SECRETS_URL` is ALSO
     /// set — `secrets::secrets_mount_pattern_from_env`'s both-or-neither rule).
@@ -767,8 +773,10 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
         serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
     );
     if ctx.events_enabled {
+        // The hook below gets the payload without the stamp.
+        let stamped = crate::events::with_host_publisher(payload.clone());
         ctx.event_bus
-            .publish(object_path, kind, &payload.to_string());
+            .publish(object_path, kind, &stamped.to_string());
     }
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
@@ -799,10 +807,11 @@ fn on_object_delete(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
     if ctx.events_enabled {
+        let stamped = crate::events::with_host_publisher(payload.clone());
         ctx.event_bus.publish_delete(
             object_path,
             "onDelete",
-            &payload.to_string(),
+            &stamped.to_string(),
             pre_delete_attrs.clone(),
         );
     }
@@ -950,6 +959,10 @@ struct ObjData {
     /// writer is the PENDING CREATOR and resolves as the object's ACL `owner` for
     /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
     pending_create: bool,
+    /// The ancestor-creation guard's answer for the bound object's creation, decided at the
+    /// first creating `set` of this invocation and reused by every later one: `None` = not
+    /// asked yet, `Some(None)` = admitted, `Some(Some(detail))` = refused with that detail.
+    ancestry_checked: Option<Option<String>>,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
     /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
@@ -970,6 +983,8 @@ struct ForeignBuf {
     /// The foreign object did not exist at snapshot time: the writer is its pending
     /// creator for the whole invocation (see `ObjData::pending_create`).
     pending_create: bool,
+    /// The ancestor-creation guard admitted this buffer's creation at an earlier call.
+    ancestry_admitted: bool,
 }
 
 /// Max DISTINCT foreign paths one invocation may buffer writes to under
@@ -977,18 +992,28 @@ struct ForeignBuf {
 /// the buffers pin. Generous for legitimate verbs.
 const MAX_FOREIGN_PATHS: usize = 32;
 
+/// [`persist_object_data_checked`] for the unit tests that drive a commit and read the store.
+#[cfg(test)]
+fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
+    let _ = persist_object_data_checked(ctx, d, principal);
+}
+
 /// Persist an object-data verb's buffered writes (called only on a successful
 /// invocation). Each storage key is locked *briefly* — reload, apply just the
 /// keys this invocation wrote (so a concurrent writer of OTHER keys on the same
 /// object is not clobbered), write back. Locks are never held across guest
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
-fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
+///
+/// Returns `Err` only when the ancestor-creation guard refused the commit's creation of an
+/// object (the race backstop for the call-time check): the invocation's writes are then
+/// discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
-        persist_atomic(ctx, d, principal);
-        return;
+        return persist_atomic(ctx, d, principal);
     }
+    let mut claim: Option<InvokeError> = None;
     // Merge one scope's written keys onto a FRESH reload, under a brief lock.
     // A reload I/O error must NOT default to an empty map — that would make the
     // write-back erase every other key on the object (review M-int1). Bail and
@@ -1149,6 +1174,12 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                                 object_path_esc,
                                 e.code
                             );
+                            return Ok(());
+                        }
+                        // The ancestor-creation guard, the race backstop for the call-time check.
+                        if let Err(e) = ctx.admit_creation(&d.object_path, principal, true, crate::ancestry_guard::CreateOrigin::VerbFrame, "commit") {
+                            log_ancestry_discard(&d.object_path);
+                            claim = Some(e);
                             return Ok(());
                         }
                     }
@@ -1316,7 +1347,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         Ok(())
         });
     }
-    if !d.wrote_shared.is_empty() {
+    // A refused creation discards the whole invocation, shared scope included.
+    if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
         merge(&key, &d.wrote_shared, &d.shared_attrs);
     }
@@ -1325,6 +1357,16 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
     if let Some(created) = instance_change {
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
+    claim.map_or(Ok(()), Err)
+}
+
+/// The operator log line of a commit the ancestor-creation guard discarded.
+fn log_ancestry_discard(path: &str) {
+    let path = crate::egress::escape_field(path);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_ANCESTRY,
+        "warning: ancestry guard discarded the invocation's writes: creating '{path}' would sit above objects another principal owns"
+    );
 }
 
 /// The atomic-invocation commit (ADR-0046): ALL of one invocation's buffered
@@ -1352,7 +1394,7 @@ fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
     InvokeError::Trap("atomic-invocation over size caps".into())
 }
 
-fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
+fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     struct Pending<'a> {
         key: String,
         written: &'a HashSet<String>,
@@ -1391,7 +1433,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         }
     }
     if pending.is_empty() {
-        return;
+        return Ok(());
     }
     pending.sort_by(|a, b| a.key.cmp(&b.key));
     let keys: Vec<&str> = pending.iter().map(|p| p.key.as_str()).collect();
@@ -1482,8 +1524,16 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             None => Ok(()),
                         }
                     })
+                    // The ancestor-creation guard, the race backstop for the call-time check.
+                    .and_then(|()| {
+                        ctx.admit_creation(op, principal, created, crate::ancestry_guard::CreateOrigin::VerbFrame, "commit")
+                    })
                 {
                     drop(effective);
+                    if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) {
+                        log_ancestry_discard(&p.key);
+                        return Err(e);
+                    }
                     // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
                     // B-2(b)): `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
@@ -1585,6 +1635,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
         }
+    }
+    match committed {
+        Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1944,6 +1998,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
                     stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
@@ -2002,6 +2057,22 @@ impl HostState {
                 // the write silently; the commit-time recheck is the race backstop.
                 .and_then(|()| {
                     ctx.connector_birth_check(&path, buf.stored.is_empty())
+                })
+                // The ancestor-creation guard, at the call, after the authorization gates; a
+                // create the guard admitted once is not asked again for this buffer.
+                .and_then(|()| {
+                    if buf.ancestry_admitted {
+                        return Ok(());
+                    }
+                    ctx.admit_creation(
+                        &path,
+                        &self.principal,
+                        buf.pending_create,
+                        crate::ancestry_guard::CreateOrigin::VerbFrame,
+                        "verb set-at",
+                    )?;
+                    buf.ancestry_admitted = true;
+                    Ok(())
                 });
             let checked = checked.and_then(|()| match ctx.overlay_final_violation(&path, &name, &buf.attrs) {
                 Some(m) => Err(InvokeError::PropertyFinal(m)),
@@ -2168,6 +2239,31 @@ impl rest_act::plugin::object::Host for HostState {
                 );
                 if let Err(e) = sized {
                     return Err(invoke_error_to_ie(e));
+                }
+                // The ancestor-creation guard, asked once per invocation when this write would
+                // create the bound object; the answer is reused for every later `set`.
+                if d.pending_create {
+                    let verdict = match &d.ancestry_checked {
+                        Some(v) => v.clone(),
+                        None => {
+                            let v = match self.ctx.admit_creation(
+                                &d.object_path,
+                                &self.principal,
+                                true,
+                                crate::ancestry_guard::CreateOrigin::VerbFrame,
+                                "verb set",
+                            ) {
+                                Ok(()) => None,
+                                Err(InvokeError::Refused { detail, .. }) => Some(detail),
+                                Err(e) => return Err(invoke_error_to_ie(e)),
+                            };
+                            d.ancestry_checked = Some(v.clone());
+                            v
+                        }
+                    };
+                    if let Some(detail) = verdict {
+                        return Err(ie(crate::ancestry_guard::CLAIM_CODE, detail));
+                    }
                 }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
@@ -2485,6 +2581,14 @@ impl rest_act::plugin::event::Host for HostState {
                 "event name must be 1-128 bytes with no control characters".to_string(),
             ));
         }
+        if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
+            return Err(ie(
+                "forbidden",
+                "this event name is reserved for the server".to_string(),
+            ));
+        }
+        let data = crate::events::stamp_publisher(&data, &crate::events::verb_publisher(&self.route_pattern))
+            .map_err(|m| ie("invalid-input", m.to_string()))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
@@ -3234,12 +3338,14 @@ fn invoke_core(
                     return (Err(InvokeError::Timeout), store);
                 }
                 let deadline = clamp_to_worker_deadline(frame_ticks, ctx.tick_ms);
-                let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+                let (mut r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
                 // Persist buffered object-data writes only on success. The lifecycle
                 // reaction (ADR-0039) inside fires under registrant authority.
                 if r.is_ok() {
                     if let Some(d) = store.data().data.as_ref() {
-                        persist_object_data(ctx, d, principal);
+                        if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                            r = Err(e);
+                        }
                     }
                 }
                 (r, store)
@@ -3376,6 +3482,7 @@ fn load_object_snapshot(
         wrote_shared: HashSet::new(),
         foreign: BTreeMap::new(),
         pending_create,
+        ancestry_checked: None,
         inherited,
         inherit_checked,
     }
@@ -3463,12 +3570,14 @@ fn invoke_native(
     let mut nctx = native::NativeCtx::new(state, input);
     // The native frame's writes carry its record, exactly like the wasm path's.
     let result = crate::delegation::with_request_actor(actor.clone(), || {
-        let result = native_fn(&mut nctx);
+        let mut result = native_fn(&mut nctx);
         // Persist buffered object-data writes only on success (same as the wasm path); the
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
-                persist_object_data(ctx, d, principal);
+                if let Err(InvokeError::Refused { code, detail }) = persist_object_data_checked(ctx, d, principal) {
+                    result = Err(ie(&code, detail));
+                }
             }
         }
         result
@@ -3520,6 +3629,16 @@ impl WasmtimeExecutor {
     /// `RESTACT_ISOLATION=process` worker is handed explicitly by its parent.
     pub fn set_delegation_enabled(&mut self, enabled: bool) {
         self.ctx.delegation_enabled = enabled;
+    }
+
+    /// Set the ancestor-creation guard (restact#292); `serve()` passes its once-computed value.
+    pub fn set_ancestry_guard(&mut self, g: crate::ancestry_guard::AncestryGuard) {
+        self.ctx.ancestry_guard = g;
+    }
+
+    /// The guard this executor runs with (what a worker is handed).
+    pub(crate) fn ancestry_guard(&self) -> crate::ancestry_guard::AncestryGuard {
+        self.ctx.ancestry_guard
     }
 
     /// Set the compile-only source validation window (ADR-0123); `serve()` passes the
@@ -3645,6 +3764,9 @@ impl WasmtimeExecutor {
     /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
+        // No reconcile may read the store between the registry clear and the wipe: it would
+        // re-add the verbs the wipe is about to remove.
+        let (_reconcile, _) = self.ctx.registry.begin_reconcile();
         self.ctx.registry.clear();
         self.ctx.quotas.reset();
         self.ctx.script_runners.lock_safe().clear();
@@ -4357,6 +4479,7 @@ mod script_blob_read_tests {
                 wrote_shared: HashSet::new(),
                 foreign: BTreeMap::new(),
                 pending_create: false,
+                ancestry_checked: None,
                 inherited: BTreeMap::new(),
                 stored_instance: BTreeMap::new(),
                 inherit_checked: HashSet::new(),

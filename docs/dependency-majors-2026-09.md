@@ -114,7 +114,7 @@ document. A total deadline forces a choice between "generous enough for a large 
 and "tight enough to stop a trickler"; a per-read timeout does not. Directly strengthens an existing
 hostile-input path. Gated on the reqwest hold.
 
-**O6 — `reqwest` 0.13: `ClientBuilder::unix_socket(path)`.** Lets the restact-mcp bridge reach a
+**O6 — `reqwest` 0.13: `ClientBuilder::unix_socket(path)`.** Lets the `restact mcp` bridge reach a
 co-located host over a Unix socket instead of loopback TCP, removing a listening port from the attack
 surface and making filesystem permissions the access control. For a bridge whose job is talking to
 one local host this is a genuine reduction. Also `ClientBuilder::retry` (a first-party retry policy,

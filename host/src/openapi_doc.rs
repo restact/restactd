@@ -640,8 +640,8 @@ mod tests {
         ("docs.openapi.yaml", "openapi/examples/docs.openapi.yaml"),
         ("library.openapi.yaml", "openapi/examples/library.openapi.yaml"),
         ("netizen.openapi.yaml", "openapi/examples/netizen.openapi.yaml"),
-        ("m5-tests.openapi.yaml", "mcp/tests/fixtures/m5.openapi.yaml"),
-        ("m5-scripts.openapi.yaml", "mcp/scripts/fixtures/m5.openapi.yaml"),
+        ("m5-tests.openapi.yaml", "cli/tests/fixtures/m5.openapi.yaml"),
+        ("m5-scripts.openapi.yaml", "cli/scripts/mcp/fixtures/m5.openapi.yaml"),
     ];
 
     /// Every committed YAML document parses, through the real loader, to the JSON snapshot

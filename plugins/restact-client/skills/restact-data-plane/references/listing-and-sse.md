@@ -39,7 +39,9 @@ curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
 - **Read-gated** exactly like a data-plane `GET`.
 - Each event carries a monotonic `id`. Reconnect with `Last-Event-ID: <id>`
   (or `?after=<id>`) to replay what you missed; a `gap` event means you fell
-  behind the replay window — reconcile with a full `GET`, then resume.
+  behind the replay window — its data is `{"$publisher":{"kind":"host"},"missed":<n>}`; reconcile with a full `GET`, then resume.
+- Every frame's `data` is a JSON object with a `$publisher` member: `{"kind":"host"}` for server events,
+  `{"kind":"verb","verb":"<route pattern>"}` for a verb's. A frame without it is unattested.
 - Streams are capped in number (`503` past the cap) and in lifetime (the server
   ends them periodically; clients are expected to auto-reconnect —
   `EventSource` does).
