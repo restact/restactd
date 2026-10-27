@@ -241,3 +241,23 @@ fn a_mount_creation_whose_reference_write_fails_leaves_no_backend_value() {
     assert!(put_value(&exec, &who("alice"), b"v1").expect("after healing"), "created");
     assert!(backend.has(PATH) && exec.object_get(PATH, &who("alice")).is_some());
 }
+
+/// A rotation whose reference write fails keeps the slot it already had: the earlier backend value
+/// and the object's reference both survive. Only a creation purges.
+#[test]
+fn a_rotation_whose_reference_write_fails_keeps_the_existing_slot() {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let mut exec = WasmtimeExecutor::new(fs.clone()).expect("executor");
+    exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+    let backend = GateBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    assert!(put_value(&exec, &who("alice"), b"v1").expect("create"), "created");
+    assert!(backend.has(PATH) && exec.object_get(PATH, &who("alice")).is_some());
+    fs.fail_put_attrs(PATH);
+    let r = put_value(&exec, &who("alice"), b"v2");
+    assert!(fs.injected() >= 1, "the injected fault must have fired (else this passes vacuously)");
+    assert!(r.is_err(), "the rotation reports the store error, got {r:?}");
+    assert!(backend.has(PATH), "a failed rotation must not purge the slot's backend value");
+    fs.heal();
+    assert!(exec.object_get(PATH, &who("alice")).is_some(), "and the reference survives");
+}

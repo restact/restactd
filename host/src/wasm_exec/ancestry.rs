@@ -73,7 +73,7 @@ impl ExecCtx {
         }
     }
 
-    /// Definitions first (they sit in memory), then the stored objects with what is left of the
+    /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the
     /// bound. Under the operator exemption only an orphan definition counts; the object walk
     /// still runs so the exemption is logged only when it mattered.
     fn find_foreign_below(

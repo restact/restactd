@@ -621,6 +621,126 @@ async fn a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object
     }
 }
 
+/// `Store::deployments_anchored_under` on every backend: a route at or beneath the object, a
+/// superset the caller refines by anchor, and never a sibling that merely shares the prefix.
+#[test]
+fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let routes = [
+            format!("{t}/x:a"),
+            format!("{t}/x/{{id}}:b"),
+            format!("{t}/x/{{id}}/sub/{{id}}:c"),
+            format!("{t}/x/lit:d"),
+            format!("{t}/x/lit/{{id}}:e"),
+            format!("{t}/xy:f"),
+            format!("{t}/xy/{{id}}:g"),
+            ":h".to_string(),
+            "{id}:i".to_string(),
+        ];
+        for r in &routes {
+            let rec = serde_json::from_value(serde_json::json!({
+                "route": r, "kind": "action", "sha256": "deadbeef",
+                "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .expect("record");
+            b.store.put_deployment(&rec).expect("put");
+        }
+        let listed = |p: &str| {
+            let mut v: Vec<String> = b.store.deployments_anchored_under(p).expect("list").into_iter().map(|r| r.route).collect();
+            v.sort();
+            v
+        };
+        let x = format!("{t}/x");
+        // The cascade's refinement: anchored exactly at the object.
+        let anchored = |p: &str| -> Vec<String> {
+            let mut v: Vec<String> = crate::registry::anchored_at(b.store.deployments_anchored_under(p).expect("list"), p)
+                .into_iter()
+                .map(|r| r.route)
+                .collect();
+            v.sort();
+            v
+        };
+        let anchored_x = anchored(&x);
+        let mut want = vec![routes[0].clone(), routes[1].clone(), routes[2].clone()];
+        want.sort();
+        assert_eq!(anchored_x, want, "[{n}] exactly the definitions anchored at x");
+        let lit = format!("{t}/x/lit");
+        let at_lit = anchored(&lit);
+        let mut want = vec![routes[3].clone(), routes[4].clone()];
+        want.sort();
+        assert_eq!(at_lit, want, "[{n}] x/lit's own definitions");
+        assert_eq!(listed(&format!("{t}/xy")).len(), 2, "[{n}] the sibling's own definitions");
+        assert!(listed(&format!("{t}/x/none")).is_empty(), "[{n}]");
+        assert!(listed("").is_empty(), "[{n}] unbound and leading-wildcard definitions have no anchor");
+        // At or below x (the creation guard's walk) includes the deeper anchors but not the sibling.
+        assert_eq!(listed(&x).len(), 5, "[{n}] everything routed beneath x, none of xy");
+        for r in &routes {
+            b.store.delete_deployment(r).expect("cleanup");
+        }
+    }
+}
+
+/// The registrants whose lifecycle hooks a process-isolation worker may charge come from the same
+/// source as the hooks the worker loads, the store: a hook a peer stored and this node's registry
+/// has not loaded yet still names its registrant. A non-hook verb's owner does not.
+#[test]
+fn the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded() {
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let (peer, other) = (format!("peer{t}").replace('/', "_"), format!("other{t}").replace('/', "_"));
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let put = |route: String, owner: &str| {
+            let rec = serde_json::from_value(serde_json::json!({
+                "route": route, "kind": "action", "sha256": "deadbeef", "owner": owner,
+                "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+            }))
+            .expect("record");
+            b.store.put_deployment(&rec).expect("put");
+        };
+        put(format!("{t}/hooked:onChange"), &peer);
+        put(format!("{t}/hooked:act"), &other);
+        let owners = exec.hook_owners();
+        assert!(owners.contains(&peer), "[{n}] the stored hook's registrant is listed: {owners:?}");
+        assert!(!owners.contains(&other), "[{n}] a registrant of a non-hook verb is not: {owners:?}");
+        for r in [format!("{t}/hooked:onChange"), format!("{t}/hooked:act")] {
+            b.store.delete_deployment(&r).expect("cleanup");
+        }
+    }
+}
+
+/// The cascade removes only what is anchored at the deleted object. Definitions anchored at a
+/// different object beneath it (`X/lit`) stay, and a foreign owner's definition there does not
+/// refuse the delete.
+#[tokio::test]
+async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let node = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let t = tag();
+        let obj = format!("{t}/tree");
+        let own = format!("{obj}:act");
+        let others = [format!("{obj}/lit:v"), format!("{obj}/lit/{{id}}:v")];
+        let r = deploy_js(&before, "carol", &format!("verb={own}&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] carol's deploy: {}", r.text);
+        for route in &others {
+            let r = deploy_js(&before, "dave", &format!("verb={route}&kind=action&exec=public"), BOUND_SET).await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] dave's deploy {route}: {}", r.text);
+        }
+        seed(&before, &obj, Some("carol"));
+        let r = raw(&node, "DELETE", &format!("/v1/{obj}"), Some(&token("carol")), None, "").await;
+        assert!(r.status.is_success(), "[{n}] carol may delete her object; dave's verbs at X/lit are not hers to remove and not hers to be refused over: {} {}", r.status, r.text);
+        assert!(node.store.deployment(&own).expect("deployment").is_none(), "[{n}] the definition anchored at the object is removed");
+        for route in &others {
+            assert!(node.store.deployment(route).expect("deployment").is_some(), "[{n}] {route} is anchored at another object and stays");
+        }
+    }
+}
+
 /// Negative: the store-side listing does not widen what a DELETE may remove. A definition anchored
 /// at the object that the caller may not write still refuses the whole delete, whether or not this
 /// node's registry had loaded it.

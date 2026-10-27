@@ -610,12 +610,23 @@ impl WasmtimeExecutor {
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
     /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
     pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
-        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+        self.ctx.quotas.hook_allowances(|| self.hook_owners())
     }
 
-    /// Every registrant of a deployed lifecycle hook.
+    /// Every registrant of a deployed lifecycle hook: the store's (the hooks a worker loads, so
+    /// a hook a peer node stored counts before this node's registry has it) together with this
+    /// node's registry, which can hold a hook not yet stored. A store fault is logged and the
+    /// registry alone answers, so a read failure never lets a registrant's hooks go unmetered.
     pub fn hook_owners(&self) -> std::collections::HashSet<String> {
-        self.ctx.registry.hook_owners()
+        let mut owners = self.ctx.registry.hook_owners();
+        match self.ctx.store.lifecycle_hook_owners() {
+            Ok(stored) => owners.extend(stored),
+            Err(e) => tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "warning: lifecycle hook registrants could not be read from the store: {e}"
+            ),
+        }
+        owners
     }
 
     /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).

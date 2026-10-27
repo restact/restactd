@@ -680,6 +680,19 @@ pub fn concrete_ancestor(route: &str) -> Option<String> {
     }
 }
 
+/// The records among `recs` ANCHORED at `object_path`: those whose concrete ancestor (the leading
+/// run of literal segments, see [`concrete_ancestor`]) is exactly that path. They are the uploaded
+/// verbs bound to the path itself and every `{id}` pattern beneath it, never a definition anchored
+/// at a different object under it (`x/lit:v` for `x`). Drives the coupled object-DELETE cascade: a
+/// definition never outlives its anchor. Unbound and leading-wildcard definitions have no anchor.
+pub(crate) fn anchored_at(
+    recs: Vec<crate::store::DeploymentRecord>,
+    object_path: &str,
+) -> Vec<crate::store::DeploymentRecord> {
+    let want = split_segments(object_path).join("/");
+    recs.into_iter().filter(|r| concrete_ancestor(&r.route).as_deref() == Some(want.as_str())).collect()
+}
+
 // MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
 fn parse_pattern(path: &str) -> Vec<Seg> {
     split_segments(path)
