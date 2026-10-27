@@ -54,8 +54,8 @@ def bucket(path, line):
         return "comment"
     return f"risky:{ext}"
 
-# Parsed diffs must not depend on the user's diff.mnemonicPrefix / diff.noprefix config (restact#535).
-DIFF_FLAGS = ("--src-prefix=a/", "--dst-prefix=b/")
+# Parsed diffs must not depend on the user's diff.* config (prefixes, external, textconv, hunk context) (restact#535).
+DIFF_FLAGS = ("--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--inter-hunk-context=0")
 
 def git(root, *args, check=True):
     return subprocess.run(["git", "-C", root, *args], check=check, capture_output=True, text=True).stdout
