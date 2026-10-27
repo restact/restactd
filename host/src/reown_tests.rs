@@ -270,3 +270,21 @@ fn the_audit_message_escapes_every_field() {
     assert!(!m.contains('\n'), "{m}");
     assert!(m.contains("'b\\x20ob'") && m.contains("'ws/x\\x20y'"), "{m}");
 }
+
+#[test]
+fn an_on_item_error_stops_the_run_after_the_committed_item() {
+    let (store, co) = seeded();
+    let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
+    let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
+    let r = req("bob", "alice", "ws/a", true, false);
+    let mut prog = Progress::default();
+    let mut n = 0;
+    let err = run(&env, &r, &mut prog, &mut |_| {
+        n += 1;
+        if n == 2 { Err("the sink is full".to_string()) } else { Ok(()) }
+    })
+    .expect_err("stops");
+    assert_eq!(err, "the sink is full");
+    assert_eq!(n, 2, "no third item was offered");
+    assert_eq!(prog.verbs.len() as u64 + prog.objects, 2, "both offered items had committed");
+}

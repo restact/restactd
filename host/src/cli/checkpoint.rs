@@ -14,7 +14,7 @@ use super::healthcheck::Failure;
 use crate::checkpoint::{remove_stale_partials, write_stamp, PARTIAL_PREFIX};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::store::{
-    copy_store_root, sync_dir, sync_tree, verify_store_root, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS,
+    copy_store_root, sync_dir, sync_tree, verify_store_root, FORMAT_FILE, PAGE_TOKEN_KEY_FILE, STORE_ARTIFACTS, STORE_FORMAT,
 };
 
 /// What the command line asked for.
@@ -74,6 +74,35 @@ pub(super) fn data_dir(what: &str, may_be_missing: bool) -> Result<PathBuf, Fail
 /// Whether `dir` holds a regular `format.json`: the mark of a filesystem store root.
 pub(super) fn is_store_root(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(FORMAT_FILE)).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// The checks an offline command makes on a filesystem data directory before it opens the store
+/// (ADR-0124 D1's order): the restore marker (exit 1), a store root this binary reads (exit 2),
+/// and the `blobs/` and `state/` directories a server creates on its first open (exit 2), because
+/// opening the store would create them. `doing` completes "before ..." in the restore message:
+/// "auditing" for the audit, "running reown" for reown.
+pub(super) fn check_offline_root(dir: &Path, doing: &str) -> Result<(), Failure> {
+    let name = shown(dir);
+    if restore_marker_present(dir) {
+        return Err(fail(
+            1,
+            format!("{name} holds an interrupted restore (RESTORE-IN-PROGRESS.json); finish it with `restactd restore` before {doing}"),
+        ));
+    }
+    if !is_store_root(dir) {
+        return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {FORMAT_FILE}")));
+    }
+    let stamp = std::fs::read_to_string(dir.join(FORMAT_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
+        return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
+    }
+    let creates = if doing == "auditing" { "the audit" } else { "reown" };
+    for sub in ["blobs", "state"] {
+        if !dir.join(sub).is_dir() {
+            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {creates} creates nothing")));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `path` is one of the store artifacts of `data` (or inside one). Both are canonical.

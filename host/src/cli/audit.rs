@@ -12,42 +12,12 @@
 
 use std::path::Path;
 
-use super::checkpoint::{fail, is_store_root, shown};
+use super::checkpoint::fail;
 use super::healthcheck::Failure;
-use crate::datadir_lock::restore_marker_present;
-use crate::store::{FORMAT_FILE, STORE_FORMAT};
 
 /// A finished audit: whether any finding counts. The lines were written as they were produced.
 pub(super) struct Done {
     pub(super) findings: bool,
-}
-
-/// The checks on a filesystem data directory, in ADR-0124 D1's order: the restore marker (exit 1),
-/// then a store root this binary reads (exit 2).
-fn check_fs_root(dir: &Path) -> Result<(), Failure> {
-    let name = shown(dir);
-    if restore_marker_present(dir) {
-        return Err(fail(
-            1,
-            format!("{name} holds an interrupted restore (RESTORE-IN-PROGRESS.json); finish it with `restactd restore` before auditing"),
-        ));
-    }
-    if !is_store_root(dir) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {FORMAT_FILE}")));
-    }
-    let stamp = std::fs::read_to_string(dir.join(FORMAT_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
-    }
-    // A server created these when it first opened the store; the audit never does.
-    for sub in ["blobs", "state"] {
-        if !dir.join(sub).is_dir() {
-            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; the audit creates nothing")));
-        }
-    }
-    Ok(())
 }
 
 /// Run the audit, writing its lines to stdout as they are produced. Every refusal comes before
@@ -61,7 +31,7 @@ pub(super) fn run() -> Result<Done, Failure> {
         let Some(dir) = crate::env_opt("RESTACT_DATA_DIR") else {
             return Err(fail(2, "RESTACT_DATA_DIR is not set: an in-memory host has no store to audit"));
         };
-        check_fs_root(Path::new(&dir))?;
+        super::checkpoint::check_offline_root(Path::new(&dir), "auditing")?;
     }
     // ADR-0118 D2's switch, from this process's own environment through the server's own parsing.
     let (auth_configured, guard) = crate::audit_guard_env().map_err(|e| fail(2, format!("the server would refuse this environment: {e}")))?;

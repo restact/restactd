@@ -11,18 +11,17 @@
 //! root (exit 2), then the lock (a real move) or the connection, and the run.
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use super::checkpoint::{data_dir, fail, is_store_root, shown};
+use super::checkpoint::{check_offline_root, data_dir, fail, shown};
 use super::healthcheck::Failure;
 use crate::coordinator::{Coordinator, InProcessCoordinator};
 use crate::datadir_lock::{acquire_offline, one_line, restore_marker_present, FlockProbe, OfflineRefusal};
 use crate::egress::escape_field;
 use crate::executors::ReownVerbOutcome;
 use crate::reown::{self, Env, Item, MoveVerb, Progress, RecordMove, ReownRequest};
-use crate::store::{FsStore, Store, FORMAT_FILE, STORE_FORMAT};
+use crate::store::{FsStore, Store};
 use crate::wasm_exec::DeployError;
 
 /// The actor the audit line and the provenance stamp name (ADR-0131 D6).
@@ -107,32 +106,6 @@ fn secrets_mount(no_secrets: bool) -> Result<Option<String>, Failure> {
     }
 }
 
-/// The checks on a filesystem data directory (D3 steps 2 and 3).
-fn check_fs_root(dir: &Path) -> Result<(), Failure> {
-    let name = shown(dir);
-    if restore_marker_present(dir) {
-        return Err(fail(
-            1,
-            format!("{name} holds an interrupted restore (RESTORE-IN-PROGRESS.json); finish it with `restactd restore` before running reown"),
-        ));
-    }
-    if !is_store_root(dir) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} is not a store root: it is missing, empty or has no {FORMAT_FILE}")));
-    }
-    let stamp = std::fs::read_to_string(dir.join(FORMAT_FILE)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
-        return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
-    }
-    // A server created these when it first opened the store; a dry run only reads (D3), and
-    // opening the store would create them.
-    for sub in ["blobs", "state"] {
-        if !dir.join(sub).is_dir() {
-            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; reown creates nothing")));
-        }
-    }
-    Ok(())
-}
-
 /// What the store step hands the run: the backends, and whatever must outlive it.
 struct Opened {
     store: Arc<dyn Store>,
@@ -145,7 +118,7 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         return open_pg();
     }
     let dir = data_dir("reown", false)?;
-    check_fs_root(&dir)?;
+    check_offline_root(&dir, "running reown")?;
     // A dry run only reads, so it takes no lock and runs beside a live server (D3).
     let lock = if dry_run {
         None

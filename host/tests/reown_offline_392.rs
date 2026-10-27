@@ -1284,6 +1284,52 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
     }
 }
 
+/// ADR-0131 D7 / D8: stdout that cannot be written stops the run with exit 1, never a panic. The
+/// first item has committed by then (it is written after the commit), the audit line says the
+/// move stopped part-way, and a normal re-run finishes. (`>&-` would not do: Rust reopens a closed
+/// fd 1 onto /dev/null.) A dry run fails the same way and changes nothing.
+#[test]
+fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
+    require_js!();
+    let full = || std::fs::File::options().write(true).open("/dev/full").expect("open /dev/full");
+    let d = fresh(&plain_base());
+    let ctl = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
+    assert_eq!(ctl.code, 0, "control: {}", ctl.dump());
+    let (v, o, _) = counts(ctl.done().unwrap());
+    assert!(v + o >= 2, "setup: at least two items: {}", ctl.dump());
+    let before = tree(d.path(), true);
+
+    // A dry run: nothing to roll back, nothing audited.
+    let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--dry-run"];
+    a.extend_from_slice(GO);
+    let dry = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    assert_eq!(dry.code, 1, "{}", dry.dump());
+    assert!(dry.stderr.contains("cannot write to stdout"), "{}", dry.dump());
+    assert!(!dry.stderr.contains("panicked"), "{}", dry.dump());
+    assert!(!dry.stderr.contains("admin reown by"), "a dry run writes no audit line: {}", dry.dump());
+    assert_eq!(before, tree(d.path(), true), "a dry run changed the store");
+
+    // A real move: the first item commits, then the write fails.
+    let mut a = vec!["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree"];
+    a.extend_from_slice(GO);
+    let real = wait_out(base_cmd(&a, Some(d.path()), &[]).stdout(full()).spawn().expect("spawn restactd"), 180);
+    assert_eq!(real.code, 1, "{}", real.dump());
+    assert!(real.stderr.contains("cannot write to stdout"), "{}", real.dump());
+    assert!(!real.stderr.contains("panicked"), "{}", real.dump());
+    assert!(
+        real.stderr.lines().any(|l| l.starts_with("warning: admin reown by 'restactd:reown':") && l.ends_with("(stopped part-way)")),
+        "the audit line ends (stopped part-way): {}",
+        real.dump()
+    );
+    let rest = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
+    assert_eq!(rest.code, 0, "{}", rest.dump());
+    let (rv, ro, _) = counts(rest.done().unwrap());
+    assert_eq!((rv, ro), (v - 1, o), "exactly the first item (a verb) moved: {}", rest.dump());
+    let retry = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree"]);
+    assert_eq!(retry.code, 0, "a re-run finishes the move: {}", retry.dump());
+    assert_eq!(counts(retry.done().unwrap()), (v - 1, o, 0), "{}", retry.dump());
+}
+
 // =================================================================================================
 // D7: output
 // =================================================================================================
