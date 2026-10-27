@@ -338,13 +338,18 @@ fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
         .and_then(Value::as_object)
         .is_some_and(|props| props.contains_key(PATH_PARAM_ARG_NAME));
     if collides {
-        eprintln!(
-            "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
-             '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
-             name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
-             consumed for routing and stripped, never reaching the verb as input"
-        );
+        eprintln!("{}", path_param_collision_message(route));
     }
+}
+
+/// The stderr line for [`warn_if_path_param_collision`].
+fn path_param_collision_message(route: &str) -> String {
+    format!(
+        "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
+         '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
+         name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
+         consumed for routing and stripped, never reaching the verb as input"
+    )
 }
 
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
@@ -1480,6 +1485,15 @@ mod tests {
     use restact::route::RouteKind;
 
     /// A deadline overrun names the variable that sets it; any other error is its own text.
+    /// A route comes from discovery, so its text must not reach the terminal raw (ESC, a newline
+    /// that starts a forged `restact mcp:` line).
+    #[test]
+    fn the_path_param_collision_warning_cleans_a_hostile_route() {
+        let msg = path_param_collision_message("x:y\u{1b}[31m\nrestact mcp: FORGED ROUTE");
+        assert!(!msg.contains('\u{1b}'), "{msg:?}");
+        assert!(!msg.contains('\n'), "{msg:?}");
+    }
+
     #[test]
     fn host_err_text_names_the_timeout_variable_only_for_a_timeout() {
         let timed_out = anyhow::Error::new(restact::host::RequestTimedOut {

@@ -1276,3 +1276,114 @@ fn the_unparsable_openapi_url_message_names_its_variable() {
     );
     assert!(r.2.contains("RESTACT_MCP_OPENAPI_ALPHA"), "{}", r.2);
 }
+
+// ---- review round 2 ---------------------------------------------------------------------------------
+
+/// Everything the listening bridge wrote to stderr in `work`, across its attempts.
+fn listen_stderr(work: &Work) -> String {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(&work.0).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "stderr") {
+            all.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+        }
+    }
+    all
+}
+
+fn assert_clean(label: &str, stderr: &str) {
+    assert!(!stderr.contains('\u{1b}'), "{label}: an ESC byte reached stderr: {stderr:?}");
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("restact mcp: FORGED")),
+        "{label}: a forged line reached stderr: {stderr:?}"
+    );
+}
+
+const HOSTILE: &str = "\u{1b}[31m\nrestact mcp: FORGED";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_duplicated_route_cannot_inject_into_the_collision_warning() {
+    let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
+    let mut verb = doc["verbs"][0].clone();
+    verb["route"] = serde_json::Value::String(format!("x:y{HOSTILE} ROUTE"));
+    doc["verbs"] = serde_json::json!([verb.clone(), verb]);
+    let host = mock_router(move |req| {
+        if req.path.starts_with("/.well-known/restact") {
+            json_reply(200, &doc)
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await;
+    let work = Work::new("650-i5");
+    let url = host.url.clone();
+    bounded(listen_run(&work, &[], &[("RESTACT_MCP_HOST_URL", url.as_str())], &host)).await;
+    let stderr = listen_stderr(&work);
+    assert!(stderr.contains("tool name collision"), "the warning must fire: {stderr:?}");
+    assert_clean("collision", &stderr);
+}
+
+#[test]
+fn every_openapi_document_warning_cleans_a_hostile_path_key() {
+    let work = Work::new("650-n13");
+    let doc = work.0.join("hostile.json");
+    let key = |tag: &str| format!("/ws/{{id}}:{tag}{HOSTILE} {tag}");
+    let dangling = serde_json::json!({"$ref": "#/components/schemas/Nope"});
+    let body = serde_json::json!({"paths": {
+        key("a"): {"get": {"x-restact-verb": {},
+            "requestBody": {"content": {"application/json": {"schema": dangling}}}}},
+        key("b"): {"get": {"x-restact-verb": {},
+            "requestBody": {"content": {"application/json": {"schema": {"type": "string"}}}}}},
+        key("c"): {"get": {"x-restact-verb": {},
+            "responses": {"200": {"content": {"application/json": {"schema": dangling}}}}}},
+    }})
+    .to_string();
+    std::fs::write(&doc, body).unwrap();
+    let r = probe(&[("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
+    assert!(r.2.contains("unresolvable"), "{}", r.2);
+    assert!(r.2.contains("not a JSON object"), "{}", r.2);
+    assert_clean("document warnings", &r.2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_openapi_body_cannot_inject_through_the_error_text() {
+    let body = format!("{HOSTILE}: [unclosed");
+    let host = mock_router(move |req| {
+        if req.path.starts_with("/.well-known/restact") {
+            let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
+            doc["service"]["openapi"] = serde_json::Value::String("/oa".to_string());
+            json_reply(200, &doc)
+        } else if req.path.starts_with("/oa") {
+            (200, "content-type: application/yaml\r\n".to_string(), body.clone().into_bytes())
+        } else {
+            json_reply(404, &serde_json::json!({}))
+        }
+    })
+    .await;
+    let base = host.url.clone();
+    // The advertised fetch, and the env-named URL fetch.
+    let advertised = tokio::task::spawn_blocking({
+        let base = base.clone();
+        move || probe(&[("RESTACT_MCP_HOST_URL", base.as_str())], true)
+    })
+    .await
+    .unwrap();
+    assert_clean("advertised", &advertised.2);
+    let env_url = format!("{base}/oa");
+    let named = tokio::task::spawn_blocking(move || {
+        probe(&[("RESTACT_MCP_OPENAPI", env_url.as_str())], true)
+    })
+    .await
+    .unwrap();
+    assert_clean("env url", &named.2);
+}
+
+#[test]
+fn an_openapi_value_with_userinfo_but_no_scheme_is_not_echoed() {
+    for value in ["//u:pw-secret@127.0.0.1:1/x", "u:pw-secret@127.0.0.1:1/x"] {
+        let r = probe(&[("RESTACT_MCP_OPENAPI", value)], false);
+        assert_eq!(r.0, Some(2), "{value}: {}", r.2);
+        assert!(!r.2.contains("pw-secret"), "{value}: echoed: {}", r.2);
+        assert!(r.2.contains("RESTACT_MCP_OPENAPI"), "{value}: must name the variable: {}", r.2);
+    }
+}
