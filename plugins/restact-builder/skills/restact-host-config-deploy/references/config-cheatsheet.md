@@ -127,7 +127,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 |---|---|---|
 | `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
-| `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
+| `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component bootstrapped at startup; skipped if absent. |
 | `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
