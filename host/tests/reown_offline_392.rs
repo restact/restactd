@@ -1465,6 +1465,45 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
 }
 
 // =================================================================================================
+// restact#391: the per-owner object count follows the owner (ADR-0129, ADR-0131 D2)
+// =================================================================================================
+
+/// After an offline reown the new owner's count is what the server rebuilds from the rows: with
+/// `RESTACT_QUOTA_OBJECTS=3`, alice (4 objects) is refused a creation and bob (1) is not, though
+/// bob held 5 before; the move itself is never refused by the cap.
+#[test]
+fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
+    require_js!();
+    const CAP: &[(&str, &str)] = &[("RESTACT_QUOTA_OBJECTS", "3")];
+    for (i, (bname, be)) in BACKENDS.iter().enumerate() {
+        let tag = format!("[{bname}]");
+        let base = base_store(i);
+        // Control: before the move bob (5) is over the cap and alice (0) is not.
+        let before = fresh(&base);
+        let h = boot(before.path(), &auth_env(be, CAP));
+        assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob"), 429, "{tag} control: bob is over the cap");
+        assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice") / 100, 2, "{tag} control: alice is under it");
+        h.stop();
+        // The move runs with the cap set in its own environment and is not refused.
+        let moved = fresh(&base);
+        let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--no-secrets", "--json"], CAP);
+        assert_eq!(o.code, 0, "{tag} {}", o.dump());
+        assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
+        let h = boot(moved.path(), &auth_env(be, CAP));
+        assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice"), 429, "{tag} alice is over the cap after the move");
+        assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob") / 100, 2, "{tag} bob's count dropped with the move");
+        h.stop();
+        // A dry run moves nothing, so the counts stay as they were.
+        let dry = fresh(&base);
+        let o = go(dry.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run", "--no-secrets"], CAP);
+        assert_eq!(o.code, 0, "{tag} {}", o.dump());
+        let h = boot(dry.path(), &auth_env(be, CAP));
+        assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob"), 429, "{tag} a dry run left bob over the cap");
+        h.stop();
+    }
+}
+
+// =================================================================================================
 // D5: secrets
 // =================================================================================================
 
@@ -1764,6 +1803,49 @@ fn pg_the_move_and_parity_with_the_http_route() {
         assert_eq!(p["updated"]["subject"], "restactd:reown", "{tag} {p}");
         assert!(p["updated"].get("actor").is_none(), "{tag} {p}");
         h.stop();
+    }
+}
+
+/// restact#391 with ADR-0131 D4: both doors move N objects' counts from `from` to `to` in the
+/// `object_counts` table, a dry run moves none, and the cap never refuses the move.
+#[cfg(feature = "postgres")]
+#[test]
+fn pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap() {
+    require_js!();
+    let Some(base) = pg::url() else { return };
+    let table = |db: &pg::Db| pg::psql(&db.url, "SELECT owner || '=' || n FROM object_counts WHERE owner IN ('alice','bob','carol') ORDER BY owner");
+    for (bname, be) in BACKENDS.iter() {
+        let tag = format!("[{bname}]");
+        let seed_db = pg::Db::create(&base, None);
+        {
+            let mut e: Vec<(&str, &str)> = be.to_vec();
+            e.extend(seed_db.env());
+            seed(None, &e);
+        }
+        assert_eq!(table(&seed_db), "bob=5\ncarol=2", "{tag} the seeded counts");
+        let (a, b, c) = (pg::Db::create(&base, Some(&seed_db)), pg::Db::create(&base, Some(&seed_db)), pg::Db::create(&base, Some(&seed_db)));
+        // A dry run changes no count.
+        let o = pg::go_pg(&c, "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
+        assert_eq!(o.code, 0, "{tag} {}", o.dump());
+        assert_eq!(table(&c), "bob=5\ncarol=2", "{tag} a dry run moved a count");
+        // HTTP door on A, with a cap alice's new total exceeds.
+        let mut e = auth_env(be, &[("RESTACT_ADMIN_REOWN", "sub:op"), ("RESTACT_QUOTA_OBJECTS", "3")]);
+        e.extend(a.env());
+        let h = match spawn(None, &e) {
+            Outcome::Booted(h) => h,
+            Outcome::Exited { code, stderr } => panic!("{tag} host exited ({code:?}):\n{stderr}"),
+        };
+        let body = serde_json::json!({"from":"bob","to":"alice","path":"ws/acme","subtree":true});
+        let (code, rb) = h.reown(&mint("op"), &body);
+        assert_eq!(code, 200, "{tag} {rb}");
+        h.stop();
+        // The command on B, with the same cap in its environment.
+        let ev = pg::envs(&b, &[("RESTACT_QUOTA_OBJECTS", "3")]);
+        let o = run(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--yes", "--no-secrets"], None, &ev);
+        assert_eq!(o.code, 0, "{tag} {}", o.dump());
+        let want = format!("alice={SUBTREE_OBJECTS}\nbob={}\ncarol=2", 5 - SUBTREE_OBJECTS);
+        assert_eq!(table(&a), want, "{tag} the HTTP door's counts");
+        assert_eq!(table(&b), want, "{tag} the command's counts");
     }
 }
 

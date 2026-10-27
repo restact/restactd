@@ -178,7 +178,7 @@ pub(crate) fn move_object_owner(
         // ADR-0111 D8 item 7 / ADR-0109 D10: an object reown is a committed `$owner` mutation,
         // so `updated.subject` is the operator and there is no `actor`.
         crate::provenance::stamp(&mut fresh, Some(updated_by), None, false);
-        match store.put_attrs(path, &fresh) {
+        match store.put_attrs_owner_move(path, &fresh) {
             Ok(()) => {
                 moved = true;
                 Ok(())
