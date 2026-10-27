@@ -476,11 +476,11 @@ pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc
             }
         }
     } else {
-        let shown = path_for_message(value, env_var);
+        let label = file_label(value, env_var);
         let text = std::fs::read_to_string(value)
-            .map_err(|err| LocalFileError(format!("reading OpenAPI file '{shown}': {err}")))?;
+            .map_err(|err| LocalFileError(format!("reading {label}: {err}")))?;
         let doc = parse_document(&text)
-            .map_err(|err| LocalFileError(format!("parsing OpenAPI file '{shown}': {err}")))?;
+            .map_err(|err| LocalFileError(format!("parsing {label}: {err}")))?;
         let format = sniff_format(&text);
         Ok(Some(LoadedDoc {
             schemas: SchemaIndex::build(&doc),
@@ -501,19 +501,24 @@ fn is_http_url(value: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
-/// A file path as it may appear in a message. A value that could carry a credential is not shown at
-/// all, only the variable that holds it: one that parses as an absolute URL with a host is shown
-/// through [`redact_url`], and one with an `@` before its first `/`, or a scheme-relative `//`
-/// value, is replaced by the variable's name. A real path is shown as it is.
-fn path_for_message(value: &str, env_var: &str) -> String {
+/// How a configured local file is named in a message. A value that could carry a credential is
+/// not shown at all, only the variable that holds it: one with an `@` before its first `/`, a
+/// scheme-relative `//` value, or a `scheme://` value with an `@` in its authority. One that parses
+/// as an absolute URL with a host is shown through [`redact_url`]. A real path is shown as it is.
+fn file_label(value: &str, env_var: &str) -> String {
     let value = value.trim();
     let before_slash = value.split('/').next().unwrap_or("");
-    if value.starts_with("//") || before_slash.contains('@') {
-        return format!("the value of {env_var}");
+    let authority_userinfo = value.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/').next().unwrap_or("").contains('@')
+    });
+    if value.starts_with("//") || before_slash.contains('@') || authority_userinfo {
+        return format!("the OpenAPI file named by {env_var}");
     }
     match reqwest::Url::parse(value) {
-        Ok(u) if u.host_str().is_some() => redact_url(value).trim_matches('\'').to_string(),
-        _ => value.to_string(),
+        Ok(u) if u.host_str().is_some() => {
+            format!("OpenAPI file {}", redact_url(value))
+        }
+        _ => format!("OpenAPI file '{value}'"),
     }
 }
 

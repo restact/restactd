@@ -649,10 +649,11 @@ impl BridgeServer {
                 Ok(doc) => doc,
                 Err(err) => {
                     eprintln!(
-                        "restact-mcp: resource-template discovery failed for host '{}': {} \
-                         — omitting its template",
-                        self.host_names[idx],
-                        restact::output::sanitize_line(&tools::host_err_text(&err))
+                        "{}",
+                        template_discovery_failure_message(
+                            &self.host_names[idx],
+                            &tools::host_err_text(&err)
+                        )
                     );
                     continue;
                 }
@@ -1278,10 +1279,7 @@ impl ServerHandler for BridgeServer {
                 // without undoing anything on the host. Log to stderr and still return
                 // the success result.
                 if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!(
-                        "restact-mcp: catalog refresh after '{name}' failed: {}",
-                        restact::output::sanitize_line(&err.to_string())
-                    );
+                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
                 }
                 if let Err(err) = context.peer.notify_tool_list_changed().await {
                     eprintln!(
@@ -1415,8 +1413,48 @@ impl ServerHandler for BridgeServer {
     }
 }
 
+/// The stderr line for a host whose discovery failed while listing resource templates. The error
+/// text comes from the host, so it is cleaned before it reaches the terminal.
+fn template_discovery_failure_message(host: &str, err_text: &str) -> String {
+    format!(
+        "restact-mcp: resource-template discovery failed for host '{host}': {} \
+         — omitting its template",
+        restact::output::sanitize_line(err_text)
+    )
+}
+
+/// The stderr line for a catalog refresh that failed after a deploy or delete.
+fn catalog_refresh_failure_message(tool: &str, err_text: &str) -> String {
+    format!(
+        "restact-mcp: catalog refresh after '{tool}' failed: {}",
+        restact::output::sanitize_line(err_text)
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    fn assert_one_clean_line(msg: &str) {
+        assert!(!msg.contains('\u{1b}'), "{msg:?}");
+        assert!(!msg.contains('\n'), "{msg:?}");
+        assert!(msg.contains("FORGED"), "the text is kept, only cleaned: {msg:?}");
+    }
+
+    #[test]
+    fn the_template_discovery_failure_line_cleans_a_hostile_error() {
+        assert_one_clean_line(&template_discovery_failure_message(
+            "h",
+            "\x1b[31m\nrestact mcp: FORGED",
+        ));
+    }
+
+    #[test]
+    fn the_catalog_refresh_failure_line_cleans_a_hostile_error() {
+        assert_one_clean_line(&catalog_refresh_failure_message(
+            "deploy",
+            "\x1b[31m\nrestact mcp: FORGED",
+        ));
+    }
+
     use super::*;
     use crate::mcp::openapi::{DocFormat, SchemaIndex};
     use rmcp::model::{ContentBlock, ErrorCode};

@@ -1345,9 +1345,24 @@ fn every_openapi_document_warning_cleans_a_hostile_path_key() {
     assert_clean("document warnings", &r.2);
 }
 
+// A parse error quotes the document as a multi-line snippet. Each warning must stay on one line.
+fn assert_snippet_free(label: &str, stderr: &str) {
+    assert_clean(label, stderr);
+    for l in stderr.lines() {
+        let t = l.trim_start();
+        let numbered = t.split_once(" | ").is_some_and(|(n, _)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        });
+        assert!(
+            !t.starts_with("--> <input>") && !numbered,
+            "{label}: a snippet line leaked onto its own line: {l:?} in {stderr:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hostile_openapi_body_cannot_inject_through_the_error_text() {
-    let body = format!("{HOSTILE}: [unclosed");
+async fn a_hostile_openapi_body_cannot_split_the_error_warning_across_lines() {
+    let body = format!("a: 1\nb: {HOSTILE}\n  c: [unclosed\nd: 2\n");
     let host = mock_router(move |req| {
         if req.path.starts_with("/.well-known/restact") {
             let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
@@ -1361,29 +1376,50 @@ async fn a_hostile_openapi_body_cannot_inject_through_the_error_text() {
     })
     .await;
     let base = host.url.clone();
-    // The advertised fetch, and the env-named URL fetch.
     let advertised = tokio::task::spawn_blocking({
         let base = base.clone();
         move || probe(&[("RESTACT_MCP_HOST_URL", base.as_str())], true)
     })
     .await
     .unwrap();
-    assert_clean("advertised", &advertised.2);
+    let line = advertised
+        .2
+        .lines()
+        .find(|l| l.contains("fetching discovery-advertised OpenAPI document"))
+        .unwrap_or_else(|| panic!("the warning must fire: {:?}", advertised.2));
+    assert!(line.contains("falling back to conventional probing"), "split: {line:?}");
+    assert_snippet_free("advertised", &advertised.2);
+
     let env_url = format!("{base}/oa");
     let named = tokio::task::spawn_blocking(move || {
         probe(&[("RESTACT_MCP_OPENAPI", env_url.as_str())], true)
     })
     .await
     .unwrap();
-    assert_clean("env url", &named.2);
+    let line = named
+        .2
+        .lines()
+        .find(|l| l.contains("fetching/parsing OpenAPI document"))
+        .unwrap_or_else(|| panic!("the warning must fire: {:?}", named.2));
+    assert!(line.contains("continuing without derived schemas"), "split: {line:?}");
+    assert_snippet_free("env url", &named.2);
 }
 
 #[test]
 fn an_openapi_value_with_userinfo_but_no_scheme_is_not_echoed() {
-    for value in ["//u:pw-secret@127.0.0.1:1/x", "u:pw-secret@127.0.0.1:1/x"] {
+    for value in [
+        "//u:pw-secret@127.0.0.1:1/x",
+        "u:pw-secret@127.0.0.1:1/x",
+        "file://u:pw-secret@h/x",
+        "file://u:pw-secret@h",
+    ] {
         let r = probe(&[("RESTACT_MCP_OPENAPI", value)], false);
         assert_eq!(r.0, Some(2), "{value}: {}", r.2);
         assert!(!r.2.contains("pw-secret"), "{value}: echoed: {}", r.2);
-        assert!(r.2.contains("RESTACT_MCP_OPENAPI"), "{value}: must name the variable: {}", r.2);
+        assert!(
+            r.2.contains("the OpenAPI file named by RESTACT_MCP_OPENAPI"),
+            "{value}: must name the variable: {}",
+            r.2
+        );
     }
 }

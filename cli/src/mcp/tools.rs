@@ -1489,7 +1489,6 @@ mod tests {
     use super::*;
     use restact::route::RouteKind;
 
-    /// A deadline overrun names the variable that sets it; any other error is its own text.
     /// A route comes from discovery, so its text must not reach the terminal raw (ESC, a newline
     /// that starts a forged `restact mcp:` line).
     #[test]
@@ -1499,6 +1498,7 @@ mod tests {
         assert!(!msg.contains('\n'), "{msg:?}");
     }
 
+    /// A deadline overrun names the variable that sets it; any other error is its own text.
     #[test]
     fn host_err_text_names_the_timeout_variable_only_for_a_timeout() {
         let timed_out = anyhow::Error::new(restact::host::RequestTimedOut {
