@@ -222,11 +222,11 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component (`not a valid WebAssembly component: failed to parse WebAssembly module`). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component (`not a valid WebAssembly component: failed to parse WebAssembly module`), or it lacks the `invoke` export of the verb world (the detail names the export). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
-| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list. Remove the import. |
+| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list, or an interface the host does not provide (the detail names it). Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
 | `413` | `module-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer with a plain-text `413`, not a problem document. |

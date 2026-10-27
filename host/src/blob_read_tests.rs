@@ -110,7 +110,7 @@ fn opts(media: &str) -> DeployOptions {
 
 /// A valid, distinct (per `i`) empty-ish component.
 fn component(i: usize) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (core module (func (export "f{i}"))))"#)).unwrap()
+    crate::link_at_deploy_tests::verb_component(&format!(r#"(core module (func (export "f{i}")))"#))
 }
 
 fn runner_or_skip() -> Option<Vec<u8>> {

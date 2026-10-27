@@ -202,6 +202,8 @@ mod secret_mount_lock_tests;
 /// restact#571: the index load reads each distinct blob at most once.
 #[cfg(test)]
 mod blob_read_tests;
+#[cfg(test)]
+mod link_at_deploy_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not

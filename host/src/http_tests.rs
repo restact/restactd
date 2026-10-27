@@ -707,8 +707,7 @@ fn pct_encode_bytes(s: &str) -> String {
 /// on a bare `cargo test` (fresh checkout, hosted CI's `clippy + unit tests +
 /// openapi` job) rather than silently `(skip)`-ing there.
 fn desc_component_b() -> Vec<u8> {
-    wat::parse_str("(component (core module))")
-        .expect("a component with one embedded empty core module must be valid WAT")
+    crate::link_at_deploy_tests::verb_component("(core module)")
 }
 
 /// T1 — a declared description is reflected verbatim in `/.well-known/restact`,
@@ -1210,13 +1209,12 @@ async fn upload_rejects_non_component_and_disallowed_imports() {
 /// `wat::parse_str` technique the invalid-component-proposal probes below
 /// already use, applied to import DECLARATION rather than a bad proposal.
 fn component_importing(interface: &str) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
-        .expect("a component with one bare func import must be valid WAT")
+    crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
 }
 
 /// A component with no imports at all (a `function` that never declares `llm`).
 fn component_with_no_imports() -> Vec<u8> {
-    wat::parse_str("(component)").expect("an empty component must be valid WAT")
+    crate::link_at_deploy_tests::verb_component("")
 }
 
 #[tokio::test]
@@ -3000,8 +2998,7 @@ async fn rollback_runs_as_owner_verb_only_owner_may_roll_back() {
 /// security pins need no example artifact (hosted CI's unit-test jobs build none)
 /// and can never skip. They have different hashes, which is all the cases need.
 fn hook_fixture(variant: u8) -> Vec<u8> {
-    let src = if variant == 0 { "(component)" } else { "(component (core module))" };
-    wat::parse_str(src).expect("valid WAT component")
+    crate::link_at_deploy_tests::verb_component(if variant == 0 { "" } else { "(core module)" })
 }
 
 /// Fixture for one case: alice owns a lifecycle hook (`kind` = hook) or a plain

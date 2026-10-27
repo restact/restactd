@@ -6904,7 +6904,7 @@ mod tests {
     /// technique as `wasm_exec::manage::remove_tests::tiny_component`, avoiding
     /// the unbuilt `demo.wasm` fixture this cluster's other cascade tests need.
     fn r2i1_tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
