@@ -75,7 +75,7 @@
 //! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2, review-B6-c6.md): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
 //! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent `review-B6-c34.md`'s m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
 //! | `lib.rs:951-956` `"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) -- without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static (no interpolation at all -- the format string has no `{}`). Reachable ONLY from `serve` (parent-only, post-init, per its own doc comment: "never on the `RESTACT_WORKER` re-exec path"). This is the ERROR-level line this pin file drives for the filter-pair test (pin item 4): cheap, deterministic, needs no postgres feature. |
-//! | `lib.rs:1054-1057` `"warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to in-process execution), not a failure; fully static. |
+//! | `lib.rs:1054-1057` `"fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static. Pinned black-box in `boot_refusals_568_555.rs`. |
 //! | `lib.rs:1110-1114` `"auth: WARNING -- RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."` | WARN | `TARGET_BOOT` | `auth: WARNING` per the Levels ruling; fully static; an auth/OIDC CONFIGURATION warning evaluated once at boot (the "auth/OIDC configuration warnings" bucket the Targets ruling names for `restact.boot`), distinct from the PER-REQUEST `:2322` site below. Pin brief item 2's named "trusted-header-plus-OIDC" process-level byte pin -- driven below (a syntactically valid but never-fetched OIDC config, so no live JWKS network call is needed). |
 //! | `lib.rs:1135-1138` `"warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit\|auto-create\|strict); using implicit"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to `implicit`), not a failure; `{raw}` is the operator's own `RESTACT_OBJECT_BINDING` env value. Pin brief item 2's named "object-binding warning" process-level byte pin. |
 //! | `lib.rs:1419` `"{} store_unreachable err={e}"` (args: `telemetry::facade::LOG_READYZ`) | WARN | `LOG_READYZ` (existing facade constant, REUSED per the Targets ruling's own worked example -- `"restact.readyz"`; no existing pin anywhere names a level for it, so WARN is this ruling's own default) | Per-request (`GET /readyz`), reachable only after `build_router`/`serve` (post-init); `{e}` is `Store::ping`'s own error (host/library text -- `sqlx`/filesystem I/O, never guest-influenced). Not driven live here (needs the durable store to fail AFTER a successful boot, which is not cheap to fault-inject without a live postgres or a mid-life permissions trick on an already-open FS store); pinned structurally only. |
@@ -129,9 +129,6 @@
 //! `b6c6_oidc_jwt_header_invalid_error_byte_identical`), the
 //! partially-configured-OIDC warning (`:2025`;
 //! `b6c6_oidc_partially_configured_warning_byte_identical`), the
-//! `RESTACT_ISOLATION=process`-without-`RESTACT_DATA_DIR` warning (`:1063`;
-//! `b6c6_isolation_process_without_data_dir_warning_byte_identical`, via a
-//! `HostProc` harness variant that omits the default `RESTACT_DATA_DIR`),
 //! and the per-request OIDC-token-rejection warning (`:2336`; m-1's
 //! `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_
 //! sentinel` -- the file's own trusted-header fixture URL,
@@ -285,7 +282,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if http().get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 break;
             }
             if Instant::now() > deadline {
@@ -354,7 +351,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if http().get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 break;
             }
             if Instant::now() > deadline {
@@ -1117,22 +1114,6 @@ fn b6c6_oidc_partially_configured_warning_byte_identical() {
     );
 }
 
-/// B-2 fix item 2, site `:1063`: `RESTACT_ISOLATION=process` with NO
-/// `RESTACT_DATA_DIR` (and no `RESTACT_DATABASE_URL`, so `pg_active` is also
-/// false) -- via [`HostProc::start_without_data_dir`], since
-/// [`HostProc::start`] always defaults one.
-#[test]
-fn b6c6_isolation_process_without_data_dir_warning_byte_identical() {
-    let host = HostProc::start_without_data_dir(&[("RESTACT_ISOLATION", "process")]);
-    let stderr = host.stderr_text();
-    let expected = "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or \
-                     RESTACT_DATABASE_URL; using in-process";
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
-    );
-}
-
 // ═════════════════════════════════════════════════════════════════════════
 // m-1 (review-B6-c6.md): the executed rule-8 guard for the `Jwks` path of `:2336`'s
 // `auth: OIDC rejected token: {e}` line. The pin file's own header table
@@ -1278,7 +1259,7 @@ impl PipedHostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if http().get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 break;
             }
             if Instant::now() > deadline {
@@ -1666,8 +1647,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process",
-        level: "warn",
+        fragment: "fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process",
+        level: "error",
         target: "TARGET_BOOT",
         args: "",
     },

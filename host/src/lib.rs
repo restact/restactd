@@ -1511,7 +1511,14 @@ async fn serve(
     let isolate = std::env::var("RESTACT_ISOLATION")
         .map(|v| v == "process")
         .unwrap_or(false);
-    let process_isolation = isolate && (data_dir.is_some() || pg_active);
+    if isolate && data_dir.is_none() && !pg_active {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"
+        );
+        std::process::exit(1);
+    }
+    let process_isolation = isolate;
     let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process (ADR-0019){}",
@@ -1525,12 +1532,6 @@ async fn serve(
             if pg_active { None } else { data_dir.clone() },
         )?)
     } else {
-        if isolate {
-            tracing::warn!(
-                target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"
-            );
-        }
         telemetry::facade::set_isolation_posture("in-process");
         Arc::new(wexec)
     };
