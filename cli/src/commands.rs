@@ -886,3 +886,18 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_file_within;
+
+    #[test]
+    fn read_file_within_gives_none_when_the_file_exceeds_the_budget() {
+        let p = std::env::temp_dir().join(format!("restact-rfw-{}", std::process::id()));
+        std::fs::write(&p, [b'x'; 10]).unwrap();
+        let path = p.to_str().unwrap();
+        assert_eq!(read_file_within(path, 9).unwrap(), None);
+        assert_eq!(read_file_within(path, 10).unwrap().map(|b| b.len()), Some(10));
+        let _ = std::fs::remove_file(&p);
+    }
+}

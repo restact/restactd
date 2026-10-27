@@ -210,3 +210,60 @@ async fn a_combined_body_of_exactly_max_bytes_is_sent() {
     assert_eq!(up.len(), 1, "{up:?}");
     assert_eq!(up[0].body.len(), 6000);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_over_max_bytes_with_no_lib_is_named_not_blamed_on_libraries() {
+    let w = Work::new("src-over");
+    let big = w.file("big.js", &[b'x'; 25]);
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", &big],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("big.js"), "{err}");
+    assert!(err.contains("--max-bytes"), "{err}");
+    assert!(!err.contains("libraries"), "{err}");
+    assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_lib_over_max_bytes_is_named() {
+    let w = Work::new("lib-over");
+    let big = w.file("big.js", &[b'x'; 25]);
+    let src = w.file("l15.js", &[b'y'; 15]);
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &big, &src],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("big.js"), "{err}");
+    assert!(!err.contains("l15.js"), "{err}");
+    assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newline_after_the_last_lib_counts_toward_max_bytes() {
+    let w = Work::new("newline");
+    let a = w.file("a.js", &vec![b'a'; 6000]); // fits the cap alone; with its newline it does not
+    let src = w.file("v.js", b"");
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "6000", "deploy", "--verb", "e2e:v", "--lib", &a, &src],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--max-bytes"));
+    assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
