@@ -375,12 +375,17 @@ impl Host {
     }
 
     fn deploy_js(&self, route: &str, bearer: Option<&str>, src: &str) {
+        self.deploy_js_calling(route, bearer, "", src)
+    }
+
+    /// Deploy a function verb that may compose `calls`.
+    fn deploy_js_calling(&self, route: &str, bearer: Option<&str>, calls: &str, src: &str) {
         let auth = bearer.map(|t| format!("Bearer {t}"));
         let mut h = vec![("Content-Type", "text/javascript")];
         if let Some(a) = &auth {
             h.push(("Authorization", a));
         }
-        let (s, b) = self.request("POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000"), &h, src);
+        let (s, b) = self.request("POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"), &h, src);
         assert!(s == 200 || s == 201, "deploy {route}: {s} {b}");
     }
 
@@ -558,4 +563,45 @@ fn the_detail_names_the_function_the_linker_rejected() {
     let exec = WasmtimeExecutor::new(be.store.clone()).unwrap();
     let (_, _, detail) = call(&exec, &route);
     assert!(detail.contains("'log'"), "{detail}");
+}
+
+/// A verb that passes on a composed child's real link failure answers it as the host does
+/// (500 `verb-unlinkable`), while a verb forging the code with no recorded refusal is an
+/// application error. Both backends.
+#[test]
+fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
+    for isolated in [false, true] {
+        for case in cases() {
+            let ctx = format!("isolated={isolated}/{}", case.label);
+            let child = format!("{}:child", tag());
+            let dir = seeded_dir(|fs| seed(fs, &child, &case));
+            let host = Host::start(dir.path(), isolated, None);
+            let root = format!("{}:root", tag());
+            host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
+            let (s, body) = host.get(&format!("/v1/{root}"));
+            assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "{ctx}: {body}");
+            assert!(body.contains(&child), "{ctx}: the detail is the host's, naming the child: {body}");
+            let forger = format!("{}:forger", tag());
+            host.deploy_js(&forger, None, r#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001FORGED'); }"#);
+            let (s, body) = host.get(&format!("/v1/{forger}"));
+            assert_eq!((s, code_of(&body).as_str()), (422, "invalid-input"), "{ctx}: {body}");
+        }
+    }
+}
+
+/// Under process isolation a stored verb reached only through composition is logged once.
+#[test]
+fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
+    let case = &cases()[1];
+    let child = format!("{}:child", tag());
+    let dir = seeded_dir(|fs| seed(fs, &child, case));
+    let host = Host::start(dir.path(), true, None);
+    let root = format!("{}:root", tag());
+    host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
+    for n in 1..=4 {
+        let (s, body) = host.get(&format!("/v1/{root}"));
+        assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "call {n}: {body}");
+    }
+    let text = host.stderr();
+    assert_eq!(lines_for(&text, &child).len(), 1, "one line for the child across four calls: {text}");
 }

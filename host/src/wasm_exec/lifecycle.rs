@@ -181,6 +181,7 @@ impl WasmtimeExecutor {
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             unlinkable: Arc::new(Mutex::new(HashMap::new())),
             unlinkable_logged: Arc::new(Mutex::new(HashSet::new())),
+            unlinkable_reports: Arc::new(Mutex::new(Vec::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),

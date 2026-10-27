@@ -153,6 +153,9 @@ pub(crate) struct ExecCtx {
     unlinkable: Arc<Mutex<HashMap<String, String>>>,
     /// Routes whose boot-time line was already written, so a reload does not repeat it.
     unlinkable_logged: Arc<Mutex<HashSet<(String, String)>>>,
+    /// In a worker: every `(route pattern, component hash, import)` its own link step refused
+    /// during the request, reported to the parent on the wire.
+    unlinkable_reports: Arc<Mutex<Vec<(String, String, String)>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
     /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
@@ -400,21 +403,36 @@ impl ExecCtx {
         if dv.source_sha256.is_some() {
             return self.pre_for_sha(&dv.sha256);
         }
-        if let Some(import) = self.unlinkable.lock_safe().get(&dv.sha256) {
-            return Err(unlinkable_error(route, import));
+        let known = self.unlinkable.lock_safe().get(&dv.sha256).cloned();
+        if let Some(import) = known {
+            self.report_unlinkable(route, &dv.sha256, &import);
+            return Err(unlinkable_error(route, &import));
         }
         if let Some(import) = undefined_host_interface(&dv.imports) {
             self.remember_unlinkable(&dv.sha256, route, &import);
+            self.report_unlinkable(route, &dv.sha256, &import);
             return Err(unlinkable_error(route, &import));
         }
         self.pre_for_sha_linked(&dv.sha256).map_err(|e| match e {
             PreError::Link(e) => {
                 let import = deploy::unlinked_import(&format!("{e:#}"));
                 self.remember_unlinkable(&dv.sha256, route, &import);
+                self.report_unlinkable(route, &dv.sha256, &import);
                 unlinkable_error(route, &import)
             }
             PreError::Other(e) => e,
         })
+    }
+
+    /// In a worker, note a link refusal for the wire report (once per route and hash).
+    fn report_unlinkable(&self, route: &str, sha: &str, import: &str) {
+        if !crate::telemetry::is_worker() {
+            return;
+        }
+        let mut r = self.unlinkable_reports.lock_safe();
+        if !r.iter().any(|(p, h, _)| p == route && h == sha) {
+            r.push((route.to_string(), sha.to_string(), import.to_string()));
+        }
     }
 
     /// Remember that the component `sha` does not link, and log it the first time only.
@@ -2686,7 +2704,17 @@ impl HostState {
 }
 
 /// restact#266: see `HostState::delegation_refusal`.
-type DelegationRefusal = Arc<Mutex<Option<String>>>;
+type DelegationRefusal = Arc<Mutex<TreeRefusals>>;
+
+/// What the host itself refused in one request tree, so a verb that propagates a refusal can be
+/// told from one that forges the code. First refusal of each kind wins.
+#[derive(Default)]
+struct TreeRefusals {
+    /// The `delegation-bound` detail.
+    delegation: Option<String>,
+    /// The detail of the first stored verb in the tree that did not link.
+    unlinkable: Option<String>,
+}
 
 /// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266, ruling 61).
 /// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
@@ -2701,10 +2729,13 @@ fn gate_guest_delegation_bound(
         // `verb-unlinkable` is the host's own code for a stored component that does not link; a
         // guest that returns it is reporting an application error like any other.
         Err(InvokeError::Guest { code, message }) if code == "verb-unlinkable" => {
-            Err(InvokeError::Guest { code: "invalid-input".to_string(), message })
+            Err(match refusal.lock_safe().unlinkable.clone() {
+                Some(detail) => InvokeError::Guest { code, message: detail },
+                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
+            })
         }
         Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
-            Err(match refusal.lock_safe().clone() {
+            Err(match refusal.lock_safe().delegation.clone() {
                 Some(detail) => InvokeError::Guest { code, message: detail },
                 None => InvokeError::Guest { code: "invalid-input".to_string(), message },
             })
@@ -3034,7 +3065,7 @@ fn invoke_core(
                     .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so
                 // a guest that propagates this refusal can be told from one that forges it.
-                delegation_refusal.lock_safe().get_or_insert_with(|| detail.clone());
+                delegation_refusal.lock_safe().delegation.get_or_insert_with(|| detail.clone());
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
                     detail,
@@ -3128,7 +3159,16 @@ fn invoke_core(
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
     let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&route_pattern, &dv) {
-        Err(e) => Err(e),
+        Err(e) => {
+            // The host's own link refusal, kept for the tree (first wins), so a verb that
+            // passes it on is told from one that forges the code.
+            if let InvokeError::Refused { code, detail } = &e {
+                if code == "verb-unlinkable" {
+                    delegation_refusal.lock_safe().unlinkable.get_or_insert_with(|| detail.clone());
+                }
+            }
+            Err(e)
+        }
         Ok(pre) => {
             // Reserve this frame's fuel slice from the shared pool (C3): take
             // min(remaining, this verb's limit) OUT of the pool now, so a composed
@@ -3793,7 +3833,7 @@ fn run_tree(
     let pool = Arc::new(AtomicU64::new(budget));
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
-    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(None));
+    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -4135,7 +4175,7 @@ mod llm_call_site_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            delegation_refusal: Arc::new(Mutex::new(None)),
+            delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),
@@ -4296,7 +4336,7 @@ mod script_blob_read_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
-            delegation_refusal: Arc::new(Mutex::new(None)),
+            delegation_refusal: Arc::new(Mutex::new(TreeRefusals::default())),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/reader".to_string(),

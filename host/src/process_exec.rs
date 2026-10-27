@@ -161,11 +161,11 @@ pub struct WireResponse {
     /// parent to debit on its ledger. Carried in the response, never on any other stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_usage: Vec<(String, u64)>,
-    /// `(component hash, import)` when the ROOT frame's stored component failed to link. Set by
-    /// the worker only from the host's own typed link error, never from a verb's returned code
-    /// or any text, so the parent can remember the component and answer without a worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unlinkable: Option<(String, String)>,
+    /// `(route pattern, component hash, import)` for each stored component the worker's own link
+    /// step refused during the request. Set only from the host's typed link results, never from a
+    /// verb's returned code or any text, so the parent can remember the component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinkable: Vec<(String, String, String)>,
 }
 
 /// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
@@ -596,8 +596,8 @@ impl ProcessExecutor {
             }
         };
         let consumed = resp.consumed_fuel;
-        if let Some((sha, import)) = &resp.unlinkable {
-            self.inner.note_worker_unlinkable(route, sha, import);
+        for (pattern, sha, import) in &resp.unlinkable {
+            self.inner.note_worker_unlinkable(pattern, sha, import);
         }
         // Charge each hook the worker ran to its registrant. The worker is host code, but the
         // entries are still checked: only a registrant of a hook deployed when the worker was

@@ -593,18 +593,15 @@ impl WasmtimeExecutor {
         Some(unlinkable_error(&pattern, &import))
     }
 
-    /// The (component hash, import) a worker's root frame failed to link, from this executor's
-    /// own record; what a worker reports to its parent on the wire. `None` for any other route.
-    pub(crate) fn unlinkable_entry(&self, route: &str) -> Option<(String, String)> {
-        let (object_path, verb) = split_route(route);
-        let (dv, _, _) = self.ctx.registry.resolve_def_route(object_path, verb)?;
-        let import = self.ctx.unlinkable.lock_safe().get(&dv.sha256)?.clone();
-        Some((dv.sha256.clone(), import))
+    /// What this (worker) executor's own link step refused during the request, as
+    /// `(route pattern, component hash, import)`; what a worker reports to its parent.
+    pub(crate) fn take_unlinkable_reports(&self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut *self.ctx.unlinkable_reports.lock_safe())
     }
 
-    /// Record what a worker reported: the root route's own stored component failed to link. The
-    /// hash must be the one this executor resolves the route to, so a worker can only mark the
-    /// component it was asked to run. Logged once, here (a worker never logs it).
+    /// Record what a worker reported: a stored component its own link step refused. The hash must
+    /// be the one this executor resolves the pattern to, so a worker can only mark the
+    /// component a deployed verb really has. Logged once, here (a worker never logs it).
     pub(crate) fn note_worker_unlinkable(&self, route: &str, sha: &str, import: &str) {
         let (object_path, verb) = split_route(route);
         let Some((dv, _, pattern)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return };
