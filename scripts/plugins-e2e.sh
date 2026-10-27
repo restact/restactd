@@ -3,7 +3,8 @@
 # against a locally built host, so the skills stay EXECUTABLY honest: if the wire
 # surface changes, this suite breaks before a user's agent does.
 #
-# Drives ONLY shipped plugin scripts (discover/verify/mint/deploy/invoke/preflight)
+# Drives the `restact` CLI (discover/deploy/call), `restactd token mint`, and the shipped
+# plugin scripts (verify/preflight)
 # plus the Codex/Cursor installer's lock semantics, plus (M5) the restact-client
 # plugin's bundled MCP bridge: builds `restact`, runs
 # plugins/restact-client/mcp/restact-bootstrap.sh with RESTACT_MCP_BOOTSTRAP_BIN
@@ -23,6 +24,10 @@ cd "$ROOT" || exit 1
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
+RESTACT="$ROOT/target/debug/restact"
+RESTACTD="$ROOT/target/debug/restactd"
+export RESTACT_URL="$B"
+unset RESTACT_TOKEN RESTACT_CONTEXT
 SECRET="plugins-e2e-secret-padding-to-32-bytes"
 CLIENT="$ROOT/plugins/restact-client/skills"
 BUILDER="$ROOT/plugins/restact-builder/skills"
@@ -73,8 +78,8 @@ done
 [ -n "$started" ] || { echo "host did not start within 300s; log follows:"; cat "$DATA_DIR/host.log"; exit 1; }
 ok "host up at $B"
 
-say "restact-http-basics: discover.sh"
-if out="$("$CLIENT/restact-http-basics/scripts/discover.sh" "$B")"; then
+say "restact-http-basics: restact discover"
+if out="$("$RESTACT" discover)"; then
   case "$out" in
     *data-plane*) ok "discover lists the data-plane feature" ;;
     *) bad "discover output lacks data-plane: $out" ;;
@@ -84,7 +89,7 @@ if out="$("$CLIENT/restact-http-basics/scripts/discover.sh" "$B")"; then
     *) bad "discover output lacks text/javascript" ;;
   esac
 else
-  bad "discover.sh failed"
+  bad "restact discover failed"
 fi
 
 say "restact-http-basics: verify-discovery.sh (vendored schema)"
@@ -108,8 +113,8 @@ else
   ok "preflight fails fast on a missing feature"
 fi
 
-say "restact-auth-tokens: mint-hs256-token.sh"
-TOKEN="$("$CLIENT/restact-auth-tokens/scripts/mint-hs256-token.sh" --sub e2e --role tester --secret "$SECRET")"
+say "restact-auth-tokens: restactd token mint"
+TOKEN="$(RESTACT_JWT_SECRET="$SECRET" "$RESTACTD" token mint --sub e2e --role tester)"
 case "$TOKEN" in
   *.*.*) ok "minted an HS256 JWT" ;;
   *) bad "mint output does not look like a JWT: $TOKEN" ;;
@@ -120,29 +125,29 @@ code="$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: applica
   -H "Authorization: Bearer $TOKEN" --data-binary '{"name":"e2e"}' "$B/v1/e2e")"
 if [ "$code" = 200 ] || [ "$code" = 204 ]; then ok "PUT /v1/e2e ($code)"; else bad "PUT /v1/e2e -> $code"; fi
 
-DEPLOY="$CLIENT/restact-publish-verbs/scripts/deploy-verb.sh"
 TPL="$CLIENT/restact-publish-verbs/references/templates"
-INVOKE="$CLIENT/restact-http-basics/scripts/invoke.sh"
+# deploy VERB FILE [flags]: restact deploy, token from $TOKEN unless the caller clears it
+deploy() { local verb="$1" file="$2"; shift 2; "$RESTACT" deploy --verb "$verb" "$file" "$@"; }
 
-if "$DEPLOY" "$B" e2e:hello "$TPL/hello.js" --kind function --wall-ms 30000 --token "$TOKEN" >/dev/null; then
+if RESTACT_TOKEN="$TOKEN" deploy e2e:hello "$TPL/hello.js" --kind function --wall-ms 30000 >/dev/null; then
   ok "deployed e2e:hello (function, text/javascript)"
 else
   bad "deploy of e2e:hello failed"
 fi
-out="$("$INVOKE" "$B" e2e:hello --input world --token "$TOKEN" 2>/dev/null)"
+out="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:hello --query input=world 2>/dev/null)"
 case "$out" in
   *"Hello, world"*) ok "invoke e2e:hello -> $out" ;;
   *) bad "invoke e2e:hello returned: $out" ;;
 esac
 
 say "action verb with object state (counter template)"
-if "$DEPLOY" "$B" e2e:count "$TPL/counter.js" --wall-ms 30000 --token "$TOKEN" >/dev/null; then
+if RESTACT_TOKEN="$TOKEN" deploy e2e:count "$TPL/counter.js" --wall-ms 30000 >/dev/null; then
   ok "deployed e2e:count (action)"
 else
   bad "deploy of e2e:count failed"
 fi
-one="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
-two="$("$INVOKE" "$B" e2e:count --post --token "$TOKEN" 2>/dev/null)"
+one="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:count --post 2>/dev/null)"
+two="$(RESTACT_TOKEN="$TOKEN" "$RESTACT" call e2e:count --post 2>/dev/null)"
 case "$one" in *'"count":1'*) ok "first POST -> $one" ;; *) bad "first POST -> $one" ;; esac
 case "$two" in *'"count":2'*) ok "second POST -> $two" ;; *) bad "second POST -> $two" ;; esac
 
@@ -253,7 +258,8 @@ if [ -s "$MCP_STDERR_LOG" ]; then
 fi
 
 say "negative paths (the script must explain, not just fail)"
-if out="$("$DEPLOY" "$B" e2e:nope "$TPL/hello.js" --lang text/x-ruby --token "$TOKEN" 2>&1)"; then
+cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy has no --lang; the extension names the language
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
   bad "deploy with an unsupported language unexpectedly succeeded"
 else
   case "$out" in
@@ -261,7 +267,7 @@ else
     *) bad "415 not surfaced: $out" ;;
   esac
 fi
-if out="$("$DEPLOY" "$B" no-such-obj:hello "$TPL/hello.js" --token "$TOKEN" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy no-such-obj:hello "$TPL/hello.js" 2>&1)"; then
   bad "deploy onto a missing object under strict binding unexpectedly succeeded"
 else
   case "$out" in
@@ -269,7 +275,7 @@ else
     *) bad "409 not surfaced: $out" ;;
   esac
 fi
-if out="$("$DEPLOY" "$B" e2e:anon "$TPL/hello.js" 2>&1)"; then
+if out="$(deploy e2e:anon "$TPL/hello.js" 2>&1)"; then
   bad "anonymous deploy on an authed host unexpectedly succeeded"
 else
   case "$out" in
@@ -278,7 +284,7 @@ else
   esac
 fi
 printf 'function invoke( {' >"$DATA_DIR/broken.js"
-if out="$("$DEPLOY" "$B" e2e:broken "$DATA_DIR/broken.js" --token "$TOKEN" 2>&1)"; then
+if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:broken "$DATA_DIR/broken.js" 2>&1)"; then
   bad "syntactically-broken JS unexpectedly deployed"
 else
   case "$out" in
