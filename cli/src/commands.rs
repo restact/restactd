@@ -315,23 +315,34 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     }
     // Script tiers have no module system, so the upload is each lib then the source, every lib
     // followed by one newline.
-    let too_big = || {
-        CliError::usage(format!(
-            "the libraries and {} together are larger than --max-bytes ({} bytes)",
-            sanitize_line(&a.file),
-            cx.max_bytes
-        ))
+    // Nothing read yet: the file alone is over the cap, so name it. After that the refusal is about
+    // the total.
+    let too_big = |path: &str, read_so_far: usize| {
+        if read_so_far == 0 {
+            CliError::usage(format!(
+                "{} is larger than --max-bytes ({} bytes)",
+                sanitize_line(path),
+                cx.max_bytes
+            ))
+        } else {
+            CliError::usage(format!(
+                "the libraries and {} together are larger than --max-bytes ({} bytes)",
+                sanitize_line(path),
+                cx.max_bytes
+            ))
+        }
     };
     let mut body = Vec::new();
     for lib in &a.lib {
         let budget = cx.max_bytes.saturating_sub(body.len() as u64);
-        body.extend(read_file_within(lib, budget)?.ok_or_else(too_big)?);
+        let read = read_file_within(lib, budget)?.ok_or_else(|| too_big(lib, body.len()))?;
+        body.extend(read);
         body.push(b'\n');
     }
     let budget = cx.max_bytes.saturating_sub(body.len() as u64);
-    body.extend(read_file_within(&a.file, budget)?.ok_or_else(too_big)?);
+    body.extend(read_file_within(&a.file, budget)?.ok_or_else(|| too_big(&a.file, body.len()))?);
     if body.len() as u64 > cx.max_bytes {
-        return Err(too_big());
+        return Err(too_big(&a.file, body.len()));
     }
     // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.

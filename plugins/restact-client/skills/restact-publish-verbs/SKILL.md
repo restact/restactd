@@ -45,7 +45,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > plugin's MCP bootstrap caches the same binary under `~/.cache/restact/restact/`.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
-> `restact context add NAME --url http://… --allow-plaintext`.
+> `restact context add NAME --url http://… --allow-plaintext`,
+> then target it with `--context NAME` (or `--use` it), not `--url`.
 
 ## Workflow
 
@@ -114,7 +115,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 | `415` | language not in `acceptedSourceLanguages` |
 | `422` | syntax error — read `detail`, fix, redeploy |
 
-On failure `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
+On a server error, `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
 
 ## Bulk publishing (seeding an app's verbs)
 

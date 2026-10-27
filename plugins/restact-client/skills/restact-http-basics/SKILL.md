@@ -58,7 +58,8 @@ neither document answers.
 > caches the same binary under `~/.cache/restact/restact/`.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
-> `restact context add NAME --url http://… --allow-plaintext`.
+> `restact context add NAME --url http://… --allow-plaintext`,
+> then target it with `--context NAME` (or `--use` it), not `--url`.
 
 ## Workflow
 
