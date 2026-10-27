@@ -62,6 +62,7 @@ curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # 
 
 ```sh
 POST /v1/<obj>:<action>
+# with the demo verb seeded (RESTACT_EXAMPLES=1, or `make run`)
 curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 ```
 

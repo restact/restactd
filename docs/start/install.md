@@ -41,9 +41,9 @@ Without them the server still starts. It prints a `warning:` line for each examp
 | You want | Run | Notes |
 |---|---|---|
 | Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` 1.1.0 from crates.io, pinned to that exact version. |
-| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`. |
+| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
-| The browser playground | `make run` | Serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
+| The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
 
 `./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools`, `cargo-component`, `wac` and `wkg`, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
