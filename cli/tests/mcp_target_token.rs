@@ -670,6 +670,9 @@ fn a_context_target_keeps_the_context_hint() {
 /// Run `restact mcp` with exactly `envs` (plus a loopback LISTEN when `listen`), no config, no
 /// stdin. A refusal exits at once; a bridge that starts is killed at the deadline. Returns
 /// (exit code if it exited on its own, stdout, stderr).
+/// `probe`'s code for a bridge that died by a signal.
+const SIGNALED: i32 = -1;
+
 fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     let work = Work::new(&format!("640-env-{}", free_port()));
     let mut cmd = base_cmd(&["mcp"], &work.config());
@@ -706,7 +709,8 @@ fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     };
     let stdout = read(child.stdout.as_mut().map(|p| p as &mut dyn std::io::Read));
     let stderr = read(child.stderr.as_mut().map(|p| p as &mut dyn std::io::Read));
-    (code.flatten(), stdout, stderr)
+    // A signal death has no exit code; report it as `SIGNALED`, apart from `None` (still running).
+    (code.map(|c| c.unwrap_or(SIGNALED)), stdout, stderr)
 }
 
 /// The plaintext refusal: exit 2, nothing on the MCP wire, names the exposed host and the
@@ -740,6 +744,7 @@ fn assert_plaintext_refused(label: &str, r: &(Option<i32>, String, String), host
 /// message, and wrote nothing to stdout before any client spoke.
 fn assert_started(label: &str, r: &(Option<i32>, String, String)) {
     assert_ne!(r.0, Some(2), "{label}: refused; stderr: {}", r.2);
+    assert_ne!(r.0, Some(SIGNALED), "{label}: killed by a signal: {}", r.2);
     assert!(!r.2.contains("plain http"), "{label}: {}", r.2);
     assert!(
         !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"),
@@ -1028,4 +1033,39 @@ fn credentials_in_an_https_target_get_the_url_message_and_are_not_echoed() {
         false,
     );
     assert_url_refused("userinfo HOSTS", &r, "gamma", "pw-secret");
+}
+
+// ---- review round 2, I3: a malformed RESTACT_MCP_HOSTS entry never echoes its text ---------------
+
+#[test]
+fn a_malformed_hosts_entry_exits_2_and_never_echoes_its_text() {
+    for raw in [
+        "https://u:pw-secret@x.example",
+        "=https://u:pw-secret@x.example",
+        "https://u:pw-secret@x.example/?a=b",
+    ] {
+        let r = probe(&[("RESTACT_MCP_HOSTS", raw)], false);
+        assert_eq!(r.0, Some(2), "{raw}: wanted exit 2; stderr: {}", r.2);
+        assert!(r.1.is_empty(), "{raw}: nothing may reach stdout: {}", r.1);
+        assert!(
+            r.2.contains("RESTACT_MCP_HOSTS"),
+            "{raw}: must name the variable: {}",
+            r.2
+        );
+        assert!(!r.2.contains("pw-secret"), "{raw}: echoed: {}", r.2);
+    }
+}
+
+#[test]
+fn a_malformed_second_hosts_entry_is_named_by_position() {
+    let r = probe(
+        &[(
+            "RESTACT_MCP_HOSTS",
+            "alpha=http://127.0.0.1:1,https://u:pw-secret@x.example",
+        )],
+        false,
+    );
+    assert_eq!(r.0, Some(2), "stderr: {}", r.2);
+    assert!(r.2.contains("entry 2"), "must name the position: {}", r.2);
+    assert!(!r.2.contains("pw-secret"), "echoed: {}", r.2);
 }
