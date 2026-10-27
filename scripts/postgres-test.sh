@@ -1066,7 +1066,7 @@ else
     replay() { curl -sN -m 4 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$1/v1/evpg/t" 2>/dev/null; }
     gotb=""; for _ in $(seq 1 20); do gotb=$(replay "$B"); case "$gotb" in *"event: stamped"*) break;; esac; sleep 0.3; done
     case "$gotb" in *"$WANTD"*) ok "[$lbl] node B replays the stamped bytes from event_log";; *) bad "[$lbl] node B replay lacks the stamp (got: ${gotb:0:400})";; esac
-    case "$gotb" in *"event: onChange"*) bad "[$lbl] a forged onChange is on the stream";; *) ok "[$lbl] the refused onChange never reached event_log";; esac
+    case "$gotb" in *"event: onChange"*) { bad "[$lbl] a forged onChange is on the stream (got: ${gotb:0:600})"; docker exec "$PG_CONTAINER" psql -U postgres -d restact -c "select * from event_log order by 1" 2>&1 | cut -c1-300 | head -30; tail -n 30 "$LOGA" "$LOGB"; };; *) ok "[$lbl] the refused onChange never reached event_log";; esac
     start_two $mode || exit 2
     gotr=""; for _ in $(seq 1 20); do gotr=$(replay "$A"); case "$gotr" in *"event: stamped"*) break;; esac; sleep 0.3; done
     case "$gotr" in *"$WANTD"*) ok "[$lbl] the stamped bytes survive a restart of both nodes";; *) bad "[$lbl] restart replay lacks the stamp (got: ${gotr:0:400})";; esac
