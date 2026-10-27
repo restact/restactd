@@ -222,7 +222,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 
 | Status | `restact_code` | Cause |
 |---|---|---|
-| `400` | `invalid-component` | The body is not a WebAssembly component (`not a valid WebAssembly component: failed to parse WebAssembly module`). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-component` | The body is not a WebAssembly component, or imports something the host does not provide (the detail names the import; for the first: `not a valid WebAssembly component: failed to parse WebAssembly module`). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
 | `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
 | `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
 | `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |

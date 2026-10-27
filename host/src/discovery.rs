@@ -843,7 +843,7 @@ mod tests {
     /// advertises `llm-connector`" — no verb-deployed state can move it).
     #[test]
     fn llm_connector_token_advertised_iff_the_feature_exists() {
-        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (func)))"#)
+        let wasm = wat::parse_str(r#"(component (import "rest-act:plugin/llm@0.1.0" (instance)))"#)
             .expect("valid minimal component");
 
         // Unconfigured: no token, AND a component declaring `llm` is refused

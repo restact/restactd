@@ -1208,7 +1208,7 @@ async fn upload_rejects_non_component_and_disallowed_imports() {
 /// `wat::parse_str` technique the invalid-component-proposal probes below
 /// already use, applied to import DECLARATION rather than a bad proposal.
 fn component_importing(interface: &str) -> Vec<u8> {
-    wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
+    wat::parse_str(format!(r#"(component (import "{interface}" (instance)))"#))
         .expect("a component with one bare func import must be valid WAT")
 }
 

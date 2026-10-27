@@ -224,7 +224,7 @@ fn apply_stamp(
 pub struct PreparedDeploy(Prepared);
 
 enum Prepared {
-    Wasm { component: Component, imports: Vec<String> },
+    Wasm { pre: Option<VerbPre>, imports: Vec<String> },
     Source { runtime: ScriptRuntime, validate_fuel: u64 },
 }
 
@@ -335,7 +335,7 @@ impl WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
-            PreparedDeploy(Prepared::Wasm { component, imports }) => self.commit_wasm(route, bytes, component, imports, opts),
+            PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, bytes, pre, imports, opts),
             PreparedDeploy(Prepared::Source { runtime, validate_fuel }) => {
                 self.commit_source(route, bytes, runtime, validate_fuel, opts)
             }
@@ -392,14 +392,39 @@ impl WasmtimeExecutor {
         // `validate_function_call_edges` above (same purity-contradiction shape,
         // caught fast at deploy rather than left to the runtime refusal alone).
         validate_function_llm_purity(kind, &imports)?;
-        Ok(PreparedDeploy(Prepared::Wasm { component, imports }))
+        let pre = self.link_check(&component, &imports)?;
+        Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
+    }
+
+    /// Link `component` against the host's world. A component that does not link is refused
+    /// (`invalid-component`, naming the unresolved import); on success the pre-instantiation is
+    /// returned so the caller can warm the cache without linking twice.
+    fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
+        // The linker accepts an import whose instance type is empty even when the host defines
+        // nothing under that name, so an unknown host interface is refused here by name.
+        const HOST_INTERFACES: &[&str] =
+            &["types", "host", "compose", "object", "event", "identity", "llm"];
+        for i in imports {
+            let iface = i.split('@').next().unwrap_or(i);
+            if let Some(n) = iface.strip_prefix("rest-act:plugin/") {
+                if !HOST_INTERFACES.contains(&n) {
+                    return Err(DeployError::InvalidComponent(format!("unresolved import `{i}`: the host provides no such interface")));
+                }
+            }
+        }
+        let ip = self
+            .ctx
+            .linker
+            .instantiate_pre(component)
+            .map_err(|e| DeployError::InvalidComponent(format!("unresolved import: {e:#}")))?;
+        Ok(PluginObjectComposeEventLlmPre::new(ip).ok().map(Arc::new))
     }
 
     fn commit_wasm(
         &self,
         route: &str,
         wasm: &[u8],
-        component: Component,
+        pre: Option<VerbPre>,
         imports: Vec<String>,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
@@ -503,12 +528,10 @@ impl WasmtimeExecutor {
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
-        // We compiled `component` to validate; warm the lazy pre-cache with it so
+        // We linked the component to validate it; warm the lazy pre-cache with the result so
         // the first invocation after deploy doesn't recompile (PERF-C2).
-        if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-            if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
-                self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
-            }
+        if let Some(pre) = pre {
+            self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
         }
 
         // Index in memory.
@@ -871,12 +894,12 @@ impl WasmtimeExecutor {
                 // A non-component upload fails in compile_code as InvalidComponent.
                 let (component, imports) = self.compile_code(wasm)?;
                 check_imports(&imports).map_err(DeployError::DisallowedImport)?;
+                // Refuse a runner that does not link before anything is stored; then warm the
+                // lazy pre-cache so the first script invocation doesn't compile.
+                let pre = self.link_check(&component, &imports)?;
                 self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
-                // Warm the lazy pre-cache so the first script invocation doesn't compile.
-                if let Ok(ip) = self.ctx.linker.instantiate_pre(&component) {
-                    if let Ok(pre) = PluginObjectComposeEventLlmPre::new(ip) {
-                        self.ctx.pre_cache.lock_safe().insert(sha256.clone(), Arc::new(pre));
-                    }
+                if let Some(pre) = pre {
+                    self.ctx.pre_cache.lock_safe().insert(sha256.clone(), pre);
                 }
                 self.ctx.runner_imports.lock_safe().insert(sha256.clone(), imports.clone());
                 imports
@@ -922,7 +945,7 @@ mod tests {
     /// `component_importing` helper uses at the HTTP layer, exercised here
     /// directly against the executor.
     fn component_importing(interface: &str) -> Vec<u8> {
-        wat::parse_str(format!(r#"(component (import "{interface}" (func)))"#))
+        wat::parse_str(format!(r#"(component (import "{interface}" (instance)))"#))
             .expect("a component with one bare func import must be valid WAT")
     }
 

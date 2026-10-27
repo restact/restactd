@@ -34,7 +34,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 
 | Status | When | Typical `restact_code` |
 |---|---|---|
-| `400` | The request is malformed: an invalid component, a body that is not a JSON object, a bad parameter, a malformed `Host` header, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect` |
+| `400` | The request is malformed: an invalid component (not a component, or one that does not link against the host), a body that is not a JSON object, a bad parameter, a malformed `Host` header, an invalid call graph, or a `function` verb that imports a capability with side effects. | `invalid-input`, `invalid-component`, `invalid-call-graph`, `forbidden-side-effect` |
 | `401` | The request needs authentication and has none, or the bearer token is invalid. Once any authentication is configured, an anonymous caller cannot deploy or write. | `unauthorized` |
 | `403` | The caller is authenticated but not allowed: the object or verb policy refuses, a property write is refused, the verb did not declare the call it made, an upload imports a capability that is not granted, the `Host` header is not on the allowlist, or a cross-origin browser request is not permitted. | `forbidden`, `not-declared`, `disallowed-import`, `forbidden-side-effect`, `delegation-bound` |
 | `404` | No verb, object, property, operation or route matches. | `not-found` |

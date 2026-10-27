@@ -21,10 +21,10 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::executors::Executor;
-use crate::grants_tests::{backends, token, SECRET};
+use crate::grants_tests::{backends_exclusive, token, SECRET};
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
-use crate::store::{MemStore, Store};
+use crate::store::{FsStore, MemStore, Store};
 use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 use crate::AppState;
 
@@ -103,8 +103,12 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
     let dir = tempfile::tempdir().expect("tempdir");
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let process: Arc<dyn Executor> =
-        Arc::new(ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor"));
+    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    // The worker opens the data directory as its own store, which needs the server's key.
+    FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
+    // A worker spawn must run the real host binary, not the libtest harness.
+    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
+    let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]
 }
 
@@ -222,14 +226,21 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, bod
 }
 
 /// Every (store backend, executor backend) pair as a ready state.
-fn states() -> Vec<(String, Arc<AppState>, Arc<dyn Store>, Vec<Box<dyn std::any::Any>>)> {
+type StateCell = (String, Arc<AppState>, Arc<dyn Store>, Vec<Box<dyn std::any::Any>>);
+
+fn states() -> Vec<StateCell> {
     let mut out = Vec::new();
-    for be in backends() {
+    for be in backends_exclusive() {
+        be.store.wipe_all().expect("a shared PostgreSQL database starts empty");
         for (name, exec, keep) in executors(be.store.clone()) {
             let st = state_with(be.store.clone(), exec);
             out.push((format!("{}/{name}", be.name), st, be.store.clone(), vec![Box::new(keep) as Box<dyn std::any::Any>]));
         }
-        std::mem::forget(be); // keep the backend's tempdir/database alive for the test's duration
+        // The backend (its tempdir, and the exclusive hold on a shared PostgreSQL database) lives
+        // as long as the last of its states.
+        if let Some(last) = out.last_mut() {
+            last.3.push(Box::new(be));
+        }
     }
     out
 }
