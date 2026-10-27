@@ -895,9 +895,9 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard refused the commit's creation of an
-/// object (the race backstop for the call-time check): the invocation's writes are then
-/// discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks): the
+/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
@@ -1965,7 +1965,7 @@ impl HostState {
                     )
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
-                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, e))
+                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, pending_creates, e))
                 })
                 // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
                 // secrets-mount object; refused here, at the call (the commit-time
@@ -3482,8 +3482,14 @@ fn invoke_native(
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
-                if let Err(InvokeError::Refused { code, detail }) = persist_object_data_checked(ctx, d, principal) {
-                    result = Err(ie(&code, detail));
+                // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
+                // guard's and the object-count cap's (`Quota` keeps its code and its detail).
+                if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                    result = Err(match e {
+                        InvokeError::Refused { code, detail } => ie(&code, detail),
+                        InvokeError::Quota(h) => ie("quota", h.detail()),
+                        other => ie("trap", other.to_string()),
+                    });
                 }
             }
         }

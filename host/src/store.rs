@@ -1259,7 +1259,8 @@ pub trait Store: Send + Sync {
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
     /// Rebuild the counts from the rows. Fs reads every state file; PostgreSQL rebuilds the table
     /// from its rows under an exclusive lock; Mem has nothing to repair and does nothing. The
-    /// server calls it once at boot, under the data-directory lock, before serving.
+    /// server calls it at boot for the filesystem store only, under the data-directory lock,
+    /// before serving; the PostgreSQL table is kept exact by the writes themselves.
     fn recount_owner_objects(&self) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever

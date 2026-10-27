@@ -1914,7 +1914,7 @@ impl ExecCtx {
                         Some(p) => self.check_http_preconditions(path, principal, empty, p),
                         None => Ok(()),
                     };
-                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), false));
+                    return Err(self.free_path_answer(path, principal, &BTreeMap::new(), Some(&http_pre), false, 0));
                 }
                 return Err(InvokeError::Forbidden(format!(
                     "'{caller}' may not write '{path}'"
@@ -3188,7 +3188,7 @@ impl ExecCtx {
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, pre, false)
+            self.free_path_answer(object_path, principal, incoming, pre, false, 0)
         } else {
             err
         }
@@ -3196,6 +3196,7 @@ impl ExecCtx {
 
     /// [`Self::hide_unreadable`] for a write buffered by an atomic invocation, whose free path
     /// also refuses to birth a secrets-mount object (born only through the mediated PUT).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn hide_unreadable_buffered(
         &self,
         object_path: &str,
@@ -3203,10 +3204,11 @@ impl ExecCtx {
         principal: &Principal,
         current: &BTreeMap<String, String>,
         incoming: &BTreeMap<String, String>,
+        pending: u64,
         err: InvokeError,
     ) -> InvokeError {
         if matches!(err, InvokeError::Forbidden(_)) && !current.is_empty() && !effective.allows_read(principal) {
-            self.free_path_answer(object_path, principal, incoming, None, true)
+            self.free_path_answer(object_path, principal, incoming, None, true, pending)
         } else {
             err
         }
@@ -3215,7 +3217,8 @@ impl ExecCtx {
     /// The answer a write of `incoming` gets at `object_path` with nothing stored there: the
     /// first refusal of the creation rules and write gates, then the outcome of the request's
     /// precondition `pre` evaluated against the empty object, else `NotFound` (the free path
-    /// would succeed, so the caller is told only that there is nothing to write).
+    /// would succeed, so the caller is told only that there is nothing to write). `pending` is the
+    /// creations the calling invocation has staged and the owner's count has not seen yet.
     fn free_path_answer(
         &self,
         object_path: &str,
@@ -3223,6 +3226,7 @@ impl ExecCtx {
         incoming: &BTreeMap<String, String>,
         pre: FreePre<'_>,
         buffered_mount_birth: bool,
+        pending: u64,
     ) -> InvokeError {
         let empty = BTreeMap::new();
         let has_policy = incoming.contains_key("$policy");
@@ -3258,7 +3262,7 @@ impl ExecCtx {
                 Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
                 // The creation rules end with the owner's count: at the cap, this write would be
                 // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, 0),
+                None => self.check_object_count(object_path, principal, pending),
             }
         })();
         match decided {

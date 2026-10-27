@@ -167,6 +167,17 @@ impl crate::secrets::SecretsBackend for CountingSink {
 /// with the JS tier when `runner` is given, a secrets mount over `sink`, and `sub:op` as the
 /// operator for `/admin/reown` and `/admin/reset`.
 fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>, sink: Arc<CountingSink>) -> Arc<AppState> {
+    state_with(store, cfg, runner, sink, |_| {})
+}
+
+/// [`state`], with `setup` run on the executor before the host is built (native verbs).
+fn state_with(
+    store: Arc<dyn Store>,
+    cfg: Cfg,
+    runner: Option<&str>,
+    sink: Arc<CountingSink>,
+    setup: impl FnOnce(&WasmtimeExecutor),
+) -> Arc<AppState> {
     let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()));
     let mut exec = WasmtimeExecutor::with_backends(
         store.clone(),
@@ -175,6 +186,7 @@ fn state(store: Arc<dyn Store>, cfg: Cfg, runner: Option<&str>, sink: Arc<Counti
         crate::wasm_exec::StoreRole::Server,
     )
     .expect("executor");
+    setup(&exec);
     exec.set_atomic_invocation(cfg.atomic);
     exec.set_policy_inheritance(cfg.inheritance);
     exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
@@ -666,6 +678,59 @@ async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
     }
 }
 
+/// The same race as h6, driven through a NATIVE verb: its commit takes the same refusal, so the
+/// invocation answers `429` and none of its writes persist.
+#[tokio::test(flavor = "multi_thread")]
+async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit() {
+    for atomic in [false, true] {
+        for b in backends(Some(2)) {
+            let n = format!("{} atomic={atomic}", b.name);
+            let spy = Spy::new(b.store.clone());
+            let t = tag();
+            let alice = who(&t, "alice");
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy {
+                    owner: alice.clone(),
+                    read: vec![crate::policy::Subject::Public],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+            );
+            spec.granted_data = true;
+            let route = format!("{t}/{{id}}:mk");
+            let st = state_with(spy.clone(), Cfg::PLAIN.atomic(atomic), None, Arc::new(CountingSink(AtomicUsize::new(0))), |exec| {
+                exec.register_native_verb(
+                    &route,
+                    spec,
+                    Arc::new(|ctx| {
+                        ctx.set("k", "v")?;
+                        Ok(Vec::new())
+                    }),
+                );
+            });
+            let (held, target, intruder) = (format!("{t}/held"), format!("{t}/7"), format!("{t}/intruder"));
+            seed(&st, &held, &alice);
+            let inner = b.store.clone();
+            let a2 = alice.clone();
+            let path = intruder.clone();
+            spy.before_write_of(
+                &target,
+                Box::new(move || {
+                    let m = BTreeMap::from([("k".to_string(), "v".to_string()), ("$owner".to_string(), a2)]);
+                    inner.put_attrs(&path, &m).expect("the intruding creation fits");
+                }),
+            );
+            let r = invoke(&st, Some(&alice), &format!("{t}/7:mk")).await;
+            assert_eq!(spy.fired.load(Ordering::SeqCst), 1, "[{n}] the intruding creation landed before the commit (else this is vacuous)");
+            assert!(exists(&st, &intruder), "[{n}] the intruder is stored");
+            assert_quota(&r, &format!("[{n}] the native commit's refusal"));
+            assert!(!exists(&st, &target), "[{n}] none of the invocation's writes persist");
+            assert_exact(&st, &alice, &[held, target, intruder], 2, &format!("[{n}]"));
+        }
+    }
+}
+
 // ---- H7, H8, H9, H10: who is charged -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -737,8 +802,8 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
         .await;
         let marker = st.store.get_attrs(&ran).expect("get_attrs").get("r").cloned();
         assert!(
-            marker.as_deref().is_none_or(|m| m == "quota" || m == "ok"),
-            "[{n}] a hook refused by the cap is skipped or sees the code quota, never another error: {marker:?}"
+            marker.as_deref() == Some("quota"),
+            "[{n}] a hook refused by the cap sees the code quota, never another outcome: {marker:?}"
         );
         assert_ne!(marker.as_deref(), Some("other"), "[{n}]");
         assert!(!exists(&st, &format!("{t}/hooked2")), "[{n}] the hook created nothing past the registrant's cap");
