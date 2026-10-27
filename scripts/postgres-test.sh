@@ -1045,18 +1045,22 @@ fi
 # no notification exists for it, so only a reconcile can bring a node to it. Node B runs with its
 # own application_name so its LISTEN backend can be picked out in pg_stat_activity.
 say "Phase P: nodes converge on the stored registry after a lost notification (restact#580)"
+# Without a container of our own (CI's service container), a psql on PATH or, failing that, the
+# postgres:16 image's psql on the host network reaches the same RESTACT_DATABASE_URL.
 pg_sql() { # one SQL statement -> stdout, unaligned
   if [ -n "$PG_CONTAINER" ]; then
     docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
-  else
+  elif command -v psql >/dev/null 2>&1; then
     psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
   fi
 }
 # bob invokes the (execute=public) function verb on a node; 200 = still allowed.
 resync_code() { code_of -H "Authorization: Bearer $BOB" "$1/v1/resync:echo"; }
 not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "$c"; }
-if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1; then
-  bad "Phase P needs docker (throwaway postgres) or psql on PATH to edit the store directly"
+if [ -z "$PG_CONTAINER" ] && ! command -v psql >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+  bad "Phase P needs docker or psql on PATH to edit the store directly"
 else
   PG_B_URL="${RESTACT_DATABASE_URL}$(case "$RESTACT_DATABASE_URL" in *\?*) echo '&';; *) echo '?';; esac)application_name=restact-pg-b"
   # Subcase 1 (reconnect): the periodic backstop is parked at an hour, so only the node noticing its
