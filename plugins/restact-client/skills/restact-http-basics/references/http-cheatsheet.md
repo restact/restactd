@@ -56,7 +56,7 @@ Rules that bite:
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
   matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
-- A JSON request body that repeats a member name at any depth → `400 invalid-input`, before auth or lookup.
+- A JSON request body that repeats a member name at any depth → `400 invalid-input`, after authentication and before any authorization or lookup (anonymous mutation on an auth-configured host is `401` first). Verb input is not checked.
 - `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
 - Per-object caps: ~1024 properties / 1 MiB (`413` beyond).
 

@@ -105,7 +105,45 @@ pub(crate) fn mount(
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    router.nest_service("/mcp", service)
+    router.merge(
+        axum::Router::new()
+            .nest_service("/mcp", service)
+            .layer(axum::middleware::from_fn(refuse_repeated_member)),
+    )
+}
+
+/// A `POST /mcp` JSON-RPC body that repeats a member name in any object (a tool call's
+/// `arguments` included) is refused before rmcp parses it, with HTTP 400 and a JSON-RPC
+/// parse error: rmcp would otherwise keep the last of a repeated name. The validator builds
+/// no value; a body that is not JSON at all is left to rmcp's own answer.
+async fn refuse_repeated_member(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.method() != axum::http::Method::POST {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, crate::MAX_MODULE_BYTES + 2 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::http_util::problem(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "payload-too-large",
+                "request body too large".into(),
+                "mcp",
+            )
+        }
+    };
+    if let Some(detail) = crate::strict_json::repeat_detail(&bytes) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {"code": -32700, "message": format!("invalid JSON: {detail}")},
+        });
+        let mut resp = axum::response::Response::new(axum::body::Body::from(body.to_string()));
+        *resp.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+        resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+        return resp;
+    }
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
 }
 
 /// The facet's rmcp transport config. `StreamableHttpServerConfig` is `#[non_exhaustive]`

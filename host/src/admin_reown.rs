@@ -291,14 +291,18 @@ pub(crate) async fn admin_reown(
     let Some(policy) = state.reown_policy.clone() else {
         return not_configured();
     };
-    // A JSON body that repeats a member name is refused before authentication.
-    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
-        return resp;
-    }
     let (principal, deleg) = match authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // An anonymous mutation is a 401 with the body unparsed; a body that repeats a member
+    // name is then refused before any authority decision.
+    if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {
+        return deny;
+    }
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     // ADR-0092 D4: admin operations are never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, ROUTE) {
         return resp;

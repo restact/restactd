@@ -4080,12 +4080,6 @@ async fn handle_v1_inner(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
-            // A JSON body that repeats a member name is refused before authentication.
-            if method == Method::PUT {
-                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
-                    return resp;
-                }
-            }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
@@ -4096,6 +4090,17 @@ async fn handle_v1_inner(
                 headers.get("traceparent").and_then(|v| v.to_str().ok()),
                 !principal.is_anonymous(),
             );
+            // A JSON body that repeats a member name is refused after authentication
+            // (an anonymous mutation is a 401 first, body unparsed) and before any
+            // authority or lookup decision.
+            if method == Method::PUT {
+                if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
+                    return resp;
+                }
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                    return resp;
+                }
+            }
             // Classified up front (before the sub-token gate below needs
             // them) so the v1 confinement amendment can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
@@ -4327,16 +4332,6 @@ async fn handle_v1_inner(
         return options_for(&state, &route, property.as_deref());
     }
 
-    // A JSON body that repeats a member name is refused before authentication or lookup.
-    if matches!(
-        (property.as_deref(), &method),
-        (Some("policy"), &Method::PUT) | (Some("props"), &Method::PUT) | (Some("rollback"), &Method::POST)
-    ) {
-        if let Some(resp) = strict_json::repeat_refusal(&body, &route) {
-            return resp;
-        }
-    }
-
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -4347,6 +4342,20 @@ async fn handle_v1_inner(
         headers.get("traceparent").and_then(|v| v.to_str().ok()),
         !principal.is_anonymous(),
     );
+    // A JSON body that repeats a member name is refused after authentication (an
+    // anonymous mutation is a 401 first, body unparsed) and before any authority or
+    // lookup decision.
+    if matches!(
+        (property.as_deref(), &method),
+        (Some("policy"), &Method::PUT) | (Some("props"), &Method::PUT) | (Some("rollback"), &Method::POST)
+    ) {
+        if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
+            return resp;
+        }
+        if let Some(resp) = strict_json::repeat_refusal(&body, &route) {
+            return resp;
+        }
+    }
     // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
     // POST) and every management-plane property read/write

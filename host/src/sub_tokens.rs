@@ -218,10 +218,6 @@ pub(crate) async fn mint_sub_token(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    // A JSON body that repeats a member name is refused before authentication.
-    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
-        return resp;
-    }
     // Authenticated only — an anonymous caller is refused 401, UNCONDITIONALLY
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't
     // already do, and would collapse the per-principal rate limit into one
@@ -237,6 +233,11 @@ pub(crate) async fn mint_sub_token(
             "authentication required to mint a sub-token".into(),
             ROUTE,
         );
+    }
+    // A JSON body that repeats a member name is refused after authentication, before any
+    // authority decision.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
     }
     // ADR-0109 D7: a delegated principal never mints a credential (PX-3).
     if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {

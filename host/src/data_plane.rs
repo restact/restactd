@@ -22,7 +22,7 @@ fn is_json_media_type(ct: &str) -> bool {
 }
 
 /// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
-/// is refused here, before authentication or any lookup.
+/// is refused here. Call it after authentication, before any authority or lookup decision.
 pub(crate) fn refuse_repeated_member(
     headers: &axum::http::HeaderMap,
     body: &[u8],

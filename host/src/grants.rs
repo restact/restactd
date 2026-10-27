@@ -304,6 +304,7 @@ async fn gate(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     mutating: bool,
+    body: &[u8],
 ) -> Result<(Principal, String), Response> {
     let (principal, deleg) = crate::authenticate_in_span(state, headers)
         .await
@@ -316,6 +317,11 @@ async fn gate(
             ROUTE,
         )));
     };
+    // A JSON body that repeats a member name is refused after authentication, before any
+    // authority decision.
+    if let Some(resp) = crate::strict_json::repeat_refusal(body, ROUTE) {
+        return Err(ns(resp));
+    }
     // A delegated token is bound (D7, PX-3): every method of the grants API.
     if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
         return Err(ns(resp));
@@ -478,11 +484,7 @@ async fn create_grant(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    // A JSON body that repeats a member name is refused before authentication.
-    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
-        return resp;
-    }
-    let (principal, subject) = match gate(&state, &headers, true).await {
+    let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -600,7 +602,7 @@ async fn list_grants(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -693,7 +695,7 @@ async fn get_grant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -716,11 +718,7 @@ async fn patch_grant(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    // A JSON body that repeats a member name is refused before authentication.
-    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
-        return resp;
-    }
-    let (principal, subject) = match gate(&state, &headers, true).await {
+    let (principal, subject) = match gate(&state, &headers, true, &body).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -768,7 +766,7 @@ async fn delete_grant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let (_, subject) = match gate(&state, &headers, false).await {
+    let (_, subject) = match gate(&state, &headers, false, &[]).await {
         Ok(v) => v,
         Err(r) => return r,
     };

@@ -5,8 +5,10 @@
 //! section 2.3).
 //!
 //! Use [`from_slice`] at every site that parses a request body the host
-//! acts on. Verb input is handed to the guest unparsed and does not come through here.
 
+
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -63,8 +65,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
             if out.contains_key(&k) {
-                let shown: String = k.chars().flat_map(char::escape_default).take(64).collect();
-                return Err(de::Error::custom(format!("{DUPLICATE} \"{shown}\"")));
+                return Err(duplicate(&k));
             }
             let Strict(v) = map.next_value()?;
             out.insert(k, v);
@@ -84,15 +85,102 @@ pub(crate) fn from_slice(body: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<Strict>(body).map(|s| s.0)
 }
 
+/// Validates a body without building a value: a unit-valued visitor that keeps only the
+/// member names of the object it is inside.
+struct Check;
+
+struct CheckVisitor;
+
+struct KeyVisitor;
+
+impl<'de> Visitor<'de> for KeyVisitor {
+    type Value = Cow<'de, str>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a member name")
+    }
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(v))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
+    }
+}
+
+struct Key<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(KeyVisitor).map(Key)
+    }
+}
+
+impl<'de> Visitor<'de> for CheckVisitor {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<Check>()?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: HashSet<Cow<'de, str>> = HashSet::new();
+        while let Some(Key(k)) = map.next_key::<Key>()? {
+            if seen.contains(&k) {
+                return Err(duplicate(&k));
+            }
+            map.next_value::<Check>()?;
+            seen.insert(k);
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for Check {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Check, D::Error> {
+        d.deserialize_any(CheckVisitor).map(|()| Check)
+    }
+}
+
+fn duplicate<E: de::Error>(k: &str) -> E {
+    let shown: String = k.chars().flat_map(char::escape_default).take(64).collect();
+    de::Error::custom(format!("{DUPLICATE} \"{shown}\""))
+}
+
 /// The refusal for a body that repeats a member name: `Some(400 invalid-input)` naming the
 /// member, `None` for any other body (malformed JSON is left to the site's own parse so its
-/// answer is unchanged). Call it before authentication, lookup or authority checks.
+/// answer is unchanged). Builds no value. Call it after authentication and before any
+/// authority or lookup decision.
 pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
-    let e = serde_json::from_slice::<Strict>(body).err()?;
-    let msg = e.to_string();
-    msg.contains(DUPLICATE).then(|| {
-        crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {msg}"), instance)
-    })
+    let detail = repeat_detail(body)?;
+    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {detail}"), instance))
+}
+
+/// The repeat message (`duplicate member name "x"`) when `body` repeats a member name.
+pub(crate) fn repeat_detail(body: &[u8]) -> Option<String> {
+    let msg = serde_json::from_slice::<Check>(body).err()?.to_string();
+    msg.contains(DUPLICATE).then_some(msg)
 }
 
 /// Parse a request body into `T`, refusing a repeated member name at any depth.
@@ -113,5 +201,32 @@ mod tests {
         let v = from_slice(br#"{"a":{"a":[1,2.5,null,true,"s"]},"b":-3}"#).unwrap();
         assert_eq!(v, serde_json::json!({"a":{"a":[1,2.5,null,true,"s"]},"b":-3}));
         assert!(from_slice(b"[1,2").is_err());
+    }
+
+    fn refused(body: &[u8]) -> bool {
+        repeat_refusal(body, "x").is_some()
+    }
+
+    #[test]
+    fn the_validator_flags_repeats_only() {
+        assert!(refused(br#"{"a":1,"a":2}"#));
+        assert!(refused(br#"[{"a":1},{"b":[{"c":1,"c":2}]}]"#));
+        assert!(refused(b"{\"a\":1,\"\\u0061\":2}"), "an escaped spelling is the same name");
+        assert!(!refused(br#"{"a":{"a":1},"b":[{"a":1},{"a":2}]}"#));
+        assert!(!refused(b"[1,2"), "malformed JSON is the site's own answer");
+        assert!(!refused(b""));
+    }
+
+    #[test]
+    fn the_raw_value_key_stays_literal() {
+        let v = from_slice(br#"{"$serde_json::private::RawValue":"x"}"#).unwrap();
+        assert_eq!(v["$serde_json::private::RawValue"], "x");
+    }
+
+    #[test]
+    fn nesting_past_the_depth_limit_is_an_error_not_a_repeat() {
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        assert!(from_slice(deep.as_bytes()).is_err());
+        assert!(!refused(deep.as_bytes()));
     }
 }
