@@ -707,7 +707,7 @@ async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
 }
 
 /// A subscription removed on node A while node B still holds it: an event delivered on B after the
-/// 204 must not run the target. B's claim step checks the registration still exists in the store.
+/// 204 must not run the target. B's claim only succeeds for a registration that still exists in the store.
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
@@ -734,7 +734,9 @@ async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
         assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A: {body}");
         assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
         let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
-        assert_eq!(crate::registrations::deliver_event(&b.st, &ev).await, 1, "the delivery was attempted on node B");
+        // The claim advances the cursor of a subscription that still exists, so a deleted one is refused
+        // at the claim and node B never reaches the fire.
+        assert_eq!(crate::registrations::deliver_event(&b.st, &ev).await, 0, "node B's claim on the deleted subscription is refused");
         assert_eq!(a.count(&root).await, None, "the subscription deleted on node A (204) ran its target on node B");
     }
 }

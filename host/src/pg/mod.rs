@@ -284,6 +284,17 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> 
     let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
+    // The log head at connect: this node's listener starts here, so it attempts only events committed after it
+    // connected. A failed read fails the connect.
+    let head = {
+        let pool = backend.pool();
+        backend.block(async move {
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(max(seq), 0) FROM event_log")
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)
+        })?
+    };
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())),
@@ -291,7 +302,7 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> 
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
-        event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds)),
+        event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds, head)),
     })
 }
 
@@ -385,7 +396,7 @@ pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorker
 const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 
 /// Spawn the background prune loop (ADR-0050) on the dedicated runtime. The PG
-/// idempotency / operations / event_log / subscription_fires tables have NO analogue
+/// idempotency / operations tables have NO analogue
 /// of the in-memory `BoundedMap`'s FIFO cap, so without periodic pruning they grow
 /// without bound — the SEC-M1 unbounded-table DoS. A failed prune is logged and retried
 /// next tick.
@@ -396,11 +407,8 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped; and `subscription_fires` markers are dropped once their event has been
-/// trimmed from the event log (review SEC-M4: a marker outlives its event exactly, so
-/// a delayed delivery of a still-replayable event can never re-fire — the dedup window
-/// can't disagree with the replay window). The event_log is not pruned here: every
-/// publish bounds it by bytes and rows (`restact_event_append`).
+/// dropped. The event_log is not pruned here: every publish bounds it by bytes and rows
+/// (`restact_event_append`). A subscription's claim cursor is one row that lives as long as the subscription.
 fn spawn_prune_loop(backend: &PgBackend) {
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
@@ -448,13 +456,11 @@ fn spawn_prune_loop(backend: &PgBackend) {
 }
 
 /// One leader prune tick on the held connection: idempotency keys and settled operations older than
-/// `cutoff`, and the `subscription_fires` markers whose event the event log has already trimmed. The event
-/// log itself is bounded on every insert, never here. A marker outlives its event exactly (a delayed delivery
-/// of a still-retained event can never re-fire), because it goes only once `trimmed_to` has passed it.
+/// `cutoff`. The event log itself is bounded on every insert, never here, and the subscription cursors are
+/// never pruned: a cursor lives as long as its subscription.
 pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
     prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
     prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
-    prune(conn, "DELETE FROM subscription_fires WHERE ev_seq <= (SELECT trimmed_to FROM event_log_ledger)", None).await;
 }
 
 /// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a

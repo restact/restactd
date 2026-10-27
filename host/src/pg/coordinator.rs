@@ -157,16 +157,18 @@ impl Coordinator for PgCoordinator {
         let pool = self.backend.pool();
         let sub = sub_id.to_string();
         let seq = ev_seq as i64;
-        let now = crate::store::now_unix() as i64;
         let r: io::Result<bool> = self.backend.block(async move {
-            // One node wins each (subscription, event): the inserting node fires.
+            // Advance the subscription's cursor: the node whose statement moves it past `seq` wins, so one
+            // node decides each (subscription, event) and an event at or below the cursor is never decided
+            // again. The insert arm only runs when a live subscription has no cursor row.
             let won: Option<String> = sqlx::query_scalar(
-                "INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (sub_id, ev_seq) DO NOTHING RETURNING sub_id",
+                "INSERT INTO subscription_cursors (sub_id, seq) \
+                 SELECT r.id, $2 FROM registrations r WHERE r.id = $1 AND r.kind = 'subscription' \
+                 ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                 WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
             )
             .bind(&sub)
             .bind(seq)
-            .bind(now)
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;

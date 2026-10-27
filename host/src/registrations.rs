@@ -942,9 +942,8 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         // (attenuated, subject-only) and current store state. A refusal is a
         // final skip: no invocation, no quota, no min-gap trace, no retry.
         if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
-            // The skip takes the same per-event claim a delivery takes, so a
-            // PostgreSQL restart drain never re-evaluates (and so never delivers
-            // later) a pair already decided. Only the claim winner logs.
+            // The skip takes the same claim a delivery takes, so a pair already
+            // decided is never delivered later by a peer. Only the claim winner logs.
             if state.coordinator.claim_subscription_fire(&rec.id, ev.seq) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_REGISTRATIONS,

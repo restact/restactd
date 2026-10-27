@@ -8,7 +8,8 @@
 //! drains the new rows and re-injects them onto the LOCAL [`EventBus`] via
 //! `publish_local`, so SSE subscribers + the subscription-delivery loop on every node
 //! observe every event. `replay` serves cross-node history from `event_log` (so a
-//! freshly-started node still serves a `Last-Event-ID` backlog).
+//! freshly-started node still serves a `Last-Event-ID` backlog). A node's listener starts at the log head it
+//! read when it connected, so its local bus carries only events committed after that.
 
 use std::io;
 use std::sync::Arc;
@@ -31,11 +32,13 @@ pub struct PgEventTransport {
     resync_interval: Duration,
     /// The byte and row bounds each publish from this node applies.
     bounds: EventLogBounds,
+    /// The newest `event_log` seq when the node connected (0 for an empty log): the listener starts after it.
+    start_head: i64,
 }
 
 impl PgEventTransport {
-    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds) -> Self {
-        Self { backend, resync_interval, bounds }
+    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds, start_head: i64) -> Self {
+        Self { backend, resync_interval, bounds, start_head }
     }
 
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
@@ -45,8 +48,9 @@ impl PgEventTransport {
     pub(crate) fn spawn_listener(&self, event_bus: Arc<EventBus>) {
         let pool = self.backend.pool();
         let listen_pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
+        let start_head = self.start_head;
         self.backend.spawn(async move {
-            let mut last_seen: i64 = 0;
+            let mut last_seen: i64 = start_head;
             loop {
                 let mut listener = match PgListener::connect_with(&listen_pool).await {
                     Ok(l) => l,
@@ -266,8 +270,8 @@ impl PgEventTransport {
 /// `last_seen`. Routing is by `ev.topic` inside `publish_local`. Rows commit in seq order, so
 /// nothing at or below the cursor can still arrive. The rows and the ledger's `trimmed_to` come from
 /// one statement; a cursor below `trimmed_to` means rows were trimmed before this node read them, and
-/// its live subscribers are told so with a `gap` rather than left in silence. A cursor of 0 is a node's
-/// first read, with nobody waiting on what came before.
+/// its live subscribers are told so with a `gap` rather than left in silence. A cursor of 0 means the log
+/// was empty when the node connected, with nobody waiting on what came before.
 async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64) {
     let rows: Result<Vec<CatchUpRow>, _> = sqlx::query_as(
         "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data FROM event_log_ledger l \
