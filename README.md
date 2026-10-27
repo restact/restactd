@@ -15,8 +15,8 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. `wit/world.wit` is frozen, and the
-`rest-act:plugin@0.1.0` package only grows, so compiled verbs keep linking. The motivation
+There is no tagged release yet and the HTTP surface may change. The
+`rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release. The motivation
 is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
 in the specification repository.

@@ -1,4 +1,4 @@
-// REST:ACT plugin contract — FROZEN at 0.1.0 (Phase 3).
+// REST:ACT plugin contract — versioned 0.1.0; freezes at outside adoption (ADR-0116).
 //
 // Every ACT verb is a WebAssembly component that targets one of two worlds:
 //
