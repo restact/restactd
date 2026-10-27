@@ -78,7 +78,7 @@ one.
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
   global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
-  `%7Bid%7D`, else curl's glob expansion mangles it.
+  `%7Bid%7D`, else curl's glob expansion mangles it. `restact` (docs/cli.md) sends it as written.
 
 ## Build / run / test
 
@@ -88,7 +88,7 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restactd                              # make build
+cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
 RESTACT_BUILTIN_SITE=1 cargo run -p restactd          # serves :8080 (site + API) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 

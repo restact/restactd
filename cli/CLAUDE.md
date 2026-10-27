@@ -3,8 +3,8 @@
 Guidance for working on the `restact` crate at `cli/`: the client core (library), the `restact`
 command line, and the MCP bridge `restact mcp` (`cli/src/mcp/`, cargo feature `mcp`, on by default).
 See the root [`CLAUDE.md`](../CLAUDE.md) for the workspace as a whole (toolchain, `host`/`conformance`,
-the spec, the plugin system). The command line's design is in the oss-readiness `cli.md`; the rest of
-this file covers the bridge. The bridge's README, design record and spec gaps are in `cli/docs/mcp/`.
+the spec, the plugin system). The command line is documented in [`docs/cli.md`](../docs/cli.md) and its decisions are in
+[ADR-0128](../spec/decisions/0128-the-restact-client.md); the rest of this file covers the bridge. The bridge's README, design record and spec gaps are in `cli/docs/mcp/`.
 
 The bridge's async stack (tokio multi-thread, rmcp, axum) is built only with the `mcp` feature, and its
 runtime starts only inside `restact mcp` (`cli/src/mcp/mod.rs::run`); the other commands never start

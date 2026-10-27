@@ -1,6 +1,6 @@
 # Quickstart
 
-In about five minutes you will deploy a JavaScript function and an action, call both, read the server's discovery document and watch the sandbox stop a runaway verb. You need a running restactd with the JavaScript runner and `curl`; see [Install](install.md).
+In about five minutes you will deploy a JavaScript function and an action, call both, read the server's discovery document and watch the sandbox stop a runaway verb. You need a running restactd with the JavaScript runner and the `restact` command line; see [Install](install.md). `curl` appears where the raw HTTP is the point.
 
 The examples assume the host at `localhost:8080`. The default configuration has no authentication, so every call below works without credentials. Data lives in memory and is gone when you stop the server.
 
@@ -12,15 +12,19 @@ From the repository root:
 cargo run -p restactd
 ```
 
-In another terminal:
+In another terminal, build the client and check that the server answers:
 
 ```sh
+cargo build -p restact
+export PATH="$PWD/target/debug:$PATH"
 curl localhost:8080/healthz
 ```
 
 ```text
 ok
 ```
+
+`restact` talks to `http://127.0.0.1:8080` unless you point it elsewhere; see [the command line reference](../cli.md#choosing-the-server).
 
 ## 2. Deploy a function
 
@@ -37,6 +41,18 @@ EOF
 Upload it:
 
 ```sh
+restact deploy hello.js --verb greeter:hello --kind function
+```
+
+```text
+deployed greeter:hello
+```
+
+`--verb greeter:hello` names the object `greeter` and the verb `hello`. `--kind function` makes it a function. The language comes from the `.js` extension.
+
+On the wire this is one `POST` of the file to `/v1/modules`, and you can send it with curl:
+
+```sh
 curl -i -X POST --data-binary @hello.js \
   'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
 ```
@@ -47,12 +63,12 @@ location: /v1/greeter:hello
 …
 ```
 
-The query parameters say what you are deploying. `verb=greeter:hello` names the object `greeter` and the verb `hello`. `kind=function` makes it a function. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON descriptor of the deployed verb.
+The query parameters say what you are deploying. `lang=text/javascript` selects the language; the host reads the language only from `lang`, not from `Content-Type`. The response body is a JSON descriptor of the deployed verb.
 
 ## 3. Call it with GET
 
 ```sh
-curl 'localhost:8080/v1/greeter:hello?input=Ada'
+restact call greeter:hello --query input=Ada
 ```
 
 ```text
@@ -62,14 +78,14 @@ Hello, Ada!
 `input` arrives as the argument to `invoke`. Without it, the verb greets the world:
 
 ```sh
-curl localhost:8080/v1/greeter:hello
+restact call greeter:hello
 ```
 
 ```text
 Hello, world!
 ```
 
-A function is called with `GET` only. A `POST` is refused:
+`restact call` reads the server's discovery document and sends a `GET` for a function and a `POST` for an action. A function is called with `GET` only, so a `POST` is refused. This is the raw response:
 
 ```sh
 curl -X POST localhost:8080/v1/greeter:hello
@@ -79,7 +95,15 @@ curl -X POST localhost:8080/v1/greeter:hello
 {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
 ```
 
-Errors are RFC 9457 problem documents. `restact_code` is a stable machine-readable code.
+Errors are RFC 9457 problem documents. `restact_code` is a stable machine-readable code. `restact` prints it with the status and exits 1 (the [exit codes](../cli.md#exit-codes) tell failures apart):
+
+```sh
+restact call greeter:hello --post
+```
+
+```text
+restact: method-not-allowed (HTTP 405): verb is a Function; invoke it with GET
+```
 
 ## 4. Deploy an action that stores data
 
@@ -94,15 +118,14 @@ function invoke(input) {
   return { saved: note.text.length };
 }
 EOF
-curl -g -X POST --data-binary @save.js \
-  'localhost:8080/v1/modules?verb=notes/{id}:save&kind=action&lang=text/javascript'
+restact deploy save.js --verb 'notes/{id}:save' --kind action
 ```
 
-`-g` stops curl from expanding the braces in `{id}`. Now call it twice on different objects:
+`restact` sends the braces as written. (With curl you would need `-g` or `%7Bid%7D`.) Now call it twice on different objects:
 
 ```sh
-curl -X POST -d '{"text":"buy milk"}' localhost:8080/v1/notes/groceries:save
-curl -X POST -d '{"text":"call Sam"}'  localhost:8080/v1/notes/todo:save
+restact call notes/groceries:save --input '{"text":"buy milk"}'
+restact call notes/todo:save --input '{"text":"call Sam"}'
 ```
 
 ```json
@@ -113,7 +136,7 @@ curl -X POST -d '{"text":"call Sam"}'  localhost:8080/v1/notes/todo:save
 The verb wrote to the object it was called on. Each object now holds its own data, which you read with a plain `GET`:
 
 ```sh
-curl localhost:8080/v1/notes/groceries
+restact get notes/groceries
 ```
 
 ```json
@@ -125,8 +148,10 @@ curl localhost:8080/v1/notes/groceries
 A host describes itself at a well-known URL, so clients never have to guess what it supports:
 
 ```sh
-curl localhost:8080/.well-known/restact
+restact discover
 ```
+
+That prints a summary: the version, the object binding mode, the features, the accepted languages and the verbs. `restact discover --raw` prints the whole document, which is what `curl localhost:8080/.well-known/restact` returns.
 
 The document has two parts. `service` carries the accepted source languages, the list of optional `features` this host advertises, and the default limits. `verbs` lists every deployed verb with its route, kind and capabilities. Your two verbs appear there:
 
@@ -146,7 +171,7 @@ The document has two parts. `service` carries the accepted source languages, the
 To read one verb's descriptor without the rest, request its `/meta`:
 
 ```sh
-curl localhost:8080/v1/greeter:hello/meta
+restact get greeter:hello/meta
 ```
 
 See [Discovery and optional features](../concepts/discovery.md) for how to read the feature list.
@@ -157,8 +182,7 @@ Every call runs under a compute budget, a time limit and a memory limit. By defa
 
 ```sh
 echo 'function invoke(input) { while (true) {} }' > spin.js
-curl -X POST --data-binary @spin.js \
-  'localhost:8080/v1/modules?verb=greeter:spin&kind=function&lang=text/javascript'
+restact deploy spin.js --verb greeter:spin --kind function
 curl -i localhost:8080/v1/greeter:spin
 ```
 
@@ -171,38 +195,38 @@ retry-after: 1
 {"detail":"CPU budget exhausted","restact_code":"cpu-budget","restact_verb":":spin","status":429,"title":"Too Many Requests","type":"about:blank"}
 ```
 
-The host cut the verb off and kept serving. Budgets and how verbs share them when they call each other are covered in [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
+`restact call greeter:spin` shows the same refusal as `restact: cpu-budget (HTTP 429): CPU budget exhausted`. The host cut the verb off and kept serving. Budgets and how verbs share them when they call each other are covered in [Capabilities and budgets](../concepts/capabilities-and-budgets.md).
 
 A script that does not parse is refused at upload instead of failing at the first call:
 
 ```sh
 echo 'function invoke(i) { return ' > bad.js
-curl -s -X POST --data-binary @bad.js \
-  'localhost:8080/v1/modules?verb=greeter:bad&kind=function&lang=text/javascript'
+restact deploy bad.js --verb greeter:bad --kind function
 ```
 
-```json
-{"detail":"Error: unexpected token in expression: ''\n    at verb:2:1\n","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+```text
+restact: invalid-source (HTTP 422): Error: unexpected token in expression: ''
+      at verb:2:1
 ```
 
 ## 7. Clean up
 
-A verb's code is its `/code` resource. Deleting it removes the verb. Quote the route when it contains `{id}`, and pass `-g`:
+`restact rm` removes a verb when the argument is `ROUTE:VERB`, and an object otherwise. Without a terminal it needs `--yes`:
 
 ```sh
-curl -X DELETE localhost:8080/v1/greeter:spin/code
-curl -g -X DELETE 'localhost:8080/v1/notes/{id}:save/code'
-curl -X DELETE localhost:8080/v1/notes/groceries
+restact rm greeter:spin --yes
+restact rm 'notes/{id}:save' --yes
+restact rm notes/groceries --yes
 ```
 
-Each returns `204`. A call to the removed verb now returns `404`:
+On the wire a verb's code is its `/code` resource, and each of these is a `DELETE` that returns `204`. A call to the removed verb now returns `404`:
 
 ```sh
-curl -X POST -d '{"text":"x"}' localhost:8080/v1/notes/todo:save
+restact call notes/todo:save --post --input '{"text":"x"}'
 ```
 
-```json
-{"detail":"no verb deployed","restact_code":"not-found","restact_verb":":save","status":404,"title":"Not Found","type":"about:blank"}
+```text
+restact: not-found (HTTP 404): no verb deployed
 ```
 
 Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. Set `RESTACT_DATA_DIR` to a directory to keep verbs and data across restarts.

@@ -46,7 +46,11 @@ In a second terminal:
 
 ```sh
 curl localhost:8080/healthz              # ok
+cargo build -p restact                   # the command line client, target/debug/restact
 ```
+
+The examples below call the client as `restact`; put `target/debug` on your `PATH` or run
+`cargo run -p restact --`.
 
 The first build compiles Wasmtime and takes a few minutes. Startup prints `warning:` lines for
 example verbs that are not built, which is expected. `make build-all` adds the Python runner and
@@ -73,7 +77,8 @@ verb. The default bind address keeps that to your machine. Read
 
 ## Deploy and call a verb
 
-Upload a JavaScript function and call it:
+Upload a JavaScript function and call it with the `restact` command line
+([reference](docs/cli.md)):
 
 ```sh
 cat > hello.js <<'EOF'
@@ -81,14 +86,23 @@ function invoke(input) {
   return `Hello, ${input || "world"}!`;
 }
 EOF
-curl -X POST --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
-curl 'localhost:8080/v1/greeter:hello?input=Ada'      # Hello, Ada!
+restact deploy hello.js --verb greeter:hello --kind function
+restact call greeter:hello --query input=Ada          # Hello, Ada!
 ```
 
-`kind=function` makes the verb a function: callers use GET (a POST returns `405`) and the host
-refuses any write it attempts. The `lang=` parameter selects the language; the request's
-`Content-Type` does not. Verb names are camelCase.
+`--kind function` makes the verb a function: callers use GET (a POST returns `405`) and the host
+refuses any write it attempts. The language comes from the file extension. Verb names are camelCase.
+
+Underneath, `deploy` is one `POST` of the file to `/v1/modules`, and `call` is a `GET` on the
+verb's route. The same two steps with curl show the raw protocol:
+
+```sh
+curl -X POST --data-binary @hello.js \
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
+curl 'localhost:8080/v1/greeter:hello?input=Ada'
+```
+
+The `lang=` parameter selects the language; the request's `Content-Type` does not.
 
 An action bound to every object under `pages/` can write that object's data:
 
@@ -100,33 +114,31 @@ function invoke(input) {
   return { visits: n };
 }
 EOF
-curl -g -X POST --data-binary @visit.js \
-  'localhost:8080/v1/modules?verb=pages/{id}:visit&kind=action&lang=text/javascript'
-curl -X POST localhost:8080/v1/pages/home:visit       # {"visits":1}
-curl -X POST localhost:8080/v1/pages/home:visit       # {"visits":2}
-curl localhost:8080/v1/pages/home                     # {"visits":"2"}
+restact deploy visit.js --verb 'pages/{id}:visit' --kind action
+restact call pages/home:visit                         # {"visits":1}
+restact call pages/home:visit                         # {"visits":2}
+restact get pages/home                                # {"visits":"2"}
 ```
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
-the URL names, and its writes are that object's data, readable with a plain GET. `-g` stops curl
-from expanding `{id}`. Object properties are stored as strings, so the verb returns the number `2`
+the URL names, and its writes are that object's data, readable with a plain GET. (With curl, `{id}`
+needs `-g`; `restact` sends it as written.) Object properties are stored as strings, so the verb returns the number `2`
 and the object holds `"2"`.
 
 A verb that never returns is cut off:
 
 ```sh
 echo 'function invoke(input) { while (true) {} }' > spin.js
-curl -X POST --data-binary @spin.js \
-  'localhost:8080/v1/modules?verb=greeter:spin&kind=function&lang=text/javascript'
-curl -i localhost:8080/v1/greeter:spin                # HTTP/1.1 429 ... "restact_code":"cpu-budget"
+restact deploy spin.js --verb greeter:spin --kind function
+restact call greeter:spin                             # restact: cpu-budget (HTTP 429): CPU budget exhausted
 ```
 
 Three endpoints show what the host serves:
 
 ```sh
-curl localhost:8080/.well-known/restact   # features, languages, default limits, verbs
+restact discover --raw                    # features, languages, default limits, verbs
 curl localhost:8080/openapi.json          # OpenAPI 3.1 of the live surface
-curl localhost:8080/v1                    # the objects you can read
+restact ls objects                        # the objects you can read
 ```
 
 More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
@@ -135,18 +147,18 @@ More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-
 
 | Language | Upload with | Needs |
 |---|---|---|
-| JavaScript | `lang=text/javascript` | the JS runner: `make build-js-runner`, or the Docker image |
-| Python | `lang=text/x-python` | the Python runner: `make build-py-runner`, or the Docker image |
+| JavaScript | a `.js` file | the JS runner: `make build-js-runner`, or the Docker image |
+| Python | a `.py` file | the Python runner: `make build-py-runner`, or the Docker image |
 | Rust with `restact-sdk` | a compiled `.wasm` | plain `cargo build --target wasm32-wasip2`, no runner |
 | Any toolchain that emits WASI 0.2 components against `wit/` | a compiled `.wasm` | no runner |
 
-A compiled component is uploaded without `lang=`:
+A compiled component is uploaded as a `.wasm` file, with no language flag:
 
 ```sh
 cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
-curl -X POST --data-binary @examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
-  'localhost:8080/v1/modules?verb=text:wordCount&kind=function'
-curl 'localhost:8080/v1/text:wordCount?input=one%20two%20three'    # 3
+restact deploy examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
+  --verb text:wordCount --kind function
+restact call text:wordCount --query 'input=one two three'          # 3
 ```
 
 See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),

@@ -163,7 +163,7 @@ With OIDC, pipe in a token from your issuer instead. The command verifies what t
 | 5 | A server holds the directory but nothing answers at `RESTACT_BIND`, or `--timeout` passed. |
 | 6 | Busy: another restactd command holds the directory, or the server is running a reset or another checkpoint. |
 
-You can also call the endpoint yourself, for example from a cron job on another machine. It is described under [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint). From another machine you can also use `restact admin checkpoint` once the `restact` CLI's admin commands ship.
+You can also call the endpoint yourself, for example from a cron job on another machine. It is described under [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint). From another machine, `restact admin checkpoint` makes the same request (see [the command line reference](../cli.md)).
 
 #### Interval checkpoints and retention
 
@@ -177,7 +177,7 @@ RESTACT_CHECKPOINT_KEEP=24 \
 
 `RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
 
-Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots.
+Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots, and each prunes the other's snapshots.
 
 #### Copy by hand
 

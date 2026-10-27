@@ -89,8 +89,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
 
    ```sh
-   curl -gsS -X PUT -H 'Content-Type: application/json' \
-     --data-binary '{"execute":["role:member"]}' "$BASE/v1/docs:summarize/policy"
+   echo '{"execute":["role:member"]}' |
+     restact put docs:summarize/policy --content-type application/json
    ```
 
 6. **Iterate / manage** via the `:verb/{code,policy,meta,props}` properties —
