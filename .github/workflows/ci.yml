@@ -48,9 +48,9 @@
 # cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
 #
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
-# formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
-# every file). clippy is the enforced style/lint gate. Reformatting is a separate
-# deliberate decision, not a CI gate.
+# formatted (rustfmt.toml sets disable_all_formatting; default rustfmt would rewrite
+# ~every function in every file). clippy is the enforced style/lint gate. Reformatting
+# is a separate deliberate decision, not a CI gate.
 
 name: CI
 
@@ -187,6 +187,8 @@ jobs:
         run: make quickjs-watch-selftest
       - name: persistent workdir self-test
         run: make ci-workdir-test
+      - name: bootstrap static check
+        run: make bootstrap-test
       - name: docker release-version static check
         run: make docker-release-version-test
       # Last on purpose: an ADR typo must never hide the guard results above.
@@ -514,8 +516,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install shellcheck and PyYAML
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck python3-yaml
+      - name: Install shellcheck (pinned like mise.toml)
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: shellcheck@0.11.0
+      - name: Install PyYAML
+        run: sudo apt-get update -q && sudo apt-get install -y -q python3-yaml
       - name: plugins-check
         run: make plugins-check
 
