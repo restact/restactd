@@ -963,6 +963,11 @@ fn thousands_of_crossed_patterns_do_not_hold_up_serving() {
     store_with_one_js_verb(cross.path());
     fan_out_deployments(cross.path(), &crossed);
     let (b, c) = (boot_seconds(base.path()), boot_seconds(cross.path()));
+    // The count runs after serving starts: a host that answers /healthz has not printed its line yet.
+    let h = boot(cross.path(), &[]);
+    assert!(h.healthy());
+    assert!(!h.output().contains("same-level pattern pairs"), "the boot line came before serving:\n{}", h.output());
+    h.stop();
     eprintln!("boot to healthy: uncrossed {b:.2}s, crossed {c:.2}s");
     assert!(c < b + 4.0, "serving waited for the precedence count: crossed {c:.2}s vs uncrossed {b:.2}s");
 }
@@ -1100,4 +1105,43 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
     let o = audit_stock(d.path(), empty.path(), HS);
     assert_eq!(o.code, 3, "nothing to match against, so the bootstrap objects are reported: {}", o.dump());
     assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap without the files:\n{}", o.dump());
+}
+
+// ==== round 2 ===========================================================================================
+
+#[test]
+fn a_stop_does_not_wait_for_the_boot_precedence_count() {
+    require_js!();
+    // 12000 same-length patterns of one verb name in one bucket, half of them crossing the other half:
+    // the count takes many seconds in a debug build.
+    let n = 6000;
+    let routes: Vec<String> = (0..n).flat_map(|i| [format!("r/a{i}/{{id}}:v"), format!("r/{{id}}/b{i}:v")]).collect();
+    let d = private_tempdir::private_tempdir();
+    store_with_one_js_verb(d.path());
+    fan_out_deployments(d.path(), &routes);
+    let mut h = boot(d.path(), &[]);
+    assert!(h.healthy());
+    let t = Instant::now();
+    let pid = h.child.id().to_string();
+    let _ = Command::new("kill").arg("-TERM").arg(&pid).status();
+    let end = Instant::now() + Duration::from_secs(60);
+    while h.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "host did not exit after SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let took = t.elapsed().as_secs_f64();
+    eprintln!("stop took {took:.2}s");
+    assert!(took < 8.0, "a stop waited {took:.1}s for the precedence count");
+    assert!(!h.output().contains("same-level pattern pairs"), "a cancelled count prints no line:\n{}", h.output());
+}
+
+#[test]
+fn governed_creation_without_inheritance_is_refused_as_the_server_refuses_it() {
+    let d = private_tempdir::private_tempdir();
+    seed_clean(d.path());
+    assert_eq!(audit_with(d.path(), &guard_on(INPROC)).code, 0, "control");
+    let o = audit_with(d.path(), &guard_on(&[("RESTACT_GOVERNED_CREATION", "1")]));
+    assert_eq!(o.code, 2, "{}", o.dump());
+    assert!(o.stderr.contains("RESTACT_GOVERNED_CREATION"), "{}", o.dump());
+    assert!(o.stdout.is_empty(), "{}", o.dump());
 }

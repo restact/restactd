@@ -62,6 +62,7 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
 /// One verb the bootstrap deploys: its route, the file it comes from, and how it is deployed.
 /// The server's bootstrap and the ancestry audit (ADR-0118 D11) both read this description, so
 /// neither keeps a second list of routes, files or options.
+#[derive(Clone)]
 pub(crate) struct BootVerb {
     pub(crate) route: String,
     /// The wasm component or the interpreted source.
@@ -99,6 +100,47 @@ impl BootVerb {
             deployed_by: None,
             stamp: Default::default(),
         }
+    }
+
+    /// Is `rec` exactly the record this bootstrap deploy writes for this file, whose content hash
+    /// is `hash`? Everything `options()` and the file decide is compared: kind, limits, code hash
+    /// and media type, allowed calls, the policy (owner and the three ACLs), the effective grants
+    /// (a grant is the capability the component declares AND the option), produces, description,
+    /// runs-as-owner, invoker, paused, deployer and delegation state, and no declared data
+    /// property. The times, the provenance of the version and the history ring are not compared.
+    pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
+        use crate::policy::render_subjects;
+        use crate::wasm_exec::{declares_compose, declares_data, declares_event, declares_llm};
+        let o = self.options();
+        let source = self.media != MEDIA_WASM;
+        let code = if source {
+            rec.source_sha256.as_deref() == Some(hash)
+        } else {
+            rec.sha256 == hash && rec.source_sha256.is_none()
+        };
+        let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
+        calls.sort();
+        let llm = declares_llm(&rec.imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
+        code && rec.kind == o.kind.as_str()
+            && (rec.fuel, rec.memory_bytes, rec.wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
+            && rec.allowed_calls == calls
+            && rec.source_media_type == o.source_media_type
+            && rec.owner == o.policy.owner
+            && rec.read == render_subjects(&o.policy.read)
+            && rec.execute == render_subjects(&o.policy.execute)
+            && rec.write == render_subjects(&o.policy.write)
+            && rec.granted_compose == (declares_compose(&rec.imports) && o.grant_compose)
+            && rec.granted_data == (declares_data(&rec.imports) && o.grant_data)
+            && rec.granted_event == (declares_event(&rec.imports) && o.grant_event)
+            && rec.granted_llm == llm
+            && rec.produces == o.produces
+            && rec.description == o.description
+            && rec.runs_as_owner == o.runs_as_owner
+            && rec.invoker_grant == o.invoker_grant
+            && rec.paused == o.paused
+            && rec.deployed_by == o.deployed_by
+            && rec.data_properties.is_empty()
+            && rec.delegation.is_empty()
     }
 
     /// The sha256 a deployment record holds for this file's current content: `sha256` for a
@@ -226,12 +268,15 @@ pub(crate) struct Seeds {
     /// Object path to the user attributes it is written with: a backing object holds none, a doc
     /// holds `{document, title}`.
     pub(crate) objects: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
-    /// Canonical route to the verb's media type and the sha256 of its file's content.
-    pub(crate) verbs: std::collections::BTreeMap<String, (&'static str, String)>,
+    /// Canonical route to the bootstrap verb and the sha256 of its file's content.
+    pub(crate) verbs: std::collections::BTreeMap<String, (BootVerb, String)>,
 }
 
 impl BootPaths {
-    /// What startup writes, given the files that are readable now. A file that cannot be read
+    /// What startup writes, given the files that are readable now. The backing objects are the
+    /// ones `ensure_backing_object` creates in a coupled binding mode; in `implicit` mode it
+    /// creates none, so listing them there is a harmless superset (an object that is absent
+    /// matches nothing). A file that cannot be read
     /// contributes nothing, so everything it would have seeded stays unmatched.
     pub(crate) fn seeds(&self) -> Seeds {
         let mut seeds = Seeds { objects: Default::default(), verbs: Default::default() };
@@ -248,7 +293,7 @@ impl BootPaths {
             if let Some(anchor) = crate::registry::concrete_ancestor(&v.route) {
                 seeds.objects.entry(anchor).or_default();
             }
-            seeds.verbs.insert(crate::registry::canonical_route(&v.route), (v.media, hash));
+            seeds.verbs.insert(crate::registry::canonical_route(&v.route), (v, hash));
         }
         for d in self.docs() {
             seeds.objects.insert(format!("docs/{}", d.stem), d.attrs);
@@ -524,6 +569,64 @@ pub(crate) fn bootstrap_all(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored record for a JS bootstrap verb written exactly the way `options()` deploys it.
+    fn stored_like(v: &BootVerb, hash: &str) -> store::DeploymentRecord {
+        let o = v.options();
+        let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
+        calls.sort();
+        serde_json::from_value(serde_json::json!({
+            "route": v.route, "kind": o.kind.as_str(), "sha256": "runner", "source_sha256": hash,
+            "fuel": o.limits.fuel, "memory_bytes": o.limits.memory_bytes, "wall_clock_ms": o.limits.wall_clock_ms,
+            "allowed_calls": calls, "source_media_type": v.media, "owner": "anonymous",
+            "granted_compose": false, "granted_data": false, "granted_event": false, "granted_llm": false,
+            "produces": v.produces,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn matches_record_is_exact_on_what_the_deploy_writes() {
+        let paths = BootPaths::from_env();
+        let v = paths.js_verbs().into_iter().find(|v| v.route.contains("counters")).unwrap();
+        let rec = stored_like(&v, "h");
+        assert!(v.matches_record("h", &rec), "the record the bootstrap deploy writes");
+        assert!(!v.matches_record("other", &rec), "other source bytes");
+        let mut r = rec.clone();
+        r.allowed_calls.push("demo:run".into());
+        assert!(!v.matches_record("h", &r), "other allowed calls");
+        let mut r = rec.clone();
+        r.runs_as_owner = true;
+        assert!(!v.matches_record("h", &r), "runs as owner");
+        let mut r = rec.clone();
+        r.invoker_grant = true;
+        assert!(!v.matches_record("h", &r), "invoker grant");
+        let mut r = rec.clone();
+        r.paused = true;
+        assert!(!v.matches_record("h", &r), "paused");
+        let mut r = rec.clone();
+        r.owner = "alice".into();
+        assert!(!v.matches_record("h", &r), "owner");
+        let mut r = rec.clone();
+        r.read = vec!["alice".into()];
+        assert!(!v.matches_record("h", &r), "read ACL");
+        let mut r = rec.clone();
+        r.produces = Some("text/html".into());
+        assert!(!v.matches_record("h", &r), "produces");
+        let mut r = rec.clone();
+        r.description = Some("x".into());
+        assert!(!v.matches_record("h", &r), "description");
+        let mut r = rec.clone();
+        r.deployed_by = Some("alice".into());
+        assert!(!v.matches_record("h", &r), "deployer");
+        let mut r = rec.clone();
+        r.fuel += 1;
+        assert!(!v.matches_record("h", &r), "limits");
+        let mut r = rec;
+        r.created_at_unix = 7;
+        r.first_deployed_at_unix = Some(7);
+        assert!(v.matches_record("h", &r), "times are not compared");
+    }
 
     #[test]
     fn doc_title_prefers_first_h1_then_falls_back_to_stem() {

@@ -274,24 +274,10 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, Strin
     user == want.len()
 }
 
-/// A stored deployment, as far as the audit reads it.
-struct Deployed {
-    created_at: u64,
-    owner: String,
-    media: String,
-    sha256: String,
-    source_sha256: Option<String>,
-}
-
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
 /// of its route (`{name}` for `{id}`) is found by the registry's rendering of it.
-fn deployed(store: &dyn Store) -> io::Result<HashMap<String, Deployed>> {
-    let mut m = HashMap::new();
-    for r in store.deployments()? {
-        let DeploymentRecord { route, created_at_unix, owner, source_media_type, sha256, source_sha256, .. } = r;
-        m.insert(crate::registry::canonical_route(&route), Deployed { created_at: created_at_unix, owner, media: source_media_type, sha256, source_sha256 });
-    }
-    Ok(m)
+fn deployed(store: &dyn Store) -> io::Result<HashMap<String, DeploymentRecord>> {
+    Ok(store.deployments()?.into_iter().map(|r| (crate::registry::canonical_route(&r.route), r)).collect())
 }
 
 /// Run the three items, writing the `ancestry-audit:` lines to `out`. `operators` are the
@@ -309,7 +295,7 @@ pub(crate) fn audit(
     if !guard.is_on() {
         writeln!(out, "{}", guard_off_note())?;
     }
-    let mut stored: Option<HashMap<String, Deployed>> = None;
+    let mut stored: Option<HashMap<String, DeploymentRecord>> = None;
 
     // Claims: every stored ancestor of every object, judged by the guard's rule.
     if guard.is_on() {
@@ -383,7 +369,7 @@ pub(crate) fn audit(
     // Precedence changes, with the deploy-order winner read from the stored records. Streamed.
     registry.for_each_precedence_change(|pair| -> io::Result<()> {
         let map = stored_map(&mut stored, store)?;
-        let stamp = |route: &str| map.get(route).map(|r| r.created_at);
+        let stamp = |route: &str| map.get(route).map(|r| r.created_at_unix);
         let deploy_order = match pair.earlier_rule.clone() {
             Some(w) => w,
             None => match (stamp(&pair.first), stamp(&pair.second)) {
@@ -410,7 +396,7 @@ pub(crate) fn audit(
             let attrs = store.get_attrs(&anchor)?;
             if !anchor_owned_by(&attrs, &owner) {
                 let anchor_owner = (!attrs.is_empty()).then(|| attrs.get("$owner").cloned());
-                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &route, &owner);
+                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &route);
                 orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
             }
         }
@@ -425,19 +411,18 @@ pub(crate) fn audit(
     Ok(summary)
 }
 
-fn stored_map<'a>(slot: &'a mut Option<HashMap<String, Deployed>>, store: &dyn Store) -> io::Result<&'a HashMap<String, Deployed>> {
+fn stored_map<'a>(slot: &'a mut Option<HashMap<String, DeploymentRecord>>, store: &dyn Store) -> io::Result<&'a HashMap<String, DeploymentRecord>> {
     if slot.is_none() {
         *slot = Some(deployed(store)?);
     }
     slot.as_ref().ok_or_else(|| io::Error::other("deployments unread"))
 }
 
-/// Is the stored verb at `route` the one bootstrap deploys there: anonymous, the same media type
-/// and the same content hash as the configured file?
-fn is_bootstrap_verb(seeds: &Seeds, stored: &HashMap<String, Deployed>, route: &str, owner: &str) -> bool {
-    let (Some((media, hash)), Some(rec)) = (seeds.verbs.get(route), stored.get(route)) else { return false };
-    let have = if *media == "application/wasm" { Some(&rec.sha256) } else { rec.source_sha256.as_ref() };
-    owner == "anonymous" && rec.owner == "anonymous" && rec.media == *media && have == Some(hash)
+/// Is the stored verb at `route` exactly what bootstrap deploys there (see
+/// [`BootVerb::matches_record`](crate::bootstrap::BootVerb::matches_record))?
+fn is_bootstrap_verb(seeds: &Seeds, stored: &HashMap<String, DeploymentRecord>, route: &str) -> bool {
+    let (Some((verb, hash)), Some(rec)) = (seeds.verbs.get(route), stored.get(route)) else { return false };
+    verb.matches_record(hash, rec)
 }
 
 #[cfg(test)]

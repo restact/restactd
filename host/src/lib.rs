@@ -1281,6 +1281,23 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     result
 }
 
+/// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
+/// the refusal text when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1`.
+fn governed_creation_refusal() -> Option<&'static str> {
+    (wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()).then_some(
+        r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#,
+    )
+}
+
+/// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
 async fn serve(
@@ -1303,13 +1320,8 @@ async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
-    if crate::wasm_exec::governed_creation_from_env()
-        && !crate::wasm_exec::policy_inheritance_from_env()
-    {
-        tracing::error!(
-            target: telemetry::facade::TARGET_BOOT,
-            r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#
-        );
+    if let Some(m) = governed_creation_refusal() {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
         std::process::exit(1);
     }
     // A custom route under `/v1` would shadow the object plane: refuse to start.
@@ -2079,13 +2091,17 @@ async fn serve(
     // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
     // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
     // (`restactd audit ancestry`) lists the pairs.
+    // Dropped when `serve` returns, before the runtime is, so a stop never waits for the count.
+    let count_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_count = StopOnDrop(count_stop.clone());
     tokio::task::spawn_blocking(move || {
-        let flipped = precedence_registry.precedence_change_count();
-        if flipped > 0 {
-            tracing::warn!(
-                target: telemetry::facade::TARGET_BOOT,
-                "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
-            );
+        if let Some(flipped) = precedence_registry.precedence_change_count(&count_stop) {
+            if flipped > 0 {
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+                );
+            }
         }
     });
     println!("REST:ACT host on http://{bound_addr}");
@@ -3092,7 +3108,7 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
     let quotas = Arc::new(Quotas::for_worker(None));
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
-        let pg::PgWorkerBackends { store, .. } = pg::connect_worker(&url)?;
+        let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key);
     }
@@ -3106,6 +3122,9 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
 /// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
 /// server would refuse to boot on.
 pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+    if let Some(m) = governed_creation_refusal() {
+        return Err(m.trim_start_matches("fatal: ").to_string());
+    }
     let secret = check_auth_env()?;
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
