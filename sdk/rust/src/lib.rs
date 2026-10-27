@@ -46,81 +46,18 @@
 //! export_verb!(WordCount);
 //! ```
 
-/// The raw `wit-bindgen` bindings for the selected world. Generated ONCE here so
-/// downstream verb crates never touch wit-bindgen directly.
-///
-/// `generate!` is wrapped in this module deliberately: with `pub_export_macro` it
-/// emits `#[macro_export] macro_rules! __export_world_*_cabi` (which lands at the
-/// crate root) *and* a sibling `pub use __export_world_*_cabi;`. At the crate root
-/// those two collide ("defined multiple times" — the wit-bindgen 0.44 snag); inside
-/// a module the `pub use` lands at `bindings::…` while `#[macro_export]` stays at
-/// the root, so they no longer clash. The world is chosen by feature so a verb
-/// imports EXACTLY the capabilities it declares; each arm emits the same `invoke`
-/// export, so exactly one is ever compiled.
+/// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
+/// so downstream verb crates never touch wit-bindgen directly. The world is chosen
+/// by feature so a verb imports EXACTLY the capabilities it declares.
 ///
 /// The WIT is **vendored** under `sdk/rust/wit/` (a verbatim copy of the
-/// `rest-act:plugin@0.1.0` contract) and referenced by the crate-relative `path:
-/// "wit"`, so the crate builds standalone — independent of the repo layout, and
-/// publishable. `make check-sdk-wit` guards it against drift from the canonical
-/// top-level `wit/`.
+/// `rest-act:plugin@0.1.0` contract) and read from the crate-relative `wit`
+/// directory, so the crate builds standalone, independent of the repo layout.
+/// `make check-sdk-wit` guards it against drift from the canonical top-level `wit/`.
 pub mod bindings {
     #![allow(clippy::all)]
 
-    #[cfg(not(any(feature = "compose", feature = "object")))]
-    wit_bindgen::generate!({
-        world: "plugin",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "compose", not(feature = "object")))]
-    wit_bindgen::generate!({
-        world: "plugin-compose",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
-    wit_bindgen::generate!({
-        world: "plugin-object",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
-    wit_bindgen::generate!({
-        world: "plugin-object-compose",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    // `event` implies `object` (Cargo feature), so these two worlds cover the
-    // object-event and object-compose-event combinations.
-    #[cfg(all(feature = "event", not(feature = "compose")))]
-    wit_bindgen::generate!({
-        world: "plugin-object-event",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "event", feature = "compose"))]
-    wit_bindgen::generate!({
-        world: "plugin-object-compose-event",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
 // Surface the generated WIT types under stable, ergonomic names. The world-level

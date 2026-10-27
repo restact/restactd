@@ -101,15 +101,15 @@ cargo build --release --target wasm32-wasip2
 # -> target/wasm32-wasip2/release/<crate>.wasm     (crate name '-' becomes '_')
 ```
 
-Plain cargo — no `cargo-component`. The SDK's `bindings` module wraps `wit_bindgen::generate!`
-(pinned to 0.44) and carries the `export_verb!`-driven export macro, so the wasip2 target
+Plain cargo — no `cargo-component`. The SDK generates its `bindings` module in `build.rs`
+(wit-bindgen 0.63) and carries the `export_verb!`-driven export macro, so the wasip2 target
 componentizes the cdylib directly.
 
 ## Gotchas
 
-- **Pinned wit-bindgen 0.44 + `default-features = false`.** The SDK's Cargo.toml pins these
-  deliberately (the `pub_export_macro` cabi double-emit fix; `realloc` dropped because wasip2
-  provides `cabi_realloc`). Don't change them in your verb crate — you only depend on the SDK.
+- **`default-features = false` on wit-bindgen.** The SDK's Cargo.toml sets this deliberately
+  (`realloc` is dropped because wasip2 provides `cabi_realloc`). Don't change it in your verb crate;
+  you only depend on the SDK.
 - **`[workspace]` in the verb Cargo.toml** — an empty `[workspace]` table detaches the crate
   from any parent workspace (verbs build for a different target with a different profile).
 - A `function` may compose only functions; declaring a call to an action fails deploy with
