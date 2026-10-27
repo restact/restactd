@@ -124,4 +124,15 @@ ev "true false false false false" pull_request "$base" "$code" ""
 ev "$HF" pull_request "$base" "$docs" false
 ev "$HT" push "$base" "$lock" true                      # nonsense: push ignores draft
 ev "$HT" workflow_dispatch "$base" "$lock" true
+# restact#675: a push to refs/heads/main is classified over before..after (5th argument = ref).
+M=refs/heads/main; Z=0000000000000000000000000000000000000000
+ev "$HF" push "$base" "$docs" "" "$M"                   # docs-only push to main: light, every gate false
+ev "$HT" push "$base" "$code" "" "$M"                   # mixed docs+code: heavy, every gate true
+ev "$HT" push "$Z" "$docs" "" "$M"                      # new branch / force push
+ev "$HT" push "" "$docs" "" "$M"                        # empty before
+ev "$HT" push deadbeefdeadbeef "$docs" "" "$M"          # before not fetchable
+ev "$HT" push "$base" "$docs" "" refs/heads/feature     # any other ref stays heavy
+ev "$HT" push "$base" "$docs" "" ""
+ev "$HT" workflow_dispatch "$base" "$docs" "" "$M"      # manual run stays heavy
+ev "$HF" pull_request "$base" "$docs" "" "$M"           # PR path unchanged (ref ignored)
 exit "$fail"

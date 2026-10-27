@@ -4,7 +4,9 @@
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites' host-tests
 # step + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
 # `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
-#   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a DRAFT PR is never
+#   classify       arc-light   decides `heavy`: manual runs and pushes to other refs are always heavy, a push to main is
+#                              heavy unless before..after is docs-only (restact#675; a missing, zero or
+#                              unfetchable `before` is heavy), a DRAFT PR is never
 #                              heavy (heavy CI starts at ready_for_review), and a ready PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
 #                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
@@ -103,17 +105,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}   # 0 (full history) for a PR, whose diff needs the merge base; `&& 0 ||` would always yield 1, since 0 is falsy
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && 1 || 0 }}   # 0 (full history) for a PR (merge base) and a push (so `before` is present even after a multi-commit push); `&& 0 ||` would always yield 1, since 0 is falsy
       - id: c
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          REF: ${{ github.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (push / manual / failed diff => heavy; draft PR => nothing heavy) lives in the
+        # The decision (manual / other-ref push / zero or missing before / failed diff => heavy; docs-only push to
+        # main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -121,7 +127,8 @@ jobs:
         run: |
           DRAFT=false
           if [ "$EVENT" = pull_request ]; then DRAFT="$(scripts/ci/pr-draft.sh "$PR_NUMBER")"; fi
-          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" | tee -a "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ]; then BASE_SHA="$PUSH_BEFORE"; HEAD_SHA="$PUSH_AFTER"; fi   # a push diffs before..after (restact#675); an unfetchable before fails the diff => heavy
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
