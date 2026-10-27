@@ -4377,6 +4377,19 @@ async fn handle_v1_inner(
             } else {
                 Preconditions::default()
             };
+            // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
+            // keyed on the last or joined value would see a different type than the host
+            // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
+            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+                let resp = problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "invalid-input",
+                    "the request carries more than one Content-Type; send exactly one".into(),
+                    &path,
+                );
+                access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                return resp;
+            }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.

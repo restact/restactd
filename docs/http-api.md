@@ -84,8 +84,8 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
+`GET` returns the properties the caller may read; `PUT` merges its string-valued fields (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 

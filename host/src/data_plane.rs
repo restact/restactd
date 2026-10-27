@@ -14,12 +14,27 @@ fn media_base(ct: &str) -> String {
     ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
+/// token characters), with optional `;` parameters? A comma-joined list (`image/png,
+/// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
+/// a filter and the host could read it as different types, so the host refuses it like a
+/// missing type. This is the one test that both the JSON and the blob decision go through.
+fn is_single_media_type(ct: &str) -> bool {
+    let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    // A comma anywhere (even in a parameter) could make a list-reading filter see a second type.
+    !ct.contains(',')
+        && matches!(
+            media_base(ct).split_once('/'),
+            Some((t, s)) if !t.is_empty() && !s.is_empty() && t.chars().all(tchar) && s.chars().all(tchar)
+        )
+}
+
 /// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
 /// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a
 /// JSON noun (property-merge), not a binary blob.
 fn is_json_media_type(ct: &str) -> bool {
     let base = media_base(ct);
-    base == "application/json" || base == "text/json" || base.ends_with("+json")
+    is_single_media_type(ct) && (base == "application/json" || base == "text/json" || base.ends_with("+json"))
 }
 
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
@@ -249,10 +264,32 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
+            // A blank or malformed media type (`Content-Type:`, `;charset=...`, a comma-joined
+            // list, `x+json`) is no type.
+            // A control character (a tab is legal in a field value) passes through to the blob
+            // write's own guard, which answers 422 (ADR-0126 D3); it is never read as JSON.
+            let content_type = content_type
+                .filter(|c| is_single_media_type(c) || (c.chars().any(char::is_control) && !c.contains(',')));
             // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
-            // gated, size-capped). A JSON or absent Content-Type is the property-merge
-            // noun below. Metered against the per-tenant write quota like a JSON PUT.
+            // gated, size-capped). A JSON Content-Type is the property-merge noun below.
+            // A non-empty body with NO Content-Type is refused 415 (#660): a filter that
+            // inspects only requests labelled JSON would otherwise let an unlabelled body
+            // through unread, and the host would apply it as JSON. The check reads the body
+            // length and headers only and runs after authentication and the M3
+            // anonymous-mutation gate (both in `handle_v1`, before this function) and
+            // after accessor dispatch (`handle_v1_inner`, which hands a `:update` accessor
+            // the body unparsed), ahead of every store access. An empty
+            // body keeps its own 400. Metered against the per-tenant write quota like a
+            // JSON PUT.
+            if !body.is_empty() && content_type.is_none() {
+                return problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "invalid-input",
+                    "a PUT body needs a Content-Type: application/json (or a +json type) to merge properties, or the value's own media type to store a binary value".into(),
+                    object_path,
+                );
+            }
             // Binary iff a non-empty body carries a Content-Type that is NOT in the JSON
             // family. The check matches the structured-suffix convention (RFC 6839) so a
             // federation document like `application/activity+json` / `application/ld+json`
