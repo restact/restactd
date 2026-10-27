@@ -32,7 +32,7 @@
 #                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
 #                              `restact mcp` bridge suites (`make mcp-black-box`, only when `mcp` is true).
-#   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host (gated: `plugins_e2e`).
+#   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
 #
@@ -502,8 +502,8 @@ jobs:
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: a fast static lint (frontmatter, path references, shellcheck,
   # vendored-copy + sources.lock drift sentinels), and an end-to-end job that
-  # drives ONLY the shipped plugin scripts (discover/verify/mint/deploy/invoke/
-  # preflight + the installer's lock semantics) against a locally built host —
+  # drives the `restact` CLI and the remaining plugin scripts (verify-discovery.sh,
+  # preflight, the installer's lock semantics and the MCP bootstrap) against a locally built host —
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift

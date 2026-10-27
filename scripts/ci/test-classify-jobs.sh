@@ -41,6 +41,7 @@ t "false true false false" host/src/grants.rs host/src/grants_exchange_tests.rs
 t "false true false false" host/src/delegation.rs host/src/delegation_edge_tests.rs
 t "false true false false" host/src/delegation_provenance_tests.rs   # prov_ filter
 t "false true false false" host/src/delegation_actor_tests.rs        # idactor_ filter
+t "false false true false" host/src/cli/token.rs                       # restactd token mint: plugins-e2e mints its tokens with it
 t "false true true true" host/src/provenance.rs                      # code under the prov_ tests; also read by the bridge/plugins (review I2)
 t "false true false false" scripts/postgres-test.sh
 # both: host/src/process_exec.rs and host/src/telemetry/facade.rs carry both feature texts.

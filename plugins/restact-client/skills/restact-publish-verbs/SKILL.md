@@ -44,6 +44,9 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > `cargo install --git https://github.com/stackumi/restactd restact`; the
 > plugin's MCP bootstrap caches the same binary under `~/.cache/restact/restact/`.
 
+> A token over plain `http://` to a non-loopback host is refused. Use https, or
+> `restact context add NAME --url http://… --allow-plaintext`.
+
 ## Workflow
 
 1. **Check the language** (above) and `service.objectBinding` — under `strict`,
@@ -71,7 +74,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    extension is refused locally. Set the server with `--url <base-url>` or
    `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
    `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner`, `--deny <cap>`,
-   `--create-only`. `--update` replaces only the code and takes no other option.
+   `--create-only`. `--update` replaces only the code and takes no other option except `--lib`.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
@@ -111,7 +114,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 | `415` | language not in `acceptedSourceLanguages` |
 | `422` | syntax error — read `detail`, fix, redeploy |
 
-`restact deploy` prints the server's problem (title, detail, `restact_code`) on failure.
+On failure `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
 
 ## Bulk publishing (seeding an app's verbs)
 

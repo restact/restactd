@@ -271,7 +271,7 @@ if [ -s "$MCP_STDERR_LOG" ]; then
   ok "bootstrap: diagnostics went to stderr, not stdout ($(wc -l <"$MCP_STDERR_LOG" | tr -d ' ') line(s))"
 fi
 
-say "negative paths (the script must explain, not just fail)"
+say "negative paths (the command must explain, not just fail)"
 cp "$TPL/hello.js" "$DATA_DIR/hello.rb"   # restact deploy takes the language from the extension: .wasm, .js, .py
 if out="$(RESTACT_TOKEN="$TOKEN" deploy e2e:nope "$DATA_DIR/hello.rb" 2>&1)"; then
   bad "deploy with an unsupported language unexpectedly succeeded"

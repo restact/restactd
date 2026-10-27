@@ -217,7 +217,7 @@ for retired in "${RETIRED_SCRIPTS[@]}"; do
   done < <(find "$REPO_ROOT/plugins" -name "$retired" -not -path '*/node_modules/*')
   while IFS= read -r f; do
     fail "$f names the retired helper script $retired (use the restact CLI)"
-  done < <(cd "$REPO_ROOT" && grep -rIlE -- "(^|[^A-Za-z0-9_-])${retired//./\\.}" plugins .claude-plugin 2>/dev/null | grep -v '^plugins/tools/lint-skills\.sh$')
+  done < <(cd "$REPO_ROOT" && grep -rIlE -- "(^|[^A-Za-z0-9_-])${retired//./\\.}" plugins .claude-plugin docs README.md scripts/README.md 2>/dev/null | grep -v '^plugins/tools/lint-skills\.sh$')
 done
 
 # --- shellcheck ----------------------------------------------------------------

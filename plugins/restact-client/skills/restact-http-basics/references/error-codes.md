@@ -36,7 +36,7 @@ caller-visible by design — treat it as the debugging channel.
 
 ## Decoding quickly
 
-`restact call` already prints `title`/`detail`/`restact_code` on failure.
+On failure `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
 Raw curl equivalent:
 
 ```sh

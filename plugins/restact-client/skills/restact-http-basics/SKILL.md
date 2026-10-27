@@ -57,11 +57,15 @@ neither document answers.
 > https://github.com/stackumi/restactd restact`; the plugin's MCP bootstrap
 > caches the same binary under `~/.cache/restact/restact/`.
 
+> A token over plain `http://` to a non-loopback host is refused. Use https, or
+> `restact context add NAME --url http://… --allow-plaintext`.
+
 ## Workflow
 
-1. **Discover**: `restact discover --url <base-url>` — prints version, consistency,
-   objectBinding, features, accepted source languages, and deployed verbs
-   (`--raw` prints the discovery document itself).
+1. **Discover**: `restact discover --url <base-url>` — prints `url`, `version`, `binding`,
+   `features`, `languages` and the deployed verbs. `restact discover --json`
+   (or `--raw`) gives the whole discovery document, including `consistency`,
+   `accessorDispatch` and `lifecycleHooks`.
    Structure and every feature token: `references/discovery.md`.
 2. **Authenticate if needed**: anonymous reads usually work; once a server has
    auth configured, anonymous *mutations* are `401`. Use the

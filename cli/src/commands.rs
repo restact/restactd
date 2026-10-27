@@ -240,6 +240,16 @@ pub(crate) fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
 /// open handle, and the read goes through the cap, so a file swapped or grown after the first
 /// check cannot get past either.
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
+    read_file_within(path, max)?.ok_or_else(|| {
+        CliError::usage(format!(
+            "{} is larger than --max-bytes ({max} bytes)",
+            sanitize_line(path)
+        ))
+    })
+}
+
+/// Reads `path`, or `None` when it is larger than `budget` bytes (nothing past the budget is read).
+fn read_file_within(path: &str, budget: u64) -> Result<Option<Vec<u8>>, CliError> {
     let cannot =
         |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
     let not_a_file = || CliError::usage(format!("{} is not a file", sanitize_line(path)));
@@ -250,12 +260,7 @@ fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
     if !f.metadata().map_err(cannot)?.is_file() {
         return Err(not_a_file());
     }
-    read_capped(f, max).map_err(cannot)?.ok_or_else(|| {
-        CliError::usage(format!(
-            "{} is larger than --max-bytes ({max} bytes)",
-            sanitize_line(path)
-        ))
-    })
+    read_capped(f, budget).map_err(cannot)
 }
 
 fn read_stdin(max: u64) -> Result<Vec<u8>, CliError> {
@@ -310,18 +315,23 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     }
     // Script tiers have no module system, so the upload is each lib then the source, every lib
     // followed by one newline.
-    let mut body = Vec::new();
-    for lib in &a.lib {
-        body.extend(read_file(lib, cx.max_bytes)?);
-        body.push(b'\n');
-    }
-    body.extend(read_file(&a.file, cx.max_bytes)?);
-    if body.len() as u64 > cx.max_bytes {
-        return Err(CliError::usage(format!(
+    let too_big = || {
+        CliError::usage(format!(
             "the libraries and {} together are larger than --max-bytes ({} bytes)",
             sanitize_line(&a.file),
             cx.max_bytes
-        )));
+        ))
+    };
+    let mut body = Vec::new();
+    for lib in &a.lib {
+        let budget = cx.max_bytes.saturating_sub(body.len() as u64);
+        body.extend(read_file_within(lib, budget)?.ok_or_else(too_big)?);
+        body.push(b'\n');
+    }
+    let budget = cx.max_bytes.saturating_sub(body.len() as u64);
+    body.extend(read_file_within(&a.file, budget)?.ok_or_else(too_big)?);
+    if body.len() as u64 > cx.max_bytes {
+        return Err(too_big());
     }
     // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
