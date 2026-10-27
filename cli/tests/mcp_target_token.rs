@@ -1100,8 +1100,11 @@ fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
 fn a_credentialed_openapi_url_is_never_printed() {
     let r = probe(
         &[("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")],
-        false,
+        true,
     );
+    // Listen mode keeps the bridge up, so a URL failure is told from a startup refusal.
+    assert_eq!(r.0, None, "the bridge must keep running: {}", r.2);
+    assert!(r.2.contains("bridging ["), "{}", r.2);
     assert!(
         r.2.contains("fetching/parsing OpenAPI document"),
         "the fetch failure must be reported: {}",
@@ -1114,7 +1117,6 @@ fn a_credentialed_openapi_url_is_never_printed() {
     );
     assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
     assert!(!r.1.contains("pw-secret"), "stdout echoed the secret: {}", r.1);
-    assert_ne!(r.0, Some(2), "a URL fetch failure is not a configuration error");
 }
 
 #[test]
@@ -1153,4 +1155,124 @@ fn a_missing_or_unparsable_local_openapi_file_exits_2() {
         assert!(r.1.is_empty(), "{path}: stdout: {}", r.1);
         assert!(r.2.contains("OpenAPI"), "{path}: {}", r.2);
     }
+}
+
+// ---- review round 1: URL classification, host-supplied text, discovery-advertised fetches ---------
+
+#[test]
+fn an_openapi_url_the_parser_accepts_is_a_url_whatever_its_spelling() {
+    for value in [
+        "HTTPS://u:pw-secret@127.0.0.1:1/openapi.json",
+        "Http://u:pw-secret@127.0.0.1:1/openapi.json",
+        " http://u:pw-secret@127.0.0.1:1/openapi.json",
+        "\thttp://u:pw-secret@127.0.0.1:1/openapi.json",
+        "https:/u:pw-secret@127.0.0.1:1/openapi.json",
+    ] {
+        let r = probe(&[("RESTACT_MCP_OPENAPI", value)], true);
+        assert_eq!(r.0, None, "{value:?}: the bridge must keep running: {}", r.2);
+        assert!(
+            r.2.contains("fetching/parsing OpenAPI document"),
+            "{value:?}: must be fetched as a URL, not opened as a file: {}",
+            r.2
+        );
+        assert!(!r.2.contains("OpenAPI file"), "{value:?}: {}", r.2);
+        assert!(!r.2.contains("pw-secret"), "{value:?}: stderr echoed the secret: {}", r.2);
+        assert!(!r.1.contains("pw-secret"), "{value:?}: stdout: {}", r.1);
+    }
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"),
+            (
+                "RESTACT_MCP_OPENAPI_ALPHA",
+                "HTTPS://u:pw-secret@127.0.0.1:1/openapi.json",
+            ),
+        ],
+        true,
+    );
+    assert!(r.2.contains("fetching/parsing OpenAPI document"), "{}", r.2);
+    assert!(!r.2.contains("pw-secret"), "per-host: {}", r.2);
+}
+
+#[test]
+fn a_credentialed_non_http_url_is_not_echoed_by_the_file_branch() {
+    let r = probe(
+        &[("RESTACT_MCP_OPENAPI", "ftp://u:pw-secret@127.0.0.1:1/openapi.json")],
+        false,
+    );
+    assert_eq!(r.0, Some(2), "{}", r.2);
+    assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
+}
+
+#[test]
+fn host_supplied_openapi_text_cannot_inject_escapes_or_forged_lines() {
+    let work = Work::new("650-s1");
+    let doc = work.0.join("hostile.json");
+    std::fs::write(
+        &doc,
+        r#"{"paths":{"/ws/{id}:a\u001b[31m\nrestact mcp: FORGED":{"get":{"x-restact-verb":{"kind":"action"}}}}}"#,
+    )
+    .unwrap();
+    let r = probe(&[("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
+    assert!(r.2.contains("x-restact-verb declares"), "the warning must fire: {}", r.2);
+    assert!(!r.2.contains('\u{1b}'), "an ESC byte reached stderr: {:?}", r.2);
+    assert!(
+        !r.2.lines().any(|l| l.starts_with("restact mcp: FORGED")),
+        "a forged line reached stderr: {:?}",
+        r.2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credentialed_discovery_advertised_openapi_url_is_never_printed() {
+    for advertised in [
+        // The host is the stub itself, so the port is filled in below.
+        "http://u:pw-secret@127.0.0.1:{port}/loop?k=pw-secret",
+        "http://pw-secret@[bad",
+    ] {
+        let template = advertised.to_string();
+        let host = mock_router(move |req| {
+            if req.path.starts_with("/.well-known/restact") {
+                let port = req
+                    .header("host")
+                    .and_then(|h| h.rsplit(':').next().map(str::to_string))
+                    .unwrap_or_default();
+                let mut doc: serde_json::Value = serde_json::from_str(DISCOVERY).unwrap();
+                doc["service"]["openapi"] =
+                    serde_json::Value::String(template.replace("{port}", &port));
+                json_reply(200, &doc)
+            } else if req.path.starts_with("/loop") {
+                (302, "location: /loop?k=pw-secret\r\n".to_string(), Vec::new())
+            } else {
+                json_reply(404, &serde_json::json!({}))
+            }
+        })
+        .await;
+        let url = host.url.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            probe(&[("RESTACT_MCP_HOST_URL", url.as_str())], true)
+        })
+        .await
+        .unwrap();
+        assert!(
+            r.2.contains("discovery-advertised OpenAPI"),
+            "{advertised}: the failure must be reported: {}",
+            r.2
+        );
+        assert!(!r.2.contains("pw-secret"), "{advertised}: echoed: {}", r.2);
+    }
+}
+
+#[test]
+fn the_unparsable_openapi_url_message_names_its_variable() {
+    let r = probe(&[("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], true);
+    assert!(r.2.contains("RESTACT_MCP_OPENAPI"), "{}", r.2);
+    assert!(!r.2.contains("pw-secret"), "{}", r.2);
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"),
+            ("RESTACT_MCP_OPENAPI_ALPHA", "http://pw-secret@[::1"),
+        ],
+        true,
+    );
+    assert!(r.2.contains("RESTACT_MCP_OPENAPI_ALPHA"), "{}", r.2);
 }
