@@ -25840,3 +25840,20 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
         assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] control: {body}");
     }
 }
+
+/// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
+#[tokio::test]
+async fn tab_in_content_type_put_is_422_and_stores_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, ct) in ["image/png\tx", "application/json\tx"].iter().enumerate() {
+            let uri = format!("/v1/tab660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {ct:?}: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing stored");
+        }
+    }
+}

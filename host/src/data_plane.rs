@@ -295,7 +295,10 @@ pub(crate) fn data_plane_op(
         Method::PUT => {
             // A blank or malformed media type (`Content-Type:`, `;charset=...`, a comma-joined
             // list, `x+json`) is no type.
-            let content_type = content_type.filter(|c| is_single_media_type(c));
+            // A control character (a tab is legal in a field value) passes through to the blob
+            // write's own guard, which answers 422 (ADR-0126 D3); it is never read as JSON.
+            let content_type = content_type
+                .filter(|c| is_single_media_type(c) || (c.chars().any(char::is_control) && !c.contains(',')));
             // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
             // gated, size-capped). A JSON Content-Type is the property-merge noun below.
