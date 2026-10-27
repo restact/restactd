@@ -220,7 +220,12 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 - **Read-gated** like a data-plane `GET`: a caller who could not read the object receives no stream.
 - **Replay + resume:** each event carries a monotonic `id`; reconnect with `Last-Event-ID: <id>` (or
   `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
-  carrying the dropped count, signalling it should reconnect.
+  whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect.
+- **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
+  `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
+  and `{"kind":"verb","verb":"<deployed route pattern>"}` for one a verb published, such as
+  `widget/{id}:notify`, never the concrete route. A frame without it was retained from before the stamp
+  existed and is unattested.
 - **Bounded:** concurrent streams are capped (`RESTACT_MAX_SSE_STREAMS`, `503` past the cap) and each
   stream ends after `RESTACT_SSE_MAX_SECS` so the client reconnects with `Last-Event-ID`.
 - **Kill-switch:** with `RESTACT_DISABLE_EVENTS` set, the discovery token is omitted and this same
@@ -228,7 +233,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
 
 A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
 also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F);
-anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
+anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). `onCreate`, `onChange`,
+`onDelete` and `gap` are the server's own names: a verb publishing one gets `403 forbidden`. The data is empty or
+one JSON object with no top-level member whose name starts with `$` (else `invalid-input`); the host adds the
+`$publisher` member and leaves the rest of the text as the verb wrote it. A verb that publishes to a topic
+others read thereby discloses its deployed route to them. See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
 ## Management plane
 

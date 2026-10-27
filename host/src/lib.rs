@@ -3707,6 +3707,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 /// case is substituted, with an empty JSON object (valid, minimal, and consistent
 /// with auto-publish's own JSON-envelope convention) so the invariant "every frame
 /// has a `data:` line" holds unconditionally.
+/// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+fn gap_data(missed: u64) -> String {
+    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+}
+
 fn event_to_sse(
     ev: crate::events::Event,
 ) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
@@ -3939,7 +3944,7 @@ fn sse_subscribe(
             telemetry::facade::record_events_dropped(n);
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(n.to_string())))
+                .data(gap_data(n))))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -3978,7 +3983,7 @@ fn sse_subscribe(
                             telemetry::facade::record_events_dropped(n);
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
-                                .data(n.to_string())))
+                                .data(gap_data(n))))
                         }
                     },
                 ),

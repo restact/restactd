@@ -331,7 +331,8 @@ fn stamp_names_the_definition(isolation: bool) {
     assert_eq!(s, serde_json::json!({"kind":"verb","verb":"evt311c:outer"}), "composing caller: its own pattern");
     let (s, _) = stamp_of(&frames, "owner");
     assert_eq!(s, serde_json::json!({"kind":"verb","verb":"evt311o:pub"}), "runs_as=owner: same shape");
-    for (name, route) in [("quoted", q_route.as_str())] {
+    {
+        let (name, route) = ("quoted", q_route.as_str());
         let (s, raw) = stamp_of(&frames, name);
         assert_eq!(s["kind"], "verb", "{name}: must not read as the host: {raw}");
         assert_eq!(s["verb"], route, "{name}: the verb member is exactly the pattern: {raw}");

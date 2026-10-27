@@ -32,6 +32,48 @@ pub fn event_name_is_valid(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && !name.chars().any(|c| c.is_ascii_control())
 }
 
+/// The four event names only the server speaks: a verb's publish of one is refused.
+pub const RESERVED_EVENT_NAMES: [&str; 4] = ["onCreate", "onChange", "onDelete", "gap"];
+
+/// The `$publisher` value the host stamps on its own events.
+pub fn host_publisher() -> serde_json::Value {
+    serde_json::json!({ "kind": "host" })
+}
+
+/// The `$publisher` value for an event a verb publishes: the deployed route pattern of the publishing frame.
+/// Built as structured JSON, so a `"` or `\` in the pattern stays inside one string.
+pub fn verb_publisher(route_pattern: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": "verb", "verb": route_pattern })
+}
+
+/// Check a verb-published payload and stamp it: the data must be empty or one JSON object with no
+/// top-level `$`-prefixed member, and the `"$publisher"` member is inserted right after the opening
+/// brace. Every other byte stays where the verb put it.
+pub fn stamp_publisher(data: &str, publisher: &serde_json::Value) -> Result<String, &'static str> {
+    const BAD: &str = "event data must be empty or one JSON object with no top-level member whose name starts with '$'";
+    let stamp = format!("\"$publisher\":{publisher}");
+    if data.is_empty() {
+        return Ok(format!("{{{stamp}}}"));
+    }
+    let v: serde_json::Value = serde_json::from_str(data).map_err(|_| BAD)?;
+    let obj = v.as_object().ok_or(BAD)?;
+    if obj.keys().any(|k| k.starts_with('$')) {
+        return Err(BAD);
+    }
+    let open = data.find('{').ok_or(BAD)?;
+    let (head, tail) = data.split_at(open + 1);
+    let comma = if obj.is_empty() { "" } else { "," };
+    Ok(format!("{head}{stamp}{comma}{tail}"))
+}
+
+/// Add the host's `$publisher` member to a JSON object built by a host publisher.
+pub fn with_host_publisher(mut payload: serde_json::Value) -> serde_json::Value {
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("$publisher".to_string(), host_publisher());
+    }
+    payload
+}
+
 /// One published event. `seq` is a process-global monotonic id used as the SSE
 /// event id and the replay cursor.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
