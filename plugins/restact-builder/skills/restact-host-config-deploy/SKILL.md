@@ -86,7 +86,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   PostgreSQL (use `pg_dump`/`pg_restore`). A snapshot carries grants and verb code, so restore only your own.
 - **Audit:** `restactd audit ancestry` is read-only and takes no lock, so it runs beside a live server. It lists claimed
   ancestors, changed same-level precedence pairs and orphan definitions, then a `done (...)` line; exit 0 clean,
-  3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Remedy: `POST /admin/reown`.
+  3 findings, 1 cannot complete (half-restored store), 2 usage or not a store root. Run it with the server's environment
+  and working directory: claims and orphans are listed only when the guard is on there, and what the host's own
+  bootstrap wrote is shown as `host-bootstrap` and not counted. Remedy: `POST /admin/reown`.
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
 - **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
