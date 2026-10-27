@@ -21,6 +21,23 @@ fn is_json_media_type(ct: &str) -> bool {
     base == "application/json" || base == "text/json" || base.ends_with("+json")
 }
 
+/// A data-plane PUT whose body is JSON (not the binary blob path) and repeats a member name
+/// is refused here. Call it after authentication, before any authority or lookup decision.
+pub(crate) fn refuse_repeated_member(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    path: &str,
+) -> Option<Response> {
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(is_json_media_type);
+    if body.is_empty() || !json {
+        return None;
+    }
+    crate::strict_json::repeat_refusal(body, path)
+}
+
 /// Is `ct` a type a browser would execute as an active document (HTML / SVG / XML)?
 /// A served blob of such a type is forced to download rather than render inline, to
 /// neutralize a stored-XSS via a caller-chosen Content-Type on the host origin.
@@ -336,7 +353,7 @@ pub(crate) fn data_plane_op(
                     Err(e) => write_error_to_problem(object_path, e),
                 };
             }
-            let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+            let parsed: serde_json::Value = match crate::strict_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
                     return problem(

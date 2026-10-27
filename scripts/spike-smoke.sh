@@ -944,6 +944,22 @@ else
       -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/ro"
     check_code "unreadable object: still there for the owner" 200 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/priv"
     check_code "readable object: GET is 200" 200 "${BH[@]}" "$DB/v1/dgspike/ro"
+    # A JSON body that repeats a member name, at any depth, is refused 400 after authentication
+    # and before the caller's authority is looked at (so a caller who may not write gets 400, not
+    # 403); an anonymous mutation on this auth-configured host is 401 with the body unread. Nothing
+    # is stored.
+    IJ_CT=(-H 'Content-Type: application/json')
+    check_body "repeated member: top-level repeat is invalid-input" '"restact_code":"invalid-input"' -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: nested repeat is 400" 400 -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","$policy":{"read":["owner"],"read":["public"]}}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: an anonymous caller gets 401 (body not read)" 401 -X PUT \
+      "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ijson"
+    check_code "repeated member: an authenticated caller who may not write gets 400, not 403" 400 -X PUT "${BH[@]}" \
+      "${IJ_CT[@]}" --data-binary '{"s":"a","s":"b"}' "$DB/v1/dgspike/ro"
+    check_code "repeated member: nothing was stored" 404 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/ijson"
+    check_code "repeated member: the control without a repeat is stored" 204 -X PUT \
+      -H "Authorization: Bearer $DA" "${IJ_CT[@]}" --data-binary '{"s":"a","$policy":{"read":["owner"]}}' "$DB/v1/dgspike/ijson"
     check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
     check_code "readable but not writable: PUT is 403" 403 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
       --data-binary '{"s":"mine"}' "$DB/v1/dgspike/ro"

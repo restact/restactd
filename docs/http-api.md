@@ -494,6 +494,17 @@ A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RE
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
 
+A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
+body is refused `400 invalid-input`, naming the member, after authentication and before any authorization
+or lookup, so every authenticated caller gets the same answer. An anonymous mutation on a host with auth
+configured is `401` first, without the body being parsed; with no auth configured the check runs first.
+This covers data-plane `PUT` bodies sent as JSON (a non-JSON body is stored as a blob, and an
+accessor-mediated data-plane `PUT` is checked the same way), verb policy, props and rollback bodies,
+sub-token mint, grants (create and patch; redeem is unauthenticated and answers `400` to everyone),
+schedules, subscriptions, `/admin/reown` and the JSON-RPC body of `POST /mcp` (a `400` with a JSON-RPC
+parse error). A disabled schedule or subscription surface still answers `501`. Verb input is not parsed by
+the host and is not covered, which includes the `POST` and `PATCH` bodies an accessor verb receives.
+
 ### Conditional requests
 
 `ETag` + `If-None-Match` / `If-Match` (RFC 7232) for caching and optimistic concurrency:

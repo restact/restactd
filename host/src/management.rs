@@ -2314,7 +2314,7 @@ enum PolicyBodyError {
 /// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
 /// a different string is `OwnerChange`, any other JSON type is invalid.
 fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
-    let v: serde_json::Value = serde_json::from_slice(body)
+    let v: serde_json::Value = crate::strict_json::from_slice(body)
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
     // restact#221: an unknown top-level member is refused, never silently
     // dropped (a `deny` list or a typo would otherwise be stored as nothing).
@@ -2347,7 +2347,7 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
 /// declarations, or an object `{ "dataProperties": [...] }`.
 fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String> {
     let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
+        crate::strict_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
     let arr = match v.get("dataProperties") {
         Some(a) => a.clone(),
         None => v,
@@ -2393,7 +2393,7 @@ struct RollbackTarget {
 /// silent partial match).
 fn parse_rollback_body(body: &[u8]) -> Result<RollbackTarget, String> {
     let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid rollback JSON: {e}"))?;
+        crate::strict_json::from_slice(body).map_err(|e| format!("invalid rollback JSON: {e}"))?;
     let sha256 = v
         .get("sha256")
         .and_then(|x| x.as_str())
