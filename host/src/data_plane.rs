@@ -6,28 +6,8 @@
 //! quota. Reserved `@`-namespace paths and `$`-prefixed system fields are refused.
 
 use super::*;
+use crate::http_util::{is_single_media_type, media_base};
 use crate::preconditions::ReadPrecondition;
-
-/// The base media type (lowercased, parameters + whitespace stripped), e.g.
-/// `application/activity+json; charset=utf-8` → `application/activity+json`.
-fn media_base(ct: &str) -> String {
-    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
-}
-
-/// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
-/// token characters), with optional `;` parameters? A comma-joined list (`image/png,
-/// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
-/// a filter and the host could read it as different types, so the host refuses it like a
-/// missing type. This is the one test that both the JSON and the blob decision go through.
-fn is_single_media_type(ct: &str) -> bool {
-    let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
-    // A comma anywhere (even in a parameter) could make a list-reading filter see a second type.
-    !ct.contains(',')
-        && matches!(
-            media_base(ct).split_once('/'),
-            Some((t, s)) if !t.is_empty() && !s.is_empty() && t.chars().all(tchar) && s.chars().all(tchar)
-        )
-}
 
 /// Is `ct` in the JSON family — `application/json`, `text/json`, or a `+json`
 /// structured suffix (RFC 6839, e.g. `application/activity+json`)? Such a body is a

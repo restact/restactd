@@ -1845,6 +1845,15 @@ impl ExecCtx {
                 detail: "content type contains a control character".into(),
             });
         }
+        // restact#673: a type that is not exactly one media type (a comma list, no slash, inner
+        // whitespace) could be read as a different type by a filter than by the host. The empty
+        // type still defaults to application/octet-stream below.
+        if !content_type.is_empty() && !crate::http_util::is_single_media_type(content_type) {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "content type is not a single media type".into(),
+            });
+        }
         let cap = max_blob_bytes();
         if bytes.len() > cap {
             return Err(InvokeError::TooLarge(format!(

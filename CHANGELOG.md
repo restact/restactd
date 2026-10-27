@@ -20,6 +20,8 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- Operator log escaping treats Unicode format characters (bidi controls, zero-width characters, the soft hyphen) like control characters, so they cannot reorder or hide text in a log viewer (#674).
+- A blob written through the verb `object` capability is refused with `invalid-input` unless its content type is exactly one media type, the same test the data plane applies (#673).
 - A coupled `DELETE` of an object removes every definition anchored at it as the store lists them, and the check that refuses creating an ancestor of a foreign object or definition reads definitions from the store too, so a definition another node deployed counts before this node has loaded it. Creating a secrets mount commits the backend value and the object's reference together: if the reference write fails, the value just written is purged and the original error is returned. PostgreSQL gains an index on `deployments.route` for the prefix listing (#549, #592).
 - On PostgreSQL a schedule or subscription deleted on another node no longer fires once the DELETE has returned 204: each firing reads the registration's row by primary key just before it starts. The registration listener reloads all registrations when its connection is re-established, and the periodic reconcile (`RESTACT_PG_RESYNC_INTERVAL_SECS`) reloads them too (#595, #618).
 - Deploy-time validation is charged to the caller's fuel quota for the fuel it consumed (at least the flat deploy cost), whether the deploy, code replace, rollback or re-validating policy write succeeds or is refused; a request refused before validation runs stays free (#541).
