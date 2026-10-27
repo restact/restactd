@@ -152,7 +152,7 @@ pub(crate) struct ExecCtx {
     /// stored hashes, so it never outgrows the deployed set.
     unlinkable: Arc<Mutex<HashMap<String, String>>>,
     /// Routes whose boot-time line was already written, so a reload does not repeat it.
-    unlinkable_logged: Arc<Mutex<HashSet<String>>>,
+    unlinkable_logged: Arc<Mutex<HashSet<(String, String)>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
     /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
@@ -429,7 +429,7 @@ impl ExecCtx {
     /// stored import names show a removed interface is logged (several verbs can share one
     /// component), and the hash is remembered so a call answers without loading it.
     fn note_unlinkable_at_boot(&self, sha: &str, route: &str, import: &str) {
-        if self.unlinkable_logged.lock_safe().insert(route.to_string()) {
+        if self.unlinkable_logged.lock_safe().insert((route.to_string(), sha.to_string())) {
             log_unlinkable(route, import);
         }
         self.unlinkable.lock_safe().insert(sha.to_string(), import.to_string());
@@ -2698,6 +2698,11 @@ fn gate_guest_delegation_bound(
     refusal: &DelegationRefusal,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     match result {
+        // `verb-unlinkable` is the host's own code for a stored component that does not link; a
+        // guest that returns it is reporting an application error like any other.
+        Err(InvokeError::Guest { code, message }) if code == "verb-unlinkable" => {
+            Err(InvokeError::Guest { code: "invalid-input".to_string(), message })
+        }
         Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
             Err(match refusal.lock_safe().clone() {
                 Some(detail) => InvokeError::Guest { code, message: detail },

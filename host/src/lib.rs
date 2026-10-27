@@ -3111,8 +3111,15 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 events,
                 outcome: None,
                 hook_usage,
+                unlinkable: None,
             },
             Err(e) => {
+                // Only the host's own typed link error for the root verb counts; a verb's
+                // returned error never reaches this arm as `Refused`.
+                let unlinkable = match &e {
+                    InvokeError::Refused { code, .. } if code == "verb-unlinkable" => exec.unlinkable_entry(&req.root),
+                    _ => None,
+                };
                 let (status, code, detail) = invoke_error_parts(e);
                 process_exec::WireResponse {
                     ok: false,
@@ -3124,6 +3131,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     events,
                     outcome: Some(outcome),
                     hook_usage,
+                    unlinkable,
                 }
             }
         };

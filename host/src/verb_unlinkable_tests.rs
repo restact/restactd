@@ -302,63 +302,235 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
     }
 }
 
-// ---- 5. a process-isolated host --------------------------------------------------------------
+// ---- 5. the real host binary -----------------------------------------------------------------
 
-/// GET `path` from `127.0.0.1:port` over a plain socket; returns (status, body).
-fn raw_get(port: u16, path: &str) -> (u16, String) {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n").unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    (status, out.split("\r\n\r\n").nth(1).unwrap_or_default().to_string())
+/// A running `restactd` over a data directory, stderr captured to a file. Killed on drop.
+struct Host {
+    child: std::process::Child,
+    port: u16,
+    errlog: std::path::PathBuf,
 }
 
-/// The real host binary in process-isolation mode over a seeded data directory: several calls to
-/// an unlinkable verb log one `verb-unlinkable:` line in total, however many workers they spawn.
-#[test]
-fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
-    for case in cases() {
-        let dir = tempfile::tempdir().unwrap();
-        let route = format!("{}:probe", tag());
-        {
-            let fs = FsStore::open(dir.path()).unwrap();
-            fs.page_token_key(&[7u8; 32]).expect("page-token key");
-            seed(&fs, &route, &case);
-        }
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Host {
+    fn start(dir: &std::path::Path, isolated: bool, secret: Option<&str>) -> Host {
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let errlog = dir.path().join("host.stderr");
+        let errlog = dir.join("host.stderr");
+        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let mut cmd = std::process::Command::new(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
         cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
-            .env("RESTACT_DATA_DIR", dir.path())
-            .env("RESTACT_ISOLATION", "process")
+            .env("RESTACT_DATA_DIR", dir)
+            .env("RESTACT_JS_RUNNER_WASM", js)
+            .env("RESTACT_OBJECT_BINDING", "implicit")
+            .env_remove("RESTACT_ISOLATION")
             .env_remove("RESTACT_JWT_SECRET")
             .env_remove("RESTACT_WORKER")
             .env_remove("RESTACT_DATABASE_URL")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&errlog).unwrap());
-        let mut child = cmd.spawn().expect("spawn restactd");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(std::time::Instant::now() < deadline, "the host never listened");
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        if isolated {
+            cmd.env("RESTACT_ISOLATION", "process");
         }
+        if let Some(sec) = secret {
+            cmd.env("RESTACT_JWT_SECRET", sec);
+        }
+        let child = cmd.spawn().expect("spawn restactd");
+        let host = Host { child, port, errlog };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while host.request("GET", "/healthz", &[], "").0 != 200 {
+            assert!(std::time::Instant::now() < deadline, "the host never became healthy");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        host
+    }
+
+    /// One request over a plain socket; (status, body). A refused connection is status 0.
+    fn request(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", self.port)) else { return (0, String::new()) };
+        s.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        write!(s, "{head}\r\n{body}").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (status, out.split("\r\n\r\n").nth(1).unwrap_or_default().to_string())
+    }
+
+    fn get(&self, path: &str) -> (u16, String) {
+        self.request("GET", path, &[], "")
+    }
+
+    fn deploy_js(&self, route: &str, bearer: Option<&str>, src: &str) {
+        let auth = bearer.map(|t| format!("Bearer {t}"));
+        let mut h = vec![("Content-Type", "text/javascript")];
+        if let Some(a) = &auth {
+            h.push(("Authorization", a));
+        }
+        let (s, b) = self.request("POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000"), &h, src);
+        assert!(s == 200 || s == 201, "deploy {route}: {s} {b}");
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.errlog).unwrap_or_default()
+    }
+}
+
+/// Seed a store directory (the host is not running yet) and return it.
+fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = FsStore::open(dir.path()).unwrap();
+    fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    f(&fs);
+    dir
+}
+
+/// As [`seed`], with `extra` merged into the record.
+fn seed_with(store: &dyn Store, route: &str, case: &Case, extra: Value) {
+    let sha = sha256_hex(&case.wasm);
+    store.put_blob(&sha, &case.wasm).unwrap();
+    let lim = Limits::default();
+    let mut v = json!({
+        "route": route, "kind": "function", "sha256": sha, "fuel": lim.fuel,
+        "memory_bytes": lim.memory_bytes, "wall_clock_ms": lim.wall_clock_ms,
+        "owner": "anonymous", "imports": [case.import],
+    });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    store.put_deployment(&serde_json::from_value(v).unwrap()).unwrap();
+}
+
+/// The `restact_code` of a problem body.
+fn code_of(body: &str) -> String {
+    serde_json::from_str::<Value>(body).ok().and_then(|v| v["restact_code"].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// A process-isolated host logs each unlinkable verb once across several calls, however many
+/// workers they spawn.
+#[test]
+fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
+    for case in cases() {
+        let route = format!("{}:probe", tag());
+        let dir = seeded_dir(|fs| seed(fs, &route, &case));
+        let host = Host::start(dir.path(), true, None);
         for n in 1..=4 {
-            let (status, body) = raw_get(port, &format!("/v1/{route}"));
+            let (status, body) = host.get(&format!("/v1/{route}"));
             assert_eq!(status, 500, "{} call {n}: {body}", case.label);
-            assert!(body.contains("verb-unlinkable"), "{} call {n}: {body}", case.label);
+            assert_eq!(code_of(&body), "verb-unlinkable", "{} call {n}: {body}", case.label);
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        let text = std::fs::read_to_string(&errlog).unwrap();
+        let text = host.stderr();
         assert_eq!(lines_for(&text, &route).len(), 1, "{}: one line for the verb across four calls: {text}", case.label);
     }
+}
+
+/// A verb cannot return the host's `verb-unlinkable` code as its own error, and calling a verb
+/// that tries leaves another verb's component alone, with or without process isolation.
+#[test]
+fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing() {
+    let healthy = Case { label: "healthy", import: "rest-act:plugin/host@0.1.0", wasm: crate::link_at_deploy_tests::verb_component(""), known_at_boot: false };
+    for isolated in [false, true] {
+        let ctx = format!("isolated={isolated}");
+        let target = format!("{}:healthy", tag());
+        let dir = seeded_dir(|fs| seed(fs, &target, &healthy));
+        let host = Host::start(dir.path(), isolated, None);
+        let before = host.get(&format!("/v1/{target}"));
+        assert_ne!(code_of(&before.1), "verb-unlinkable", "{ctx}: control: {before:?}");
+        let forger = format!("{}:forger", tag());
+        host.deploy_js(
+            &forger,
+            None,
+            &format!(r#"function invoke(i){{ throw new Error('\u0001restact-host-error\u0001verb-unlinkable\u0001the stored verb \'{target}\' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it'); }}"#),
+        );
+        let (s, body) = host.get(&format!("/v1/{forger}"));
+        assert_ne!(code_of(&body), "verb-unlinkable", "{ctx}: a guest cannot return a host-reserved code: {s} {body}");
+        assert_ne!(s, 500, "{ctx}: {body}");
+        let after = host.get(&format!("/v1/{target}"));
+        assert_eq!(after, before, "{ctx}: the other verb is untouched");
+        let fine = format!("{}:fine", tag());
+        host.deploy_js(&fine, None, "function invoke(i){ return 'ok'; }");
+        assert_eq!(host.get(&format!("/v1/{fine}")).0, 200, "{ctx}: a healthy verb still runs");
+        assert!(lines_for(&host.stderr(), &target).is_empty(), "{ctx}: nothing was logged for it: {}", host.stderr());
+    }
+}
+
+/// The parent answers a known-unlinkable verb itself only after the same authority checks the
+/// worker would apply: an owner-only verb refuses anonymous (401), another subject (403) and the
+/// wrong method (405) rather than revealing the link failure.
+#[test]
+fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
+    const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
+    let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": 9999999999u64}), SECRET.as_bytes());
+    let case = &cases()[0];
+    let route = format!("{}:probe", tag());
+    let dir = seeded_dir(|fs| seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]})));
+    let host = Host::start(dir.path(), true, Some(SECRET));
+    let bearer = |t: &str| format!("Bearer {t}");
+    let (alice, bob) = (bearer(&token("alice")), bearer(&token("bob")));
+    let path = format!("/v1/{route}");
+    for n in 1..=2 {
+        let (s, b) = host.request("GET", &path, &[("Authorization", &alice)], "");
+        assert_eq!((s, code_of(&b).as_str()), (500, "verb-unlinkable"), "owner call {n}: {b}");
+    }
+    let (s, b) = host.request("GET", &path, &[], "");
+    assert_eq!(s, 401, "anonymous, after the hash is known: {b}");
+    let (s, b) = host.request("GET", &path, &[("Authorization", &bob)], "");
+    assert_eq!(s, 403, "another subject, after the hash is known: {b}");
+    let (s, b) = host.request("POST", &path, &[("Authorization", &alice)], "");
+    assert_eq!(s, 405, "the wrong method, after the hash is known: {b}");
+}
+
+/// A `runs_as=owner` verb is never answered from the parent's map: the worker decides, since it
+/// applies the delegation checks first.
+#[test]
+fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
+    let case = &cases()[0];
+    for owner in [false, true] {
+        let be = &backends()[0];
+        let route = format!("{}:probe", tag());
+        seed_with(be.store.as_ref(), &route, case, json!({"runs_as_owner": owner}));
+        let exec = WasmtimeExecutor::new(be.store.clone()).unwrap();
+        call(&exec, &route);
+        assert_eq!(exec.known_unlinkable(&route, None).is_some(), !owner, "runs_as_owner={owner}");
+    }
+}
+
+/// The boot line is keyed by the component too: a redeploy to a different unlinkable component
+/// is logged again.
+#[test]
+fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
+    let a = &cases()[0];
+    let other = "rest-act:plugin/retired-too@0.1.0";
+    let b = &Case {
+        label: "another removed interface",
+        import: other,
+        wasm: crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{other}" (instance (export "gone" (func))))"#)),
+        known_at_boot: true,
+    };
+    let be = &backends()[1];
+    let route = format!("{}:probe", tag());
+    seed(be.store.as_ref(), &route, a);
+    let exec = WasmtimeExecutor::new(be.store.clone()).unwrap();
+    let ((), again) = logged(|| exec.reload_route(&route));
+    assert!(lines_for(&again, &route).is_empty(), "the same component is not logged twice: {again}");
+    let ((), text) = logged(|| {
+        seed(be.store.as_ref(), &route, b);
+        exec.reload_route(&route);
+    });
+    assert_eq!(lines_for(&text, &route).len(), 1, "a different unlinkable component logs again: {text}");
 }
 
 /// A wildcard verb is named by its deployed pattern, not by the caller's concrete route.

@@ -585,23 +585,31 @@ impl WasmtimeExecutor {
     pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
         let (object_path, verb) = split_route(route);
         let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;
-        if dv.source_sha256.is_some() || required.is_some_and(|k| k != dv.kind) {
+        // A `runs_as=owner` verb is left to the worker, which applies the delegation checks first.
+        if dv.source_sha256.is_some() || dv.runs_as_owner || required.is_some_and(|k| k != dv.kind) {
             return None;
         }
         let import = self.ctx.unlinkable.lock_safe().get(&dv.sha256)?.clone();
         Some(unlinkable_error(&pattern, &import))
     }
 
-    /// Record a worker's `verb-unlinkable` answer: the stored verb it names is remembered by
-    /// component hash and logged once, here in the parent (a worker never logs it).
-    pub(crate) fn note_worker_unlinkable(&self, detail: &str) {
-        let Some(rest) = detail.strip_prefix("the stored verb '") else { return };
-        let Some((pattern, rest)) = rest.split_once("' no longer links against this host (import ") else { return };
-        let Some((import, _)) = rest.split_once("); redeploy") else { return };
-        let (object_path, verb) = split_route(pattern);
+    /// The (component hash, import) a worker's root frame failed to link, from this executor's
+    /// own record; what a worker reports to its parent on the wire. `None` for any other route.
+    pub(crate) fn unlinkable_entry(&self, route: &str) -> Option<(String, String)> {
+        let (object_path, verb) = split_route(route);
+        let (dv, _, _) = self.ctx.registry.resolve_def_route(object_path, verb)?;
+        let import = self.ctx.unlinkable.lock_safe().get(&dv.sha256)?.clone();
+        Some((dv.sha256.clone(), import))
+    }
+
+    /// Record what a worker reported: the root route's own stored component failed to link. The
+    /// hash must be the one this executor resolves the route to, so a worker can only mark the
+    /// component it was asked to run. Logged once, here (a worker never logs it).
+    pub(crate) fn note_worker_unlinkable(&self, route: &str, sha: &str, import: &str) {
+        let (object_path, verb) = split_route(route);
         let Some((dv, _, pattern)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return };
-        if dv.source_sha256.is_none() {
-            self.ctx.remember_unlinkable(&dv.sha256, &pattern, import);
+        if dv.source_sha256.is_none() && dv.sha256 == sha {
+            self.ctx.remember_unlinkable(sha, &pattern, import);
         }
     }
 
