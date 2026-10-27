@@ -268,7 +268,37 @@ The last line is always `ancestry-audit: done (<claims> claimed ancestors, <pair
 
 The audit writes nothing, never creates or stamps a store, takes no data-directory lock and opens no listener. It can run beside a live server, and it can run from a one-off container or Job before a new binary starts serving. On PostgreSQL, run it from one node or one Job. A host serving a store with changed pairs prints one boot line, `N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
 
-To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`.
+To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`, or [`restactd reown`](#move-ownership-offline) when no server is running.
+
+## Move ownership offline
+
+`restactd reown` moves the verbs and objects that one subject owns, under one path, to another subject. It is the offline door to [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) and runs the same code, so the result is the same. It needs no running server, no bearer token and no `RESTACT_ADMIN_REOWN`. Use it when an owner has left and the server is down, or when no operator subject is set up.
+
+```sh
+restactd reown --from alice --to bob --path area/x --subtree --dry-run
+# object area/x
+# verb area/x/{id}:render runs-as-cleared=true invoker-cleared=false paused=false
+# done from=alice to=bob path=area/x subtree=true dry-run=true verbs=1 objects=1 secret-slots-skipped=0
+restactd reown --from alice --to bob --path area/x --subtree --yes
+```
+
+It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, and the secrets settings. It reads no authentication setting. A real move on a terminal selects first and asks `Move N verbs and M objects that alice owns under area/x to bob? [y/N]`; off a terminal it refuses with exit 2 unless you pass `--yes`. A dry run never asks.
+
+The server skips a verb's secret slot when the slot lies under its secrets mount, so the command needs the same mount. Set `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets` if the server runs without one. With neither, the command exits 2 before it opens the store, a dry run included. It never opens the secrets backend.
+
+**Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
+
+**PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock.
+
+Stdout has one line per moved item and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. The moved records are stamped with the subject `restactd:reown`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done, including a dry run and a run that matched nothing. |
+| 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database). Committed items are listed on stdout and the audit line ends `(stopped part-way)`; run it again to finish. |
+| 2 | Usage or configuration: a refused value, no confirmation, no secrets setting, no store configured, or a directory that is not a store root. |
+| 3 | The filesystem cannot lock. |
+| 6 | Busy: a server or another restactd command holds the directory. |
 
 ## Related
 

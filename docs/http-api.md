@@ -686,7 +686,9 @@ after trimming, has leading or trailing whitespace, or contains a control charac
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
 data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
-boolean. `from: "anonymous"` is allowed. The request body is limited to about 64 KiB: a larger one is
+boolean. `from: "anonymous"` is allowed.
+
+When the server is down or the route is off, [`restactd reown`](operate/storage.md#move-ownership-offline) runs the same move offline and prints this `200` body with `--json`. The request body is limited to about 64 KiB: a larger one is
 `413` (and with the route off, `404`).
 
 What moves, and what does not:
