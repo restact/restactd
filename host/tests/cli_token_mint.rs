@@ -1,4 +1,4 @@
-//! restact#505: `restactd token mint` (see docs/cli.md). Black-box against the
+//! restact#505: `restactd token mint` (see docs/guides/authentication.md). Black-box against the
 //! built binary, plus round trips through a live host under HS256 auth.
 //!
 //! Every refusal test runs a passing control with the same secret first, so a refusal here is a

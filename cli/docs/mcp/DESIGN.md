@@ -1351,7 +1351,7 @@ way until D23 gave them a body.
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
 **Decision.** Three new opt-in gates, all **default closed** (only a true spelling, `1`/`true`/`on`/`yes` in any case,
-opens a flag; any other value exits 2) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
+opens a flag; a value that is neither a true nor a false spelling exits 2) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
 default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |
