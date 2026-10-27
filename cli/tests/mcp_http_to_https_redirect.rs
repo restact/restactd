@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn an_http_target_that_redirects_to_https_names_the_redirect_and_the_url() {
-    // 9333-9335 are this lane's ports; 9335 is the redirecting stub.
-    let listener = TcpListener::bind("127.0.0.1:9335").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             let mut stream = stream;
@@ -31,7 +31,7 @@ fn an_http_target_that_redirects_to_https_names_the_redirect_and_the_url() {
         .arg("mcp")
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("RESTACT_MCP_HOST_URL", "http://127.0.0.1:9335")
+        .env("RESTACT_MCP_HOST_URL", format!("http://127.0.0.1:{port}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -45,16 +45,20 @@ fn an_http_target_that_redirects_to_https_names_the_redirect_and_the_url() {
         "io.modelcontextprotocol/clientCapabilities": {}}}});
     writeln!(stdin, "{req}").unwrap();
     stdin.flush().unwrap();
-    let mut reply = String::new();
-    for line in stdout.lines().map_while(Result::ok) {
-        if line.contains("\"id\":1") {
-            reply = line;
-            break;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if line.contains("\"id\":1") {
+                let _ = tx.send(line);
+                break;
+            }
         }
-    }
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30));
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
+    let reply = got.expect("no tools/list answer within 30s");
     assert!(reply.contains("discovery failed"), "{reply}");
     assert!(reply.contains("redirects to https://host.example"), "{reply}");
     assert!(reply.contains("ADR-0133"), "{reply}");

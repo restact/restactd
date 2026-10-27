@@ -252,7 +252,8 @@ An `https://` host is verified against the operating system's CA store, the same
 the `restact` command ([ADR-0133](../../../spec/decisions/0133-client-https-trust-store.md)). A slim
 container base needs the `ca-certificates` package. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` replace
 the system store rather than add to it. There is no switch to skip verification. An `http://` host uses a
-client with no trust roots, so it needs no CA store. The client trusts whatever the machine trusts,
+client with no trust roots, so it needs no CA store; an `http://` host that redirects to https is
+refused with a named error, so configure the https URL. The client trusts whatever the machine trusts,
 including a TLS-inspection root.
 
 ## Repository layout

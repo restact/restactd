@@ -37,7 +37,7 @@ The bearer token is visible to such a middlebox. The bundled-roots alternative w
 would ignore an internal CA the operator has deliberately installed.
 
 On Linux, whoever controls the client's environment now controls its trust anchors. `SSL_CERT_FILE` together
-with `HTTPS_PROXY`, which is still honoured for https targets, lets that party sit between the client and the
+with `HTTPS_PROXY` or `ALL_PROXY`, which is still honoured for https targets, lets that party sit between the client and the
 host and read the bearer token. It takes roughly code-execution-level access to the client's environment, but
 it is new compared with the bundled roots of reqwest 0.12.
 
