@@ -13,6 +13,16 @@ pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+/// Parse an acknowledgement switch: only `1` or `true` (any case, trimmed) turns it on. Every other
+/// value, an empty one included, is an error that names the variable and never the value. Unset is
+/// the caller's `false`.
+pub(crate) fn parse_ack(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        _ => Err(format!("{key} is not an acknowledgement; use 1 or true, or leave it unset")),
+    }
+}
+
 /// The host URL and bearer of the selected `restact` context (or `--url`), used only when
 /// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
 /// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
@@ -122,7 +132,7 @@ pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
-/// The `RESTACT_MCP_LISTEN` acknowledgement variable (a presence flag).
+/// The `RESTACT_MCP_LISTEN` acknowledgement variable (a strict switch: `1` or `true`).
 pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
@@ -243,6 +253,11 @@ impl Config {
                 Some(size)
             }
         };
+        // Parsed whether or not the listen address needs it, like the other `ALLOW_*` switches.
+        let allow_nonloopback = match get(ALLOW_NONLOOPBACK_VAR) {
+            None => false,
+            Some(raw) => parse_ack(ALLOW_NONLOOPBACK_VAR, &raw).map_err(anyhow::Error::msg)?,
+        };
         let listen = match get("RESTACT_MCP_LISTEN") {
             None => None,
             Some(raw) if raw.trim().is_empty() => None,
@@ -252,12 +267,12 @@ impl Config {
                         "RESTACT_MCP_LISTEN must be a host:port socket address"
                     )
                 })?;
-                if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
+                if !is_loopback(&addr) && !allow_nonloopback {
                     anyhow::bail!(
                         "RESTACT_MCP_LISTEN '{raw}' is off loopback: the bridge has no \
                          authentication of its own, so RESTACT_MCP_BEARER becomes the identity \
                          of anyone who can reach the port; set {ALLOW_NONLOOPBACK_VAR} \
-                         (any value) to acknowledge serving beyond this machine"
+                         to 1 or true to acknowledge serving beyond this machine"
                     );
                 }
                 Some(addr)
@@ -753,8 +768,8 @@ mod tests {
     //
     // Hardening item 1 (Chris, 2026-09-23). Loopback = 127.0.0.0/8 and ::1, decided by
     // PARSING the address (never a "localhost" string match). Everything else refuses
-    // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
-    // `STACKUMI_ALLOW_NONLOOPBACK`). The `warning:` line on boot is pinned at process
+    // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1` or `true` (a strict switch; any other value
+    // is a configuration error). The `warning:` line on boot is pinned at process
     // level in `cli/tests/mcp_listen_guard.rs`.
 
     const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
@@ -789,6 +804,48 @@ mod tests {
                 "{addr}: refusal must name the ack var: {msg}"
             );
         }
+    }
+
+    fn listen_with_ack(addr: &str, value: &str) -> anyhow::Result<Option<std::net::SocketAddr>> {
+        Config::from_vars(&vars_owned(vec![
+            ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
+            (ACK.to_string(), value.to_string()),
+        ]))
+        .map(|c| c.listen)
+    }
+
+    // restact#640: the acknowledgement is a strict switch, `1` or `true` (any case, trimmed).
+    #[test]
+    fn nonloopback_ack_accepts_only_one_or_true() {
+        for value in ["1", "true", "TRUE", "True", " true ", " 1 "] {
+            assert!(listen_with_ack("0.0.0.0:9310", value).is_ok(), "{value:?} must open it");
+        }
+    }
+
+    #[test]
+    fn nonloopback_ack_refuses_every_other_value_naming_the_variable() {
+        for value in ["", "  ", "0", "false", "no", "yes", "on", "off", "garbage", "2"] {
+            let err = listen_with_ack("0.0.0.0:9310", value)
+                .expect_err(&format!("{value:?} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains(ACK), "{value:?}: {msg}");
+            assert!(msg.contains("1") && msg.contains("true"), "{value:?}: {msg}");
+            assert!(!msg.contains("garbage"), "never echo the value: {msg}");
+        }
+    }
+
+    #[test]
+    fn nonloopback_ack_bad_value_is_refused_on_loopback_too() {
+        // Like every other `RESTACT_MCP_ALLOW_*` switch, a bad value is a configuration error
+        // whether or not its gate is in play.
+        for value in ["", "0", "false", "yes", "garbage"] {
+            assert!(listen_with_ack("127.0.0.1:9310", value).is_err(), "{value:?}");
+            assert!(
+                Config::from_vars(&vars_owned(vec![(ACK.to_string(), value.to_string())])).is_err(),
+                "{value:?} with no listen"
+            );
+        }
+        assert!(listen_with_ack("127.0.0.1:9310", "1").is_ok());
     }
 
     #[test]

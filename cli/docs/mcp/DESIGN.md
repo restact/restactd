@@ -684,7 +684,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
 - **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
   `StreamableHttpServerConfig::default()`'s `allowed_hosts` already restricts to
   `localhost`/`127.0.0.1`/`::1`; binding `RESTACT_MCP_LISTEN` to a non-loopback address is supported
-  only with the `RESTACT_MCP_ALLOW_NONLOOPBACK` acknowledgement (boot refuses without it and warns
+  only with the `RESTACT_MCP_ALLOW_NONLOOPBACK=1`/`true` acknowledgement (any other value exits 2; boot refuses without it and warns
   once on stderr with it), and the security note above applies — no additional bridge-side hardening (e.g. an explicit
   `allowed_hosts` override surfaced through config) shipped with this milestone.
 

@@ -128,7 +128,7 @@ The common settings:
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 
-Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `RESTACT_MCP_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `RESTACT_MCP_ALLOW_NONLOOPBACK`.
+Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `RESTACT_MCP_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `RESTACT_MCP_ALLOW_NONLOOPBACK` to `1` or `true`. Any other value exits 2.
 
 The bridge has no authority of its own. Whatever the agent deploys runs in the server's sandbox with its capability confinement, metering and quotas.
 

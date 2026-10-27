@@ -161,7 +161,7 @@ one-time local setup cost, not a per-push one.
   `http://<host:port>/mcp`. An invalid socket address is a startup error (exit 2, like every configuration error of the bridge). Binding a
   non-loopback address makes any configured `RESTACT_MCP_BEARER`/`RESTACT_MCP_BEARER_<NAME>` the
   default identity for anyone who can reach the port — see DESIGN.md's M4 security note — so
-  it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (any value). With the
+  it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1` or `true` (any case). Any other value, an empty or `0` or `false` one included, exits 2 naming the variable, on a loopback address too. With the
   acknowledgement the bridge boots and prints one `restact mcp: warning:` line on stderr. Loopback means a
   parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
   acknowledgement; hostnames are rejected (no resolver). With it set, the selected `restact`

@@ -26,6 +26,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- `RESTACT_MCP_ALLOW_NONLOOPBACK` is a strict switch: only `1` or `true` (any case) lets a non-loopback `RESTACT_MCP_LISTEN` start, and any other value, an empty one included, exits 2 naming the variable (#640).
 - The client plugin's `invoke.sh`, `discover.sh`, `deploy-verb.sh` and `mint-hs256-token.sh` are removed. Its skills use `restact` and `restactd token mint` instead (#486).
 - A JSON request body that repeats a member name at any depth is refused `400 invalid-input` naming the member (data-plane `PUT`, verb policy, props and rollback, sub-token mint, grants, schedules, subscriptions, `/admin/reown` and `POST /mcp`). The check runs after authentication and before any authorization or lookup: an anonymous mutation on a host with auth configured is still `401` and its body is not parsed, and a disabled schedule or subscription surface still answers `501` (#622).
 - An upload that imports something the host does not provide is refused at deploy, at a code replace and at runner registration with `403` `disallowed-import` naming the import, and a component that links but lacks the world's `invoke` export is refused with `400` `invalid-component`. Before, such an upload was stored and every call to it failed.
