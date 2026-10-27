@@ -192,6 +192,9 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
+#[cfg(test)]
+mod verb_unlinkable_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not

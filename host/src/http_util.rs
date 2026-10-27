@@ -339,6 +339,15 @@ mod tests {
         assert_eq!(colon_verb("room/1"), "");
     }
 
+    /// restact#626: a stored verb that no longer links is a host fault the operator has to fix
+    /// (redeploy or remove it), so 500 and not a retryable 503 or the 422 fallback.
+    #[test]
+    fn restact_status_maps_verb_unlinkable_to_500() {
+        assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
+    }
+
     #[test]
     fn restact_status_maps_reserved_codes_and_defaults_to_422() {
         assert_eq!(restact_status("timeout"), StatusCode::REQUEST_TIMEOUT);
