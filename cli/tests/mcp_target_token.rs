@@ -1093,3 +1093,66 @@ fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
         assert!(r.2.contains(var), "{var}={value}: must name the variable: {}", r.2);
     }
 }
+
+// ---- restact#650 review: RESTACT_MCP_OPENAPI errors ---------------------------------------------------
+
+#[test]
+fn a_credentialed_openapi_url_is_never_printed() {
+    for var in ["RESTACT_MCP_OPENAPI"] {
+        let r = probe(
+            &[(var, "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")],
+            false,
+        );
+        assert!(
+            r.2.contains("fetching/parsing OpenAPI document"),
+            "the fetch failure must be reported: {}",
+            r.2
+        );
+        assert!(
+            r.2.contains("OpenAPI document source"),
+            "the source line must be printed: {}",
+            r.2
+        );
+        assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
+        assert!(!r.1.contains("pw-secret"), "stdout echoed the secret: {}", r.1);
+        assert_ne!(r.0, Some(2), "a URL fetch failure is not a configuration error");
+    }
+}
+
+#[test]
+fn a_credentialed_per_host_openapi_url_is_never_printed() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:1"),
+            (
+                "RESTACT_MCP_OPENAPI_ALPHA",
+                "http://u:pw-secret@127.0.0.1:1/openapi.json",
+            ),
+        ],
+        false,
+    );
+    assert!(r.2.contains("fetching/parsing OpenAPI document"), "{}", r.2);
+    assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
+}
+
+#[test]
+fn an_openapi_url_that_does_not_parse_is_not_printed() {
+    let r = probe(&[("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], false);
+    assert!(!r.2.contains("pw-secret"), "stderr echoed the value: {}", r.2);
+}
+
+#[test]
+fn a_missing_or_unparsable_local_openapi_file_exits_2() {
+    let work = Work::new("650-openapi");
+    let bad = work.0.join("bad.json");
+    std::fs::write(&bad, "{garbage").unwrap();
+    for path in [
+        "/nonexistent-650/openapi.json".to_string(),
+        bad.display().to_string(),
+    ] {
+        let r = probe(&[("RESTACT_MCP_OPENAPI", &path)], false);
+        assert_eq!(r.0, Some(2), "{path}: wanted exit 2; stderr: {}", r.2);
+        assert!(r.1.is_empty(), "{path}: stdout: {}", r.1);
+        assert!(r.2.contains("OpenAPI"), "{path}: {}", r.2);
+    }
+}
