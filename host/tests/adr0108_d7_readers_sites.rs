@@ -22,7 +22,7 @@
 //!    non-`Owner` `Subject::X.matches(` outside `policy.rs`, so there is one
 //!    evaluation path to wire, not several.
 //!
-//! The verified inventory at 3a064cf (7 sites), by `git grep -n 'allows(' -- host/src`:
+//! The verified inventory at 3a064cf (8 sites), by `git grep -n 'allows(' -- host/src`:
 //!   management.rs        x3  verb-replacement `write` gate (and its pre-validation 401 shortcut); `deny()` (every management read/write gate)
 //!   process_exec.rs      x1  observability pre-check (real enforcement runs in the worker's wasm_exec.rs)
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)

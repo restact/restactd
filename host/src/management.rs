@@ -144,6 +144,13 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
+/// The answer for a request whose preparation was skipped (it was expected to be refused by the
+/// gate) when a concurrent change lets the gate pass: a retryable conflict. Validation never
+/// runs under the lock, so the request is asked to retry rather than compiled late.
+fn skipped_prepare_error() -> DeployError {
+    DeployError::Conflict("the verb changed while the request was being checked; retry".to_string())
+}
+
 /// What a request that ran validation is debited: the flat deploy cost, or the fuel the
 /// validation consumed when that is more (ADR-0123).
 pub(crate) fn validation_charge(spent: u64) -> u64 {
@@ -943,10 +950,12 @@ async fn upload_module_inner(
             && exec
                 .verb_registration_at(&verb)
                 .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
+        // `None` is the typed "skipped" state: the gate below answers every request that skips
+        // preparation, unless a concurrent change lets it pass (see `skipped_prepare_error`).
         let prepared = if bad_precondition.is_some() || anon_refused {
-            Err(DeployError::Io("not prepared".to_string()))
+            None
         } else {
-            exec.prepare_deploy(&verb, &bytes, want_wasm, &opts)
+            Some(exec.prepare_deploy(&verb, &bytes, want_wasm, &opts))
         };
         let run = || with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
@@ -961,7 +970,6 @@ async fn upload_module_inner(
         // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
         // registry::resolve_exact's doc comment for why.
         if let Some(reg) = exec.verb_registration_at(&verb) {
-            let readers_resolver = crate::executors::ExecutorReaders(&*exec);
             if !reg.policy.allows(policy::Action::Write, &who, &readers_resolver) {
                 return Err(GateOrDeploy::Gate {
                     status: if who.is_anonymous() {
@@ -1120,7 +1128,10 @@ async fn upload_module_inner(
         // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
         // request itself made, so it carries the actor like any data-plane write.
         let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
-        let prepared = prepared.map_err(GateOrDeploy::Deploy)?;
+        let prepared = match prepared {
+            Some(done) => done.map_err(GateOrDeploy::Deploy)?,
+            None => return Err(GateOrDeploy::Deploy(skipped_prepare_error())),
+        };
         // Auto-create: the backing object is created HERE, inside the same critical
         // section as the deployment (the anchor's lock is held by the caller), so no other
         // writer can take the object between the gate's "absent" and this create. If the
@@ -2697,5 +2708,16 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
+    }
+}
+
+#[cfg(test)]
+mod skipped_prepare_tests {
+    use super::*;
+
+    /// A skipped preparation that the gate lets through is a clean 409, not a store failure.
+    #[test]
+    fn a_skipped_preparation_that_passes_the_gate_is_a_retryable_conflict() {
+        assert!(matches!(skipped_prepare_error(), DeployError::Conflict(_)));
     }
 }

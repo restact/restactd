@@ -184,22 +184,27 @@ matrix() { # matrix <label> [KEY=VAL env...]
   # (The two anonymous rows pin the response ORDER, 401 before anything else; the quota is proved
   # by the junk If-Match rows and the no-auth host below.)
   [ "$An_bad" = 0 ] && ok "[$p] 8 anonymous deploys, 8 anonymous code replaces (401) and 8 junk If-Match POSTs (400) are all refused as such, never 429" || bad "[$p] a credential-less or malformed-precondition request was not a plain 401/400 (last $a1 $a2 $j1)"
-  # A non-ASCII If-Match on a code replace and on a rollback is a 400 with no validation run.
-  local Lo="Authorization: Bearer $(mint leo)" lo_bad=0 lo_c lo_r
+  # A non-ASCII If-Match on a code replace and on a rollback is a 400 with no validation run. The
+  # rollback names leo's REAL history entry (deploy, replace once, roll back to the first version),
+  # so only the header, not a missing entry, can be what refuses it.
+  local Lo="Authorization: Bearer $(mint leo)" lo_bad=0 lo_c lo_r lo_h lo_runner lo_v1
   code "[$p] leo deploys a verb (50M)" 201 \
     -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] leo replaces its code once (100M)" 204 \
+    -X PUT -H "$Lo" -H "$JSH" --data-binary 'function invoke(i){ return "v2"; }' "$B/v1/ql:op/code"
+  lo_h="$(curl -gs -H "$Lo" "$B/v1/ql:op/history" | sed -n 's/.*"history":\[{[^]]*"sha256":"\([0-9a-f]*\)","sourceMediaType":"[^"]*","sourceSha256":"\([0-9a-f]*\)".*/\1 \2/p')"
+  lo_runner="${lo_h% *}"; lo_v1="${lo_h#* }"
+  [ -n "$lo_runner" ] && [ -n "$lo_v1" ] && ok "[$p] leo's first version is in its history" || bad "[$p] leo's history entry was not found"
   for n2 in $(seq 1 8); do
     lo_c="$(status -X PUT -H "$Lo" -H "$JSH" -H $'If-Match: \xe9' --data-binary "$GOODJS" "$B/v1/ql:op/code")"
-    lo_r="$(status -X POST -H "$Lo" -H 'Content-Type: application/json' -H $'If-Match: \xe9' --data-binary "{\"sha256\":\"$ZERO_SHA\"}" "$B/v1/ql:op/rollback")"
+    lo_r="$(status -X POST -H "$Lo" -H 'Content-Type: application/json' -H $'If-Match: \xe9' --data-binary "{\"sha256\":\"$lo_runner\",\"sourceSha256\":\"$lo_v1\",\"sourceMediaType\":\"text/javascript\"}" "$B/v1/ql:op/rollback")"
     [ "$lo_c" = 400 ] && [ "$lo_r" = 400 ] || lo_bad=1
   done
-  [ "$lo_bad" = 0 ] && ok "[$p] 8 malformed If-Match code replaces and 8 rollbacks are each 400" || bad "[$p] a malformed If-Match was not a plain 400 (last $lo_c $lo_r)"
-  code "[$p] leo's second deploy still lands (nothing was charged)" 201 \
+  [ "$lo_bad" = 0 ] && ok "[$p] 8 malformed If-Match code replaces and 8 rollbacks to a real entry are each 400" || bad "[$p] a malformed If-Match was not a plain 400 (last $lo_c $lo_r)"
+  code "[$p] leo's next deploy still lands: nothing was charged (150M, the cap)" 201 \
     -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql2:op&kind=action&exec=public&lang=text/javascript&$WALL"
-  code "[$p] leo's third deploy reaches the cap exactly" 201 \
+  code "[$p] and the one after is the 429" 429 \
     -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql3:op&kind=action&exec=public&lang=text/javascript&$WALL"
-  code "[$p] leo's next deploy is the 429" 429 \
-    -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql4:op&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] judy, whose junk If-Match requests cost nothing, still has her whole quota" 201 \
     -X POST -H "$Ju" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qj2:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
