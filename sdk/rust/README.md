@@ -49,7 +49,7 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `compose` | `log`, `compose` (call other verbs under the shared budget) |
 | `object` | `log`, `object` (the bound object's data), `identity` (the caller) |
 | `compose,object` | all of the above |
-| `event` (implies `object`) | `object`, `identity`, `event` (publish to a topic) |
+| `event` (implies `object`) | `log`, `object`, `identity`, `event` (publish to a topic) |
 | `compose,event` | everything |
 
 Keep the verb crate a leaf of its build: Cargo unifies features across a dependency graph, so a
@@ -58,8 +58,8 @@ from its actual imports and still grant-gates `compose`, `object` and `event`.
 
 ## More
 
-- Examples: `examples/word-count-sdk`, `examples/summarize-sdk` and `examples/obj-probe-sdk` in the repository.
-- Authoring guide: `docs/authoring-verbs.md` and `docs/guides/rust.md`.
+- Examples: [`word-count-sdk`](https://github.com/stackumi/restactd/tree/main/examples/word-count-sdk), [`summarize-sdk`](https://github.com/stackumi/restactd/tree/main/examples/summarize-sdk) and [`obj-probe-sdk`](https://github.com/stackumi/restactd/tree/main/examples/obj-probe-sdk).
+- Authoring guide: [authoring verbs](https://github.com/stackumi/restactd/blob/main/docs/authoring-verbs.md) and [Write verbs in Rust](https://github.com/stackumi/restactd/blob/main/docs/guides/rust.md).
 - The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
 
 <!-- TODO(#471): licence line once the licence is decided -->

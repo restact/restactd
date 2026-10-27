@@ -4,12 +4,12 @@
 //! `rest-act:plugin@0.1.0` contract. Writing one by hand means a per-crate
 //! `bindings` module (cargo-component) and the raw generated `Guest` trait. This
 //! crate generates the `wit-bindgen` bindings ONCE, exposes the host capabilities
-//! as plain functions (`log`, and — under features — `compose`), and reduces a
+//! as plain functions (`log`, and, under features, `compose`, `object`, `identity` and `event`), and reduces a
 //! verb to a `Verb` impl plus one `export_verb!` line.
 //!
 //! ## World selection is by feature (keeps the capability manifest exact)
 //!
-//! A verb's world IS its deny-by-default capability manifest (ADR-0009), so the
+//! A verb's world IS its deny-by-default capability manifest, so the
 //! SDK never silently widens it. Pick the world with a Cargo feature:
 //!
 //! | features | world | reachable host capabilities |
@@ -26,9 +26,9 @@
 //! features unify across a dependency graph, so a *transitive* dependency that
 //! enabled `compose` would widen this crate's world too. That is not a security
 //! hole: the host re-derives a component's capabilities from its **actual imports**
-//! (not from any guest claim) and still grant-gates `compose`/`object`, so a
-//! widened build is accurately reported and gated — never a silent escalation
-//! (ADR-0009). Keep verb crates leaf to keep the manifest minimal.
+//! (not from any guest claim) and still grant-gates `compose`/`object`/`event`, so a
+//! widened build is accurately reported and gated, never a silent escalation.
+//! Keep verb crates leaf to keep the manifest minimal.
 //!
 //! ## Authoring a verb
 //!
