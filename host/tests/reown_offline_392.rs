@@ -1600,7 +1600,13 @@ mod pg {
         pub fn dump(&self) -> String {
             let o = Command::new("pg_dump").args(["--data-only", "--no-owner", &self.url]).output().expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
-            String::from_utf8_lossy(&o.stdout).into_owned()
+            // pg_dump 17.6+/18 wraps every dump in `\restrict <key>` ... `\unrestrict <key>` with a
+            // fresh random key, so two dumps of the same data differ only there; drop those lines.
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
+                .map(|l| format!("{l}\n"))
+                .collect()
         }
     }
 
