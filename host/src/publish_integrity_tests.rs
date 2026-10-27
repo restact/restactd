@@ -195,3 +195,19 @@ fn event_object_validation_streams_and_accepts_any_valid_json_values() {
     }
     assert_eq!(crate::events::stamp_publisher("{}", &json!(1)).unwrap(), r#"{"$publisher":1}"#);
 }
+
+/// restact#645: a native verb's publish is bounded in bytes like a script verb's, with the code the
+/// object capability gives an over-cap write.
+#[test]
+fn native_publish_refuses_event_data_over_the_byte_cap() {
+    let exec = exec();
+    register_publisher(&exec, "pubn/{id}:go");
+    let under = format!(r#"{{"p":"{}"}}"#, "u".repeat(60 * 1024));
+    let over = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+    // Control: just under the cap is accepted, so the refusal below is the cap and not a dead harness.
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "under", &under), "");
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "over", &over), "object-too-large");
+    let (replay, _rx) = exec.event_bus().subscribe("pubn/big", 0);
+    let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["under"], "the refused event reached no ring");
+}

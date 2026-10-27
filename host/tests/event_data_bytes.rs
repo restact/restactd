@@ -1,0 +1,174 @@
+//! restact#645: event data the host keeps in memory is bounded in bytes. `event.publish` refuses an
+//! event whose data, after the host adds `$publisher`, exceeds a per-event cap, with the code an
+//! over-cap object write gets (`object-too-large`, 413). Both bounds are environment variables that
+//! refuse a zero or non-numeric value at boot.
+//!
+//! Black-box over the real binary and the JS tier on BOTH executor backends. The in-crate halves are
+//! `events.rs` (ring eviction by bytes) and `publish_integrity_tests.rs` (native verbs).
+//!
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test event_data_bytes`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+#[path = "support/c7a_host.rs"]
+mod c7a_host;
+
+use c7a_host::HostProc;
+use serde_json::Value;
+use std::time::Duration;
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
+const PUB: &str = r#"function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "published"; }"#;
+const TOPIC: &str = "evt645/t";
+
+fn start(isolation: bool, extra: &[(&str, &str)]) -> Option<HostProc> {
+    let runner = c7a_host::require_js_runner()?;
+    let runner = runner.to_string_lossy().into_owned();
+    let mut env = vec![("RESTACT_JS_RUNNER_WASM", runner.as_str())];
+    if isolation {
+        env.push(("RESTACT_ISOLATION", "process"));
+    }
+    env.extend_from_slice(extra);
+    Some(HostProc::start(&env))
+}
+
+fn setup(host: &HostProc) {
+    assert_eq!(host.put(&format!("/v1/{TOPIC}"), r#"{"k":"v"}"#), 204);
+    let r = http()
+        .post(&format!("{}/v1/modules", host.base))
+        .header("Content-Type", "text/javascript")
+        .query("verb", "evt645:pub")
+        .query("kind", "action")
+        .query("lang", "text/javascript")
+        .query("wall_ms", "30000")
+        .send(PUB);
+    assert_eq!(c7a_host::status_of(r), 201);
+}
+
+fn publish(host: &HostProc, name: &str, data: &str) -> (u16, String) {
+    let body = serde_json::json!({ "t": TOPIC, "n": name, "d": data }).to_string();
+    match http().post(&format!("{}/v1/evt645:pub", host.base)).send(body) {
+        Ok(mut r) => {
+            let code = r.status().as_u16();
+            let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
+            (code, v["restact_code"].as_str().unwrap_or("").to_string())
+        }
+        Err(e) => panic!("request failed: {e}"),
+    }
+}
+
+fn blob(n: usize) -> String {
+    format!(r#"{{"p":"{}"}}"#, "x".repeat(n))
+}
+
+/// The topic's SSE replay, as the raw text up to a short read deadline.
+fn replay_names(host: &HostProc) -> Vec<String> {
+    let r = http()
+        .get(&format!("{}/v1/{TOPIC}", host.base))
+        .header("Accept", "text/event-stream")
+        .config()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build()
+        .call();
+    let mut text = String::new();
+    if let Ok(mut r) = r {
+        use std::io::Read;
+        let mut buf = [0u8; 8192];
+        let mut rd = r.body_mut().as_reader();
+        while let Ok(n) = rd.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+    text.lines().filter_map(|l| l.strip_prefix("event:")).map(|s| s.trim().to_string()).collect()
+}
+
+macro_rules! both_backends {
+    ($name:ident, $body:ident) => {
+        mod $name {
+            #[test]
+            fn in_process() {
+                super::$body(false);
+            }
+            #[test]
+            fn under_process_isolation() {
+                super::$body(true);
+            }
+        }
+    };
+}
+
+fn default_cap(isolation: bool) {
+    let Some(host) = start(isolation, &[]) else { return };
+    setup(&host);
+    // Just under the default cap (about 64 KiB) is accepted: the stamp is a few dozen bytes.
+    assert_eq!(publish(&host, "under", &blob(60 * 1024)), (200, String::new()), "isolation={isolation}");
+    // Over it is refused with the object capability's code.
+    assert_eq!(
+        publish(&host, "over", &blob(70 * 1024)),
+        (413, "object-too-large".to_string()),
+        "an over-cap event is refused like an over-cap object (isolation={isolation})"
+    );
+    assert_eq!(publish(&host, "done", "{}"), (200, String::new()));
+    let names = replay_names(&host);
+    assert!(names.contains(&"under".to_string()), "the intercept fired on a live stream: {names:?}");
+    assert!(names.contains(&"done".to_string()), "{names:?}");
+    assert!(!names.contains(&"over".to_string()), "the refused event reached subscribers: {names:?}");
+}
+both_backends!(default_cap_refuses_over_and_accepts_under, default_cap);
+
+/// The cap counts the data AFTER the host adds `$publisher`: a payload that fits by itself but not
+/// with the stamp is refused.
+fn cap_counts_the_stamp(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_MAX_DATA_BYTES", "1024")]) else { return };
+    setup(&host);
+    let stamp_room = br#"{"$publisher":{"kind":"verb","verb":"evt645:pub"},"p":""}"#.len();
+    // Control: exactly fills the cap once stamped.
+    let fits = blob(1024 - stamp_room);
+    assert_eq!(publish(&host, "fits", &fits), (200, String::new()), "isolation={isolation}");
+    // The payload alone is under 1024 bytes, the stamped event is over.
+    let tipped = blob(1024 - stamp_room + 1);
+    assert!(tipped.len() < 1024);
+    assert_eq!(publish(&host, "tipped", &tipped), (413, "object-too-large".to_string()), "isolation={isolation}");
+    let names = replay_names(&host);
+    assert!(names.contains(&"fits".to_string()), "{names:?}");
+    assert!(!names.contains(&"tipped".to_string()), "{names:?}");
+}
+both_backends!(cap_counts_the_host_stamp, cap_counts_the_stamp);
+
+/// The env var is honoured: a raised cap admits what the default refuses.
+fn raised_cap(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_MAX_DATA_BYTES", "262144")]) else { return };
+    setup(&host);
+    assert_eq!(publish(&host, "big", &blob(200 * 1024)), (200, String::new()), "isolation={isolation}");
+    assert_eq!(publish(&host, "huge", &blob(300 * 1024)).1, "object-too-large");
+}
+both_backends!(raised_cap_is_honoured, raised_cap);
+
+#[test]
+fn zero_or_garbage_event_bounds_refuse_boot() {
+    for var in ["RESTACT_EVENT_MAX_DATA_BYTES", "RESTACT_EVENT_RING_MAX_BYTES"] {
+        for bad in ["0", "abc", "-1", "1.5", ""] {
+            let (stderr, status) = c7a_host::spawn_expect_exit(&[(var, bad)], Duration::from_secs(20));
+            let status = status.unwrap_or_else(|| panic!("{var}={bad:?} must refuse boot, not serve; stderr:\n{stderr}"));
+            assert!(!status.success(), "{var}={bad:?} must exit non-zero; stderr:\n{stderr}");
+            assert!(stderr.contains(var), "{var}={bad:?}: stderr must name the variable:\n{stderr}");
+        }
+    }
+}
+
+#[test]
+fn valid_event_bounds_boot() {
+    // Control for the refusals above: a sane value boots (the process is still running at the deadline).
+    let (stderr, status) = c7a_host::spawn_expect_exit(
+        &[("RESTACT_EVENT_MAX_DATA_BYTES", "32768"), ("RESTACT_EVENT_RING_MAX_BYTES", "1048576")],
+        Duration::from_secs(3),
+    );
+    assert!(status.is_none(), "valid bounds must boot; stderr:\n{stderr}");
+}

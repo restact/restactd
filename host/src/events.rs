@@ -729,4 +729,76 @@ mod tests {
         );
         assert_eq!(replay[0].data, "new");
     }
+
+    // ---- restact#645: the replay ring is bounded in bytes as well as in count ----
+
+    /// The documented default per-topic ring budget (4 MiB) is what these tests exercise; the
+    /// implementer's `RESTACT_EVENT_RING_MAX_BYTES` default must stay at or below it.
+    const RING_BUDGET: usize = 4 * 1024 * 1024;
+
+    fn payload(n: usize, fill: char) -> String {
+        format!("{{\"p\":\"{}\"}}", fill.to_string().repeat(n))
+    }
+
+    #[test]
+    fn ring_evicts_oldest_events_when_the_byte_budget_is_exceeded() {
+        let bus = EventBus::new();
+        // 100 x ~60 KiB is ~6 MiB: far over the budget, far under the 256-event count cap.
+        let mut last = 0;
+        for _ in 0..100 {
+            last = bus.publish("evb/t", "big", &payload(60 * 1024, 'a')).seq;
+        }
+        let (replay, _rx) = bus.subscribe("evb/t", 0);
+        let held: usize = replay.iter().map(|e| e.data.len()).sum();
+        assert!(held <= RING_BUDGET, "the ring holds {held} bytes; budget is {RING_BUDGET}");
+        assert!(replay.len() < 100, "the oldest events were evicted ({} held)", replay.len());
+        assert!(replay.len() > 1, "eviction keeps the recent events, not nothing");
+        assert_eq!(replay.last().unwrap().seq, last, "the newest event is kept");
+        assert!(replay[0].seq > 1, "the oldest event went first");
+        for w in replay.windows(2) {
+            assert_eq!(w[0].seq + 1, w[1].seq, "eviction is from the old end only: {:?}", replay.iter().map(|e| e.seq).collect::<Vec<_>>());
+        }
+        // A subscriber resuming from an evicted seq can see it missed events: the replay does not
+        // start at after+1.
+        let (resumed, _rx2) = bus.subscribe("evb/t", 1);
+        assert!(resumed[0].seq > 2, "the evicted range is visible as a jump in seq");
+    }
+
+    #[test]
+    fn the_byte_budget_is_per_topic() {
+        let bus = EventBus::new();
+        bus.publish("evb/quiet", "x", "{}");
+        for _ in 0..100 {
+            bus.publish("evb/loud", "big", &payload(60 * 1024, 'b'));
+        }
+        let (quiet, _rx) = bus.subscribe("evb/quiet", 0);
+        assert_eq!(quiet.len(), 1, "another topic's volume does not evict this topic's events");
+    }
+
+    #[test]
+    fn the_count_cap_still_holds_for_small_events() {
+        let bus = EventBus::new();
+        for i in 0..400 {
+            bus.publish("evb/small", "n", &format!("{{\"i\":{i}}}"));
+        }
+        let (replay, _rx) = bus.subscribe("evb/small", 0);
+        assert_eq!(replay.len(), 256, "the 256-event count cap is unchanged");
+        assert_eq!(replay[0].seq, 145);
+    }
+
+    #[test]
+    fn the_durable_log_is_bounded_in_bytes_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+        let bus = EventBus::with_store(store.clone());
+        let mut last = 0;
+        for _ in 0..100 {
+            last = bus.publish("evb/d", "big", &payload(60 * 1024, 'c')).seq;
+        }
+        let bus2 = EventBus::with_store(store);
+        let (replay, _rx) = bus2.subscribe("evb/d", 0);
+        let held: usize = replay.iter().map(|e| e.data.len()).sum();
+        assert!(held <= RING_BUDGET, "a reopened host replays {held} bytes; budget is {RING_BUDGET}");
+        assert!(!replay.is_empty() && replay.last().unwrap().seq == last, "the newest event survives the reopen");
+    }
 }
