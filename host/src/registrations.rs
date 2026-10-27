@@ -279,6 +279,10 @@ async fn create_registration(
     } else {
         "subscriptions"
     };
+    // A JSON body that repeats a member name is refused before authentication.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, noun) {
+        return resp;
+    }
     let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -315,7 +319,7 @@ async fn create_registration(
             noun,
         );
     }
-    let v: serde_json::Value = match serde_json::from_slice(&body) {
+    let v: serde_json::Value = match crate::strict_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             return problem(

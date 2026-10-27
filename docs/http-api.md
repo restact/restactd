@@ -494,6 +494,12 @@ A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RE
 authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
 (curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
 
+A JSON request body the host parses must not repeat a member name in any object, at any depth. Such a
+body is refused `400 invalid-input`, naming the member, before authentication or any lookup, so the answer
+does not depend on who asks. This covers data-plane `PUT` bodies sent as JSON (a non-JSON body is stored as
+a blob), verb policy, props and rollback bodies, sub-token mint, grants, schedules, subscriptions and
+`/admin/reown`. Verb input passed to a guest is not parsed by the host and is not covered.
+
 ### Conditional requests
 
 `ETag` + `If-None-Match` / `If-Match` (RFC 7232) for caching and optimistic concurrency:

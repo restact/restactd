@@ -218,6 +218,10 @@ pub(crate) async fn mint_sub_token(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // A JSON body that repeats a member name is refused before authentication.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     // Authenticated only — an anonymous caller is refused 401, UNCONDITIONALLY
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't
     // already do, and would collapse the per-principal rate limit into one
@@ -274,7 +278,7 @@ pub(crate) async fn mint_sub_token(
             }
         }
     }
-    let req: MintRequest = match serde_json::from_slice(&body) {
+    let req: MintRequest = match crate::strict_json::typed_from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             return problem(

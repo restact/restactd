@@ -119,7 +119,7 @@ fn parse_request(headers: &HeaderMap, body: &[u8]) -> Result<ReownRequest, Strin
     if ctype != "application/json" {
         return Err("Content-Type must be application/json".into());
     }
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("body is not valid JSON: {e}"))?;
+    let v: Value = crate::strict_json::from_slice(body).map_err(|e| format!("body is not valid JSON: {e}"))?;
     let Value::Object(obj) = v else {
         return Err("body must be a JSON object".into());
     };
@@ -291,6 +291,10 @@ pub(crate) async fn admin_reown(
     let Some(policy) = state.reown_policy.clone() else {
         return not_configured();
     };
+    // A JSON body that repeats a member name is refused before authentication.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, ROUTE) {
+        return resp;
+    }
     let (principal, deleg) = match authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,

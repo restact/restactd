@@ -41,6 +41,7 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod strict_json;
 mod app_state;
 mod auth;
 mod bootstrap;
@@ -4079,6 +4080,12 @@ async fn handle_v1_inner(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
+            // A JSON body that repeats a member name is refused before authentication.
+            if method == Method::PUT {
+                if let Some(resp) = data_plane::refuse_repeated_member(&headers, &body, &path) {
+                    return resp;
+                }
+            }
             let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
@@ -4318,6 +4325,16 @@ async fn handle_v1_inner(
 
     if method == Method::OPTIONS {
         return options_for(&state, &route, property.as_deref());
+    }
+
+    // A JSON body that repeats a member name is refused before authentication or lookup.
+    if matches!(
+        (property.as_deref(), &method),
+        (Some("policy"), &Method::PUT) | (Some("props"), &Method::PUT) | (Some("rollback"), &Method::POST)
+    ) {
+        if let Some(resp) = strict_json::repeat_refusal(&body, &route) {
+            return resp;
+        }
     }
 
     let (principal, deleg) = match authenticate_request(&state, &headers).await {
