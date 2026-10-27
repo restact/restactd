@@ -507,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn every_switch_refuses_an_empty_value() {
+        for key in SWITCHES {
+            for raw in ["", "  "] {
+                let err = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())]))
+                    .expect_err("an empty switch value must be a configuration error");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(key), "message must name {key} for {raw:?}: {msg}");
+            }
+        }
+    }
+
+    #[test]
     fn every_switch_rejects_other_values_naming_the_variable_not_the_value() {
         for key in SWITCHES {
             for raw in ["maybe", "2", "enabled", "ja"] {
