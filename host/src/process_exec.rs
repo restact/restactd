@@ -3259,4 +3259,39 @@ mod tests {
             "usage naming a principal who registered no hook must debit nothing"
         );
     }
+
+    /// The registrants a worker may charge come from the STORE: a hook a peer node stored, absent
+    /// from this node's registry, is listed in the spawn-time allowance, and the usage the worker
+    /// reports for it is debited.
+    #[test]
+    #[cfg(unix)]
+    fn the_spawn_allowance_lists_a_peers_stored_hook_and_its_usage_is_charged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["peer",1000]]}"#;
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        inner.set_quotas(Some(500), None);
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+
+        // The peer's record goes straight into the store, behind this node's registry.
+        let rec = serde_json::from_value(serde_json::json!({
+            "route": "x/{id}:onChange", "kind": "action", "sha256": "deadbeef", "owner": "peer",
+            "fuel": 1, "memory_bytes": 1, "wall_clock_ms": 1
+        }))
+        .unwrap();
+        store.put_deployment(&rec).unwrap();
+
+        let allowances = pe.inner.hook_allowances().expect("a cap is set");
+        assert!(allowances.iter().any(|a| a.owner == "peer"), "the peer's stored hook registrant is allowed: {allowances:?}");
+        assert!(pe.quota_exceeded("peer").is_none(), "control: the peer starts within quota");
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert!(pe.quota_exceeded("peer").is_some(), "the hook compute the worker reported for the peer is debited");
+    }
 }

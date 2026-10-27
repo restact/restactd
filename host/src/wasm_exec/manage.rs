@@ -641,12 +641,40 @@ impl WasmtimeExecutor {
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
     /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
     pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
-        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+        self.ctx.quotas.hook_allowances(|| self.hook_owners())
     }
 
-    /// Every registrant of a deployed lifecycle hook.
+    /// Every registrant of a deployed lifecycle hook: the store's (the hooks a worker loads, so
+    /// a hook a peer node stored counts before this node's registry has it) together with this
+    /// node's registry, which can hold a hook not yet stored. A store fault is logged and the
+    /// registry alone answers. That is safe: the worker refuses a hook whose registrant is
+    /// missing from the allowance map it was sent, so a hook the fallback leaves out does not
+    /// run unmetered. The warning is logged at most once a minute, so an outage is not one line
+    /// per invocation.
     pub fn hook_owners(&self) -> std::collections::HashSet<String> {
-        self.ctx.registry.hook_owners()
+        static LAST_WARNED_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut owners = self.ctx.registry.hook_owners();
+        match self.ctx.store.lifecycle_hook_owners() {
+            Ok(stored) => owners.extend(stored),
+            Err(e) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let last = LAST_WARNED_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                if (last == 0 || now.saturating_sub(last) >= 60)
+                    && LAST_WARNED_SECS
+                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: lifecycle hook registrants could not be read from the store: {e}"
+                    );
+                }
+            }
+        }
+        owners
     }
 
     /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).

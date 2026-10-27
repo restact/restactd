@@ -73,7 +73,7 @@ impl ExecCtx {
         }
     }
 
-    /// Definitions first (they sit in memory), then the stored objects with what is left of the
+    /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the
     /// bound. Under the operator exemption only an orphan definition counts; the object walk
     /// still runs so the exemption is logged only when it mattered.
     fn find_foreign_below(
@@ -86,7 +86,7 @@ impl ExecCtx {
         let mut visited = 0usize;
         let mut exempted = false;
         if self.ancestry_guard == AncestryGuard::ObjectsAndDefinitions {
-            let mut defs = self.registry.definitions_at_or_below(path);
+            let mut defs = self.definitions_at_or_below(path)?;
             defs.sort();
             for (route, anchor, def_owner) in defs {
                 if visited >= FOREIGN_DESCENDANT_BOUND {
@@ -112,6 +112,27 @@ impl ExecCtx {
             Ok(Probe::BoundReached) => Ok(hit(Finding::Bound)),
             Err(e) => Err(super::data::store_fault(path, "read", &e)),
         }
+    }
+
+    /// Every uploaded definition anchored at `path` or below, as `(route, anchor, owner)`, read
+    /// from the store so a definition this node has not loaded yet counts.
+    fn definitions_at_or_below(
+        &self,
+        path: &str,
+    ) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
+        let want = crate::registry::split_segments(path).join("/");
+        let below = format!("{want}/");
+        let recs = self
+            .store
+            .deployments_anchored_under(path)
+            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        Ok(recs
+            .into_iter()
+            .filter_map(|r| {
+                let anchor = crate::registry::concrete_ancestor(&r.route)?;
+                (anchor == want || anchor.starts_with(&below)).then_some((r.route, anchor, r.owner))
+            })
+            .collect())
     }
 
     /// An orphan definition: its anchor object is absent (including the object being created) or

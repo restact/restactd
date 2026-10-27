@@ -608,19 +608,7 @@ impl WasmtimeExecutor {
             wall_clock_ms: rec.wall_clock_ms,
         };
         let allowed_calls: HashSet<String> = rec.allowed_calls.iter().cloned().collect();
-        // Lenient load: an unknown token → Subject::Never (denies, fail-closed).
-        // An *empty* persisted action list stays empty → deny-all; that can only
-        // arise from a corrupt/hand-edited record (the management write path
-        // rejects an empty list), and denying beats defaulting open (read/execute
-        // default to `public`, so re-defaulting an empty list would fail OPEN).
-        // The owner can still recover via `PUT …/policy` since `write` persists
-        // its own list (defaulting to `[owner]`).
-        let policy = Policy {
-            owner: rec.owner.clone(),
-            read: parse_verb_subjects(&rec.read),
-            execute: parse_verb_subjects(&rec.execute),
-            write: parse_verb_subjects(&rec.write),
-        };
+        let policy = rec.policy();
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
         let granted_event = rec.granted_event && declares_event(&imports);

@@ -251,7 +251,7 @@ this program (`Closes #378`), landing before the parameter or with it:
 - `PgStore::list_objects` orders bytewise as well.
 - If the planner does not use the index for `ORDER BY … USING ~<~` (the EXPLAIN test decides), the
   fallback is `COLLATE "C"` ordering and ranges over a new index
-  `object_attrs_path_c ON object_attrs (object_path COLLATE "C")` in migration `0008`. Memo A
+  `object_attrs_path_c ON object_attrs (object_path COLLATE "C")` in a new migration. Memo A
   measured that a `COLLATE "C"` range needs that index; the primary key does not serve it.
 
 PostgreSQL page order therefore changes from the database collation to byte order, for `GET /v1` and

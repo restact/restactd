@@ -137,11 +137,14 @@ struct ParkStore {
     remaining: AtomicUsize,
     parked: Mutex<Option<Sender<()>>>,
     release: Mutex<Option<Receiver<()>>>,
+    /// Park the next `registrations()` read AFTER it has read, before it returns.
+    read_parked: Mutex<Option<Sender<()>>>,
+    read_release: Mutex<Option<Receiver<()>>>,
 }
 
 impl ParkStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(ParkStore { inner, remaining: AtomicUsize::new(usize::MAX), parked: Mutex::new(None), release: Mutex::new(None) })
+        Arc::new(ParkStore { inner, remaining: AtomicUsize::new(usize::MAX), parked: Mutex::new(None), release: Mutex::new(None), read_parked: Mutex::new(None), read_release: Mutex::new(None) })
     }
 
     /// Park after `n` more deletes; returns the signal that the park was reached and the releaser.
@@ -151,6 +154,16 @@ impl ParkStore {
         *self.parked.lock().unwrap() = Some(ptx);
         *self.release.lock().unwrap() = Some(rrx);
         self.remaining.store(n, Ordering::SeqCst);
+        (prx, rtx)
+    }
+
+    /// Park the next registrations read once it has read the rows; returns the signal that the
+    /// read is parked and the releaser.
+    fn arm_read(&self) -> (Receiver<()>, Sender<()>) {
+        let (ptx, prx) = channel();
+        let (rtx, rrx) = channel();
+        *self.read_parked.lock().unwrap() = Some(ptx);
+        *self.read_release.lock().unwrap() = Some(rrx);
         (prx, rtx)
     }
 
@@ -187,7 +200,18 @@ impl Store for ParkStore {
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        let rows = self.inner.registrations();
+        if let Some(tx) = self.read_parked.lock().unwrap().take() {
+            tx.send(()).ok();
+            let rx = self.read_release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                rx.recv_timeout(Duration::from_secs(10)).ok();
+            }
+        }
+        rows
+    }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> {
         self.inner.delete_registration(id)?;
         self.after_delete();
@@ -254,7 +278,7 @@ fn legs() -> Vec<Leg> {
         Ok(url) if !url.is_empty() => {
             // Shared with the other suites' PostgreSQL legs: this test deletes only its own rows.
             let guard = crate::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-            let pg = crate::pg::connect(&url).expect("connect the PostgreSQL test backend");
+            let pg = crate::pg::tests::connect_serialized(&url).expect("connect the PostgreSQL test backend");
             v.push(Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: Some(guard) });
         }
         _ => {
@@ -338,10 +362,18 @@ fn fx_with(leg: &Leg, runner: &str, regs_store: Arc<dyn Store>) -> Fx {
 impl Fx {
     /// A counting action `<root>:tick` and a schedule on it; returns the schedule id.
     async fn schedule(&self, root: &str) -> String {
+        self.deploy_tick(root).await;
+        self.post_schedule(root).await
+    }
+
+    async fn deploy_tick(&self, root: &str) {
         let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
         let (s, b) = raw(&self.st, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"),
             &self.tok, Some("text/javascript"), src).await;
         assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b}");
+    }
+
+    async fn post_schedule(&self, root: &str) -> String {
         let (s, b) = raw(&self.st, "POST", "/v1/schedules", &self.tok, Some("application/json"),
             &format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#)).await;
         assert_eq!(s, StatusCode::CREATED, "{b}");
@@ -523,5 +555,181 @@ async fn a_schedule_deleted_while_waiting_for_a_permit_does_not_fire() {
         drop(held);
         tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("the sweep finishes once permits return").expect("sweep task");
         assert_eq!(f.count(&root).await, None, "[{}] the schedule deleted while waiting for a permit ran its target", leg.name);
+    }
+}
+
+/// The subscription twin of the permit-wait test, on every store: a delivery parked on the wasm
+/// permit and deleted (204) while it waits must not run its target.
+#[tokio::test]
+async fn a_subscription_deleted_while_waiting_for_a_permit_does_not_fire() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        eprintln!("backend: {}", leg.name);
+        let f = fx(&leg, &runner);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (root, topic) = (format!("ssp{n}"), format!("bellsp{n}/1"));
+        f.deploy_tick(&root).await;
+        let (s, b) = raw(&f.st, "PUT", &format!("/v1/{topic}"), &f.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+        assert!(s.is_success(), "[{}] PUT {topic}: {b}", leg.name);
+        let (s, b) = raw(&f.st, "POST", "/v1/subscriptions", &f.tok, Some("application/json"),
+            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] {b}", leg.name);
+        let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+        let held = f.st.wasm_limiter.clone().acquire_many_owned(f.st.wasm_limiter.available_permits() as u32).await.expect("take all wasm permits");
+        let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let delivery = tokio::spawn({
+            let st = f.st.clone();
+            async move { crate::registrations::deliver_event(&st, &ev).await }
+        });
+        // The delivery recorded its fire instant only after it won the claim: it is now parked on the permit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !f.st.regs.sub_last_fired.lock().unwrap().contains_key(&id) {
+            assert!(std::time::Instant::now() < deadline, "[{}] the delivery never reached its claim", leg.name);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!delivery.is_finished(), "[{}] the delivery was not parked on the permit", leg.name);
+        let (s, b) = raw(&f.st, "DELETE", &format!("/v1/subscriptions/{id}"), &f.tok, None, "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{}] DELETE while the delivery waits: {b}", leg.name);
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), delivery).await.expect("the delivery finishes once permits return").expect("delivery task");
+        assert_eq!(f.count(&root).await, None, "[{}] the subscription deleted while waiting for a permit ran its target", leg.name);
+    }
+}
+
+/// A reload that has read the store, then a create that completes, then the reload's swap: the new
+/// registration stays. The reload holds the live table from before its read through its swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_does_not_drop_a_registration_created_while_it_ran() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        eprintln!("backend: {}", leg.name);
+        let park = ParkStore::new(leg.store.clone());
+        let f = fx_with(&leg, &runner, park.clone());
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = format!("sdr{n}");
+        f.deploy_tick(&root).await;
+        let before = f.stored_ids().len();
+        let (parked, release) = park.arm_read();
+        let regs = f.st.regs.clone();
+        let reload = std::thread::spawn(move || regs.reload_from_store());
+        parked.recv_timeout(Duration::from_secs(10)).expect("the reload read the store and parked");
+        let create = tokio::spawn({
+            let st = f.st.clone();
+            let tok = f.tok.clone();
+            let body = format!(r#"{{"target":"{root}:tick","intervalSeconds":10}}"#);
+            async move { raw(&st, "POST", "/v1/schedules", &tok, Some("application/json"), &body).await }
+        });
+        // Once the create has persisted, let the reload swap. A reload that holds the live table
+        // keeps the create's own insert waiting, so give the row a bounded time to appear.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while f.stored_ids().len() == before && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release.send(()).ok();
+        reload.join().expect("reload thread");
+        let (s, b) = create.await.expect("create task");
+        assert_eq!(s, StatusCode::CREATED, "[{}] {b}", leg.name);
+        let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+        f.coord.ids.lock().unwrap().push(id.clone());
+        assert!(f.st.regs.live.read().unwrap().contains_key(&id), "[{}] a reload dropped the registration created while it ran", leg.name);
+    }
+}
+
+// ---- two nodes on one PostgreSQL (restact#618, restact#595) ----------------------------------
+//
+// Node A serves the DELETE; node B is a second host on the same database whose in-memory table is
+// only as fresh as its last reload. No listener runs in these tests, so B never hears of the
+// change: what B does next can only come from what its firing path reads.
+
+/// A second node on the leg's database, or None when no PostgreSQL is configured.
+#[cfg(feature = "postgres")]
+fn second_node(leg: &Leg, runner: &str, keep: &str) -> Option<Fx> {
+    if leg.name != "postgres" {
+        return None;
+    }
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|u| !u.is_empty())?;
+    let pg = crate::pg::tests::connect_serialized(&url).expect("connect node B to the PostgreSQL test backend");
+    let leg_b = Leg { name: "postgres", store: pg.store, inner: pg.coordinator, _dir: None, _pg: None };
+    let b = fx(&leg_b, runner);
+    // B learns the shared deployments (the verb) and registrations the way a peer's reconcile does.
+    b.st.exec.reload_all();
+    b.st.regs.reload_from_store();
+    // The database may hold other suites' registrations: B fires only this test's.
+    b.st.regs.live.write().unwrap().retain(|id, _| id == keep);
+    Some(b)
+}
+
+/// A schedule that node B claimed, parked on B's wasm permit, is deleted (204) on node A. B must
+/// not start the firing: the check made just before the invoke reads the shared store.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_schedule_deleted_on_a_peer_node_while_claimed_does_not_fire() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        if leg.name != "postgres" {
+            continue;
+        }
+        let a = fx(&leg, &runner);
+        let t0 = base_time();
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = format!("sdn{n}");
+        let id = a.schedule(&root).await;
+        let b = second_node(&leg, &runner, &id).expect("node B");
+        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: node B holds the schedule A registered");
+        // Park B's firing after its claim, as the single-node test does.
+        let held = b.st.wasm_limiter.clone().acquire_many_owned(b.st.wasm_limiter.available_permits() as u32).await.expect("take all of B's wasm permits");
+        let sweep = tokio::spawn({
+            let st = b.st.clone();
+            async move { crate::registrations::fire_due_schedules(&st, t0 + 10).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let claimed = b.st.regs.live.read().unwrap().get(&id).map(|r| r.last_fired_unix == t0 + 10).unwrap_or(false);
+            if claimed {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "node B never claimed the schedule (the intercept did not fire)");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!sweep.is_finished(), "node B's firing was not parked on the permit");
+        let (s, body) = raw(&a.st, "DELETE", &format!("/v1/schedules/{id}"), &a.tok, None, "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A while B's firing waits: {body}");
+        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(30), sweep).await.expect("B's sweep finishes once permits return").expect("sweep task");
+        assert_eq!(a.count(&root).await, None, "the schedule deleted on node A (204) ran its target on node B");
+    }
+}
+
+/// A subscription removed on node A while node B still holds it: an event delivered on B after the
+/// 204 must not run the target. B's claim step checks the registration still exists in the store.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_subscription_deleted_on_a_peer_node_does_not_fire() {
+    let Some(runner) = have_runner() else { return };
+    for leg in legs() {
+        if leg.name != "postgres" {
+            continue;
+        }
+        let a = fx(&leg, &runner);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let (root, topic) = (format!("ssn{n}"), format!("bellsn{n}/1"));
+        let src = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
+        let (s, b_) = raw(&a.st, "POST", &format!("/v1/modules?verb={root}:tick&kind=action&lang=text/javascript&wall_ms=30000"), &a.tok, Some("text/javascript"), src).await;
+        assert_eq!(s, StatusCode::CREATED, "deploy {root}:tick: {b_}");
+        let (s, b_) = raw(&a.st, "PUT", &format!("/v1/{topic}"), &a.tok, Some("application/json"), r#"{"k":"v0"}"#).await;
+        assert!(s.is_success(), "PUT {topic}: {b_}");
+        let (s, b_) = raw(&a.st, "POST", "/v1/subscriptions", &a.tok, Some("application/json"),
+            &format!(r#"{{"target":"{root}:tick","topic":"{topic}","event":"onChange"}}"#)).await;
+        assert_eq!(s, StatusCode::CREATED, "{b_}");
+        let id = serde_json::from_str::<serde_json::Value>(&b_).unwrap()["id"].as_str().unwrap().to_string();
+        let b = second_node(&leg, &runner, &id).expect("node B");
+        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: node B holds the subscription A registered");
+        let (s, body) = raw(&a.st, "DELETE", &format!("/v1/subscriptions/{id}"), &a.tok, None, "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "DELETE on node A: {body}");
+        assert!(b.st.regs.live.read().unwrap().contains_key(&id), "control: B's table is still stale (no notice reached it)");
+        let ev = crate::events::Event { seq: (n % 1_000_000_000) as u64 + 1, topic: topic.clone(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        assert_eq!(crate::registrations::deliver_event(&b.st, &ev).await, 1, "the delivery was attempted on node B");
+        assert_eq!(a.count(&root).await, None, "the subscription deleted on node A (204) ran its target on node B");
     }
 }

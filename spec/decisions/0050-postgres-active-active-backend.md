@@ -255,6 +255,16 @@ Rules that make a reconcile safe:
 variable asked for the shared store, and a fallback to the filesystem or memory store would run N
 isolated nodes that silently disagree. Unset stays byte-identical to a build without the feature.
 
+**Amendment (2026-10-27, restact#595, restact#618): registrations converge exactly.** On PostgreSQL
+a schedule or subscription deleted on a peer must not fire once the delete has returned. The rule:
+
+- Each firing reads its registration row by primary key just before it starts, and fails closed
+  on a read error.
+- The registration listener reloads every registration when its connection is re-established.
+- The periodic reconcile (`RESTACT_PG_RESYNC_INTERVAL_SECS`) reloads them too.
+- A reload holds the live table's write lock across the store read, so it cannot drop a
+  registration created while it ran.
+
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md
 [ADR-0019]: 0019-process-isolation-backend.md
