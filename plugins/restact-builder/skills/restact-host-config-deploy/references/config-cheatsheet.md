@@ -148,6 +148,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
+| `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
 
 ## Secrets (ADR-0087; OpenBao needs `--features openbao`)

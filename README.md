@@ -25,7 +25,8 @@ in the specification repository.
 
 ### Build from source
 
-CI builds and tests restactd on Linux. Other platforms are untested, and Windows is not
+restactd runs on Linux, which is where CI builds and tests it. restactd is not built or tested on
+macOS yet; only the `restact-mcp` bridge is built for Apple silicon at release. Windows is not
 supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
@@ -230,9 +231,12 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 
 ## Demos
 
-[`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
-library. Hosted demos and projects are listed in the
-[specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
+- [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
+  library.
+- The built-in site has a demo page at `/demos.html` when the server runs with
+  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it.
+
+There are no hosted demos yet.
 
 ## Embedding restactd
 

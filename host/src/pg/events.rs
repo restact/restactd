@@ -24,11 +24,14 @@ type EventRow = (i64, String, String, String);
 
 pub struct PgEventTransport {
     backend: Arc<PgBackend>,
+    /// How often the node re-reads the whole deployment registry from the store, whatever
+    /// the LISTEN connection did (see [`spawn_deployment_listener`](Self::spawn_deployment_listener)).
+    resync_interval: Duration,
 }
 
 impl PgEventTransport {
-    pub(crate) fn new(backend: Arc<PgBackend>) -> Self {
-        Self { backend }
+    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration) -> Self {
+        Self { backend, resync_interval }
     }
 
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
@@ -89,8 +92,25 @@ impl PgEventTransport {
     /// registry, so a notification missed during a disconnect can't leave a route
     /// stale. The reload is the SYNC, store-bridging `Executor` path, so it runs on a
     /// blocking thread rather than stalling a runtime worker.
+    ///
+    /// Convergence bound: a node reconciles the whole registry (a) when its LISTEN
+    /// connection is re-established, including a short drop the driver heals on its own
+    /// (`try_recv` reports it as `Ok(None)`), and (b) every `resync_interval`, so a
+    /// notification that never arrived or a single-route reload that failed is healed
+    /// within one interval.
     pub(crate) fn spawn_deployment_listener(&self, exec: Arc<dyn crate::executors::Executor>) {
         let pool = self.backend.listener_pool(); // dedicated LISTEN conn (review P-M2)
+        let interval = self.resync_interval;
+        let periodic = exec.clone();
+        self.backend.spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let exec = periodic.clone();
+                let _ = tokio::task::spawn_blocking(move || exec.reload_all()).await;
+            }
+        });
         self.backend.spawn(async move {
             loop {
                 let mut listener = match PgListener::connect_with(&pool).await {
@@ -117,8 +137,18 @@ impl PgEventTransport {
                 let reconcile = exec.clone();
                 let _ = tokio::task::spawn_blocking(move || reconcile.reload_all()).await;
                 loop {
-                    match listener.recv().await {
-                        Ok(notif) => {
+                    match listener.try_recv().await {
+                        // The driver lost the connection, reconnected and re-LISTENed on
+                        // its own: anything notified in the gap is gone, so reconcile.
+                        Ok(None) => {
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "deployment LISTEN connection re-established; reconciling the registry"
+                            );
+                            let exec = exec.clone();
+                            let _ = tokio::task::spawn_blocking(move || exec.reload_all()).await;
+                        }
+                        Ok(Some(notif)) => {
                             let route = notif.payload().to_string();
                             let exec = exec.clone();
                             let _ = tokio::task::spawn_blocking(move || {

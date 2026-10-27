@@ -170,7 +170,7 @@ connection is held separately from the query pool.
 - **`reset`/`wipe_all` ([ADR-0047])** TRUNCATEs every table but does **not** reset the `event_log`
   sequence (the "seq survives" rule). `TRUNCATE` takes a cluster-wide `ACCESS EXCLUSIVE` lock, so reset
   is a maintenance-window operation. Peers do NOT receive an explicit flush signal; they converge on
-  the wipe at their next reconnect reconcile (see the control-plane bullet) — re-bootstrap re-notifies
+  the wipe at their next reconcile (see the control-plane bullet) — re-bootstrap re-notifies
   the bootstrap routes, while user-deployed routes the reset wiped clear on peers at that reconcile.
 - **Durability is always-on under PG** (ignoring `RESTACT_DURABLE_EVENTS`): the `event_log` *is* the
   cross-node transport and SSE replay source. An `event_log` INSERT that errors is **best-effort**:
@@ -201,8 +201,36 @@ connection is held separately from the query pool.
   data-plane event fan-out and does not affect the lost-update / single-fire / cross-node-replay
   guarantees above. The propagation is **eventually-consistent** (a brief window between the deploy on
   one node and the reload on the others) and **best-effort** (the record is already durably committed,
-  so a lost NOTIFY only delays convergence to the next reconnect reconcile). The operator clean-reset
-  (ADR-0047) converges the same way: a reset + re-bootstrap on one node re-notifies the bootstrap routes, and user-deployed routes the reset wiped clear on peers at their next reconnect reconcile.
+  so a lost NOTIFY only delays convergence to the next reconcile (a reconnect or the periodic one)). The operator clean-reset
+  (ADR-0047) converges the same way: a reset + re-bootstrap on one node re-notifies the bootstrap routes, and user-deployed routes the reset wiped clear on peers at their next reconcile.
+
+### Convergence bound for the verb registry
+
+Every node converges on the stored deployments and policies within a bounded time, whatever
+happens to its LISTEN connection, to a peer's NOTIFY or to one reload. A node reconciles its whole
+registry (`reload_all`) when its LISTEN connection is re-established, including a short drop the
+driver heals on its own (sqlx's `try_recv` reports it as `Ok(None)`; `recv` would swallow it), and
+every `RESTACT_PG_RESYNC_INTERVAL_SECS` (default 60, 1 to 86400; anything else, `0` included, is
+refused at startup, there is no off switch). A tick reads the deployments table once, plus one
+indexed single-row read per in-memory entry the table lacks, plus the code blob of a record whose
+code changed since the node indexed it. It also heals a failed `pg_notify` or a failed
+single-route reload.
+
+Rules that make a reconcile safe:
+
+- Reconciles (`reload_all` and the per-route `reload_route`) run one at a time, and each takes its
+  floor (the registry's write sequence) only once it holds the lock, so a read is never older than
+  an earlier reconcile's result.
+- Read-your-writes on the writing node: an entry written on this node after the floor is neither
+  replaced nor dropped by that reconcile, and a local removal leaves a tombstone (same sequence)
+  only while the reconcile lock is held (by a reconcile, or by the operator reset), because only a
+  reconcile holding it can have read the store before the removal; so a read older than the removal
+  cannot re-add the verb. With the lock free no tombstone is kept, and tombstones are discarded at the start of the next reconcile. The
+  operator reset holds the lock across the registry clear and the store wipe, so no reconcile
+  interleaves between them, and the clear records no tombstones.
+- A verb that is in the store is never dropped: each drop candidate is re-checked against the
+  store with an indexed single-row read. Native defaults are never candidates.
+- A record that stays unindexable is logged once, not at every tick.
 
 ## Consequences
 

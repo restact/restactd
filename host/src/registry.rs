@@ -155,12 +155,48 @@ struct Entry {
     /// key; the uploaded one shadows the native default at resolution time (so
     /// removing the upload re-exposes the default).
     is_native: bool,
+    /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
+    stamp: u64,
+}
+
+/// A local removal of an uploaded `(path, verb)`, stamped from the same sequence as entries.
+struct Tombstone {
+    path: Vec<Seg>,
+    verb: String,
+    stamp: u64,
+}
+
+/// Clears the thread's reconcile floor when dropped (also on unwind).
+struct FloorGuard(Option<u64>);
+
+impl Drop for FloorGuard {
+    fn drop(&mut self) {
+        RECONCILE_FLOOR.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
+    /// While set, an `insert` on this thread leaves an entry that was written locally after the
+    /// floor alone (see [`Registry::with_floor`]).
+    static RECONCILE_FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Thread-safe registry of verb definitions.
 #[derive(Default)]
 pub struct Registry {
     inner: RwLock<Vec<Entry>>,
+    /// Monotonic write sequence: every insert takes the next value as its entry's stamp.
+    seq: std::sync::atomic::AtomicU64,
+    /// Local removals newer than the oldest running reconcile's floor. An `insert` under a
+    /// floor skips a key removed after it, so a read older than the removal cannot re-add the
+    /// verb. Pruned at the start of each reconcile. Lock order: `inner`, then `tombs`.
+    tombs: std::sync::Mutex<Vec<Tombstone>>,
+    /// Serializes reconciles (`reload_all` and `reload_route`): each takes its floor and reads
+    /// the store only while holding it, so a read is never older than an earlier reconcile's write.
+    reconcile: std::sync::Mutex<()>,
+    /// Records that failed to index and were already logged (`route|sha`), so a record that stays
+    /// unindexable is reported once, not at every reconcile.
+    warned: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Registry {
@@ -168,8 +204,75 @@ impl Registry {
         Self::default()
     }
 
+    /// The current write sequence. A reconcile takes it BEFORE it reads the store: an entry whose
+    /// stamp is above it was written on this node after that read began, so the read is older
+    /// than the entry and must not overwrite or remove it (read-your-writes on the writing node).
+    pub fn mark(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Run `f` with the reconcile floor `floor` (from [`mark`](Self::mark)) set on this thread:
+    /// every `insert` inside `f` skips a same-key entry written after `floor`.
+    pub fn with_floor<R>(&self, floor: u64, f: impl FnOnce() -> R) -> R {
+        let _restore = FloorGuard(RECONCILE_FLOOR.with(|c| c.replace(Some(floor))));
+        f()
+    }
+
+    /// Enter a reconcile: hold the returned guard for its whole duration. Returns the floor
+    /// (taken after the lock, so before the store read) and drops tombstones at or below it,
+    /// which no reconcile from here on can need.
+    pub fn begin_reconcile(&self) -> (std::sync::MutexGuard<'_, ()>, u64) {
+        let guard = self.reconcile.lock().unwrap_or_else(|e| e.into_inner());
+        let floor = self.mark();
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.stamp > floor);
+        (guard, floor)
+    }
+
+    /// True the first time `key` is reported (the caller logs); false until [`warned_clear`].
+    pub fn warn_first(&self, key: String) -> bool {
+        self.warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
+    }
+
+    /// Forget a reported record once it indexes, so a later failure is reported again.
+    pub fn warned_clear(&self, key: &str) {
+        self.warned.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    /// The sha256 of the UPLOADED entry at exactly `(object_path, verb)`, if any.
+    pub fn uploaded_sha(&self, object_path: &str, verb: &str) -> Option<String> {
+        let path = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.iter().find(|e| e.verb == verb && e.path == path && !e.is_native).map(|e| e.dv.sha256.clone())
+    }
+
+    /// Record a local removal, only while a reconcile that could undo it may be running.
+    ///
+    /// A reconcile takes its floor after acquiring `reconcile`, and every removal's store delete
+    /// precedes this call. So a reconcile that has not yet started reads a store that already lacks
+    /// the verb and cannot re-add it; only one holding the lock now (floor taken, snapshot possibly
+    /// older than the delete) can. If the lock is free there is no such reconcile, and no tombstone
+    /// is kept: the set stays empty on a backend that never reconciles or resets. The reset's clear
+    /// records none; a removal racing a reset can leave one, which the next reconcile prunes.
+    fn tombstone(&self, path: Vec<Seg>, verb: String) {
+        let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if !matches!(self.reconcile.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            return;
+        }
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).push(Tombstone { path, verb, stamp });
+    }
+
+    /// Tombstones currently held (tests).
+    #[cfg(test)]
+    pub fn tombstone_count(&self) -> usize {
+        self.tombs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
     /// resolves 404 until bootstrap / new deploys repopulate the index.
+    ///
+    /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
+    /// wipe, so no reconcile can read the store in between, and none runs after the wipe that
+    /// could still re-add a cleared verb.
     pub fn clear(&self) {
         self.inner.write_safe().clear();
     }
@@ -210,8 +313,21 @@ impl Registry {
         // Replace a prior entry of the SAME kind at this key (an upload replaces an
         // upload, a native default replaces a native default), but let an upload and
         // a native default COEXIST — resolution prefers the upload (ADR-0052).
+        if let Some(floor) = RECONCILE_FLOOR.with(|c| c.get()) {
+            if w.iter().any(|e| e.verb == verb && e.path == path && e.is_native == is_native && e.stamp > floor) {
+                return;
+            }
+            if !is_native
+                && self.tombs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| t.verb == verb && t.path == path && t.stamp > floor)
+            {
+                return;
+            }
+        } else if !is_native {
+            self.tombs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !(t.verb == verb && t.path == path));
+        }
         w.retain(|e| !(e.verb == verb && e.path == path && e.is_native == is_native));
-        w.push(Entry { path, verb, dv: Arc::new(dv), is_native });
+        let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        w.push(Entry { path, verb, dv: Arc::new(dv), is_native, stamp });
     }
 
     /// Resolve a verb invoked on the CONCRETE object-path `object_path`, walking
@@ -453,6 +569,17 @@ impl Registry {
         let mut w = self.inner.write_safe();
         let before = w.len();
         w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native));
+        let removed = w.len() != before;
+        self.tombstone(path, verb.to_string());
+        removed
+    }
+
+    /// [`remove_exact`](Self::remove_exact), except an uploaded entry written after `floor` stays.
+    pub fn remove_exact_unless_newer(&self, object_path: &str, verb: &str, floor: u64) -> bool {
+        let path = parse_pattern(object_path);
+        let mut w = self.inner.write_safe();
+        let before = w.len();
+        w.retain(|e| !(e.verb == verb && e.path == path && !e.is_native && e.stamp <= floor));
         w.len() != before
     }
 
@@ -1014,6 +1141,26 @@ mod tests {
             r.exists_exact_uploaded("feed/{id}", "list"),
             "an uploaded verb shadowing a native default must be reported as present"
         );
+    }
+
+    #[test]
+    fn a_removal_leaves_a_tombstone_only_while_a_reconcile_is_in_flight() {
+        let r = Registry::new();
+        for i in 0..50 {
+            let path = format!("obj{i}");
+            r.insert(&path, "act", dv(VerbKind::Action));
+            assert!(r.remove_exact(&path, "act"));
+        }
+        assert_eq!(r.tombstone_count(), 0, "no reconcile ran, so no removal needs a tombstone");
+        r.insert("held", "act", dv(VerbKind::Action));
+        let (guard, floor) = r.begin_reconcile();
+        r.remove_exact("held", "act");
+        assert_eq!(r.tombstone_count(), 1, "a removal during a reconcile is remembered");
+        r.with_floor(floor, || r.insert("held", "act", dv(VerbKind::Action)));
+        assert!(!r.exists_exact_uploaded("held", "act"), "an older read cannot re-add it");
+        drop(guard);
+        let _next = r.begin_reconcile();
+        assert_eq!(r.tombstone_count(), 0, "the next reconcile discards it");
     }
 
     // ---- definitions anchored at an object (coupled DELETE cascade) -------
