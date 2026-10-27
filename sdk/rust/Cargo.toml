@@ -4,7 +4,17 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.88"
-publish = false
+description = "Write REST:ACT verbs in Rust: a Verb trait, host capability wrappers and one export macro, built for wasm32-wasip2"
+repository = "https://github.com/stackumi/restactd"
+readme = "README.md"
+documentation = "https://docs.rs/restact-sdk"
+keywords = ["restact", "wasm", "wasi", "component-model", "sdk"]
+categories = ["wasm", "api-bindings", "web-programming"]
+exclude = ["abi-golden/", "target/"]
+
+[package.metadata.docs.rs]
+targets = ["wasm32-wasip2"]
+all-features = true
 
 [dependencies]
 # The bindings are generated in build.rs (see build.rs), so only the runtime half of

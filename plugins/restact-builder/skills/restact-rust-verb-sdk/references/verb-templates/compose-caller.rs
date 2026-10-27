@@ -15,7 +15,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restact-sdk = { path = "../../sdk/rust", features = ["compose"] }   # plugin-compose world
+//   restact-sdk = { version = "0.1", features = ["compose"] }   # plugin-compose world
 //
 //   [lib]
 //   crate-type = ["cdylib"]

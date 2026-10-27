@@ -8,7 +8,7 @@
 #
 # Nothing is uploaded. Extra args go to `cargo publish` (CI's clean tree needs none; a dirty local
 # tree needs --allow-dirty).
-# Not yet in CI (make sdk-package-check).
+# CI's lint-test job and `make ci` run it (make sdk-package-check).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,6 +19,10 @@ trap 'rm -rf "$tmp"' EXIT
 echo "==> step 1: cargo publish --dry-run (sdk/rust)"
 ( cd sdk/rust && cargo publish --dry-run --target wasm32-wasip2 "$@" ) \
   || { echo "sdk-package-check: step 1 FAILED: cargo publish --dry-run on sdk/rust"; exit 1; }
+
+# A dry run packs into a temporary directory and removes it, so make the .crate that step 2 unpacks.
+( cd sdk/rust && cargo package --no-verify --target wasm32-wasip2 "$@" ) \
+  || { echo "sdk-package-check: step 1 FAILED: cargo package on sdk/rust"; exit 1; }
 
 crate=$(find sdk/rust/target/package -maxdepth 1 -name "restact-sdk-*.crate" -printf "%T@ %p\n" 2>/dev/null | sort -rn | head -1 | cut -d" " -f2- || true)
 [ -n "$crate" ] || { echo "sdk-package-check: step 1 FAILED: no restact-sdk-*.crate under sdk/rust/target/package"; exit 1; }

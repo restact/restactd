@@ -12,7 +12,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restact-sdk = { path = "../../sdk/rust", features = ["object"] }   # plugin-object world
+//   restact-sdk = { version = "0.1", features = ["object"] }   # plugin-object world
 //
 //   [lib]
 //   crate-type = ["cdylib"]

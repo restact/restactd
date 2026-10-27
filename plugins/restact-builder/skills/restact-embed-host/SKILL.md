@@ -31,7 +31,7 @@ substrate for *user-programmable products*.
 
 ## Setup
 
-`restactd` and `restact-sdk` are **not on crates.io** — depend on the repo:
+`restactd` is **not on crates.io** — depend on the repo (verbs use `restact-sdk = "0.1"` from crates.io instead):
 
 ```toml
 [dependencies]

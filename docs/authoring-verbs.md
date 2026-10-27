@@ -67,7 +67,7 @@ reference:
 > below: a verb becomes a `cdylib` depending on `restact-sdk`, a `Verb` impl, and one `export_verb!`
 > line, with no hand-managed `bindings` module, and it builds with plain `cargo build --target
 > wasm32-wasip2` (no `cargo-component`). The world is chosen by Cargo feature (`compose`/`object`), so
-> the capability manifest stays exact. See [Write verbs in Rust](guides/rust.md) and
+> the capability manifest stays exact. Add it with `restact-sdk = "0.1"`. See [Write verbs in Rust](guides/rust.md) and
 > [`examples/word-count-sdk`](../examples/word-count-sdk) / [`examples/summarize-sdk`](../examples/summarize-sdk).
 > The sections below show the underlying raw `bindings` path, which the SDK is a thin wrapper over.
 

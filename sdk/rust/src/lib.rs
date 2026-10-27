@@ -32,7 +32,20 @@
 //!
 //! ## Authoring a verb
 //!
+//! A verb crate is a `cdylib` that depends on `restact-sdk` and builds with plain
+//! `cargo build --release --target wasm32-wasip2`; no `cargo-component` is needed.
+//!
+//! ```toml
+//! [dependencies]
+//! restact-sdk = "0.1"                          # add features = ["compose"] etc. to widen the world
+//!
+//! [lib]
+//! crate-type = ["cdylib"]
+//! ```
+//!
 //! ```ignore
+//! // Not run as a doctest: the crate only builds for wasm32-wasip2, and rustdoc runs
+//! // doctests on the host target.
 //! use restact_sdk::{export_verb, log, ErrorExt, LogLevel, Verb, Error, Payload};
 //!
 //! struct WordCount;
@@ -45,6 +58,9 @@
 //! }
 //! export_verb!(WordCount);
 //! ```
+//!
+//! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
+//! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
 
 /// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
 /// so downstream verb crates never touch wit-bindgen directly. The world is chosen
@@ -59,6 +75,8 @@
 /// macro and a sibling `pub use` of the same name, which collide (E0255) at the crate root.
 pub mod bindings {
     #![allow(clippy::all)]
+    // The WIT comments the generator copies into rustdoc carry bare URLs.
+    #![allow(rustdoc::bare_urls)]
 
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }

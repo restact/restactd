@@ -5,6 +5,10 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+
+- Package metadata (`description`, `repository`, `readme`, `documentation`, `keywords`, `categories`), a README with an example verb, crate-level docs and `[package.metadata.docs.rs]` settings so the crate can be published and documented on docs.rs (#497).
+
 ### Changed
 
 - The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.63 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).

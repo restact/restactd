@@ -24,7 +24,7 @@
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
-#                              the restact-sdk world builds, `cargo test --workspace --exclude restactd`
+#                              the restact-sdk world builds, its docs build and its package check, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp) and both runners' native tests.
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
 #                              examples as REQUIRED steps, runs restactd's whole suite once
@@ -258,6 +258,14 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
+      # docs.rs builds the crate for wasm32-wasip2 with every feature; a broken intra-doc link or a
+      # missing doc fails here, not on the first publish.
+      - name: restact-sdk docs build clean (restact#497)
+        run: RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml
+      # `cargo publish --dry-run` on the crate, then word-count-sdk and summarize-sdk built against the
+      # unpacked package instead of the path dependency (restact#497). Uploads nothing.
+      - name: restact-sdk packages and builds from the packed crate (restact#497)
+        run: make sdk-package-check
       # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
       # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
       - name: unit tests (workspace except restactd)

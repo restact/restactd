@@ -1,0 +1,65 @@
+# restact-sdk
+
+Write [REST:ACT](https://github.com/stackumi/restactd) verbs in Rust. A verb is a `wasm32-wasip2`
+component that a REST:ACT host runs sandboxed, metered and confined to the capabilities it declares.
+This crate gives you a `Verb` trait, plain-function wrappers for the host capabilities, and one macro
+that exports the component entry point.
+
+```toml
+[dependencies]
+restact-sdk = "0.1"
+
+[lib]
+crate-type = ["cdylib"]
+```
+
+```rust
+use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
+
+struct WordCount;
+
+impl Verb for WordCount {
+    fn invoke(input: Payload) -> Result<Payload, Error> {
+        let text = String::from_utf8(input).map_err(|_| Error::invalid_input("input is not UTF-8"))?;
+        log(LogLevel::Debug, "counting words");
+        Ok(text.split_whitespace().count().to_string().into_bytes())
+    }
+}
+
+export_verb!(WordCount);
+```
+
+Build it with the `wasm32-wasip2` target and upload the component to a host:
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2
+curl -X POST --data-binary @target/wasm32-wasip2/release/word_count.wasm \
+  'http://127.0.0.1:8080/v1/modules?verb=docs:wordCount&kind=function'
+curl 'http://127.0.0.1:8080/v1/docs:wordCount?input=alpha%20beta%20gamma'
+```
+
+## Choosing the capabilities
+
+A verb's world is its deny-by-default capability manifest, and a Cargo feature picks it.
+
+| features | reachable host capabilities |
+|---|---|
+| none | `log` |
+| `compose` | `log`, `compose` (call other verbs under the shared budget) |
+| `object` | `log`, `object` (the bound object's data), `identity` (the caller) |
+| `compose,object` | all of the above |
+| `event` (implies `object`) | `object`, `identity`, `event` (publish to a topic) |
+| `compose,event` | everything |
+
+Keep the verb crate a leaf of its build: Cargo unifies features across a dependency graph, so a
+transitive dependency that enables one widens the world. The host derives a component's capabilities
+from its actual imports and still grant-gates `compose`, `object` and `event`.
+
+## More
+
+- Examples: `examples/word-count-sdk`, `examples/summarize-sdk` and `examples/obj-probe-sdk` in the repository.
+- Authoring guide: `docs/authoring-verbs.md` and `docs/guides/rust.md`.
+- The WIT contract the bindings are generated from ships inside this crate (`wit/`), so it builds without a repository checkout.
+
+<!-- TODO(#471): licence line once the licence is decided -->

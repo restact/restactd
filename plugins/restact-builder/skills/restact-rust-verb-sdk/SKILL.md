@@ -28,7 +28,7 @@ line — no hand-managed `bindings` module, and it builds with **plain cargo** (
 
 ## Crate setup
 
-`restact-sdk` is **not on crates.io** — depend on it by `path` (or a rev-pinned git dep):
+Depend on `restact-sdk` from crates.io:
 
 ```toml
 [package]
@@ -37,7 +37,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-restact-sdk = { path = "../../sdk/rust" }   # add features = ["compose"] / ["object"] / ["event"]
+restact-sdk = "0.1"                          # add features = ["compose"] / ["object"] / ["event"]
 
 [lib]
 crate-type = ["cdylib"]
