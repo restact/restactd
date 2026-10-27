@@ -1,6 +1,6 @@
 ---
 slug: mcp-bridge
-name: 'restact-mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
+name: 'restact mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
 type: concept
 sources:
   - path: cli/src/mcp/mod.rs

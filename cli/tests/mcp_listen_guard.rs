@@ -3,7 +3,7 @@
 //! The pure address classification is unit-tested in `src/config.rs`; this file pins
 //! what an operator actually sees: refusal at boot (non-zero exit, names the
 //! acknowledgement variable, never starts serving), silence on loopback, and exactly
-//! one `warning:` line on stderr when the acknowledgement is set.
+//! one `restact mcp: warning:` line on stderr when the acknowledgement is set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -37,7 +37,7 @@ fn run(listen: &str, ack: bool) -> Run {
     if ack {
         cmd.env(ACK, "1");
     }
-    let mut child = cmd.spawn().expect("spawn restact-mcp");
+    let mut child = cmd.spawn().expect("spawn restact mcp");
     let stderr = child.stderr.take().expect("stderr piped");
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -75,7 +75,7 @@ fn run(listen: &str, ack: bool) -> Run {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "restact-mcp neither served nor exited: {lines:?}"
+                    "restact mcp neither served nor exited: {lines:?}"
                 );
             }
         }
@@ -90,7 +90,7 @@ fn run(listen: &str, ack: bool) -> Run {
 fn warnings(run: &Run) -> Vec<&String> {
     run.lines
         .iter()
-        .filter(|l| l.starts_with("warning:"))
+        .filter(|l| l.starts_with("restact mcp: warning:"))
         .collect()
 }
 
@@ -124,7 +124,7 @@ fn non_loopback_listen_with_ack_boots_with_exactly_one_warning_line() {
     assert_eq!(
         w.len(),
         1,
-        "exactly one `warning:` line expected: {:?}",
+        "exactly one `restact mcp: warning:` line expected: {:?}",
         r.lines
     );
     assert!(

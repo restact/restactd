@@ -1017,7 +1017,7 @@ advertise one) is not a failure and warrants no warning; (3) a conventional prob
 `<base>/openapi.json` then `<base>/openapi.yaml` — genuinely speculative (most hosts this bridge
 will ever point at are NOT REST:ACT reference hosts and won't have either), so a miss here is
 completely silent; (4) nothing found, the pre-M5 fully-permissive fallback. The chosen source is
-logged to stderr (`restact-mcp: host '<name>' OpenAPI document source: ...`) exactly once per
+logged to stderr (`restact mcp: host '<name>' OpenAPI document source: ...`) exactly once per
 resolution, mirroring M0's existing "log the interesting thing, not every request" posture.
 
 ### D12 — lazy re-resolution: a host that comes up late still gets enriched

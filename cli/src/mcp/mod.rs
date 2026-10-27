@@ -250,7 +250,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
         Some(addr) => {
             if !config::is_loopback(&addr) {
                 eprintln!(
-                    "warning: serving MCP off loopback ({addr}) because {} is set; \
+                    "restact mcp: warning: serving MCP off loopback ({addr}) because {} is set; \
                      the bridge has no authentication of its own",
                     config::ALLOW_NONLOOPBACK_VAR
                 );
