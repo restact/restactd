@@ -3692,6 +3692,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
         .unwrap_or(0)
 }
 
+/// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+fn gap_data(missed: u64) -> String {
+    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+}
+
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
 ///
 /// ADR-0065 (amending ADR-0039/ADR-0059): a frame MUST always carry a `data:` line.
@@ -3707,11 +3712,6 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 /// case is substituted, with an empty JSON object (valid, minimal, and consistent
 /// with auto-publish's own JSON-envelope convention) so the invariant "every frame
 /// has a `data:` line" holds unconditionally.
-/// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
-fn gap_data(missed: u64) -> String {
-    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
-}
-
 fn event_to_sse(
     ev: crate::events::Event,
 ) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {

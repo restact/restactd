@@ -46,6 +46,34 @@ pub fn verb_publisher(route_pattern: &str) -> serde_json::Value {
     serde_json::json!({ "kind": "verb", "verb": route_pattern })
 }
 
+/// Streaming check of a verb-published payload: one JSON object, no top-level key (decoded) starting with `$`,
+/// every value skipped without building a tree, nothing after the object. Returns whether the object is empty.
+fn validate_event_object(data: &str) -> Result<bool, ()> {
+    use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Result<bool, ()>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut any = false;
+            while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                if k.starts_with('$') {
+                    return Ok(Err(()));
+                }
+                m.next_value::<IgnoredAny>()?;
+                any = true;
+            }
+            Ok(Ok(!any))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(data);
+    let r = de.deserialize_map(V).map_err(|_| ())??;
+    de.end().map_err(|_| ())?;
+    Ok(r)
+}
+
 /// Check a verb-published payload and stamp it: the data must be empty or one JSON object with no
 /// top-level `$`-prefixed member, and the `"$publisher"` member is inserted right after the opening
 /// brace. Every other byte stays where the verb put it.
@@ -55,14 +83,10 @@ pub fn stamp_publisher(data: &str, publisher: &serde_json::Value) -> Result<Stri
     if data.is_empty() {
         return Ok(format!("{{{stamp}}}"));
     }
-    let v: serde_json::Value = serde_json::from_str(data).map_err(|_| BAD)?;
-    let obj = v.as_object().ok_or(BAD)?;
-    if obj.keys().any(|k| k.starts_with('$')) {
-        return Err(BAD);
-    }
+    let empty = validate_event_object(data).map_err(|_| BAD)?;
     let open = data.find('{').ok_or(BAD)?;
     let (head, tail) = data.split_at(open + 1);
-    let comma = if obj.is_empty() { "" } else { "," };
+    let comma = if empty { "" } else { "," };
     Ok(format!("{head}{stamp}{comma}{tail}"))
 }
 

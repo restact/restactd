@@ -143,6 +143,17 @@ fn post_body(host: &HostProc, path: &str, body: &str) -> (u16, String) {
     }
 }
 
+/// The Problem `detail` of a POST to `path` with a raw body (empty when the response has none).
+fn detail_of(host: &HostProc, path: &str, body: &str) -> String {
+    match http().post(&format!("{}/v1/{path}", host.base)).send(body) {
+        Ok(mut r) => {
+            let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
+            v["detail"].as_str().unwrap_or("").to_string()
+        }
+        Err(e) => panic!("request failed: {e}"),
+    }
+}
+
 fn publish_via(host: &HostProc, route: &str, topic: &str, name: &str, data: &str) -> (u16, String) {
     let body = serde_json::json!({ "t": topic, "n": name, "d": data }).to_string();
     post_body(host, route, &body)
@@ -217,6 +228,11 @@ fn refusal_order(isolation: bool) {
     assert_eq!(deploy(&host, "evt311:nogrant", "action", PUB, &[("event", "deny")]), 201);
     let (status, code) = publish_via(&host, "evt311:nogrant", TOPIC, "onChange", "{}");
     assert_eq!((status, code.as_str()), (403, "forbidden"), "ungranted: forbidden from step 1");
+    let body = serde_json::json!({ "t": TOPIC, "n": "onChange", "d": "{}" }).to_string();
+    let detail = detail_of(&host, "evt311:nogrant", &body);
+    assert!(detail.contains("not granted"), "step 1 (grant) precedes step 5 (reserved name): {detail:?}");
+    let detail = detail_of(&host, "evt311:pub", &body);
+    assert!(detail.contains("reserved for the server"), "a granted verb gets the reserved-name refusal: {detail:?}");
     // An unaddressable topic with a reserved name is `invalid-input` (step 3 precedes step 5).
     let (status, code) = publish_via(&host, "evt311:pub", "a//b", "onChange", "{}");
     assert_eq!((status, code.as_str()), (422, "invalid-input"), "unaddressable topic + reserved name");
@@ -271,7 +287,7 @@ fn payload_stamp(isolation: bool) {
         let (status, code) = publish(&host, &format!("ok{i}"), data);
         assert_eq!((status, code.as_str()), (200, ""), "payload {data:?} must publish (isolation={isolation})");
     }
-    let refused = ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"$publisher":1}"#];
+    let refused = ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#];
     for (i, data) in refused.iter().enumerate() {
         let (status, code) = publish(&host, &format!("bad{i}"), data);
         assert_eq!((status, code.as_str()), (422, "invalid-input"), "payload {data:?} must be refused (isolation={isolation})");

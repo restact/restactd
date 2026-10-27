@@ -56,7 +56,7 @@ fn native_publish_refuses_reserved_names_and_non_object_data() {
     for name in ["onCreate", "onChange", "onDelete", "gap"] {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", name, "{}"), "forbidden", "{name}");
     }
-    for data in ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"$publisher":1}"#] {
+    for data in ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#] {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", "ping", data), "invalid-input", "{data:?}");
     }
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
@@ -176,4 +176,22 @@ async fn the_gap_frame_carries_the_host_stamp_and_the_missed_count() {
     let v: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
     assert_eq!(v["$publisher"], json!({"kind":"host"}), "{data}");
     assert!(v["missed"].as_u64().unwrap_or(0) > 0, "the missed count: {data}");
+}
+
+#[test]
+fn event_object_validation_streams_and_accepts_any_valid_json_values() {
+    // A value `serde_json::Value` refuses (out-of-range float) is valid JSON and publishes.
+    assert!(crate::events::stamp_publisher(r#"{"a":1e400}"#, &json!({"kind":"host"})).is_ok());
+    // A multi-MB array value is skipped without building a tree; the bound is loose but a tree build would not meet it
+    // under a debug build's allocator pressure only by accident, so this pins the shape, not a memory figure.
+    let big = format!("{{\"a\":[{}]}}", "0,".repeat(2_000_000) + "0");
+    let t = std::time::Instant::now();
+    let out = crate::events::stamp_publisher(&big, &json!({"kind":"host"})).unwrap();
+    assert!(out.starts_with(r#"{"$publisher":{"kind":"host"},"a":[0,"#));
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    // Escaped `$` is caught by key decoding; trailing garbage and non-objects are refused.
+    for bad in [r#"{"\u0024x":1}"#, "{} {}", "[1]", "{\"a\":}"] {
+        assert!(crate::events::stamp_publisher(bad, &json!({})).is_err(), "{bad}");
+    }
+    assert_eq!(crate::events::stamp_publisher("{}", &json!(1)).unwrap(), r#"{"$publisher":1}"#);
 }
