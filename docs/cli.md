@@ -74,7 +74,7 @@ The language comes from the file extension: `.wasm` is a compiled component, `.j
 | `--update` | Replace the code of an existing verb. |
 | `--create-only` | Fail with `412` if the verb already exists. The server must advertise `verb-conditional-requests`. |
 
-`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses every other deploy option with exit 2. A route with `{id}` is passed as written.
+`--update` and `--create-only` cannot be combined, and `--update` replaces only the code, so it refuses the descriptor options (`--kind` through `--runs-as`) with exit 2. `--lib` still applies. A route with `{id}` is passed as written.
 
 ### Call
 
@@ -176,7 +176,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
 | `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
 
-`restactd` reads none of these. The one name it shares in spirit is `RESTACT_MCP` (exactly that name), which switches on the server's own MCP facet and is documented in [Configuration](configuration.md). `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
+`restactd` reads none of these. The one similar name `restactd` reads is `RESTACT_MCP` (exactly that name), which switches on the server's own MCP facet and is documented in [Configuration](configuration.md). `restactd checkpoint` takes its bearer from `--token-stdin`, never from `RESTACT_TOKEN`.
 
 ## restact mcp
 

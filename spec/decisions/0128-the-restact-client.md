@@ -140,12 +140,12 @@ percent-encoded once.
   binary. Rejected; the scripts are deleted.
 - **JSON for the config.** Zero new crates, but TOML reads and edits better by hand and matches the Rust
   tooling users already run. Rejected; TOML costs one direct dependency (`toml`, behind the `cli` feature)
-  and its few transitive crates, none in `restactd`.
+  and five transitive crates, none in `restactd`.
 - **Generating the script-verb editor types from `wit/`** (restact#483). A generator would keep the `.d.ts`
   and `.pyi` files in step with the WIT for free. Rejected, because the runners' script bindings are not a
   1:1 projection of the WIT: names change (`get-at` is `obj.getAt` in JS and `obj.get_at` in Python),
-  shapes change (string payloads, options objects, `null` against `undefined`), some WIT functions have
-  no binding in one tier, and the runners add names the WIT lacks (`console.log`). A generator would need
+  shapes change (string payloads, options objects, `null` against `undefined`), a binding can land in
+  one tier before the other, and the runners add names the WIT lacks (`console.log`). A generator would need
   a hand-kept override table covering most entries, so the table plus hand-written types is simpler and
   reads better in an editor. The types are `sdk/js/restact.d.ts`, `sdk/python/restact.pyi` and
   `sdk/python/__builtins__.pyi`. The cost is a gate, `make check-verb-types`
@@ -180,7 +180,8 @@ percent-encoded once.
     description) after the count. `discover --json` prints the whole document, the same as `--raw`.
   - `context add` takes `--allow-plaintext`; the design set `allow-plaintext` only in the file.
   - `context add` drops the stored token when the URL's origin changes.
-  - `--update` refuses every other deploy option with exit 2.
+  - `--update` refuses the descriptor options (`--kind` through `--runs-as`) with exit 2; `--lib` still
+    applies.
   - `ls objects --filter` needs the server to advertise `object-query`.
   - Plain-`http://` targets bypass ambient proxies (`HTTP_PROXY` and the like), which would see the bearer.
   - `--json` takes an optional `=BOOL` (`--json=false`) and does not take a separate value.
@@ -191,7 +192,8 @@ percent-encoded once.
   - `make check-env-namespaces` is not built (D2).
   - Every other §3.1 row agrees with `--help`, `--lib` included.
   - The retired plugin scripts did two things the CLI does not: `discover.sh` printed `consistency`,
-    `accessorDispatch` and `lifecycleHooks` and sorted the features one per line, and `deploy-verb.sh`
+    `accessorDispatch`, `lifecycleHooks`, each verb's binding and a feature count, and sorted the features
+    one per line, and `deploy-verb.sh`
     took `--lang` and accepted `.mjs`. `deploy` takes `.wasm`, `.js` and `.py` only; any other extension is
     exit 2.
 
