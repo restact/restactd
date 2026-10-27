@@ -33,7 +33,7 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `compose(verb, input?)` | call another verb by route; returns its output string; throws on a compose error (the callee must be in this verb's declared `calls`) |
 | `publish(topic, name, data?)` | publish an event |
 | `obj.get(name)` | read a property of `this` object; `undefined` if absent OR read-denied — the two cases are indistinguishable, by design (no oracle) |
-| `obj.set(name, value)` | write a property of `this`; buffered until the call commits (not visible via `obj.get`/`obj.shape` until then); throws on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | write a property of `this`; buffered until the call commits (not visible via `obj.get`/`obj.shape` until then); throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read it throws what an absent object would: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | read a property of ANOTHER object at `path` (ACL-gated as the caller) |
 | `obj.setAt(path, name, value)` | write a property of another object at `path`; unlike `obj.set`, this commits IMMEDIATELY, not buffered |
 | `obj.shape()` | `{properties, children, verbs}` of `this` object, reflecting only committed state |

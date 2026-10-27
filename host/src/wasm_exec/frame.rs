@@ -2,7 +2,7 @@
 //!
 //! A source-language verb's executable is the shared interpreter component, so
 //! the host frames the verb's stored source ahead of the request input into the
-//! single payload the runner's frozen `invoke(payload)` receives. These helpers
+//! single payload the runner's 0.1.0 `invoke(payload)` receives. These helpers
 //! pin that wire layout and the compile-only-validation budget; the host side of
 //! the cross-crate contract is unit-tested against the runner's mirror parser.
 
@@ -12,14 +12,60 @@ use super::types::Limits;
 pub(crate) const FRAME_RUN: u8 = 0x01;
 pub(crate) const FRAME_VALIDATE: u8 = 0x02;
 
+/// The heap both script runners give a verb's interpreter (ADR-0126 D5). The runners pin the
+/// same value in their own `SCRIPT_HEAP_BYTES`; a host unit test fails if either drifts.
+pub(crate) const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
+
+/// Prefix of a host error the runners raise as a catchable exception (ADR-0126 D3). The host
+/// writes it, followed by `code`, U+0001 and the detail, as the content type of a refused
+/// script-frame `get-bytes`.
+pub(crate) const HOST_ERROR_TAG: &str = "\u{1}restact-host-error\u{1}";
+
+/// The heap a frame's verb runs in: `Some` for a source-language deployment (one with a
+/// `source_sha256`), `None` for a compiled or native verb.
+pub(crate) fn script_heap_for(source_sha256: Option<&str>) -> Option<usize> {
+    source_sha256.map(|_| SCRIPT_HEAP_BYTES)
+}
+
 /// Cap on the source bytes a runtime parses at upload (sec-F1) — far below the
 /// wasm `MAX_MODULE_BYTES`, since a single verb script is small.
 pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
-/// Tight budget for compile-only validation, so a pathological parser is bounded
-/// well below the run-time limits (sec-F1 / perf-F5).
-pub(crate) const VALIDATE_LIMITS: Limits =
-    Limits { fuel: 50_000_000, memory_bytes: 64 * 1024 * 1024, wall_clock_ms: 1000 };
+/// Fuel per source byte granted to compile-only validation: 2x Python's measured ~2700
+/// fuel/byte, so a valid source up to [`MAX_SOURCE_BYTES`] is never rejected for CPU
+/// (restact#491, ADR-0123).
+pub(crate) const VALIDATE_FUEL_PER_BYTE: u64 = 5500;
+
+/// The default `RESTACT_SOURCE_VALIDATE_WALL_MS` (restact#491, ADR-0123).
+pub(crate) const DEFAULT_SOURCE_VALIDATE_WALL_MS: u64 = 5000;
+/// The floor of `RESTACT_SOURCE_VALIDATE_WALL_MS`.
+pub(crate) const MIN_SOURCE_VALIDATE_WALL_MS: u64 = 100;
+
+/// Budget for compile-only validation, so a pathological parser is bounded well below
+/// the run-time limits (sec-F1 / perf-F5). Fuel derives from the source cap; the wall
+/// window here is the default, the executor substitutes the operator's
+/// `RESTACT_SOURCE_VALIDATE_WALL_MS` (never uploader-set).
+pub(crate) const VALIDATE_LIMITS: Limits = Limits {
+    fuel: MAX_SOURCE_BYTES as u64 * VALIDATE_FUEL_PER_BYTE,
+    memory_bytes: 64 * 1024 * 1024,
+    wall_clock_ms: DEFAULT_SOURCE_VALIDATE_WALL_MS,
+};
+
+/// Resolve `RESTACT_SOURCE_VALIDATE_WALL_MS` against the effective
+/// `RESTACT_MAX_VERB_WALL_MS`. Unset or empty: the default, clamped to the max wall so
+/// lowering the max alone never refuses boot. Set: must be an integer in
+/// `100..=max_verb_wall_ms`, else an error naming the variable (the caller refuses boot).
+pub(crate) fn resolve_source_validate_wall_ms(raw: Option<&str>, max_verb_wall_ms: u64) -> Result<u64, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_SOURCE_VALIDATE_WALL_MS.min(max_verb_wall_ms).max(MIN_SOURCE_VALIDATE_WALL_MS)),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if (MIN_SOURCE_VALIDATE_WALL_MS..=max_verb_wall_ms).contains(&n) => Ok(n),
+            _ => Err(format!(
+                "RESTACT_SOURCE_VALIDATE_WALL_MS must be an integer in {MIN_SOURCE_VALIDATE_WALL_MS}..={max_verb_wall_ms} (the effective RESTACT_MAX_VERB_WALL_MS), got '{v}'"
+            )),
+        },
+    }
+}
 
 /// Cheap check that `bytes` begin a wasm *component* (layer byte `0x01` at offset
 /// 6), not a core module (`0x00`). Used to detect a pre-ADR-0024 core-module
@@ -44,6 +90,33 @@ pub(crate) fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// restact#491: the validation fuel budget derives from the source cap, so a valid
+    /// source up to `MAX_SOURCE_BYTES` is never rejected for CPU (JS failed above ~50 KiB
+    /// and Python above ~18 KiB under the old fixed 50M). 5500 fuel/byte is 2x Python's
+    /// measured ~2700.
+    #[test]
+    fn validate_fuel_covers_a_max_size_source() {
+        // Independent literals, not the constants under test: the cap is 256 KiB and the
+        // budget must cover 5500 fuel/byte of it (256 * 1024 * 5500 = 1_441_792_000).
+        let (cap, fuel) = std::hint::black_box((MAX_SOURCE_BYTES, VALIDATE_LIMITS.fuel));
+        assert_eq!(cap, 262_144);
+        assert!(fuel >= 1_441_792_000, "validation fuel {fuel} must cover a max-size source");
+    }
+
+    #[test]
+    fn source_validate_wall_resolution() {
+        assert_eq!(resolve_source_validate_wall_ms(None, 30_000), Ok(5000));
+        assert_eq!(resolve_source_validate_wall_ms(Some(""), 30_000), Ok(5000));
+        assert_eq!(resolve_source_validate_wall_ms(None, 1000), Ok(1000), "default clamps to a lowered max wall");
+        assert_eq!(resolve_source_validate_wall_ms(Some("100"), 30_000), Ok(100));
+        assert_eq!(resolve_source_validate_wall_ms(Some("30000"), 30_000), Ok(30_000));
+        for bad in ["99", "0", "abc", "-5", "30001", "1.5"] {
+            let e = resolve_source_validate_wall_ms(Some(bad), 30_000).unwrap_err();
+            assert!(e.contains("RESTACT_SOURCE_VALIDATE_WALL_MS"), "{e}");
+        }
+        assert!(resolve_source_validate_wall_ms(Some("5000"), 1000).is_err(), "explicit value above a lowered max wall");
+    }
 
     /// Pin the host side of the cross-crate frame contract (ADR-0024). The runner
     /// has the mirror `parse_frame` unit test; this asserts the exact bytes the
@@ -94,5 +167,57 @@ mod tests {
         assert!(!looks_like_component(&[0x00, 0x61, 0x73, 0x6d]));
         assert!(!looks_like_component(b"not wasm!"));
         assert!(!looks_like_component(&[]));
+    }
+
+    /// ADR-0126 D5: the script heap is decided in one place (the host), and both runners must
+    /// size their heap to it, or the quarter-of-the-heap read cap no longer protects what it
+    /// says it protects. Runner sources are read as text (test code only): each must name a
+    /// `SCRIPT_HEAP_BYTES` constant equal to the host's, and spell the host-error tag the host
+    /// writes into a refusal.
+    #[test]
+    fn both_runners_pin_the_host_script_heap_and_host_error_tag() {
+        const JS: &str = include_str!("../../../examples/js-runner/src/lib.rs");
+        const PY: &str = include_str!("../../../examples/py-runner/src/lib.rs");
+
+        // `const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;` -> the product of the literals.
+        fn heap_of(src: &str, who: &str) -> usize {
+            let line = src
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("const SCRIPT_HEAP_BYTES") || l.starts_with("pub const SCRIPT_HEAP_BYTES"))
+                .unwrap_or_else(|| panic!("{who} must define `const SCRIPT_HEAP_BYTES` (ADR-0126 D5)"));
+            let rhs = line.split_once('=').expect("const has a value").1.trim().trim_end_matches(';');
+            rhs.split('*')
+                .map(|t| t.trim().replace('_', "").parse::<usize>().unwrap_or_else(|_| panic!("{who}: `{rhs}`")))
+                .product()
+        }
+
+        assert_eq!(SCRIPT_HEAP_BYTES, 24 * 1024 * 1024, "the heap both runners are built around");
+        assert_eq!(heap_of(JS, "the js-runner"), SCRIPT_HEAP_BYTES, "js-runner heap drifted from the host");
+        assert_eq!(heap_of(PY, "the py-runner"), SCRIPT_HEAP_BYTES, "py-runner heap drifted from the host");
+
+        // The production declarations and call sites, matched whole so a runner's own test
+        // module cannot satisfy the pin.
+        assert_eq!(HOST_ERROR_TAG, "\u{1}restact-host-error\u{1}");
+        let decl = format!("const HOST_ERR_TAG: &str = \"{}\";", HOST_ERROR_TAG.replace('\u{1}', "\\u{1}"));
+        let has_line = |src: &str, want: &str| src.lines().any(|l| l.trim() == want);
+        assert!(has_line(JS, &decl), "js-runner must declare the host-error tag as the host spells it");
+        assert!(has_line(PY, &decl), "py-runner must declare the host-error tag as the host spells it");
+        assert!(
+            JS.lines().any(|l| l.trim().starts_with("rt.set_memory_limit(SCRIPT_HEAP_BYTES);")),
+            "js-runner must size the QuickJS heap with SCRIPT_HEAP_BYTES"
+        );
+        assert!(
+            PY.contains("ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES)"),
+            "py-runner must size the monty heap with SCRIPT_HEAP_BYTES"
+        );
+    }
+
+    /// ADR-0126 D2: only a source-language verb (one with a `source_sha256`) runs in a runner, so
+    /// only its frame carries the heap the read cap derives from; a compiled verb's frame has none.
+    #[test]
+    fn only_a_source_verb_frame_gets_a_script_heap() {
+        assert_eq!(script_heap_for(Some("0123abcd")), Some(SCRIPT_HEAP_BYTES));
+        assert_eq!(script_heap_for(None), None);
     }
 }

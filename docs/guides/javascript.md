@@ -69,7 +69,7 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text, and the output is always text: for binary payloads, use a [Rust verb](rust.md).
+A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
 
 Replace the source with `PUT …/code`. The route stays and the code changes:
 
@@ -143,7 +143,17 @@ The `obj` object has these methods:
 | `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise. |
 | `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
 | `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
+| `obj.getBytes()`, `obj.getBytesAt(path)` | The binary value of the bound or another object as `{contentType, data}` with `data` a `Uint8Array`, or `undefined` when there is none. |
 | `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
+
+A value over 6 MiB (a quarter of the script heap) throws an error whose message carries `memory-limit`; read it from a [Rust verb](rust.md). A verb can return a `Uint8Array` or `ArrayBuffer` and the response body is those bytes:
+
+```js
+function invoke(input) {
+  const img = obj.getBytes();
+  return img ? img.data : "";
+}
+```
 
 ## Read the caller
 
@@ -251,7 +261,7 @@ function invoke(input) {
 | Available | Not available |
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem |
-| `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
+| `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
 | Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
 
 Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB.
@@ -261,6 +271,12 @@ Every invocation runs under per-request limits, which discovery reports under `d
 - Wall-clock overruns are `408`; memory overruns at the sandbox level are `507`.
 
 Source is parsed on every invocation, so keep hot scripts small. The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
+
+## Editor completion and type checks
+
+The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
+
+The file declares what the runner exposes through the host. It does not declare `atob`, `btoa`, `performance` or `queueMicrotask`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration.
 
 ## Next steps
 

@@ -35,7 +35,7 @@ Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE
 with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "../wit"`); Wasmtime
 only links the imports a component actually declares, so deny-by-default falls out of the linker
 for free. The WIT contract lives in `wit/` and is **not indexed by graft**: `wit/world.wit`
-(`rest-act:plugin@0.1.0`) is frozen (no interface, world, type or function changes; ADR-0116), and new capabilities are added additively in
+(`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need Chris's approval; ADR-0116), and new capabilities are added additively in
 sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
 
 The engine's entry points are `invoke_core` (execute-policy check against the real caller, the

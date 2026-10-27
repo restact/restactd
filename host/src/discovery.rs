@@ -50,9 +50,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "code-management",
         "conditional-requests",
         // Guaranteed atomic single-resource conditional writes (ADR-0061): the
-        // reference host evaluates a data-plane `If-Match` INSIDE the object's write
-        // lock, so the check and the write are one compare-and-swap — at most one of
-        // two racing conditional writers succeeds, the other gets 412. This is
+        // reference host evaluates a data-plane `If-Match` and `If-None-Match` (so
+        // `If-None-Match: *` create-only too) INSIDE the object's write lock, after
+        // the write-authority check, so the check and the write are one
+        // compare-and-swap — at most one of two racing conditional writers succeeds,
+        // the other gets 412. This is
         // STRONGER than the base `conditional` level's best-effort precondition
         // (which permits last-writer-wins); a client may rely on lost-update-free
         // optimistic concurrency only when this token is present. Unconditional here
@@ -96,7 +98,6 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // verb may READ a stored binary object value (e.g. a read-time media transform).
         // A separate token because a component importing it can't link on an older host.
         "object-binary",
-        "object-binding",
         // Object-level authorization policy + opt-in value inheritance (ADR-0031);
         // all ship unconditionally. `object-policy-read` adds the manage-gated
         // `$policy` read-back channel (`GET /v1/<obj>?meta=policy`).
@@ -104,13 +105,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-policy-read",
         "property-inheritance",
         "caller-identity",
-        // `identity.groups()` — added to the identity interface post-freeze
+        // `identity.groups()` — added to the identity interface later
         // (ADR-0027 addendum). A separate token because a component importing
         // `groups` cannot link on an older host that only has the original five.
         "caller-groups",
         // `identity.invoker()` — the frame originator of an authority-switched
         // invocation, under a deploy-time grant (ADR-0084). Also added to the
-        // identity interface post-freeze, so a component importing `invoker`
+        // identity interface later, so a component importing `invoker`
         // cannot link on an older host — the token says the server implements
         // the METHOD at all; the per-verb `?invoker=1` grant (descriptor field
         // `invoker: true`) separately says THIS verb may read a value through
@@ -168,6 +169,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if !langs.is_empty() {
         features.push("source-languages");
     }
+    // A coupled binding mode (`auto-create` / `strict`) is in effect: deploying a verb
+    // relates to its object's existence and `DELETE` cascades. Not under `implicit`.
+    if state.object_binding != crate::policy::ObjectBinding::Implicit {
+        features.push("object-binding");
+    }
     // Accessor verbs + bare-path CRUD dispatch (ADR-0031), advertised only when the
     // server actually dispatches (RESTACT_ACCESSOR_DISPATCH); the reserved accessor
     // names are always validated at deploy regardless.
@@ -189,8 +195,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // Event subscriptions / SSE (ADR-0039): a guest publishes via the gated `event`
     // capability and clients tail a topic over Server-Sent Events. Independently
     // suppressible so the optional-feature contract is provable.
-    let disabled = |k: &str| std::env::var(k).map(|v| v == "1" || v == "true").unwrap_or(false);
-    if !disabled("RESTACT_DISABLE_EVENTS") {
+    if state.events_enabled {
         features.push("event-subscriptions");
         // Verb subscriptions (ADR-0045): a registered resource binding a topic to
         // a target action, fired under registrant authority. Distinct from the
@@ -208,7 +213,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // rides the event bus, so without eventing there is nothing to scope.
         // Withheld entirely until BOTH halves are implemented, per the ADR's own
         // "one token" text; this host now implements both.
-        features.push("targeted-invalidation");
+        // Withheld under process isolation: the worker's reads never reach the
+        // parent, so the read-set would always be empty.
+        if !state.process_isolation {
+            features.push("targeted-invalidation");
+        }
     }
     // Server schedules (ADR-0045): a registered resource binding an interval to a
     // target action. Its own kill switch.

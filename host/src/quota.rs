@@ -98,6 +98,9 @@ impl QuotaHit {
 pub trait QuotaStore: Send + Sync {
     /// Current cumulative `(fuel, calls)` for `tenant` (`(0, 0)` if none / on error).
     fn usage(&self, tenant: &str) -> (u64, u64);
+    /// Current cumulative `(fuel, calls)` for every tenant in `tenants`, in ONE round trip.
+    /// A tenant with no usage (or any tenant, on error) is simply absent from the map.
+    fn usage_many(&self, tenants: &[String]) -> HashMap<String, (u64, u64)>;
     /// Record one invocation's `fuel` + a call against `tenant`.
     fn debit(&self, tenant: &str, fuel: u64);
     /// Seconds until `tenant`'s accounting window rolls over (ADR-0057). Only
@@ -156,6 +159,30 @@ pub struct Quotas {
     usage: Mutex<HashMap<String, Usage>>,
     /// Cross-node ledger (ADR-0050): `Some` on the PostgreSQL backend, else `None`.
     backend: Option<Arc<dyn QuotaStore>>,
+    /// Set only inside a process-isolation worker: each hook registrant's remaining allowance
+    /// as the parent saw it, and the hook usage this worker accrued for the parent to debit.
+    worker_hooks: Option<WorkerHooks>,
+}
+
+/// What a lifecycle-hook registrant may still spend before the parent's caps refuse them:
+/// remaining fuel and remaining calls, `None` for a dimension that has no cap.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HookAllowance {
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<u64>,
+}
+
+/// A worker's view of lifecycle-hook metering. The worker holds no caps of its own, so the
+/// parent hands it each registrant's remaining allowance (`None`: no caps are configured) and
+/// takes back one `(registrant, fuel)` entry per hook that ran, to debit on its own ledger. A
+/// hook runs only while the registrant's usage in this invocation is below the allowance, the
+/// same `>=` test the parent's cap check applies; a registrant the parent did not list is refused.
+struct WorkerHooks {
+    allowance: Option<HashMap<String, HookAllowance>>,
+    usage: Mutex<Vec<(String, u64)>>,
 }
 
 impl Quotas {
@@ -173,7 +200,98 @@ impl Quotas {
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
+    }
+
+    /// The ledger of a process-isolation worker: no caps, no tally, but its hooks are gated on
+    /// the parent's `allowance` and their usage is recorded for the parent
+    /// ([`Self::take_hook_usage`]).
+    pub fn for_worker(allowance: Option<Vec<HookAllowance>>) -> Self {
+        let allowance =
+            allowance.map(|v| v.into_iter().map(|a| (a.owner.clone(), a)).collect());
+        Self {
+            worker_hooks: Some(WorkerHooks { allowance, usage: Mutex::new(Vec::new()) }),
+            ..Self::from_env()
+        }
+    }
+
+    /// Would a lifecycle hook registered by `owner` be refused for being over quota? In a worker
+    /// this counts what the registrant's hooks already spent in this invocation against the
+    /// allowance the parent sent, so a registrant who crosses the cap mid-invocation gets no
+    /// further hook compute.
+    pub fn hook_refused(&self, owner: &str) -> bool {
+        match &self.worker_hooks {
+            Some(WorkerHooks { allowance: None, .. }) => false,
+            Some(WorkerHooks { allowance: Some(map), usage }) => match map.get(owner) {
+                None => true,
+                Some(HookAllowance { fuel, calls, .. }) => {
+                    let u = usage.lock_safe();
+                    let (spent, n) = u
+                        .iter()
+                        .filter(|(o, _)| o == owner)
+                        .fold((0u64, 0u64), |(f, n), (_, x)| (f.saturating_add(*x), n + 1));
+                    fuel.is_some_and(|m| spent >= m) || calls.is_some_and(|m| n >= m)
+                }
+            },
+            None => self.is_exceeded(owner),
+        }
+    }
+
+    /// Each registrant's remaining allowance, for a worker. `None` when no fuel or calls cap is
+    /// configured (nothing to gate, and `owners` is never called). Otherwise every registrant's
+    /// usage is read in one batched call.
+    pub fn hook_allowances(
+        &self,
+        owners: impl FnOnce() -> std::collections::HashSet<String>,
+    ) -> Option<Vec<HookAllowance>> {
+        if !self.enabled() {
+            return None;
+        }
+        let owners: Vec<String> = owners().into_iter().collect();
+        if owners.is_empty() {
+            return Some(Vec::new());
+        }
+        let used: HashMap<String, (u64, u64)> = match &self.backend {
+            Some(b) => b.usage_many(&owners),
+            None => {
+                let tally = self.usage.lock_safe();
+                owners
+                    .iter()
+                    .filter_map(|o| {
+                        let cur = tally.get(o).copied()?;
+                        Some((o.clone(), if self.expired(&cur) { (0, 0) } else { (cur.fuel, cur.calls) }))
+                    })
+                    .collect()
+            }
+        };
+        Some(
+            owners
+                .into_iter()
+                .map(|owner| {
+                    let (fuel, calls) = used.get(&owner).copied().unwrap_or((0, 0));
+                    HookAllowance {
+                        fuel: self.max_fuel.map(|m| m.saturating_sub(fuel)),
+                        calls: self.max_calls.map(|m| m.saturating_sub(calls)),
+                        owner,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Charge one lifecycle hook's compute to its registrant: against this ledger in the host
+    /// process, or recorded for the parent to debit when running in a worker.
+    pub fn debit_hook(&self, owner: &str, fuel: u64) {
+        match &self.worker_hooks {
+            Some(w) => w.usage.lock_safe().push((owner.to_string(), fuel)),
+            None => self.debit(owner, fuel),
+        }
+    }
+
+    /// The hook usage a worker recorded, drained.
+    pub fn take_hook_usage(&self) -> Vec<(String, u64)> {
+        self.worker_hooks.as_ref().map(|w| std::mem::take(&mut *w.usage.lock_safe())).unwrap_or_default()
     }
 
     /// One startup line echoing the resolved quota posture, plus a warning when
@@ -239,6 +357,7 @@ impl Quotas {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 
@@ -445,6 +564,7 @@ mod tests {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 
@@ -489,6 +609,51 @@ mod tests {
         assert!(q.egress_exceeded("alice").is_some());
     }
 
+    #[test]
+    fn worker_ledger_gates_hooks_on_the_remaining_allowance_and_records_usage_for_the_parent() {
+        let allow = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel, calls };
+        let q = Quotas::for_worker(Some(vec![
+            allow("bob", Some(0), None),
+            allow("alice", Some(10), None),
+            allow("dan", None, Some(2)),
+        ]));
+        assert!(q.hook_refused("bob"), "no allowance left: refused from the start");
+        assert!(!q.hook_refused("alice"));
+        assert!(q.hook_refused("nobody"), "a registrant the parent did not list is refused");
+        q.debit_hook("alice", 7);
+        assert!(!q.hook_refused("alice"), "7 of 10 spent");
+        q.debit_hook("alice", 3);
+        assert!(q.hook_refused("alice"), "the allowance is reached: the same >= test the caps use");
+        q.debit_hook("dan", 1);
+        assert!(!q.hook_refused("dan"));
+        q.debit_hook("dan", 1);
+        assert!(q.hook_refused("dan"), "calls allowance reached");
+        assert!(!Quotas::for_worker(None).hook_refused("anyone"), "no caps: nothing is gated");
+        let q = Quotas::for_worker(Some(vec![allow("alice", Some(10), None)]));
+        q.debit_hook("alice", 7);
+        q.debit_hook("alice", 3);
+        assert_eq!(q.take_hook_usage(), vec![("alice".to_string(), 7), ("alice".to_string(), 3)]);
+        assert!(q.take_hook_usage().is_empty());
+        // In the host process the same call debits the real ledger.
+        let host = Quotas::for_test(Some(10), None);
+        host.debit_hook("carol", 10);
+        assert!(host.hook_refused("carol"));
+    }
+
+    #[test]
+    fn hook_allowances_are_the_remainder_and_are_skipped_without_a_cap() {
+        let owners = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<std::collections::HashSet<_>>();
+        let uncapped = Quotas::for_test(None, None);
+        assert!(uncapped.hook_allowances(|| unreachable!("no cap: the registry is not scanned")).is_none());
+        let q = Quotas::for_test(Some(100), Some(3));
+        q.debit("bob", 60);
+        q.debit("carol", 500);
+        let mut got = q.hook_allowances(|| owners(&["bob", "carol", "dan"])).unwrap();
+        got.sort_by(|a, b| a.owner.cmp(&b.owner));
+        let a = |owner: &str, fuel, calls| HookAllowance { owner: owner.into(), fuel: Some(fuel), calls: Some(calls) };
+        assert_eq!(got, vec![a("bob", 40, 2), a("carol", 0, 2), a("dan", 100, 3)]);
+    }
+
     fn quotas_storage(max_storage: Option<u64>) -> Quotas {
         Quotas {
             max_fuel: None,
@@ -500,6 +665,7 @@ mod tests {
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
+            worker_hooks: None,
         }
     }
 

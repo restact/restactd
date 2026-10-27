@@ -7,6 +7,13 @@
 
 use super::*;
 
+/// The bytes and options a rollback deploys.
+struct RollbackPlan {
+    bytes: Vec<u8>,
+    want_wasm: bool,
+    opts: DeployOptions,
+}
+
 impl WasmtimeExecutor {
     // ---- Verb-property management plane (Milestone F-1) --------------------
 
@@ -57,46 +64,62 @@ impl WasmtimeExecutor {
         self.ctx.registry.resolve(op, v).is_some_and(|dv| dv.paused)
     }
 
+    /// The options a replacement of `dv`'s code is deployed with: everything the registration
+    /// carries is preserved, and only the code (and the stamp) change.
+    fn replace_options(
+        dv: &DeployedVerb,
+        source_media_type: String,
+        deployed_by: Option<String>,
+        stamp: crate::store::StampCtx,
+    ) -> DeployOptions {
+        DeployOptions {
+            kind: dv.kind,
+            limits: dv.limits,
+            allowed_calls: dv.allowed_calls.clone(),
+            source_media_type,
+            policy: dv.policy.clone(),
+            grant_compose: dv.granted_compose,
+            grant_data: dv.granted_data,
+            grant_event: dv.granted_event,
+            grant_llm: dv.granted_llm,
+            produces: dv.produces.clone(),
+            description: dv.description.clone(),
+            runs_as_owner: dv.runs_as_owner,
+            invoker_grant: dv.invoker_grant,
+            paused: false,
+            deployed_by,
+            stamp,
+        }
+    }
+
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
     /// policy/grant. Returns None if the verb does not exist. `deployed_by`
     /// (ADR-0089) is the identity performing THIS replace call — recorded only
     /// if the code actually changed (see `DeploymentRecord::apply_history`).
+    /// `hint` is a [`Self::prepare_replace`] result computed ahead of the caller's locks;
+    /// it is used only if the registration still matches what it was computed from.
     pub fn replace_code(
         &self,
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
-        Some(self.deploy(
-            route,
-            wasm,
-            DeployOptions {
-                kind: dv.kind,
-                limits: dv.limits,
-                allowed_calls: dv.allowed_calls.clone(),
-                source_media_type: dv.source_media_type.clone(),
-                policy: dv.policy.clone(),
-                grant_compose: dv.granted_compose,
-                grant_data: dv.granted_data,
-                grant_event: dv.granted_event,
-                grant_llm: dv.granted_llm,
-                produces: dv.produces.clone(),
-                description: dv.description.clone(),
-                runs_as_owner: dv.runs_as_owner,
-                invoker_grant: dv.invoker_grant,
-                paused: false,
-                deployed_by,
-                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
-            },
-        ))
+        let opts = Self::replace_options(
+            &dv,
+            dv.source_media_type.clone(),
+            deployed_by,
+            crate::store::StampCtx { via, rollback_of: None },
+        );
+        Some(self.deploy_hinted(route, wasm, true, opts, hint))
     }
 
     /// Replace a source-language verb's source (ADR-0024), preserving its
     /// kind/limits/policy/grants and binding to the runtime for `media_type`.
-    /// None if the verb does not exist. `deployed_by` — see `replace_code`.
+    /// None if the verb does not exist. `deployed_by` and `hint` — see `replace_code`.
     pub fn replace_source(
         &self,
         route: &str,
@@ -104,31 +127,61 @@ impl WasmtimeExecutor {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
-        Some(self.deploy_source(
-            route,
-            source,
-            DeployOptions {
-                kind: dv.kind,
-                limits: dv.limits,
-                allowed_calls: dv.allowed_calls.clone(),
-                source_media_type: media_type.to_string(),
-                policy: dv.policy.clone(),
-                grant_compose: dv.granted_compose,
-                grant_data: dv.granted_data,
-                grant_event: dv.granted_event,
-                grant_llm: dv.granted_llm,
-                produces: dv.produces.clone(),
-                description: dv.description.clone(),
-                runs_as_owner: dv.runs_as_owner,
-                invoker_grant: dv.invoker_grant,
-                paused: false,
-                deployed_by,
-                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
-            },
-        ))
+        let opts = Self::replace_options(
+            &dv,
+            media_type.to_string(),
+            deployed_by,
+            crate::store::StampCtx { via, rollback_of: None },
+        );
+        Some(self.deploy_hinted(route, source, false, opts, hint))
+    }
+
+    /// The commit half of a replacement: prepare unless `hint` still applies, then commit.
+    fn deploy_hinted(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: DeployOptions,
+        hint: Option<PreparedReplace>,
+    ) -> std::result::Result<DeployInfo, DeployError> {
+        let prepared = self.prepared_or_fresh(route, bytes, want_wasm, &opts, hint)?;
+        self.commit_deploy(route, bytes, prepared, opts)
+    }
+
+    /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
+    /// slow half runs outside them. `media_type` is `None` for a wasm component, else the
+    /// source language. `None` when the verb does not exist.
+    pub fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace> {
+        let (op, v) = split_route(route);
+        let dv = self.ctx.registry.resolve(op, v)?;
+        let opts = Self::replace_options(
+            &dv,
+            media_type.map_or_else(|| dv.source_media_type.clone(), str::to_string),
+            None,
+            crate::store::StampCtx { via: None, rollback_of: None },
+        );
+        Some(self.prepare_for_replace(route, bytes, media_type.is_none(), &opts))
+    }
+
+    /// [`Self::prepare_replace`] for a rollback to the history entry the hash triple names.
+    /// `None` when the verb or the target cannot be resolved; the rollback itself then reports
+    /// why.
+    pub fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<PreparedReplace> {
+        let plan = self
+            .rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, None, None)?
+            .ok()?;
+        Some(self.prepare_for_replace(route, &plan.bytes, plan.want_wasm, &plan.opts))
     }
 
     /// Replace a verb's policy, preserving its code/kind/limits/grant. Returns
@@ -161,8 +214,11 @@ impl WasmtimeExecutor {
                 Ok(Some(b)) => b,
                 _ => return Some(Err(DeployError::Io("source blob missing".into()))),
             };
+            // Bound to the runner this verb's record already names, so a verb on a
+            // withdrawn tier stays manageable.
+            let bound = ScriptRuntime { sha256: dv.sha256.clone(), imports: dv.imports.clone() };
             return Some(
-                self.deploy_source(
+                self.deploy_source_bound(
                     route,
                     &source,
                     DeployOptions {
@@ -183,6 +239,7 @@ impl WasmtimeExecutor {
                         deployed_by,
                         stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
+                    Some(bound),
                 )
                 .map(|_| ()),
             );
@@ -245,6 +302,7 @@ impl WasmtimeExecutor {
     /// policy/grants exactly as `replace_code`/`replace_source` do — rollback
     /// rebinds code and nothing else (D5); it is never a policy or ownership
     /// channel. `deployed_by` is the caller performing the rollback.
+    #[allow(clippy::too_many_arguments)]
     pub fn rollback(
         &self,
         route: &str,
@@ -253,7 +311,26 @@ impl WasmtimeExecutor {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
+        let plan = match self.rollback_plan(route, target_sha256, target_source_sha256, target_source_media_type, deployed_by, via)? {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(self.deploy_hinted(route, &plan.bytes, plan.want_wasm, plan.opts, hint))
+    }
+
+    /// What a rollback to the named history entry deploys: the target's bytes and the options
+    /// of the CURRENTLY registered verb. `None` when the verb does not exist.
+    fn rollback_plan(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+        deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<std::result::Result<RollbackPlan, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
@@ -275,28 +352,8 @@ impl WasmtimeExecutor {
                 )))
             }
         };
-        let base_opts = |source_media_type: String| DeployOptions {
-            kind: dv.kind,
-            limits: dv.limits,
-            allowed_calls: dv.allowed_calls.clone(),
-            source_media_type,
-            policy: dv.policy.clone(),
-            grant_compose: dv.granted_compose,
-            grant_data: dv.granted_data,
-            grant_event: dv.granted_event,
-            grant_llm: dv.granted_llm,
-            produces: dv.produces.clone(),
-            description: dv.description.clone(),
-            runs_as_owner: dv.runs_as_owner,
-            invoker_grant: dv.invoker_grant,
-            paused: false,
-            deployed_by: deployed_by.clone(),
-            // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
-            stamp: crate::store::StampCtx {
-                via: via.clone(),
-                rollback_of: Some(target.delegation.version.clone()),
-            },
-        };
+        // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
+        let stamp = crate::store::StampCtx { via, rollback_of: Some(target.delegation.version.clone()) };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
             // CURRENT runner for its media type — never resurrect the prior
@@ -321,7 +378,8 @@ impl WasmtimeExecutor {
             };
             let media_type =
                 target.source_media_type.clone().unwrap_or_else(|| dv.source_media_type.clone());
-            Some(self.deploy_source(route, &source, base_opts(media_type)))
+            let opts = Self::replace_options(&dv, media_type, deployed_by, stamp);
+            Some(Ok(RollbackPlan { bytes: source, want_wasm: false, opts }))
         } else {
             // Wasm verb: rebind `code` to the prior blob. `get_blob` re-verifies
             // the content address on read, so a corrupted/missing blob fails
@@ -343,7 +401,8 @@ impl WasmtimeExecutor {
             // when the live verb is presently source-backed (PR #71 review item
             // 9) and would otherwise leave `source_sha256: None` paired with a
             // leftover `"text/javascript"`-style media type.
-            Some(self.deploy(route, &bytes, base_opts("application/wasm".to_string())))
+            let opts = Self::replace_options(&dv, "application/wasm".to_string(), deployed_by, stamp);
+            Some(Ok(RollbackPlan { bytes, want_wasm: true, opts }))
         }
     }
 
@@ -506,6 +565,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.descriptors()
     }
 
+    /// The content hash of the runner registered for `media_type`, if any.
+    #[cfg(test)]
+    pub(crate) fn script_runner_sha(&self, media_type: &str) -> Option<String> {
+        self.ctx.script_runtime(media_type).map(|r| r.sha256)
+    }
+
     /// Registered source-language media types (ADR-0024), sorted. Empty if no
     /// interpreter runtime is built/registered.
     pub fn script_languages(&self) -> Vec<String> {
@@ -540,6 +605,22 @@ impl WasmtimeExecutor {
     pub fn resolve_produces(&self, route: &str) -> Option<String> {
         let (object_path, verb) = split_route(route);
         self.ctx.registry.resolve(object_path, verb).and_then(|dv| dv.produces.clone())
+    }
+
+    /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
+    /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
+    pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
+        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+    }
+
+    /// Every registrant of a deployed lifecycle hook.
+    pub fn hook_owners(&self) -> std::collections::HashSet<String> {
+        self.ctx.registry.hook_owners()
+    }
+
+    /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).
+    pub fn take_hook_usage(&self) -> Vec<(String, u64)> {
+        self.ctx.quotas.take_hook_usage()
     }
 
     /// Per-tenant quota check (for a backend that enforces quota out-of-band,

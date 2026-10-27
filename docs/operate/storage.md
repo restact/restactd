@@ -24,7 +24,13 @@ The store is content-addressed: verb components and binary values are kept by ha
 
 If the directory cannot be opened (not writable, or a corrupt `deployments.json`, `registrations.json` or `format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
 
-The filesystem store belongs to one host process. Do not point two nodes at the same directory; use PostgreSQL for that.
+The filesystem store belongs to one host process. The host takes an exclusive lock on `locks/data-dir.lock` in the data directory before it opens the store and holds it until it exits, so a second host on the same directory refuses to start:
+
+```text
+fatal: data directory /data is in use (restactd server, pid 812, since 1792512000)
+```
+
+The text in that file only names the holder; the lock decides. Process-isolation workers inherit the lock, so the directory stays locked until the last worker of a killed host has exited. If the filesystem cannot lock (some network filesystems), the host logs one warning and serves without the lock, except under `RESTACT_ISOLATION=process`, where the host refuses to start. Use PostgreSQL to run more than one node.
 
 ### PostgreSQL
 
@@ -121,32 +127,118 @@ Details of process isolation:
 
 A verb that exceeds its own limit fails with `429` (fuel), `408` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
 
-## Back up
+## Backup and restore
 
-### Filesystem store
+A filesystem store is backed up by taking a snapshot: a directory that is itself a valid store root. PostgreSQL is backed up with the database's own tools. Both are covered below, along with what a snapshot leaves out and why you should only restore snapshots you trust.
 
-Enable the checkpoint endpoint and take snapshots from the host itself:
+### Filesystem store: take a snapshot
+
+`restactd checkpoint` writes a verified snapshot. It reads the same `RESTACT_*` variables as the server, so run it with the same `RESTACT_DATA_DIR`:
 
 ```sh
-RESTACT_ADMIN_CHECKPOINT=sub:ops-1 \
+restactd checkpoint
+# /var/lib/restact/snapshots/checkpoint-1792512000-0
+```
+
+The snapshot path is the only thing on stdout (`--json` prints `{"snapshot": ..., "mode": "live"|"offline", "durationMs": ...}` instead). The command checks the data directory's lock to decide how to work:
+
+- With no server running, it copies the store itself and holds the lock while it does. Nothing else writes meanwhile, so the snapshot is consistent. This needs no configuration.
+- With a server running, it asks that server to do the copy by sending `POST /admin/checkpoint` to `RESTACT_BIND`. The server must have `RESTACT_ADMIN_CHECKPOINT` set (otherwise the command exits 3), and `RESTACT_BIND` must be an IP address and port such as `127.0.0.1:8080` or `[::1]:8080`, because the bearer token is sent to exactly one address (`0.0.0.0` and `[::]` map to loopback). Under authentication the command needs a bearer token on stdin, never on the command line:
+
+```sh
+restactd token mint --sub ops --ttl 5m | restactd checkpoint --token-stdin
+```
+
+With OIDC, pipe in a token from your issuer instead. The command verifies what the server wrote before it reports success.
+
+`--out DIR` puts the snapshot in `DIR`, which must not exist yet and must not lie inside the data directory's store files. `--timeout` bounds the live request (default 15 minutes, a whole number followed by `s`, `m`, `h` or `d`). After a timeout the server still finishes the snapshot and announces it on `@host/checkpoint`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Snapshot written and verified. |
+| 1 | Failed: an I/O error, a snapshot that fails verification, a server error. |
+| 2 | Usage or configuration: a bad flag, `--out` already exists, no `RESTACT_DATA_DIR`. |
+| 3 | Not available: PostgreSQL is configured, the server has no checkpoint endpoint, or the filesystem cannot lock. |
+| 4 | The server refused the bearer token (401 or 403). |
+| 5 | A server holds the directory but nothing answers at `RESTACT_BIND`, or `--timeout` passed. |
+| 6 | Busy: another restactd command holds the directory, or the server is running a reset or another checkpoint. |
+
+You can also call the endpoint yourself, for example from a cron job on another machine. It is described under [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint). From another machine you can also use `restact admin checkpoint` once the `restact` CLI's admin commands ship.
+
+#### Interval checkpoints and retention
+
+A host can snapshot itself on a timer, with or without the HTTP endpoint:
+
+```sh
 RESTACT_CHECKPOINT_INTERVAL_SECS=3600 \
 RESTACT_CHECKPOINT_KEEP=24 \
   cargo run -p restactd --release
 ```
 
-`POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer (minimum interval 30 seconds), and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.
+`RESTACT_CHECKPOINT_INTERVAL_SECS` has a minimum of 30 seconds. `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8, `0` keeps all). The command applies the same retention when it writes into the checkpoint directory, but not when you use `--out`.
 
-A snapshot does not include `page-token.key`, the key that seals page tokens and query cursors. A restore generates a new one, which invalidates outstanding `pageToken`s and any query cursor a verb stored (nothing else). To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The key file is hard-linked into place, so the data directory must be on a filesystem that supports hard links, or the host refuses to boot.
+Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `RESTACT_CHECKPOINT_DIR` to put them elsewhere. A live snapshot is a crash-stop image of a running store, the same state the host would recover to after a crash. That directory is on the same disk as the store by default, so copy snapshots off the machine on a schedule. Two hosts must not share one `RESTACT_CHECKPOINT_DIR`: each sweeps the directory's `.partial-*` entries when it boots.
 
-Snapshots live on the same disk as the store unless you point `RESTACT_CHECKPOINT_DIR` elsewhere, so copy them off the machine on a schedule. To restore, stop the host, set `RESTACT_DATA_DIR` to a snapshot directory (or copy its contents over an emptied data directory) and start it. Details are in [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint).
+#### Copy by hand
+
+With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
+
+### Filesystem store: restore
+
+Stop the host first. `restactd restore` refuses to run while a server or another restactd command holds the data directory (exit 6).
+
+```sh
+restactd restore --from /var/lib/restact/snapshots/checkpoint-1792512000-0
+# /var/lib/restact/pre-restore-1792512100
+```
+
+The command copies the snapshot into a staging directory inside the data directory and verifies it. It checks that every file parses, that every blob matches its hash, and that every blob a deployment or object refers to is present. Only then does it move the current store aside into `pre-restore-<unix-time>` and move the snapshot's files into place. The printed path is that `pre-restore-<unix-time>` directory, which is itself a complete store, so `restactd restore --from` that path undoes the restore. The command never deletes it; remove it when you no longer need it. A snapshot that fails verification leaves the data directory untouched (exit 1).
+
+If a restore is cut off partway, the data directory holds `RESTORE-IN-PROGRESS.json` and the host refuses to start. Run `restactd restore --from` with the same snapshot again: it rolls back the interrupted run and restores afresh.
+
+`restore` creates a missing data directory, so it also restores onto a fresh volume. It refuses (exit 2) a directory that holds files that are not part of a store, so a wrong `RESTACT_DATA_DIR` is not overwritten. `--from` may not be the data directory or lie inside its store files. The same exit codes as `checkpoint` apply, minus 4 and 5.
+
+To restore by hand, stop the host and either set `RESTACT_DATA_DIR` to the snapshot directory, or empty the data directory's store files and copy the snapshot's over them. Keep the old files until the restored host answers. Because a snapshot is a valid store root, the first option works as it stands, but the host then writes into the snapshot, so copy it first if you want to keep it.
+
+Test a restore before you need it. Restore a snapshot into a scratch directory, start a host against it on another port, and check that `GET /v1` and a verb you care about answer.
+
+### Containers and Kubernetes
+
+In the image the server is the main process, so restore runs in a one-off container on the same volume while the server's container is stopped. The same goes for an offline checkpoint:
+
+```sh
+docker stop restactd
+docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshots/checkpoint-1792512000-0
+docker start restactd
+```
+
+On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 10001 (see [Run with Docker](docker.md#run-it)).
+
+### What a snapshot leaves out
+
+A snapshot holds the store: deployed verbs and their records, objects, registrations (including schedules and subscriptions) and grants. It does not hold:
+
+- `page-token.key`, the key that seals page tokens and query cursors. A restore makes a new one, so outstanding `pageToken`s and any query cursor a verb stored stop working. Nothing else depends on it. To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The data directory must support hard links, or the host refuses to boot.
+- The compile cache (`RESTACT_COMPILE_CACHE_DIR`). Verbs recompile once after a restore.
+- `locks/`, which belongs to the directory and not to its contents.
+
+JavaScript and Python verbs come back bound to the runner build recorded in their deployment record, and schedules come back with their stored last-fire time, so a schedule fires at most once to catch up.
+
+### A snapshot is authority
+
+A snapshot carries owners, `$policy` objects, grants, deployment records (with their `runs_as` and capability settings) and verb code. Restoring one trusts whoever wrote it. Verification shows that a snapshot is intact and consistent, not that it is harmless. Restore only snapshots you took yourself, and keep them where only operators can write. Restored verbs still run inside the sandbox; what their records grant is the question of trust.
 
 ### PostgreSQL
 
-The checkpoint endpoint is not available on PostgreSQL. Use the database's own tools: `pg_dump`, WAL archiving or managed snapshots. Back up the whole database; restactd keeps nothing important outside it. The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
+`restactd checkpoint` and `restactd restore` exit 3 when `RESTACT_DATABASE_URL` is set, without connecting to the database, and point here. `POST /admin/checkpoint` is also not available on PostgreSQL. Use the database's own tools: `pg_dump` and `pg_restore`, WAL archiving, or your provider's snapshots. Back up the whole database; restactd keeps nothing important outside it.
 
-### Test the restore
+```sh
+pg_dump --format=custom --file=restact.dump "$RESTACT_DATABASE_URL"
+```
 
-A backup you have not restored is a guess. Restore a snapshot into a scratch directory or database, start a host against it on another port, and check that `GET /v1` and a verb you care about answer.
+To restore, stop every restactd node first. Restore into an empty database (`pg_restore --clean --if-exists --dbname=...`), then start the nodes. A node that keeps running against a database you are restoring serves stale caches and can write into the half-restored data.
+
+The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
 
 ## Related
 

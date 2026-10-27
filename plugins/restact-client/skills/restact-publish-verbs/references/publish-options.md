@@ -51,14 +51,16 @@ not accept deployment this way, and do not retry.
 | `413` | module/source over the size cap |
 | `415` | `unsupported-language` — no runner registered for that `Content-Type` |
 | `422` | `invalid-source` — the JS/Python failed the deploy-time parse; `detail` carries the engine message + line |
+| `503` | `unavailable` + `Retry-After` — the syntax check timed out (host busy / very large source); nothing stored, the source was not judged: retry the same upload |
 
 ## Coupled binding modes (check `service.objectBinding`)
 
 - `implicit` (default only when the host has no authentication configured): verbs and object data are independent planes. An authenticated host defaults to `strict`.
 - `auto-create`: deploying onto a missing object creates an empty, caller-owned one.
 - `strict`: deploy requires the object to exist AND be owned by the deployer
-  (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to the
-  object's bound verbs.
+  (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to every
+  verb anchored at the object (bound to it, or an `{id}` pattern beneath it); all-or-nothing, `403`
+  if any is not yours to remove.
 
 ## Requesting limits sensibly
 

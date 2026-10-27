@@ -48,6 +48,18 @@ verb's `object.set`.
 
 `GET` responses carry an `ETag`. Use `If-None-Match` for caching (`304`) and
 `If-Match` for optimistic concurrency (`412` on a lost race → re-GET, re-apply).
+`PUT` with `If-None-Match: *` creates the object only if it does not exist yet (`412` if it
+does), atomically, so concurrent first-creates have one winner; on `412`, re-GET and merge.
+Both headers work the same on JSON values, binary values (the `ETag` is the content hash),
+`GET` and `DELETE`; a malformed value (unquoted tag, `*` mixed with tags, non-ASCII) is `400`.
+A caller who may read an object but not write or delete it gets `403`, never `412` or `400`. A caller
+who may not read an existing object is answered as if it were absent: `GET` and `DELETE` are the plain
+`404`, and a `PUT` to it gets the answer the same `PUT` gets at an absent path (the creation rules' `403`
+or `404` where they refuse it, then the outcome of any `If-Match` / `If-None-Match` against nothing, else
+`404` with nothing written). A `PUT` to a path with nothing stored creates
+the object, subject to the creation rules; on a readable object the caller cannot delete, `DELETE` is `403`. `If-Match: *` means "the object exists". A secrets-mount value has
+no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` is `400`; on `DELETE`
+`If-None-Match: *` against an existing value is `412`).
 
 ## Binary values (features `binary-values` / `object-binary`)
 
@@ -87,7 +99,8 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 
 `DELETE /v1/<obj>` removes the object (`$policy.delete` gated, default
 owner-only). In coupled binding modes (`service.objectBinding` = `auto-create`
-or `strict`) the delete **cascades to the object's bound verbs**.
+or `strict`) the delete **cascades to every verb anchored at the object**
+(bound to it, or an `{id}` pattern beneath it); it is all-or-nothing, `403` if any is not yours to remove.
 
 ## Accessor dispatch (check `service.accessorDispatch`)
 

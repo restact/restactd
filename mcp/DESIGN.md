@@ -156,7 +156,7 @@ special-case failure, it forwards it.
   suffixes only guarantees two runs against the *same* route set agree; adding or removing a route
   can still shift who gets `_2` versus `_3`. Accepted, not planned for a fix, since REST:ACT routes
   (not MCP tool names) are the identifier space meant to be stable across a verb's lifetime.
-- **Discovery parsing is all-or-nothing per host, per verb entry.** `discovery.rs`'s `VerbKind` is a
+- **Discovery parsing is all-or-nothing per host, per verb entry.** `cli/src/discovery.rs`'s `VerbKind` is a
   closed two-variant enum (`function`/`action`); a malformed verb entry, or a future third `kind`
   value a newer host might introduce, fails that whole host's `serde_json::from_slice` — and
   therefore that host's entire `tools/list` — rather than skipping just the one unparseable verb and
@@ -474,7 +474,7 @@ assumed from the docs:
 - **No `calls` declaration is needed for any of this.** `calls` gates the **compose** call graph
   (`compose(verb, input)`); the object-data capability (`obj.get`/`getAt`/`shape`/`shapeAt`) is a
   separate grant that a `POST /v1/modules` deploy gets **by default** — `deploy_verb`'s bridge
-  arguments have no way to send `object=deny` (see `src/host.rs`'s `post_module`, and M2's
+  arguments have no way to send `object=deny` (see `cli/src/host.rs`'s `post_module`, and M2's
   `DESIGN.md` section on `deploy_verb`'s arguments), and the host's own default is `grant_data =
   object != "deny"` (`host/src/management.rs`). So the anonymous caller this suite runs as reads the
   seeded books through the forged verb with no JWT and no extra `deploy_verb` argument —
@@ -1511,14 +1511,14 @@ verbs whose segments hold a space, `@`, `+`, `'`, `!`, `$`, `&`, non-ASCII or a 
 reachable by a per-segment percent-encoded URL. The refusal is a recorded NARROWING, kept because no
 consumer needs those characters and it is the smaller trusted surface; stackumi's own routes and the
 web UI's `ROUTE_RE` are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
-must stay refused whatever is widened: no encoding reaches them.) `route.rs` is the one builder:
+must stay refused whatever is widened: no encoding reaches them.) `cli/src/route.rs` is the one builder (`mcp/src/route.rs` wraps it in MCP errors):
 
 - `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
   `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
 - `verb_route(object, verb)` (every `object` + `verb` tool) validates and drops empty object
   segments; `invoke_route(route)` (`invoke_verb`) does the same and refuses a `/code`, `/policy`,
   `/props`, `/meta`, `/history` or `/rollback` suffix naming the dedicated tools.
-- `HostClient::verb_url` in `host.rs` is the only function that turns a verb route into a URL
+- `HostClient::verb_url` in `cli/src/host.rs` is the only function that turns a verb route into a URL
   and re-runs `check_route`, so a call site that forgot its own check still cannot reach the wire.
 - Who uses it: `deploy_verb` (a CREATE as much as a redeploy: the route rides in the POST query but
   a route that cannot be addressed afterwards is never created), `delete_verb`, `invoke_verb`,
@@ -1576,7 +1576,7 @@ refuses (`invalid_params`, nothing sent) any key but exactly those three, hints 
 `minProperties: 1`. `owner` stays one case of the same refusal, with its no-transfer wording.
 
 **Data-plane last step.** The URL parser trims leading and trailing whitespace from the whole URL,
-so `ws/a ` reached `ws/a`. `data_path` refuses it and `host.rs` re-checks (`route::check_data_url`)
+so `ws/a ` reached `ws/a`. `data_path` refuses it and `cli/src/host.rs` re-checks (`route::check_data_url`)
 on `read_object`, `put_object` and `delete_object`. A refused route at `verb_url` is a typed
 `UnsafeRoute` that `host_failure` turns into a tool error, never a JSON-RPC internal error.
 
@@ -1629,7 +1629,7 @@ misleading 400). The refusal names `application/octet-stream` and `put_object`.
 **Bounds.** `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
 checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
 what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
-and the read is abandoned the moment it passes the cap; `host.rs`'s `BlobTooLarge`). `inline: true`
+and the read is abandoned the moment it passes the cap; `cli/src/host.rs`'s `BlobTooLarge`). `inline: true`
 returns `base64` (standard alphabet, padded) and writes nothing, for at most 64 KiB; `file` stays
 required by the schema and is ignored. The host's own 413 on an upload is a tool error carrying
 the problem.
@@ -1637,7 +1637,7 @@ the problem.
 **Object path.** Every blob path goes through `route::check_blob_path`: all of `data_path`'s rules
 (facet characters, `%`, `\`, control characters, dot segments, edge whitespace) plus interior
 whitespace and any non-ASCII character, because the URL layer would percent-encode them into a
-spelling the caller never checked. `host.rs` re-runs it, so a call site that forgot cannot reach the
+spelling the caller never checked. `cli/src/host.rs` re-runs it, so a call site that forgot cannot reach the
 wire. This is a recorded narrowing like D24's.
 
 **Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
@@ -1652,7 +1652,7 @@ Five tools: `create_schedule {target, intervalSeconds}` (`POST /v1/schedules`),
 `delete_registration {id, kind}` (`DELETE /v1/{schedules|subscriptions}/<id>`) and
 `get_operation {id}` (`GET /operations/<id>`). The three writes need
 `RESTACT_MCP_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
-only the host feature. Bodies live in `registrations.rs`; `host.rs`'s `registry_request` is the one
+only the host feature. Bodies live in `registrations.rs`; `cli/src/host.rs`'s `registry_request` is the one
 transport call, and every path is a fixed prefix plus a checked piece, so a refusal sends nothing
 (at most the discovery fetch).
 

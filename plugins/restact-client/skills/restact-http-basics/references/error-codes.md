@@ -15,16 +15,16 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `403` | `delegation-bound` | the credential is bound by delegation: a sub-token or delegated token calling the grants API, the exchange or sub-token minting, or the actor of a live grant it has exchanged creating/renewing a grant or minting a sub-token; or a delegated request outside its grant (read-only grant + write) | use the subject's own ordinary credential; or widen the grant (`PATCH /v1/tokens/grants/{id}`) |
 | `403` | `forbidden` | the `Host` is not one the server serves (`RESTACT_ALLOWED_HOSTS`), or a browser cross-origin unsafe request / `/mcp` request from an unlisted origin (ADR-0117); the detail names the variable | call by a listed name; non-browser clients send no `Origin` and are unaffected |
 | `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `discover.sh`; check whose token you're using |
-| `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, or POST/DELETE on a plain data object | switch method; functions=GET, actions=POST |
+| `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, POST on a plain data object, or PATCH on one without an accessor | switch method (the `Allow` header lists the valid ones); functions=GET, actions=POST |
 | `408` | — | wall-clock limit hit mid-invocation | optimize the verb or raise `?wall_ms=` (server-clamped) |
 | `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
-| `412` | — | `If-Match` precondition failed (someone else wrote) | re-GET, re-apply, retry with the fresh ETag |
+| `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
 | `413` | — | module/input/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
 | `501` | — | feature not supported by this host (or disabled: schedules/subscriptions off) | gate on `service.features` before using an optional feature |
-| `503` | — | at capacity (e.g. SSE stream cap) | retry with backoff |
+| `503` | `unavailable` | at capacity (e.g. SSE stream cap), or a source upload's syntax check timed out (`Retry-After`; nothing stored, source not judged) | retry with backoff; do not rewrite the source |
 | `507` | — | verb exceeded its memory limit | reduce memory use or raise `?mem_mb=` (server-clamped) |
 | `508` | — | composition cycle / depth / fan-out exceeded | break the cycle; check the declared call graph |
 

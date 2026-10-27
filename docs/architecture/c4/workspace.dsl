@@ -53,6 +53,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     checkpoint = component "checkpoint" "Durable checkpoints." "Rust module" "Component"
                     cli = component "cli" "Command line for the stock restactd binary." "Rust module" "Component"
                     compile_cache = component "compile_cache" "The host-owned, HMAC-verified compile cache." "Rust module" "Component"
+                    datadir_lock = component "datadir_lock" "One server per data directory." "Rust module" "Component"
                     delegation = component "delegation" "The delegation record that rides beside a delegated principal." "Rust module" "Component"
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
@@ -64,6 +65,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     oidc = component "oidc" "Generic OIDC / JWKS bearer-JWT verification." "Rust module" "Component"
                     origin_guard = component "origin_guard" "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence)." "Rust module" "Component"
                     page_token = component "page_token" "Sealed continuation tokens." "Rust module" "Component"
+                    preconditions = component "preconditions" "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE." "Rust module" "Component"
                     provenance = component "provenance" "The provenance record of an object (?meta=provenance, object-provenance)." "Rust module" "Component"
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
@@ -81,22 +83,41 @@ workspace "restactd" "Architecture of the restactd reference server." {
             store = container "Object store" "Objects and content-addressed blobs, in memory or on disk." "Mem and Fs backends"
         }
 
+        cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {
+            core = container "Client core" "Discovery model, safe route builder, problem parsing and the HTTP client for one host." "Rust library" {
+                client = component "client" "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes." "Rust module" "Component"
+                cmdargs = component "cmdargs" "Argument helpers for deploy, call, get, put and rm: source language, call method, URL paths." "Rust module" "Component"
+                commands = component "commands" "The deploy, call, ls, get, put and rm commands: argument checks, requests and output." "Rust module" "Component"
+                config = component "config" "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals." "Rust module" "Component"
+                context = component "context" "The context commands: add, use, ls, rm and show." "Rust module" "Component"
+                discovery = component "discovery" "The model of the discovery document at GET /.well-known/restact." "Rust module" "Component"
+                exit = component "exit" "The command line's exit codes and the HTTP status mapping." "Rust module" "Component"
+                history = component "history" "A verb's deployment history (GET ROUTE:VERB/history, feature verb-history) and the rollback --to target resolver." "Rust module" "Component"
+                host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
+                main = component "main" "Entry point: parses arguments, resolves the target and runs the command." "Rust module" "Component"
+                ops = component "ops" "The history, rollback, events tail and admin commands." "Rust module" "Component"
+                output = component "output" "Cleans server-supplied text before it reaches a terminal." "Rust module" "Component"
+                problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
+                route = component "route" "The one safe route and URL builder." "Rust module" "Component"
+                sse = component "sse" "An incremental parser for a text/event-stream body (the SSE wire format), used by restact events tail." "Rust module" "Component"
+            }
+        }
+
         mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
+                bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"
                 blobs = component "blobs" "Blob tools: file-root confinement for the bytes a blob tool reads or writes." "Rust module" "Component"
                 bridge = component "bridge" "The MCP server handler that is the whole bridge." "Rust module" "Component"
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
-                discovery = component "discovery" "Serde model of GET /.well-known/restact, the REST:ACT discovery document." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
-                host = component "host" "The HTTP client for one host: all traffic to that host goes through it." "Rust module" "Component"
                 main = component "main" "Entry point: reads the configuration, builds the host clients and the bridge, then serves stdio or Streamable HTTP." "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
-                problem = component "problem" "RFC 9457 Problem Details with the REST:ACT extension members." "Rust module" "Component"
+                problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
-                route = component "route" "The safe route and URL builder." "Rust module" "Component"
+                route = component "route" "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"
@@ -117,6 +138,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance -> restactd.host "Checks" "HTTP"
         agent -> mcp.bridge "Calls tools" "MCP"
         mcp.bridge -> restactd.host "Calls verbs" "HTTP"
+        mcp.bridge -> cli.core "Builds on" "Rust crate"
+        mcp.bridge -> cli.core.host "Makes its HTTP calls through" "Rust crate"
 
         r_admin_app_state = restactd.host.admin -> restactd.host.app_state "uses" "" "Minor"
         r_admin_http_util = restactd.host.admin -> restactd.host.http_util "uses" "" "Minor"
@@ -138,12 +161,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_app_state = restactd.host.checkpoint -> restactd.host.app_state "uses" "" "Minor"
         r_checkpoint_http_util = restactd.host.checkpoint -> restactd.host.http_util "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
+        r_cli_checkpoint = restactd.host.cli -> restactd.host.checkpoint "uses" "" "Minor"
+        r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
+        r_cli_store = restactd.host.cli -> restactd.host.store "uses"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
         r_coordinator_sync = restactd.host.coordinator -> restactd.host.sync "uses" "" "Minor"
         r_coordinator_wasm_exec = restactd.host.coordinator -> restactd.host.wasm_exec "uses" "" "Minor"
         r_data_plane_executors = restactd.host.data_plane -> restactd.host.executors "uses" "" "Minor"
+        r_datadir_lock_coordinator = restactd.host.datadir_lock -> restactd.host.coordinator "uses" "" "Minor"
         r_delegation_http_util = restactd.host.delegation -> restactd.host.http_util "uses" "" "Minor"
         r_egress_app_state = restactd.host.egress -> restactd.host.app_state "uses" "" "Minor"
         r_egress_auth = restactd.host.egress -> restactd.host.auth "uses" "" "Minor"
@@ -170,7 +197,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses"
         r_management_auth = restactd.host.management -> restactd.host.auth "uses" "" "Minor"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
-        r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_policy = restactd.host.management -> restactd.host.policy "uses"
         r_management_telemetry = restactd.host.management -> restactd.host.telemetry "uses"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -241,45 +268,40 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
-        mcp.bridge.admin_tools -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.admin_tools -> mcp.bridge.host "uses" "" "Minor"
+        cli.core.cmdargs -> cli.core.discovery "uses"
+        cli.core.cmdargs -> cli.core.route "uses"
+        cli.core.commands -> cli.core.client "uses"
+        cli.core.context -> cli.core.client "uses"
+        cli.core.host -> cli.core.discovery "uses"
+        cli.core.host -> cli.core.problem "uses"
+        cli.core.ops -> cli.core.client "uses"
+        cli.core.ops -> cli.core.commands "uses"
+        cli.core.route -> cli.core.discovery "uses"
         mcp.bridge.admin_tools -> mcp.bridge.tools "uses" "" "Minor"
         mcp.bridge.blobs -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.blobs -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.blobs -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.admin_tools "uses"
-        mcp.bridge.bridge -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.forge "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.guide "uses" "" "Minor"
-        mcp.bridge.bridge -> mcp.bridge.host "uses"
         mcp.bridge.bridge -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.bridge -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.resources "uses" "" "Minor"
         mcp.bridge.bridge -> mcp.bridge.tools "uses"
-        mcp.bridge.forge -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.forge -> mcp.bridge.host "uses"
+        mcp.bridge.forge -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.forge -> mcp.bridge.tools "uses" "" "Minor"
-        mcp.bridge.host -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.host -> mcp.bridge.problem "uses" "" "Minor"
-        mcp.bridge.openapi -> mcp.bridge.discovery "uses" "" "Minor"
-        mcp.bridge.openapi -> mcp.bridge.host "uses"
         mcp.bridge.registrations -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.registrations -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.registrations -> mcp.bridge.forge "uses" "" "Minor"
-        mcp.bridge.registrations -> mcp.bridge.host "uses" "" "Minor"
+        mcp.bridge.registrations -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.registrations -> mcp.bridge.tools "uses" "" "Minor"
-        mcp.bridge.resources -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.tools -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.forge "uses" "" "Minor"
         mcp.bridge.tools -> mcp.bridge.guide "uses" "" "Minor"
-        mcp.bridge.tools -> mcp.bridge.host "uses"
         mcp.bridge.tools -> mcp.bridge.openapi "uses" "" "Minor"
+        mcp.bridge.tools -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.transport -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.transport -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.transport -> mcp.bridge.openapi "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.bridge "uses" "" "Minor"
-        mcp.bridge.verb_admin -> mcp.bridge.discovery "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.forge "uses" "" "Minor"
-        mcp.bridge.verb_admin -> mcp.bridge.host "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.problem "uses" "" "Minor"
         mcp.bridge.verb_admin -> mcp.bridge.tools "uses" "" "Minor"
 
@@ -315,6 +337,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     views {
         systemContext restactd "SystemContext" {
             include *
+            include agent
             autoLayout tb
         }
         container restactd "Containers" {
@@ -323,7 +346,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostComponents" {
             include restactd.host.budget
+            include restactd.host.cli
             include restactd.host.data_plane
+            include restactd.host.datadir_lock
             include restactd.host.egress
             include restactd.host.llm
             include restactd.host.management
@@ -348,6 +373,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.object_list
+            include restactd.host.policy
             include restactd.host.registrations
             include restactd.host.site
             include restactd.host.telemetry
@@ -377,7 +403,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_egress_store
             exclude r_llm_budget
             exclude r_llm_store
-            exclude r_management_policy
             exclude r_process_exec_registry
             exclude r_process_exec_store
             exclude r_registry_policy
@@ -386,10 +411,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
+            include restactd.host.cli
+            include restactd.host.management
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_management_auth
             exclude r_process_exec_auth
             exclude r_process_exec_store
             exclude r_wasm_exec_auth
@@ -426,10 +454,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.cli
             include restactd.host.compile_cache
             include restactd.host.data_plane
+            include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.events
+            include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
+            exclude r_budget_store
+            exclude r_checkpoint_store
+            exclude r_events_store
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
@@ -443,6 +477,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
+            include restactd.host.preconditions
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -468,6 +503,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component mcp.bridge "BridgeComponents" {
             include *
             exclude "relationship.tag==Minor"
+            autoLayout tb
+        }
+        component cli.core "ClientCoreComponents" {
+            include *
             autoLayout tb
         }
         deployment restactd "Docker" "DockerDeployment" {

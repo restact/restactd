@@ -194,6 +194,15 @@ say "URL grammar / routing"
 check_code "bare path POST -> 405"  405    -X POST --data-binary x "$B/v1/nocolon"
 check_code "bare path GET (no data) -> 404" 404 -X GET "$B/v1/nocolon"
 check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
+# restact#245: a method-mismatch 405 carries an Allow equal to what OPTIONS lists (RFC 9110 15.5.6).
+_allow_of() { curl -gs -o /dev/null -D - "$@" | awk 'tolower($1)=="allow:"{sub(/^[^:]*: */,""); gsub(/\r/,""); print}'; }
+_ALLOW405="$(_allow_of -X POST --data-binary x "$B/v1/nocolon")"
+_ALLOWOPT="$(_allow_of -X OPTIONS "$B/v1/nocolon")"
+if [ -n "$_ALLOW405" ] && [ "$_ALLOW405" = "$_ALLOWOPT" ]; then ok "bare path 405 Allow matches OPTIONS ($_ALLOW405)"; else bad "bare path 405 Allow '$_ALLOW405' != OPTIONS '$_ALLOWOPT'"; fi
+# restact#182: If-None-Match: * on an object PUT is create-only (first 204, then 412, object unchanged).
+check_code "create-only PUT on an absent object -> 204" 204 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"first"}' "$B/v1/co182/smoke"
+check_code "create-only PUT on an existing object -> 412" 412 -X PUT -H 'Content-Type: application/json' -H 'If-None-Match: *' --data '{"v":"second"}' "$B/v1/co182/smoke"
+check_nbody "refused create-only PUT left the object unchanged" "second" "$B/v1/co182/smoke"
 check_code "forged Host refused (ADR-0117)" 403 -H 'Host: evil.example' "$B/v1"
 
 say "Upload pipeline (untrusted code)"
@@ -911,6 +920,33 @@ else
       "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"
+    # A caller who may not read an object gets the same answer from every data-plane method as for
+    # an absent object (404); one who may read it but not change it gets 403.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"v","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}' "$DB/v1/dgspike/ro"
+    BH=(-H "Authorization: Bearer $DBOB")
+    check_code "unreadable object: GET is 404" 404 "${BH[@]}" "$DB/v1/dgspike/priv"
+    check_code "unreadable object: DELETE is 404 like GET" 404 -X DELETE "${BH[@]}" "$DB/v1/dgspike/priv"
+    check_code "unreadable object: PUT is 404 like GET" 404 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv"
+    PA="$(d_status -X PATCH "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/absent")"
+    PP="$(d_status -X PATCH "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv")"
+    [ "$PA" = "$PP" ] && ok "unreadable object: PATCH answers as for an absent object (HTTP $PP)" \
+      || bad "unreadable object: PATCH answered $PP, an absent object $PA"
+    # A binary (non-JSON) PUT is answered as the JSON PUT is: 404, with the same problem body.
+    check_code "unreadable object: binary PUT is 404 like GET" 404 -X PUT "${BH[@]}" \
+      -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/priv"
+    UJ="$(curl -gs -X PUT "${BH[@]}" -H 'Content-Type: application/json' --data-binary '{"s":"mine"}' "$DB/v1/dgspike/priv")"
+    UB="$(curl -gs -X PUT "${BH[@]}" -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/priv")"
+    [ -n "$UJ" ] && [ "$UJ" = "$UB" ] && ok "unreadable object: binary PUT body matches the JSON PUT body" \
+      || bad "unreadable object: binary PUT body differs from the JSON PUT body ($UB vs $UJ)"
+    check_code "readable but not writable: binary PUT is 403" 403 -X PUT "${BH[@]}" \
+      -H 'Content-Type: application/octet-stream' --data-binary 'bob-bytes' "$DB/v1/dgspike/ro"
+    check_code "unreadable object: still there for the owner" 200 -H "Authorization: Bearer $DA" "$DB/v1/dgspike/priv"
+    check_code "readable object: GET is 200" 200 "${BH[@]}" "$DB/v1/dgspike/ro"
+    check_code "readable but not deletable: DELETE is 403" 403 -X DELETE "${BH[@]}" "$DB/v1/dgspike/ro"
+    check_code "readable but not writable: PUT is 403" 403 -X PUT "${BH[@]}" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"mine"}' "$DB/v1/dgspike/ro"
     # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys
     # only onto an existing object its subject owns. Alice creates the stamp verb's object first.
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \

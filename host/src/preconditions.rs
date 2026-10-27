@@ -1,0 +1,225 @@
+//! Data-plane `If-Match` / `If-None-Match` handling: one parser and one value
+//! type shared by `GET`, `PUT` (JSON, binary and the secrets mount) and the
+//! executor write paths (RFC 9110 sections 8.8.3, 13.1.1, 13.1.2).
+
+use axum::http::{HeaderMap, HeaderName};
+
+/// One entity-tag: `"opaque"` or `W/"opaque"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityTag {
+    pub weak: bool,
+    pub opaque: String,
+}
+
+/// The parsed value of an `If-Match` or `If-None-Match` header: `*`, or a list
+/// of entity-tags. Repeated header lines combine as one comma list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntityTags {
+    Star,
+    Tags(Vec<EntityTag>),
+}
+
+/// A header value the shared parser refused (`400 invalid-input`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidPrecondition(pub String);
+
+/// The opaque part of a serialized entity-tag such as `"abc"` or `W/"abc"`.
+fn opaque_of(etag: &str) -> &str {
+    etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"')
+}
+
+impl EntityTags {
+    /// Strong comparison (`If-Match`): `*` admits any current representation; a
+    /// tag list admits it when a non-weak member equals `etag`.
+    pub fn admits_strong(&self, etag: &str) -> bool {
+        match self {
+            EntityTags::Star => true,
+            EntityTags::Tags(tags) => {
+                let o = opaque_of(etag);
+                tags.iter().any(|t| !t.weak && t.opaque == o)
+            }
+        }
+    }
+
+    /// Weak comparison (`If-None-Match`): `W/` is ignored on both sides.
+    pub fn matches_weak(&self, etag: &str) -> bool {
+        match self {
+            EntityTags::Star => true,
+            EntityTags::Tags(tags) => {
+                let o = opaque_of(etag);
+                tags.iter().any(|t| t.opaque == o)
+            }
+        }
+    }
+
+    /// Parse the (possibly repeated) header `name`. `Ok(None)` when absent.
+    pub fn from_headers(
+        headers: &HeaderMap,
+        name: &HeaderName,
+    ) -> Result<Option<EntityTags>, InvalidPrecondition> {
+        let mut joined: Vec<u8> = Vec::new();
+        let mut seen = false;
+        for v in headers.get_all(name) {
+            if seen {
+                joined.push(b',');
+            }
+            seen = true;
+            joined.extend_from_slice(v.as_bytes());
+        }
+        if !seen {
+            return Ok(None);
+        }
+        Self::parse(name.as_str(), &joined).map(Some)
+    }
+
+    fn parse(name: &str, raw: &[u8]) -> Result<EntityTags, InvalidPrecondition> {
+        let bad = |why: &str| InvalidPrecondition(format!("malformed {name} header: {why}"));
+        if raw.iter().any(|&b| !(b == b'\t' || (0x20..=0x7e).contains(&b))) {
+            return Err(bad("non-visible-ASCII bytes"));
+        }
+        let ows = |b: u8| b == b' ' || b == b'\t';
+        let mut i = 0;
+        let mut star = false;
+        let mut tags: Vec<EntityTag> = Vec::new();
+        loop {
+            while i < raw.len() && (ows(raw[i]) || raw[i] == b',') {
+                i += 1;
+            }
+            if i >= raw.len() {
+                break;
+            }
+            if raw[i] == b'*' {
+                star = true;
+                i += 1;
+            } else {
+                let weak = raw[i..].starts_with(b"W/");
+                if weak {
+                    i += 2;
+                }
+                if raw.get(i) != Some(&b'"') {
+                    return Err(bad("an entity-tag must be a quoted string"));
+                }
+                i += 1;
+                let start = i;
+                while i < raw.len() && raw[i] != b'"' {
+                    // etagc: %x21 / %x23-7E (no space, no DQUOTE)
+                    if raw[i] == b' ' || raw[i] == b'\t' {
+                        return Err(bad("whitespace inside an entity-tag"));
+                    }
+                    i += 1;
+                }
+                if i >= raw.len() {
+                    return Err(bad("unterminated entity-tag"));
+                }
+                let opaque = String::from_utf8_lossy(&raw[start..i]).into_owned();
+                i += 1;
+                tags.push(EntityTag { weak, opaque });
+            }
+            // After an element: OWS then a comma or the end.
+            while i < raw.len() && ows(raw[i]) {
+                i += 1;
+            }
+            if i < raw.len() && raw[i] != b',' {
+                return Err(bad("expected a comma between entity-tags"));
+            }
+        }
+        match (star, tags.is_empty()) {
+            (true, true) => Ok(EntityTags::Star),
+            (true, false) => Err(bad("'*' cannot be combined with entity-tags")),
+            (false, false) => Ok(EntityTags::Tags(tags)),
+            (false, true) => Err(bad("no entity-tag")),
+        }
+    }
+}
+
+/// The write preconditions of one request, parsed once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preconditions {
+    pub if_match: Option<EntityTags>,
+    pub if_none_match: Option<EntityTags>,
+    /// Set when a header failed to parse. The refusal (`400`) is deferred to
+    /// the point where the caller's authority has been checked, so a caller
+    /// without authority gets `403` and never learns the header was bad
+    /// (RFC 9110 13.2.1).
+    pub invalid: Option<String>,
+}
+
+impl Preconditions {
+    /// Parse both headers with the shared parser.
+    pub fn from_headers(headers: &HeaderMap) -> Result<Preconditions, InvalidPrecondition> {
+        Ok(Preconditions {
+            if_match: EntityTags::from_headers(headers, &axum::http::header::IF_MATCH)?,
+            if_none_match: EntityTags::from_headers(headers, &axum::http::header::IF_NONE_MATCH)?,
+            invalid: None,
+        })
+    }
+
+    /// Parse both headers; a malformed value is carried in `invalid` instead
+    /// of failing, for the caller to refuse once authority is established.
+    pub fn from_headers_deferred(headers: &HeaderMap) -> Preconditions {
+        match Preconditions::from_headers(headers) {
+            Ok(p) => p,
+            Err(InvalidPrecondition(m)) => Preconditions { invalid: Some(m), ..Preconditions::default() },
+        }
+    }
+
+    /// An `If-Match` from an already-known ETag string (`"sha"`) or `*`; used by
+    /// host-internal writers that read the ETag back from the store.
+    #[cfg(test)]
+    pub(crate) fn if_match_value(etag: &str) -> Preconditions {
+        let t = etag.trim();
+        let tags = if t == "*" {
+            EntityTags::Star
+        } else {
+            EntityTags::Tags(vec![EntityTag {
+                weak: t.starts_with("W/"),
+                opaque: opaque_of(t).to_string(),
+            }])
+        };
+        Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
+    }
+
+    /// `If-None-Match: *` alone.
+    #[cfg(test)]
+    pub(crate) fn create_only() -> Preconditions {
+        Preconditions { if_match: None, if_none_match: Some(EntityTags::Star), invalid: None }
+    }
+
+    /// True when `If-None-Match: *` is the only condition.
+    pub fn is_create_only(&self) -> bool {
+        self.invalid.is_none() && self.if_match.is_none() && self.if_none_match == Some(EntityTags::Star)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn hm(vals: &[&[u8]]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in vals {
+            h.append("if-none-match", HeaderValue::from_bytes(v).unwrap());
+        }
+        h
+    }
+    fn p(vals: &[&[u8]]) -> Result<Option<EntityTags>, InvalidPrecondition> {
+        EntityTags::from_headers(&hm(vals), &axum::http::header::IF_NONE_MATCH)
+    }
+
+    #[test]
+    fn star_tags_and_repeated_lines() {
+        assert_eq!(p(&[]).unwrap(), None);
+        assert_eq!(p(&[b"*"]).unwrap(), Some(EntityTags::Star));
+        let t = p(&[b"\"a\", W/\"b,c\"", b"\"d\""]).unwrap().unwrap();
+        assert!(t.matches_weak("\"b,c\"") && t.matches_weak("\"a\"") && t.matches_weak("\"d\""));
+        assert!(t.admits_strong("\"a\"") && !t.admits_strong("\"b,c\""));
+    }
+
+    #[test]
+    fn malformed_values_are_invalid() {
+        for bad in [&b"*, \"x\""[..], b"abc", b"\"\xff\"", b"\"a", b"\"a\" \"b\"", b"", b",", b"\"a b\""] {
+            assert!(p(&[bad]).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+}

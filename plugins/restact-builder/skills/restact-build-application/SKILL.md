@@ -46,7 +46,7 @@ exists AND is owned by the deployer** (ADR-0030); `auto-create` creates a missin
 three** — so write the seed object-first even if you target `implicit` today, and it stays
 portable. Everything the seed creates is owned by the seeding principal, so that principal can
 bind the shared prototype verbs; per-object verbs bind to their concrete nouns, which exist by
-then. `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state in the coupled modes.
+then. `DELETE /v1/<obj>` cascades to every verb anchored at the object + shared state in the coupled modes.
 
 ## Shared-library concatenation for script verbs
 

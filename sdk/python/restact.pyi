@@ -1,0 +1,216 @@
+"""Types for the names the REST:ACT Python runner provides to a verb script.
+
+The runner is monty, a small Python interpreter, so these names need no import: the verb file uses
+`log`, `compose`, `publish`, `obj`, `llm` and `caller` directly. This stub exists so an editor knows them.
+`__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
+
+Property values and verb input are strings. Convert numbers and structures with `str()` and
+`json.dumps()`, and read them back with `int()` and `json.loads()`. A call the host refuses raises
+`RuntimeError`.
+
+Most calls take positional arguments only: the runner ignores keyword arguments on them, so
+`compose("x", input="y")` sends an empty input, and a non-string argument becomes "". `obj.query` and
+`obj.set_at_if` also accept their arguments by keyword, and raise a catchable error (code
+`invalid-input`) for one of the wrong type.
+
+The script defines the entry point itself: `def invoke(input): ...`, returning a string, bytes,
+None, or a value that is sent as JSON.
+"""
+
+from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict, Union
+
+def log(message: str, /) -> None:
+    """Write one line to the host log at info level."""
+    ...
+
+def compose(verb: str, input: str = "", /) -> str:
+    """Call another verb by path and name, such as "docs/a:summarize", and return its output text."""
+    ...
+
+def publish(topic: str, name: str, data: str = "", /) -> None:
+    """Publish an event on a topic. The verb needs the event grant."""
+    ...
+
+class ObjShape:
+    """The names of the properties, children and verbs of one object."""
+
+    properties: list[str]
+    """Names of the object's stored properties that the caller can read."""
+    children: list[str]
+    """Full paths of the object's direct children that the caller can read."""
+    verbs: list[str]
+    """Names of the verbs bound to the object."""
+
+class BinaryValue(NamedTuple):
+    """A binary value stored on an object."""
+
+    content_type: str
+    data: bytes
+
+class QueryRow:
+    """One object in a query page."""
+
+    path: str
+    """Full path of the object."""
+    properties: dict[str, str]
+    """The properties the caller can read."""
+    order_value: str
+    """The value the page was ordered by. It is the path when `order_by` was not given."""
+
+class QueryCursor:
+    """Where the next page starts. Pass it back as `cursor=`."""
+
+    order_value: str
+    path: str
+
+class QueryPage:
+    """One page of objects the caller can read."""
+
+    objects: list[QueryRow]
+    cursor: Optional[QueryCursor]
+    """None when there are no more pages."""
+
+class Obj:
+    """The data of the object the verb is bound to, and of other objects the caller can reach.
+
+    The verb needs the object grant."""
+
+    def get(self, name: str, /) -> Optional[str]:
+        """Read a property of the bound object. Returns None if it is absent or not readable."""
+        ...
+
+    def get_at(self, path: str, name: str, /) -> Optional[str]:
+        """Read a property of another object. Returns None if it is absent or not readable."""
+        ...
+
+    def get_bytes(self, /) -> Optional[BinaryValue]:
+        """Read the bound object's binary value, or None when it has none. Raises if it is over the script read limit; read it from a compiled verb."""
+        ...
+
+    def get_bytes_at(self, path: str, /) -> Optional[BinaryValue]:
+        """Read another object's binary value, or None when it has none or is not readable. Raises if it is over the script read limit."""
+        ...
+
+    def set(self, name: str, value: str, /) -> None:
+        """Write a property of the bound object. Raises if the caller may not write it."""
+        ...
+
+    def set_at(self, path: str, name: str, value: str, /) -> None:
+        """Write a property of another object. Raises if the caller may not write it."""
+        ...
+
+    def set_at_if(self, path: str, name: str, value: str, expected: Optional[str] = None) -> None:
+        """Write a property of an object only if it holds `expected` (None means it must be absent).
+
+        Raises, with `precondition-failed` in the message, when it does not."""
+        ...
+
+    def path(self, /) -> Optional[str]:
+        """The concrete path of the bound object, or None when the verb is not bound to one."""
+        ...
+
+    def query(
+        self,
+        prefix: Optional[str] = None,
+        order_by: Optional[str] = None,
+        descending: bool = False,
+        predicate: Optional[dict[str, str]] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[Union[QueryCursor, dict[str, str]]] = None,
+    ) -> QueryPage:
+        """Read one page of the objects under a path prefix that the caller can read.
+
+        `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict with `order_value` and `path`) to continue."""
+        ...
+
+    def shape(self, /) -> ObjShape:
+        """List the property, child and verb names of the bound object."""
+        ...
+
+    def shape_at(self, path: str, /) -> ObjShape:
+        """List the property, child and verb names of another object."""
+        ...
+
+class Caller:
+    """Who is calling. It needs no grant."""
+
+    def subject(self, /) -> Optional[str]:
+        """The caller's id, or None when the caller is anonymous."""
+        ...
+
+    def is_anonymous(self, /) -> bool:
+        """True when the caller has no credential."""
+        ...
+
+    def roles(self, /) -> list[str]:
+        """The caller's roles."""
+        ...
+
+    def scopes(self, /) -> list[str]:
+        """The caller's token scopes."""
+        ...
+
+    def groups(self, /) -> list[str]:
+        """The caller's groups."""
+        ...
+
+    def actor(self, /) -> Optional[str]:
+        """The subject acting on behalf of the caller under delegation, or None."""
+        ...
+
+    def invoker(self, /) -> Optional[str]:
+        """The subject that invoked the verb when the verb has the invoker grant, else None."""
+        ...
+
+    def claim(self, name: str, /) -> Optional[str]:
+        """One scalar claim from the caller's token, or None when it is not there."""
+        ...
+
+class LlmUsage:
+    """The tokens one completion cost."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    estimated_usd_micros: Optional[int]
+    """A cost estimate in millionths of a dollar, or None when the connector has no pricing."""
+    meter_tier: int
+    """How the cost was measured: 0, 1 or 2."""
+
+class LlmCompletion:
+    """A model's answer."""
+
+    text: str
+    """The model's reply. Treat it as untrusted text."""
+    stop_reason: str
+    model: str
+    usage: LlmUsage
+
+class LlmMessage(TypedDict):
+    """One chat message. The host refuses any role other than "user" or "assistant"."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+class LlmRequest(TypedDict):
+    connector: str
+    messages: list[LlmMessage]
+    system: NotRequired[Optional[str]]
+    model: NotRequired[Optional[str]]
+    max_output_tokens: NotRequired[Optional[int]]
+    temperature: NotRequired[Optional[float]]
+
+class Llm:
+    """The model capability. The verb needs the llm grant, and it cannot be a function."""
+
+    def complete(self, request: LlmRequest, /) -> LlmCompletion:
+        """Ask a model for one text completion through a connector.
+
+        The dict has `connector` and `messages` (a non-empty list of `{"role", "content"}` dicts),
+        and optionally `system`, `model`, `max_output_tokens` and `temperature`. A role other than
+        "user" or "assistant" is refused. Raises if the call is refused."""
+        ...
+
+obj: Obj
+llm: Llm
+caller: Caller

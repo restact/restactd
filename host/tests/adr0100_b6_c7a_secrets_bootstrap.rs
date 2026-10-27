@@ -195,6 +195,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -217,6 +223,8 @@ fn free_port() -> u16 {
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
+#[cfg(feature = "openbao")]
+use bound_port::closed_port;
 
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
@@ -333,7 +341,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -393,20 +401,18 @@ impl HostProc {
     }
 
     fn put(&self, path: &str, body: &str) -> u16 {
-        match ureq::put(&format!("{}/v1/{path}", self.base))
-            .set("Content-Type", "application/json")
-            .send_string(body)
+        match http().put(&format!("{}/v1/{path}", self.base))
+            .header("Content-Type", "application/json")
+            .send(body)
         {
-            Ok(resp) => resp.status(),
-            Err(ureq::Error::Status(code, _)) => code,
+            Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
 
     fn delete(&self, path: &str) -> u16 {
-        match ureq::delete(&format!("{}/v1/{path}", self.base)).call() {
-            Ok(resp) => resp.status(),
-            Err(ureq::Error::Status(code, _)) => code,
+        match http().delete(&format!("{}/v1/{path}", self.base)).call() {
+            Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("DELETE request failed to even get a status: {e}"),
         }
     }
@@ -414,15 +420,14 @@ impl HostProc {
     /// Like `put`, but also returns the response BODY -- needed for S-1's HTTP
     /// twin, which reads a `problem+json` `detail` off a 503.
     fn put_full(&self, path: &str, body: &str) -> (u16, String) {
-        match ureq::put(&format!("{}/v1/{path}", self.base))
-            .set("Content-Type", "application/json")
-            .send_string(body)
+        match http().put(&format!("{}/v1/{path}", self.base))
+            .header("Content-Type", "application/json")
+            .send(body)
         {
             Ok(resp) => {
-                let status = resp.status();
-                (status, resp.into_string().unwrap_or_default())
+                let status = resp.status().as_u16();
+                (status, resp.into_body().read_to_string().unwrap_or_default())
             }
-            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
@@ -431,13 +436,12 @@ impl HostProc {
     /// trusted-identity-header principal, so `Principal::label()` returns a
     /// caller-chosen, non-`anonymous` subject.
     fn put_with_header(&self, path: &str, body: &str, header: &str, value: &str) -> u16 {
-        match ureq::put(&format!("{}/v1/{path}", self.base))
-            .set("Content-Type", "application/json")
-            .set(header, value)
-            .send_string(body)
+        match http().put(&format!("{}/v1/{path}", self.base))
+            .header("Content-Type", "application/json")
+            .header(header, value)
+            .send(body)
         {
-            Ok(resp) => resp.status(),
-            Err(ureq::Error::Status(code, _)) => code,
+            Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
     }
@@ -1308,7 +1312,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 #[test]
 fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password() {
     let (_dir, token_file) = make_token_file();
-    let closed = free_port();
+    let closed = closed_port();
     let (code, stderr) = run_to_exit(
         &[
             ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/secret")),
@@ -1686,6 +1690,9 @@ fn b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_c
         ("RESTACT_SECRETS_URL", &format!("file:{}", secrets_path.display())),
         ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
+        // The space in the header value is the point of this test; an external subject
+        // with whitespace is refused by default (restact#325).
+        ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "whitespace"),
     ]);
 
     // review-B6-c7a.md round 2's live probe: a caller-supplied `X-User`
@@ -2468,7 +2475,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_GUEST_AUDIT_SECRETS",
         args: "crate::store::now_unix()",
     },
-    // -- bootstrap.rs (9 sites) --
+    // -- bootstrap.rs (11 sites) --
     site_pin::SitePin {
         file: "src/bootstrap.rs",
         fragment: "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)",
@@ -2493,6 +2500,20 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/bootstrap.rs",
         fragment: "warning: could not register Python runtime from {path}: {e}",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: JS runner file {path} not found but RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/bootstrap.rs",
+        fragment: "warning: Python runner file {path} not found but RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
@@ -2538,8 +2559,8 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c7a_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        18,
-        "cluster 7a's own re-inventory names 18 converted sites: 9 in secrets.rs, 9 in \
+        20,
+        "cluster 7a's own re-inventory names 20 converted sites: 9 in secrets.rs, 11 in \
          bootstrap.rs"
     );
     let failures = site_pin::check_sites(SITE_TABLE);

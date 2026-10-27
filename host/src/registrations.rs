@@ -214,11 +214,15 @@ impl RegState {
     /// store, where this is idempotent with `Store::wipe_all`. The firing loops
     /// re-read `live` each sweep/delivery, so no loop restart is needed.
     pub(crate) fn clear(&self) {
-        let ids: Vec<String> = self.live.read_safe().keys().cloned().collect();
-        for id in &ids {
-            let _ = self.store.delete_registration(id);
+        // Rows and live entries go under one live write lock, as in DELETE, so a schedule
+        // sweep's claim (which holds it too) cannot write a row back after the reset.
+        {
+            let mut live = self.live.write_safe();
+            for id in live.keys() {
+                let _ = self.store.delete_registration(id);
+            }
+            live.clear();
         }
-        self.live.write_safe().clear();
         self.sub_last_fired.lock_safe().clear();
     }
 
@@ -574,16 +578,21 @@ async fn registration_item(
     match method {
         Method::GET => axum::Json(record_json(&rec)).into_response(),
         Method::DELETE => {
-            if let Err(e) = state.regs.store.delete_registration(&rec.id) {
-                // R3-I1 (review-F2.md round 3): same generic-body treatment as
-                // the create path above.
-                return crate::management::store_error_problem(
-                    "remove a schedule/subscription",
-                    &e.to_string(),
-                    noun,
-                );
+            // The store row and the live entry go under one live write lock, so a schedule
+            // sweep's claim (which holds it too) cannot write the row back after this.
+            {
+                let mut live = state.regs.live.write_safe();
+                if let Err(e) = state.regs.store.delete_registration(&rec.id) {
+                    // R3-I1 (review-F2.md round 3): same generic-body treatment as
+                    // the create path above.
+                    return crate::management::store_error_problem(
+                        "remove a schedule/subscription",
+                        &e.to_string(),
+                        noun,
+                    );
+                }
+                live.remove(&rec.id);
             }
-            state.regs.live.write_safe().remove(&rec.id);
             state.regs.sub_last_fired.lock_safe().remove(&rec.id);
             // Propagate the removal to peer nodes (ADR-0050); no-op single-node.
             state.coordinator.notify_registration_change();
@@ -595,7 +604,7 @@ async fn registration_item(
             );
             StatusCode::NO_CONTENT.into_response()
         }
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        _ => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, DELETE")]).into_response(),
     }
 }
 
@@ -657,10 +666,10 @@ pub(crate) async fn subscription_item(
 /// schedule loop (`fire_due_schedules`) AND subscription delivery
 /// (`deliver_event`), and D5's row is schedule fires ONLY. The caller
 /// records: `fire_due_schedules` does, `deliver_event` discards it. `None`
-/// when the quota gate refused the call before any invocation was attempted
-/// — not itself a schedule/subscription OUTCOME (the target never ran), so
-/// no metric point at all, matching the pre-existing behavior of recording
-/// nothing on that early return.
+/// when the target never ran: the registration's grant is dead or read-only,
+/// the quota gate refused the call, or a schedule was removed while this
+/// firing waited for its permit. None of those is a schedule/subscription
+/// OUTCOME, so no metric point at all.
 async fn fire(
     state: &Arc<AppState>,
     rec: &RegistrationRecord,
@@ -707,15 +716,23 @@ async fn fire(
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
+    // A schedule removed while this firing waited for its permit must not start: re-check
+    // once the permit is held (a read lock, released before the invoke).
+    let regs = state.regs.clone();
+    let (is_schedule, rec_id) = (rec.kind == "schedule", rec.id.clone());
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        crate::delegation::with_invoke_actor(actor, || {
+        if is_schedule && !regs.live.read_safe().contains_key(&rec_id) {
+            return None;
+        }
+        Some(crate::delegation::with_invoke_actor(actor, || {
             exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
-        })
+        }))
     })
     .await;
     match res {
-        Ok(Ok(_)) => Some(ScheduleOutcome::Ok),
-        Ok(Err(e)) => {
+        Ok(None) => None,
+        Ok(Some(Ok(_))) => Some(ScheduleOutcome::Ok),
+        Ok(Some(Err(e))) => {
             // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
             // failing invocation's `e` can itself carry a guest-thrown raw
@@ -769,13 +786,23 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
         // `last_fired` — in-process this single node always wins; on PostgreSQL a
         // compare-and-swap on `prev` means exactly ONE node fires each due row, so a
         // schedule fires once cluster-wide rather than once per node.
-        match state.coordinator.claim_schedule(&rec, prev) {
+        // The live write lock spans the presence re-check, the claim and the insert (never
+        // the firing), and DELETE holds the same lock across its store removal. So a delete
+        // either lands before this block, and the schedule is skipped with no row written, or
+        // after it, and removes the row and the entry this block wrote.
+        let claim = {
+            let mut live = state.regs.live.write_safe();
+            if !live.contains_key(&rec.id) {
+                continue;
+            }
+            let r = state.coordinator.claim_schedule(&rec, prev);
+            if matches!(r, Ok(true)) {
+                live.insert(rec.id.clone(), rec.clone());
+            }
+            r
+        };
+        match claim {
             Ok(true) => {
-                state
-                    .regs
-                    .live
-                    .write_safe()
-                    .insert(rec.id.clone(), rec.clone());
                 let payload = serde_json::json!({
                     "event": "schedule",
                     "schedule": rec.id,

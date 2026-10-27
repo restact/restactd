@@ -1,7 +1,7 @@
 # Authoring verbs
 
 A verb is a sandboxed unit of functionality you upload and invoke over HTTP. Physically it is a
-`wasm32-wasip2` WebAssembly component implementing the frozen
+`wasm32-wasip2` WebAssembly component implementing the
 [`rest-act:plugin@0.1.0`](../wit/world.wit) contract. You write it directly in Rust, or as a
 JavaScript or Python file that the host interprets through a shared runner component, with no
 toolchain ([JavaScript](#javascript-server-side-no-toolchain), [Python](#python-server-side-no-toolchain)).
@@ -158,8 +158,10 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   it. A read-denied property is indistinguishable from an absent one.
   A declared `inherit` property the object does not store returns the nearest ancestor's value
   that the caller could read on that ancestor directly, else the declared default.
-- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`) or when
-  a write-once (`final`) property is already set (`property-final`). Writes to the bound object
+- `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`), when
+  a write-once (`final`) property is already set (`property-final`), or `not-found` when the
+  object exists but the caller may not read it (the answer `set` gets for an absent object).
+  A creation the host refuses fails here, at the call. Writes to the bound object
   are held until the verb returns and dropped if it fails.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.
@@ -174,8 +176,8 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   `get`. The host advertises them as the `object-binary` feature, and the SDK exposes
   `object::get_bytes()`. Because a verb's output is already binary, this suits read-time media
   transforms: an `avatar:get` accessor reads the stored image, transforms it and returns the new
-  bytes. Binary reads are available to compiled verbs; the JavaScript and Python tiers do not
-  bridge them.
+  bytes. Compiled verbs and both script tiers can read binary values; a script read is capped at
+  a quarter of the script heap (6 MiB).
 
 Access is ACL- and scope-aware (see [data properties](http-api.md)). A property may be
 `instance`-scoped (per concrete object, the default) or `shared` (one value on the definition
@@ -269,7 +271,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
@@ -280,7 +282,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); the Python tier does not bridge it |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id when a delegation bounds this frame, else `undefined` |
 
@@ -364,11 +366,11 @@ which is why the code is folded into the message there.
 
 The JavaScript tier is interpreted, and a few properties follow from that design:
 
-- Text in, text out. A script's `invoke(input)` receives the request input decoded as UTF-8
-  (invalid bytes are replaced lossily, so binary input is not preserved), and its return value is
-  coerced to a text body: a string passes through, an object/array is JSON-stringified, and
-  `null`/`undefined` is an empty body. Compose results are likewise decoded as UTF-8. For binary
-  payloads, author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input decoded as UTF-8
+  (invalid bytes are replaced lossily, so binary input is not preserved). Its return value becomes
+  the body: a `Uint8Array` or `ArrayBuffer` is sent as raw bytes, a string passes through, an
+  object/array is JSON-stringified, and `null`/`undefined` is an empty body. Compose results are
+  decoded as UTF-8. To accept binary input, author the verb in Rust.
 - A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text (including any QuickJS source location) is returned in the RFC 9457
   `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
@@ -407,15 +409,20 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `log(msg)` | `host.log` | structured logging |
 | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; raises on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `None` if absent / read-denied) |
-| `obj.set(name, value)` | `object.set` | writes it; raises on a write-ACL denial or a `final` property |
+| `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent) |
+| `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
 | `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
 | `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
+| `caller.actor()` | `identity.actor` | the subject acting for the caller under delegation, or `None` |
+| `caller.invoker()` | `identity.invoker` | the subject that invoked the verb, when it was deployed with the invoker grant, else `None` |
 
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
@@ -447,9 +454,10 @@ at first invoke. Runtime errors still surface at invoke as `script-error`.
 
 The Python tier is interpreted, so the same properties as the JS tier apply:
 
-- Text in, text out. A script's `invoke(input)` receives the request input as a string, and its
-  return value is coerced to a text body: a `str` passes through, a `dict`/`list`/number is
-  JSON-serialized, and `None` is an empty body. For binary payloads, author the verb in Rust.
+- Text in, text or bytes out. A script's `invoke(input)` receives the request input as a string, and its
+  return value becomes the body: `bytes` are sent unchanged, a `str` passes through, a
+  `dict`/`list`/number is JSON-serialized, and `None` is an empty body. To accept binary input,
+  author the verb in Rust.
 - A raised error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
   and treat a script's diagnostics as caller-visible.

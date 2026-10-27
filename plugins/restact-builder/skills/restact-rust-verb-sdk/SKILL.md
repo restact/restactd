@@ -7,7 +7,7 @@ description: 'Author a REST:ACT verb in Rust with the restact-sdk crate. Use whe
 
 > If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
-A **verb** is a `wasm32-wasip2` WebAssembly component implementing the frozen
+A **verb** is a `wasm32-wasip2` WebAssembly component implementing the
 `rest-act:plugin@0.1.0` contract. The `restact-sdk` crate (ADR-0036) is the ergonomic path:
 a verb becomes a `cdylib` depending on `restact-sdk`, a `Verb` impl, and one `export_verb!`
 line — no hand-managed `bindings` module, and it builds with **plain cargo** (no

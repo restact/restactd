@@ -4,6 +4,7 @@
     "wasm_exec": "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits.",
     "object_list": "The object-listing endpoint (GET /v1) and its query refinement.",
     "delegation": "The delegation record that rides beside a delegated principal.",
+    "preconditions": "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE.",
     "guest_log": "The guest-log limiter: bounds and escapes what verbs write to the log.",
     "llm": "The dispatch for the llm typed connector.",
     "origin_guard": "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence).",
@@ -20,15 +21,27 @@
     "config": "Bridge configuration, read from the environment only.",
     "forge": "Argument parsing and host calls for the deploy and delete verb tools.",
     "guide": "The authoring guide, served as an MCP resource.",
-    "host": "The HTTP client for one host: all traffic to that host goes through it.",
     "main": "Entry point: reads the configuration, builds the host clients and the bridge, then serves stdio or Streamable HTTP.",
     "openapi": "Input and output schemas for discovered verbs, derived from the host's OpenAPI document.",
-    "problem": "RFC 9457 Problem Details with the REST:ACT extension members.",
+    "problem": "Adapts a host problem response into an MCP tool error.",
     "registrations": "Tools that create and operate schedules and subscriptions.",
     "resources": "Maps the object data plane onto the MCP resource model.",
-    "route": "The safe route and URL builder.",
+    "route": "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs.",
     "tools": "Builds the MCP tool catalog from the discovery documents of one or more hosts.",
     "transport": "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set.",
-    "verb_admin": "The verb administration tools."
+    "verb_admin": "The verb administration tools.",
+    "bearer": "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's."
+  },
+  "cli": {
+    "client": "The command line's HTTP layer: no redirects, bodies capped while read, failures mapped to exit codes.",
+    "config": "The config and credentials files, target and token resolution, and the plaintext and file-mode refusals.",
+    "context": "The context commands: add, use, ls, rm and show.",
+    "discovery": "The model of the discovery document at GET /.well-known/restact.",
+    "exit": "The command line's exit codes and the HTTP status mapping.",
+    "host": "The HTTP client for one host: all traffic to that host goes through it.",
+    "main": "Entry point: parses arguments, resolves the target and runs the command.",
+    "output": "Cleans server-supplied text before it reaches a terminal.",
+    "problem": "RFC 9457 Problem Details with the REST:ACT extension members.",
+    "route": "The one safe route and URL builder."
   }
 }

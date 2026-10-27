@@ -1,6 +1,6 @@
 [package]
 name = "restactd"
-version = "0.0.0"
+version.workspace = true
 description = "REST:ACT reference host (restactd): management + invocation planes over a pluggable executor"
 edition.workspace = true
 license.workspace = true
@@ -178,7 +178,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 wasmtime = { version = "49.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # ADR-0119 D7: sealed compile-cache entries; holds the one reviewed `unsafe` call so this
 # crate keeps `unsafe_code = "forbid"`.
-restact-cwasm = { path = "cwasm" }
+restact-cwasm.workspace = true
 wasmtime-wasi = "49.0.4"
 anyhow = "1"
 
@@ -212,13 +212,12 @@ base64 = "0.23"
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "2", features = ["tls"] }
+ureq = { version = "~3.4", default-features = false, features = ["rustls", "gzip"] }
 # ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
 # through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
 ring = "0.17"
 # ADR-0100 ruling 9 (2026-09-24, security round, B-1(a)): already in the
-# dependency tree transitively (ureq's own TLS/URL handling, and
-# wasmtime-wasi), pinned at the SAME locked version and added here directly
+# dependency tree transitively (via wasmtime-wasi and others), pinned at the SAME locked version and added here directly
 # so `telemetry.rs::redact_url` can parse a configured URL with the
 # spec-correct implementation instead of a hand-rolled scanner. Adds zero new
 # crates (`cargo tree -d url` is unchanged by this).

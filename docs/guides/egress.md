@@ -132,11 +132,11 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 
 ## 4. Store a secret
 
-Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token) for the helper) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
+Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
 
 ```sh
 export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes     # the value the host was started with
-TOKEN=$(./mint.sh alice)
+TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
   http://localhost:8080/v1/ws/1/secrets/key

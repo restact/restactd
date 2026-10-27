@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 mod client;
-use client::{Client, Resp};
+use client::{Client, Resp, UNAVAILABLE};
 
 #[derive(Clone, Copy)]
 enum Level {
@@ -43,7 +43,43 @@ struct Runner {
 }
 
 impl Runner {
+    /// `RESTACT_CONFORMANCE_ONLY=a,b` keeps only the checks whose id starts with one of the
+    /// prefixes (used by the coupled-binding legs, whose host cannot take the shared fixtures).
+    fn selected(id: &str) -> bool {
+        match std::env::var("RESTACT_CONFORMANCE_ONLY") {
+            Ok(v) if !v.trim().is_empty() => v.split(',').map(str::trim).any(|p| !p.is_empty() && id.starts_with(p)),
+            _ => true,
+        }
+    }
+
+    /// A check that is neither feature-gated nor always applicable: `Ok(Some(reason))` skips it,
+    /// `Ok(None)` passes it. Used where the server's own answer decides whether the behaviour
+    /// is offered at all (e.g. a verb description a server is free to decline).
+    /// The reason, when `e` says the server could not run the check at all.
+    fn unavailable(e: &str) -> Option<String> {
+        e.strip_prefix(UNAVAILABLE).map(String::from)
+    }
+
+    fn failed(e: String) -> Outcome {
+        Self::unavailable(&e).map_or(Outcome::Fail(e), Outcome::Skip)
+    }
+
+    fn run_cond(&mut self, id: &'static str, draft: &'static str, f: impl FnOnce(&Client) -> Result<Option<String>, String>) {
+        if !Self::selected(id) {
+            return;
+        }
+        let outcome = match f(&self.c) {
+            Ok(None) => Outcome::Pass,
+            Ok(Some(why)) => Outcome::Skip(why),
+            Err(e) => Self::failed(e),
+        };
+        self.records.push(Record { id, draft, outcome });
+    }
+
     fn run(&mut self, id: &'static str, draft: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
+        if !Self::selected(id) {
+            return;
+        }
         let outcome = match level {
             Level::Optional(tok) if !self.features.contains(tok) => {
                 // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
@@ -57,21 +93,27 @@ impl Runner {
             }
             Level::Should => match f(&self.c) {
                 Ok(()) => Outcome::Pass,
-                Err(e) => Outcome::Warn(e),
+                Err(e) => Self::unavailable(&e).map_or(Outcome::Warn(e), Outcome::Skip),
             },
             _ => match f(&self.c) {
                 Ok(()) => Outcome::Pass,
-                Err(e) => Outcome::Fail(e),
+                Err(e) => Self::failed(e),
             },
         };
         self.records.push(Record { id, draft, outcome });
     }
 
     fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        if !Self::selected(id) {
+            return;
+        }
         self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()) });
     }
 
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        if !Self::selected(id) {
+            return;
+        }
         self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
     }
 }
@@ -143,16 +185,13 @@ fn truncate(s: &str) -> String {
     }
 }
 
-fn fixture(var: &str) -> Vec<u8> {
+/// Load a wasm fixture. A variable that is unset or names an unreadable file makes the checks
+/// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
+/// tier can still be judged on the rest of the suite.
+fn fixture(var: &str) -> Result<Vec<u8>, String> {
     match std::env::var(var) {
-        Ok(p) => std::fs::read(&p).unwrap_or_else(|e| {
-            eprintln!("fatal: cannot read fixture {var}={p}: {e}");
-            std::process::exit(2);
-        }),
-        Err(_) => {
-            eprintln!("fatal: fixture path env {var} not set");
-            std::process::exit(2);
-        }
+        Ok(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={p} is unreadable ({e})")),
+        Err(_) => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
     }
 }
 
@@ -178,10 +217,22 @@ static ROOT_DEPLOY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Deploy the conformance fixtures via the management plane (our host's upload
 /// shim). A minimal server without it should pre-deploy them and run with
 /// RESTACT_CONFORMANCE_NO_SETUP=1.
-fn setup(c: &Client) {
-    let demo = fixture("RESTACT_FIX_DEMO");
-    let wc = fixture("RESTACT_FIX_WC");
+/// Returns why setup was skipped when a fixture it needs is unavailable.
+fn setup(c: &Client) -> Option<String> {
+    let (demo, wc) = match (fixture("RESTACT_FIX_DEMO"), fixture("RESTACT_FIX_WC")) {
+        (Ok(d), Ok(w)) => (d, w),
+        (d, w) => {
+            let why: Vec<String> =
+                [d.err(), w.err()].into_iter().flatten().map(|e| e.trim_start_matches(UNAVAILABLE).to_string()).collect();
+            let why = why.join("; ");
+            eprintln!("note: skipping fixture setup, {why}");
+            return Some(why);
+        }
+    };
     let deploy = |q: &str, bytes: &[u8]| {
+        // Keeps `client::SETUP_ROUTES` (what a skipped setup blocks) in step with this list.
+        let route = q.split('&').next().unwrap_or(q);
+        debug_assert!(client::is_setup_route(&format!("/v1/{route}")), "{route} missing from SETUP_ROUTES");
         let r = c.send("POST", &format!("/v1/modules?verb={q}"), &[("content-type", "application/wasm")], Some(bytes));
         match r {
             Ok(resp) if resp.status == 201 => {}
@@ -211,6 +262,12 @@ fn setup(c: &Client) {
     // pick the wildcard — the override only holds with the most-specific rule. Demo
     // `echo` gives an output (the echoed token) word-count never produces.
     deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
+    // CORE/RES-05 fixtures: crossed same-level pairs, each pair deployed in the opposite order.
+    // Both patterns match `conf/1/p`; demo `echo` marks the leftmost-literal one.
+    deploy("conf/1/%7Bid%7D:crossa&kind=function", &demo); // leftmost literal, deployed first
+    deploy("conf/%7Bid%7D/p:crossa&kind=function", &wc);
+    deploy("conf/%7Bid%7D/p:crossb&kind=function", &wc); // crossed one deployed first
+    deploy("conf/1/%7Bid%7D:crossb&kind=function", &demo);
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
     // Unbound at root. A server may reserve service-root deploys to its operator
     // (403 for this credential); CORE/RES-03 then skips instead of failing.
@@ -261,6 +318,7 @@ fn setup(c: &Client) {
         };
         deploy(&q, &demo);
     }
+    None
 }
 
 fn main() {
@@ -280,9 +338,14 @@ fn main() {
     eprintln!("target: {base}");
     eprintln!("advertised features: {}", sorted(&features).join(", "));
 
-    if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
-        setup(&c);
-    }
+    let c = if std::env::var("RESTACT_CONFORMANCE_NO_SETUP").is_err() {
+        match setup(&c) {
+            Some(why) => c.with_setup_skipped(why),
+            None => c,
+        }
+    } else {
+        c
+    };
 
     let mut r = Runner { c, features, records: Vec::new() };
     checks(&mut r, &disc);
@@ -342,6 +405,25 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("CORE/METH-03", "§taxonomy", Must, |c| {
         status(&c.send("GET", "/v1/conf:run", &[], Some(b"echo hi"))?, 405)
     });
+    // RFC 9110 15.5.6: a 405 MUST carry an Allow header listing the permitted
+    // methods; OPTIONS on the same path reports the same set.
+    r.run("CORE/METH-08", "§taxonomy", Should, |c| {
+        let bad = c.send("POST", "/v1/conf:wc", &[], Some(b"a b"))?;
+        status(&bad, 405)?;
+        let got = bad.allow.clone().ok_or("405 without an Allow header")?;
+        let opt = c.send("OPTIONS", "/v1/conf:wc", &[], None)?;
+        let want = opt.allow.clone().ok_or("OPTIONS without an Allow header")?;
+        let norm = |s: &str| {
+            let mut v: Vec<String> = s.split(',').map(|t| t.trim().to_ascii_uppercase()).collect();
+            v.sort();
+            v
+        };
+        if norm(&got) == norm(&want) {
+            Ok(())
+        } else {
+            Err(format!("405 Allow '{got}' differs from OPTIONS Allow '{want}'"))
+        }
+    });
     r.run("CORE/METH-04", "§taxonomy", Must, |c| {
         let r = c.send("POST", "/v1/conf:run", &[], Some(b"echo hi"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "hi"))
@@ -354,7 +436,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // deployed action; `conf:fnpure` is the demo fixture deployed as a function that
     // declares (and, at runtime, attempts) a call to it.
     r.run("CORE/METH-05", "§taxonomy", Must, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let ct = &[("content-type", "application/wasm")];
         let dep = c.send(
             "POST",
@@ -727,7 +809,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
 
     r.run("OPT/CAP-01", "§Capability Model", Optional("code-management"), |c| {
-        let net = fixture("RESTACT_FIX_NET");
+        let net = fixture("RESTACT_FIX_NET")?;
         let r = c.send("POST", "/v1/modules?verb=conf:evil", &[("content-type", "application/wasm")], Some(&net))?;
         status(&r, 403).and_then(|_| contains(&r.body, "disallowed-import"))
     });
@@ -767,9 +849,29 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("GET", "/v1/conf:wc/code", &[("if-none-match", &etag)], None)?, 304)
     });
     r.run("OPT/COND-02", "§Consistency", Optional("conditional-requests"), |c| {
-        let wc = fixture("RESTACT_FIX_WC");
+        let wc = fixture("RESTACT_FIX_WC")?;
         let h = &[("content-type", "application/wasm"), ("if-match", "\"bogus\"")];
         status(&c.send("PUT", "/v1/conf:wc/code", h, Some(&wc))?, 412)
+    });
+
+    // Create-only object write (RFC 9110 13.1.2): `If-None-Match: *` on a PUT to an
+    // absent object creates it; on an existing object it is 412 and changes nothing.
+    r.run("OPT/COND-03", "§Consistency", Optional("conditional-requests"), |c| {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = format!("/v1/conf-co/{}-{uniq}", std::process::id());
+        let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
+        status(&c.send("PUT", &path, h, Some(br#"{"v":"first"}"#))?, 204)?;
+        status(&c.send("PUT", &path, h, Some(br#"{"v":"second"}"#))?, 412)?;
+        let after = c.send("GET", &path, &[], None)?;
+        status(&after, 200)?;
+        contains(&after.body, "first")?;
+        if after.body.contains("second") {
+            return Err("a refused create-only PUT changed the object".into());
+        }
+        Ok(())
     });
 
     // Atomic conditional writes (draft §Consistency, ADR-0061): a server advertising
@@ -1047,9 +1149,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
         svc.get("version").ok_or("service.version missing")?;
         svc.get("defaultCapabilities").ok_or("service.defaultCapabilities missing")?;
         let verbs = v.get("verbs").and_then(|x| x.as_array()).ok_or("verbs[] missing")?;
-        let first = verbs.first().ok_or("no verbs advertised")?;
-        first.get("route").ok_or("verb entry without route")?;
-        first.get("verb").and_then(|d| d.get("kind")).ok_or("verb descriptor without kind")?;
+        // An empty `verbs[]` is compliant (nothing deployed yet); every entry that exists is checked.
+        for entry in verbs {
+            entry.get("route").ok_or("verb entry without route")?;
+            let desc = entry.get("verb");
+            desc.and_then(|d| d.get("kind")).ok_or("verb descriptor without kind")?;
+            desc.and_then(|d| d.get("name")).ok_or("verb descriptor without name")?;
+        }
         Ok(())
     });
     r.run("CORE/CONS-01", "§Consistency", Must, |_c| {
@@ -1106,15 +1212,209 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r.skip("CONS/ATOMIC-DISCARD", "§Consistency", "server advertises a weaker level");
         }
     }
-    // Object-binding mode advert. Draft §Object binding (ADR-0030). A server that
-    // advertises the `object-binding` feature MUST carry a valid `service.objectBinding`.
-    r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), |_c| {
-        let v: serde_json::Value = serde_json::from_str(&disc.body).map_err(|e| e.to_string())?;
-        let mode =
-            v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).unwrap_or("");
-        match mode {
-            "implicit" | "auto-create" | "strict" => Ok(()),
-            other => Err(format!("invalid objectBinding mode '{other}'")),
+    // Object-binding mode advert. Draft §Object binding. The `object-binding` token names a
+    // COUPLED mode (`auto-create` / `strict`): a server in a coupled mode MUST advertise it, an
+    // `implicit` server MUST NOT, and the advertised mode MUST be one of the three.
+    let binding_mode = serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("objectBinding")).and_then(|m| m.as_str()).map(String::from))
+        .unwrap_or_default();
+    let binding_token = r.features.contains("object-binding");
+    {
+        let mode = binding_mode.clone();
+        r.run("OPT/OBJBIND-01", "§Object binding", Optional("object-binding"), move |_c| match mode.as_str() {
+            "auto-create" | "strict" => Ok(()),
+            other => Err(format!("object-binding is advertised but objectBinding is '{other}', not a coupled mode")),
+        });
+    }
+    {
+        let mode = binding_mode.clone();
+        r.run("CORE/OBJBIND-TOKEN", "§Object binding", Must, move |_c| {
+            let coupled = matches!(mode.as_str(), "auto-create" | "strict");
+            match (coupled, binding_token) {
+                (true, false) => Err(format!("objectBinding '{mode}' is coupled but the object-binding token is not advertised")),
+                (false, true) => Err(format!("the object-binding token is advertised under objectBinding '{mode}'")),
+                _ => Ok(()),
+            }
+        });
+    }
+    // The deploy gate: under `strict` a verb on an absent object is refused 409 and creates nothing;
+    // under `auto-create` the deploy creates the (empty, caller-owned) object.
+    {
+        let mode = binding_mode.clone();
+        r.run("OPT/OBJBIND-GATE", "§Object binding", Optional("object-binding"), move |c| {
+            let wc = fixture("RESTACT_FIX_WC")?;
+            let ct = [("content-type", "application/wasm")];
+            let dep = c.send("POST", "/v1/modules?verb=objgate-absent:v&kind=function", &ct, Some(&wc))?;
+            let obj = c.send("GET", "/v1/objgate-absent", &[], None)?;
+            match mode.as_str() {
+                "strict" => status(&dep, 409).and_then(|_| status(&obj, 404)),
+                "auto-create" => status(&dep, 201).and_then(|_| status(&obj, 200)),
+                other => Err(format!("unexpected coupled mode '{other}'")),
+            }
+        });
+    }
+    // A verb whose binding path BEGINS with a wildcard has no concrete ancestor: a coupled server
+    // refuses it rather than treating it as exempt.
+    r.run("OPT/OBJBIND-LEADING-WILDCARD", "§Object binding", Optional("object-binding"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let dep = c.send("POST", "/v1/modules?verb=%7Bid%7D:objlead&kind=function", &ct, Some(&wc))?;
+        if (400..500).contains(&dep.status) {
+            Ok(())
+        } else {
+            Err(format!("a leading-wildcard verb must be refused under a coupled mode, got {}; body={}", dep.status, truncate(&dep.body)))
+        }
+    });
+    // DELETE of an object removes the verbs bound to it and every definition whose binding path's
+    // deepest concrete ancestor is that object (`objcas/{id}`), and leaves every other object's verbs alone.
+    r.run("OPT/OBJBIND-CASCADE", "§Object binding", Optional("object-binding"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        let j = [("content-type", "application/json")];
+        for obj in ["objcas", "objcas2"] {
+            status(&c.send("PUT", &format!("/v1/{obj}"), &j, Some(br#"{"k":"v"}"#))?, 204)?;
+        }
+        status(&c.send("POST", "/v1/modules?verb=objcas:v&kind=function", &ct, Some(&wc))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=objcas/%7Bid%7D:w&kind=function", &ct, Some(&wc))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=objcas2:v&kind=function", &ct, Some(&wc))?, 201)?;
+        let del = c.send("DELETE", "/v1/objcas", &[], None)?;
+        if !(200..300).contains(&del.status) {
+            return Err(format!("DELETE of an object the caller owns, with verbs the caller owns: {} {}", del.status, truncate(&del.body)));
+        }
+        status(&c.send("GET", "/v1/objcas", &[], None)?, 404)?;
+        status(&c.send("GET", "/v1/objcas:v/meta", &[], None)?, 404)
+            .map_err(|e| format!("the verb bound exactly to the deleted object must be gone: {e}"))?;
+        status(&c.send("GET", "/v1/objcas/%7Bid%7D:w/meta", &[], None)?, 404)
+            .map_err(|e| format!("a definition anchored at the deleted object must be gone: {e}"))?;
+        status(&c.send("GET", "/v1/objcas2:v/meta", &[], None)?, 200)
+            .map_err(|e| format!("another object's verb is untouched: {e}"))
+    });
+    // Under `implicit` the object DELETE removes stored data only; a verb on it survives.
+    {
+        let mode = binding_mode.clone();
+        if mode == "implicit" && r.features.contains("code-management") {
+            r.run("CORE/OBJBIND-IMPLICIT-DELETE", "§Object binding", Must, |c| {
+                let wc = fixture("RESTACT_FIX_WC")?;
+                let ct = [("content-type", "application/wasm")];
+                status(&c.send("PUT", "/v1/objimp", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+                status(&c.send("POST", "/v1/modules?verb=objimp:v&kind=function", &ct, Some(&wc))?, 201)?;
+                let del = c.send("DELETE", "/v1/objimp", &[], None)?;
+                if !(200..300).contains(&del.status) {
+                    return Err(format!("DELETE objimp: {}", del.status));
+                }
+                status(&c.send("GET", "/v1/objimp", &[], None)?, 404)?;
+                status(&c.send("GET", "/v1/objimp:v/meta", &[], None)?, 200)
+                    .map_err(|e| format!("under implicit the verb survives the object DELETE: {e}"))
+            });
+        } else {
+            r.skip("CORE/OBJBIND-IMPLICIT-DELETE", "§Object binding", "objectBinding is not implicit, or code-management is not advertised");
+        }
+    }
+
+    // Accessor-verb dispatch (draft §Active Properties). Gated on the dispatch feature AND the
+    // advertised `accessorDispatch` flag: a server that keeps stored representations by default
+    // is exempt from the dispatch checks.
+    let dispatches = serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v.get("service").and_then(|s| s.get("accessorDispatch")).and_then(|f| f.as_bool()))
+        .unwrap_or(false);
+    let ct_wasm = [("content-type", "application/wasm")];
+    if dispatches {
+        r.run("OPT/ACCESSOR-GET", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let wc = fixture("RESTACT_FIX_WC")?;
+            status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:get&kind=function", &ct_wasm, Some(&wc))?, 201)?;
+            let r = c.send("GET", "/v1/cacc/1", &[], Some(b"alpha beta gamma"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        });
+        r.run("OPT/ACCESSOR-CREATE", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            status(&c.send("POST", "/v1/modules?verb=cacc/%7Bid%7D:create&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("POST", "/v1/cacc/1", &[], Some(b"echo created"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "created"))
+        });
+        // No accessor for the method: the stored representation is served unchanged.
+        r.run("OPT/ACCESSOR-FALLBACK", "§Active Properties", Optional("bare-path-accessor-dispatch"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let j = [("content-type", "application/json")];
+            status(&c.send("PUT", "/v1/cfb/1", &j, Some(br#"{"stored":"yes"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/modules?verb=cfb/%7Bid%7D:create&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("GET", "/v1/cfb/1", &[], None)?;
+            status(&r, 200).and_then(|_| contains(&r.body, "\"stored\":\"yes\""))
+        });
+        r.run("OPT/ACCESSOR-LIST", "§Active Properties", Optional("set-list-accessors"), |c| {
+            let wc = fixture("RESTACT_FIX_WC")?;
+            status(&c.send("POST", "/v1/modules?verb=clst/%7Bid%7D:list&kind=function", &ct_wasm, Some(&wc))?, 201)?;
+            let r = c.send("GET", "/v1/clst/1", &[], Some(b"alpha beta gamma"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "3"))
+        });
+        // PATCH falls back from `set` to `update`.
+        r.run("OPT/ACCESSOR-PATCH-FALLTHROUGH", "§Active Properties", Optional("set-list-accessors"), |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            status(&c.send("POST", "/v1/modules?verb=cpat/%7Bid%7D:update&kind=action", &ct_wasm, Some(&demo))?, 201)?;
+            let r = c.send("PATCH", "/v1/cpat/1", &[], Some(b"echo patched"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "patched"))
+        });
+    } else {
+        for id in ["OPT/ACCESSOR-GET", "OPT/ACCESSOR-CREATE", "OPT/ACCESSOR-FALLBACK", "OPT/ACCESSOR-LIST", "OPT/ACCESSOR-PATCH-FALLTHROUGH"] {
+            r.skip(id, "§Active Properties", "the server does not advertise accessorDispatch");
+        }
+    }
+    // A server that implements accessors MUST reject one deployed with an inconsistent kind.
+    r.run("OPT/ACCESSOR-KIND", "§Active Properties", Optional("active-properties"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        // Binding-aware: the object exists first, so a coupled server's 409 cannot stand in for the kind refusal.
+        status(&c.send("PUT", "/v1/cacck", &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        for (route, kind, bytes) in [
+            ("cacck:get", "action", &demo),
+            ("cacck:list", "action", &demo),
+            ("cacck:create", "function", &wc),
+            ("cacck:update", "function", &wc),
+            ("cacck:set", "function", &wc),
+            ("cacck:delete", "function", &wc),
+        ] {
+            let dep = c.send("POST", &format!("/v1/modules?verb={route}&kind={kind}"), &ct_wasm, Some(bytes))?;
+            if !(400..500).contains(&dep.status) {
+                return Err(format!("accessor {route} deployed as {kind} must be rejected, got {}", dep.status));
+            }
+        }
+        Ok(())
+    });
+
+    // Verb description (ADR-0102): a server MAY accept one; when its own discovery entry then carries
+    // a description, it MUST be reflected verbatim and survive a code-only replacement. A server that
+    // omits the key is exempt, never failed.
+    r.run_cond("OPT/VERB-DESCRIPTION", "§Verb declaration", |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        // Multibyte UTF-8, a literal `+`, an embedded newline, angle brackets and an ampersand.
+        let sent = "Zählt Wörter \u{2014} 日本語\nsecond line: a+b <b>bold</b> & \"q\"";
+        let path = format!("/v1/modules?verb=confdesc:v&kind=function&description={}", form_enc(sent));
+        status(&c.send("POST", &path, &ct, Some(&wc))?, 201)?;
+        let described = |c: &Client| -> Result<Option<String>, String> {
+            let d = c.send("GET", "/.well-known/restact", &[], None)?;
+            let v: serde_json::Value = serde_json::from_str(&d.body).map_err(|e| e.to_string())?;
+            let entry = v
+                .get("verbs")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.iter().find(|e| e.get("route").and_then(|r| r.as_str()) == Some("confdesc:v")))
+                .ok_or("the deployed verb is missing from discovery")?;
+            Ok(entry.get("verb").and_then(|d| d.get("description")).and_then(|d| d.as_str()).map(String::from))
+        };
+        match described(c)? {
+            None => Ok(Some("the server omits verb descriptions".to_string())),
+            Some(got) if got != sent => Err(format!("description not reflected verbatim: sent {sent:?}, got {got:?}")),
+            Some(_) => {
+                let put = c.send("PUT", "/v1/confdesc:v/code", &ct, Some(&wc))?;
+                if !(200..300).contains(&put.status) {
+                    return Err(format!("PUT :code returned {}", put.status));
+                }
+                match described(c)? {
+                    Some(after) if after == sent => Ok(None),
+                    other => Err(format!("a code-only replacement must preserve the description, got {other:?}")),
+                }
+            }
         }
     });
 
@@ -1171,6 +1471,39 @@ fn checks(r: &mut Runner, disc: &Resp) {
             status(&r, 200).and_then(|_| contains(&r.body, "root"))
         });
     }
+    // Same-level precedence compares the patterns from the left: where one has a literal and the
+    // other a wildcard, the literal wins, whichever was deployed first.
+    r.run("CORE/RES-05", "§Resolution", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let wasm = &[("content-type", "application/wasm")];
+        let left_wins = |c: &Client, name: &str, when: &str| -> Result<(), String> {
+            for i in 0..3 {
+                let body = format!("echo LEFT{i}");
+                let r = c.send("GET", &format!("/v1/conf/1/p:{name}"), &[], Some(body.as_bytes()))?;
+                status(&r, 200).map_err(|e| format!("{name} {when}: {e}"))?;
+                contains(&r.body, &format!("LEFT{i}")).map_err(|e| format!("{name} {when}: the crossed pattern answered: {e}"))?;
+            }
+            Ok(())
+        };
+        // Both deploy orders resolve to the leftmost-literal definition.
+        left_wins(c, "crossa", "(leftmost deployed first)")?;
+        left_wins(c, "crossb", "(leftmost deployed second)")?;
+        // And a redeploy of either side does not change the winner.
+        for (name, route_q, bytes) in [
+            ("crossa", "conf/%7Bid%7D/p:crossa", &wc),
+            ("crossa", "conf/1/%7Bid%7D:crossa", &demo),
+            ("crossb", "conf/1/%7Bid%7D:crossb", &demo),
+            ("crossb", "conf/%7Bid%7D/p:crossb", &wc),
+        ] {
+            let q = format!("/v1/modules?verb={route_q}&kind=function");
+            status(&c.send("POST", &q, wasm, Some(bytes))?, 201)?;
+            left_wins(c, name, &format!("(after redeploying {route_q})"))?;
+        }
+        // Each pattern still answers where only it matches.
+        let r = c.send("GET", "/v1/conf/2/p:crossa", &[], Some(b"one two three"))?;
+        status(&r, 200).and_then(|_| contains(&r.body, "3"))
+    });
     r.run("CORE/RES-04", "§Resolution", Must, |c| {
         // Most-specific match: a literal entity definition (`conf/7:item`, demo
         // `echo`) overrides the same-depth `{id}` wildcard (`conf/{id}:item`,
@@ -1436,9 +1769,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
+        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc), &binding_mode),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1447,13 +1780,13 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64, binding_mode: &str) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
     // Deploy the owner-only fixture as alice.
     r.run("AUTHZ/OWNER-01", "§Authorization", Must, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let dep = c.send("POST", "/v1/modules?verb=conf:secret&exec=owner", &h, Some(&demo))?;
         status(&dep, 201)?;
@@ -1474,6 +1807,118 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
     });
+    // Redeploying an existing verb is authorized against that verb's `write` action (draft
+    // §Verb declaration, "Replacement"): a stranger is refused, a write-grantee may replace the code
+    // without changing the owner or the policy, and neither `policy` nor deleting the verb is
+    // reachable through `write` (both are `manage`). Under a coupled binding mode the object's own
+    // ownership gates a non-owner first, so the grantee cases are written for `implicit`.
+    r.run("AUTHZ/REDEPLOY-NONGRANTEE-403", "§Verb declaration (Replacement)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/confrd1", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &aw, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=confrd1:v&kind=action", &bw, Some(&demo))?, 403)?;
+        // The refusal replaced nothing: alice still owns and runs it.
+        let run = c.send("POST", "/v1/confrd1:v", &[("authorization", ah.as_str())], Some(b"echo mine"))?;
+        status(&run, 200).and_then(|_| contains(&run.body, "mine"))
+    });
+    if binding_mode == "implicit" && r.features.contains("code-management") {
+        r.run("AUTHZ/REDEPLOY-GRANTEE", "§Verb declaration (Replacement)", Must, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let a_only = [("authorization", ah.as_str())];
+            status(&c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &aw, Some(&demo))?, 201)?;
+            // alice opens `write` to bob, keeping every other action as it is.
+            let cur = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&cur, 200)?;
+            let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
+            pol["write"] = serde_json::json!(["owner", "sub:bob"]);
+            status(&c.send("PUT", "/v1/confrd2:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            let before = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&before, 200)?;
+            let rep = c.send("POST", "/v1/modules?verb=confrd2:v&kind=action", &bw, Some(&demo))?;
+            if !(200..300).contains(&rep.status) {
+                return Err(format!("a write-grantee's replacement is authorized, got {}; body={}", rep.status, truncate(&rep.body)));
+            }
+            // Owner and policy are preserved: a code grant is not an ownership transfer.
+            let after = c.send("GET", "/v1/confrd2:v/policy", &a_only, None)?;
+            status(&after, 200)?;
+            if after.body != before.body {
+                return Err(format!("the grantee's replacement changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+            }
+            contains(&after.body, "\"owner\":\"alice\"")
+        });
+        r.run("AUTHZ/REDEPLOY-MANAGE-403", "§Verb declaration (Replacement)", Must, |c| {
+            let demo = fixture("RESTACT_FIX_DEMO")?;
+            let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+            let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let a_only = [("authorization", ah.as_str())];
+            let b_only = [("authorization", bh.as_str())];
+            status(&c.send("POST", "/v1/modules?verb=confrd3:v&kind=action", &aw, Some(&demo))?, 201)?;
+            let cur = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            status(&cur, 200)?;
+            let mut pol: serde_json::Value = serde_json::from_str(&cur.body).map_err(|e| e.to_string())?;
+            pol["write"] = serde_json::json!(["owner", "sub:bob"]);
+            status(&c.send("PUT", "/v1/confrd3:v/policy", &aj, Some(pol.to_string().as_bytes()))?, 204)?;
+            let before = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            // `write` reaches neither the policy nor the verb's existence.
+            status(&c.send("PUT", "/v1/confrd3:v/policy", &bj, Some(br#"{"write":["sub:bob"],"execute":"public"}"#))?, 403)?;
+            status(&c.send("DELETE", "/v1/confrd3:v/code", &b_only, None)?, 403)?;
+            let after = c.send("GET", "/v1/confrd3:v/policy", &a_only, None)?;
+            if after.body != before.body {
+                return Err(format!("a refused policy write changed the policy: before={} after={}", truncate(&before.body), truncate(&after.body)));
+            }
+            let still = c.send("POST", "/v1/confrd3:v", &a_only, Some(b"echo alive"))?;
+            status(&still, 200).and_then(|_| contains(&still.body, "alive"))
+        });
+    } else {
+        for id in ["AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403"] {
+            r.skip(id, "§Verb declaration (Replacement)", "written for objectBinding implicit with code-management advertised; a coupled mode gates a non-owner on the object first");
+        }
+    }
+    // Coupled binding modes: a stranger may not define a verb on an object another principal owns,
+    // and the object DELETE cascade is fail-closed.
+    r.run("AUTHZ/FRESHKEY-OTHER-403", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/fkobj", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkobj:a&kind=action", &aw, Some(&demo))?, 201)?;
+        // A fresh key on alice's object, by bob.
+        status(&c.send("POST", "/v1/modules?verb=fkobj:b&kind=action", &bw, Some(&demo))?, 403)?;
+        // Nothing was defined: the route does not resolve for anyone.
+        status(&c.send("GET", "/v1/fkobj:b/meta", &[("authorization", ah.as_str())], None)?, 404)
+    });
+    r.run("AUTHZ/FRESHKEY-WILDCARD-403", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("PUT", "/v1/fkroot", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:a&kind=action", &aw, Some(&demo))?, 201)?;
+        // A wildcard verb under a root bob does not own.
+        status(&c.send("POST", "/v1/modules?verb=fkroot/%7Bid%7D:b&kind=action", &bw, Some(&demo))?, 403)
+    });
+    r.run("AUTHZ/CASCADE-FAILCLOSED", "§Object binding", Level::Optional("object-binding"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        // alice opens `delete` on her object to everyone, then binds a verb only she can remove.
+        status(&c.send("PUT", "/v1/fkdel", &aj, Some(br#"{"k":"v","$policy":{"read":["public"],"delete":["public"]}}"#))?, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=fkdel:v&kind=action", &aw, Some(&demo))?, 201)?;
+        // bob may delete the object but not the verb: the cascade is refused and nothing is removed.
+        let del = c.send("DELETE", "/v1/fkdel", &[("authorization", bh.as_str())], None)?;
+        if !matches!(del.status, 401 | 403) {
+            return Err(format!("the cascade must be refused for a caller who cannot delete every verb, got {}", del.status));
+        }
+        status(&c.send("GET", "/v1/fkdel", &[("authorization", ah.as_str())], None)?, 200)
+            .map_err(|e| format!("the object survives a refused cascade: {e}"))?;
+        status(&c.send("GET", "/v1/fkdel:v/meta", &[("authorization", ah.as_str())], None)?, 200)
+            .map_err(|e| format!("the verb survives a refused cascade: {e}"))
+    });
     // restact#407 (ADR-0112 amendment): an inherited value is gated at the HOLDING
     // ancestor. Bob owns the child `cinh/1`, yet must not read alice's owner-only value
     // through it. The draft's rule (§Declared Data Properties: inheritance "never
@@ -1484,7 +1929,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"seed":"0"}"#))?, 204)?;
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?, 201)?;
         let props = br#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
@@ -1524,7 +1969,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         Ok(())
     });
     r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         let b_only = [("authorization", bh.as_str())];
@@ -1546,7 +1991,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
     r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("POST", "/v1/modules?verb=confown:cs&kind=action", &bw, Some(&demo))?, 201)?;
@@ -1583,7 +2028,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // these SKIP until the implementation lands; they then run on both backends.
     let born = Level::Optional("verb-private-default");
     r.run("AUTHZ/BORN-PRIVATE", "§Authorization (ADR-0108 D1)", born, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
         let a = [("authorization", ah.as_str())];
@@ -1598,7 +2043,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         contains(&d.body, "conf:born")
     });
     r.run("AUTHZ/EXEC-STRICT", "§Verb declaration (ADR-0108 D2)", born, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for q in ["exec=bogus", "exec="] {
             let r = c.send("POST", &format!("/v1/modules?verb=conf:strict&{q}"), &h, Some(&demo))?;
@@ -1607,7 +2052,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         Ok(())
     });
     r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration (ADR-0108 D2)", born, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str())];
@@ -1616,7 +2061,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("GET", "/v1/conf:pubexec/meta", &b, None)?, 403)
     });
     r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration (ADR-0108 D3)", born, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -1629,7 +2074,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
     // advertised by Task 7c); reported SKIP until then.
     r.run("AUTHZ/CREATE-ONLY", "§Verb declaration (ADR-0108 D10)", Level::Optional("verb-conditional-requests"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [
             ("authorization", ah.as_str()),
             ("content-type", "application/wasm"),
@@ -1650,7 +2095,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // `If-Match` is 412 and changes nothing, a fresh one succeeds.
     let vcond = Level::Optional("verb-conditional-requests");
     r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management (ADR-0108 D8-D9)", vcond, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -1684,8 +2129,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         Ok(())
     });
     r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management (ADR-0108 D9)", vcond, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
-        let wc = fixture("RESTACT_FIX_WC");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let wc = fixture("RESTACT_FIX_WC")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvc", &h, Some(&demo))?, 201)?;
         let a = [("authorization", ah.as_str())];
@@ -1718,8 +2163,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
     if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
     r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", Level::Optional("lifecycle-hooks"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
-        let wc = fixture("RESTACT_FIX_WC");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
+        let wc = fixture("RESTACT_FIX_WC")?;
         let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let wasm_b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let json_a = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -1760,7 +2205,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     }
     // D11: authorization is decided before the precondition.
     r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
         let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
@@ -1773,7 +2218,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // per-property ACL.
     let rdm = Level::Optional("readers-matchers");
     r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -1798,7 +2243,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         Ok(())
     });
     r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -1827,7 +2272,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
     };
     r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let a = [("authorization", ah.as_str())];
@@ -1860,7 +2305,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)
     });
     r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let b = [("authorization", bh.as_str())];
@@ -1883,7 +2328,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)
     });
     r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation (ADR-0108 D7)", Level::Optional("schedules"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
@@ -1998,7 +2443,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // persists nothing; alice's is accepted and re-reads. Draft §Declared Data
     // Properties.
     r.run("OPT/DATAPROP-NARROW-01", "§Declared Data Properties", Level::Optional("data-properties"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware: create the holder `cnar` BEFORE deploying on `cnar/{id}`,
         // so a strict (or foreign-owner auto-create) server passes too.
@@ -2032,7 +2477,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
         // Depends on the fixture NARROW-01 declared; self-contained re-declare if absent.
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         // Binding-aware, as in NARROW-01: the holder exists before the deploy.
         status(&c.send("PUT", "/v1/cnar", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
@@ -2110,7 +2555,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft
     // §Object collection listing.
     r.run("AUTHZ/OBJLIST-FILTER", "§Object collection listing", Level::Optional("object-listing"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         // alice deploys a verb on confvault/{id} declaring an alice-only-read,
         // publicly-writable property, then writes the only property of confvault/1.
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -2140,7 +2585,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // `GET /v1?prefix=` listing (listing is a subset of readable). Same shape as
     // AUTHZ/OBJLIST-FILTER. Gated on object-listing-prefix (restact#456).
     r.run("AUTHZ/OBJLIST-PREFIX", "§Object collection listing", Level::Optional("object-listing-prefix"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=confpvault/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2222,7 +2667,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // `for` value names; and `prop:` is rejected (400) in verb policy, where no
     // instance exists to resolve it.
     r.run("ACL/PROP-MATCHER", "§Property ACLs", Level::Optional("prop-matchers"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
+        let demo = fixture("RESTACT_FIX_DEMO")?;
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=confmail/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2378,7 +2823,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                 let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
                 let b_only = [("authorization", bh.as_str())];
                 status(&c.send("PUT", "/v1/confrw1/o", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
-                let demo = fixture("RESTACT_FIX_DEMO");
+                let demo = fixture("RESTACT_FIX_DEMO")?;
                 let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
                 status(&c.send("POST", "/v1/modules?verb=confrw1:v&kind=action", &bw, Some(&demo))?, 201)?;
                 // An ordinary bearer is refused (never 404, since the feature is advertised) ...
@@ -2552,12 +2997,51 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         r.skip("IDENT/INVOKER", "§Caller identity", "needs a JS source tier");
     }
 
+    // The same contract from a Python guest (restact#264): `caller.invoker()` is the real
+    // caller under a `runs_as=owner` switch and `None` without the deploy-time grant.
+    if has_py {
+        r.run("IDENT/INVOKER-PY", "§Caller identity", Level::Optional("identity-invoker"), |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
+            let probe = b"def invoke(i):\n    return {\"subj\": caller.subject(), \"inv\": caller.invoker()}\n";
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let resp = c.send("POST", "/v1/invpy:who", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp, 200)
+                .and_then(|_| contains(&resp.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp.body, "\"inv\":\"bob\""))?;
+            // Deny-by-default control: the same script without the grant reads None.
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=invpy:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/x-python&wall_ms=30000",
+                    &ha,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            let resp2 = c.send("POST", "/v1/invpy:whoUngranted", &[("authorization", bh.as_str())], Some(b"x"))?;
+            status(&resp2, 200)
+                .and_then(|_| contains(&resp2.body, "\"subj\":\"alice\""))
+                .and_then(|_| contains(&resp2.body, "\"inv\":null"))
+        });
+    } else {
+        r.skip("IDENT/INVOKER-PY", "§Caller identity", "text/x-python not advertised");
+    }
+
     sub_read_gate_checks(r, &ah, &bh, has_js);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_provenance_checks(r, &ah, &bh, has_js);
     deleg_actor_checks(r, &ah, &bh, has_js);
+    deleg_actor_py_checks(r, &ah, &bh, has_py);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -4617,6 +5101,67 @@ fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
                     let _ = any(c).send("DELETE", &format!("/v1/schedules/{id}"), &hj, None);
                 }
             }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+}
+
+/// `AUTHZ/DELEG-ACTOR-PY`: the Python twin of `AUTHZ/DELEG-ACTOR` (restact#264).
+fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
+    // The same contract from a Python guest (restact#264): `caller.actor()` is bob in a direct
+    // delegated call and a composition hop, and None under alice's own, bob's own and anonymous.
+    let has_deleg = r.features.contains("delegated-tokens");
+    const D: &str = "§Delegated tokens";
+    let any = |c: &Client| c.anonymous();
+    if !(has_py && has_deleg) {
+        r.skip("AUTHZ/DELEG-ACTOR-PY", D, "needs delegated-tokens and a Python tier");
+        return;
+    }
+    r.run("AUTHZ/DELEG-ACTOR-PY", D, Level::Optional("identity-actor"), |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let u = run_uid();
+            let (d, hop) = (format!("dgacpy{u}d"), format!("dgacpy{u}h"));
+            for o in [&d, &hop] {
+                put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
+            }
+            let h = [("authorization", ah), ("content-type", "text/x-python")];
+            let deploy_py = |verb: &str, q: &str, src: &str| -> Result<Resp, String> {
+                any(c).send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/x-python&wall_ms=30000{q}"), &h, Some(src.as_bytes()))
+            };
+            status(&deploy_py(&format!("{d}:run"), "&exec=public", "def invoke(i):\n    return {\"s\": caller.subject(), \"a\": caller.actor()}\n")?, 201)?;
+            status(
+                &deploy_py(
+                    &format!("{hop}:run"),
+                    &format!("&exec=public&calls={d}:run"),
+                    &format!("def invoke(i):\n    return {{\"o\": {{\"s\": caller.subject(), \"a\": caller.actor()}}, \"i\": compose(\"{d}:run\", \"\")}}\n"),
+                )?,
+                201,
+            )?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            let call = |auth: Option<&str>, route: &str| -> Result<serde_json::Value, String> {
+                let hh: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+                let resp = any(c).send("POST", &format!("/v1/{route}"), &hh, Some(b"{}"))?;
+                status(&resp, 200)?;
+                serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
+            };
+            let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
+                if v["s"].as_str() != s || v["a"].as_str() != a {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                }
+                Ok(())
+            };
+            let dr = format!("{d}:run");
+            want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
+            want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
+            want(&call(None, &dr)?, None, None, "an anonymous caller")?;
+            want(&call(Some(&dt), &dr)?, Some("alice"), Some("bob"), "delegated direct call")?;
+            let v = call(Some(&dt), &format!("{hop}:run"))?;
+            want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
+            let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
+            want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
             Ok(())
         })();
         reap.reap(c);

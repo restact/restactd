@@ -24,7 +24,7 @@ The runner exposes the host capabilities as globals: `log`, `compose`, `publish`
 
 A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python interpreter written in Rust, embedded in a runner component. monty implements a subset of the language, and the runner narrows it further:
 
-- `log`, `compose` and `publish` are functions. `obj` and `caller` are host-provided objects in snake_case: `obj.get`, `set`, `get_at`, `set_at`, `shape`, `shape_at` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`. `obj.path`, `obj.query` and `obj.set_at_if` exist only in JavaScript.
+- `log`, `compose` and `publish` are functions. `obj`, `llm` and `caller` are host-provided objects in snake_case: `obj.get`, `get_bytes`, `get_bytes_at`, `set`, `get_at`, `set_at`, `shape`, `shape_at`, `set_at_if`, `path`, `query`, `llm.complete` and `caller.subject`, `is_anonymous`, `roles`, `scopes`, `groups`, `claim`, `actor`, `invoker`. `obj.query` takes keyword arguments and returns a page object, with the same fields as the JavaScript page in snake_case.
 - Input is a `str`. Return a string, or a dict or list that is serialised as JSON; `None` gives an empty body.
 
 What runs, checked against the pinned runner:
@@ -41,7 +41,7 @@ A source that does not parse is rejected at upload with `422`. See [Write verbs 
 
 ## Shared properties of the script tiers
 
-- Input arrives as text. Output is coerced to text: a string passes through, and an object or list is serialised as JSON. For binary payloads, use a component.
+- Input arrives as text. A string output passes through, an object or list is serialised as JSON, and a JavaScript `Uint8Array` or `ArrayBuffer` or a Python `bytes` is sent as raw bytes. A script can read a stored binary value up to 6 MiB with `obj.getBytes()` (JavaScript) or `obj.get_bytes()` (Python). For anything larger, or for heavy transforms of the bytes, use a compiled verb.
 - An uncaught error becomes a `script-error` whose message is returned to the caller. Do not put secrets in error messages.
 - The script is parsed on each invocation. Keep scripts small.
 - Both runners are part of the trusted computing base. Every script verb shares one runner, so capability checks happen in the host at run time, not through a per-verb import list. See the [Security model](../architecture/security-model.md).

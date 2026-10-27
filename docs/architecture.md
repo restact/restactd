@@ -12,7 +12,7 @@ that implements them.
 | Path | Component | Role |
 |---|---|---|
 | `spec/` | **Decisions** | Maintainer design notes. The protocol specification (the draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
-| [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the frozen host/guest interface every verb implements. |
+| [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
 | [`sdk/`](../sdk/) | **Guest SDK** | `restact-sdk` (`sdk/rust/`), the Rust crate for *writing* verbs, plus guidance for other languages. |

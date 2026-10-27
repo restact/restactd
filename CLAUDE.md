@@ -52,8 +52,9 @@ one.
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
-  **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` + `mcp` — the
-  vendored restact-mcp bridge, see `mcp/CLAUDE.md`).
+  **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` +
+  `cli` (the `restact` client core, the library the bridge builds on) + `mcp` (the vendored restact-mcp bridge, see
+  `mcp/CLAUDE.md`)).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -104,6 +105,8 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/atomic-test.sh        # atomic-invocation consistency (RESTACT_CONSISTENCY): the whole per-invocation write set (bound + foreign set-at) commits on return / discards on trap, both backends (ADR-0046)
 ./scripts/query-test.sh         # verb-tier object query (obj.query, feature verb-object-query): order/predicate pushdown, keyset pagination, the host-clamped per-call limit cap, ACL parity with get-at under HS256 auth, both backends (ADR-0071)
 ./scripts/self-path-test.sh     # verb self-path (obj.path(), feature object-self-path): the CONCRETE invoked object not the route pattern, none for unbound/withheld-grant, per-frame under composition, unchanged by runs_as=owner, concrete under accessor dispatch + lifecycle hooks, both backends (ADR-0080)
+./scripts/object-parity-test.sh # object-capability parity: a verb's bound set/get decide against stored state like the data plane and the commit, inherited bound get, read-set holder, both backends and both consistency levels
+./scripts/py-parity-test.sh    # Python-tier parity (needs the py runner): obj.path()/obj.query()/obj.set_at_if(), caller.actor()/caller.invoker(), ACL parity under HS256 auth; the object cells run on both backends, the cap and HS256 legs in-process only
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
 ./scripts/body-deadline-test.sh  # total request-body deadline: a trickled body is cut with 408 (SSE-shaped GET and POST), permits return, a bodyless SSE subscribe stays exempt; both backends (restact#215)
@@ -132,6 +135,10 @@ below are the ones a session can break by not knowing them:
   public action invocation stay open. With no auth configured the deployment is intentionally
   open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
   stored grant whose subject is `anonymous` never yields a delegated principal.
+- **One server per data directory (ADR-0125 D1).** A filesystem host holds an exclusive `flock` on
+  `<data-dir>/locks/data-dir.lock` for its whole life. A second host on a held directory exits 1
+  with an "is in use" line, so a restart helper must wait for the old pid to exit, not only for
+  the port to free.
 - **PostgreSQL is fail-safe on TLS.** `RESTACT_DATABASE_URL` defaults to `sslmode=require`; the
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out. `RESTACT_DATABASE_URL` on a binary built
@@ -139,6 +146,11 @@ below are the ones a session can break by not knowing them:
 - **Egress boot interlock (ADR-0094).** `RESTACT_EGRESS_ALLOW` without the ADR-0087 secrets
   mount, or without `RESTACT_EGRESS_CONNECTOR_PREFIX`, refuses to start; a loopback allowlist
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
+- **External subjects are restricted.** A subject from OIDC or the trusted identity header is
+  refused `401` when it starts with a `RESTACT_RESERVED_SUBJECT_PREFIXES` / `reserve_subject_prefix`
+  entry or contains `:`, whitespace or a format character (`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon,whitespace`
+  relaxes the last two for IdPs that need them). HS256 is exempt; a control character is refused on
+  every path.
 - **`RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned.** It is safe only when restact is reachable
   solely through the proxy that sets it.
 - **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
@@ -169,11 +181,15 @@ features and runs against any compliant server.
 
 ## Conventions & constraints
 
-- **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` (`wit/world.wit`) is frozen — don't
-  break it. New capabilities are added **additively** in the same package (e.g. `wit/object.wit`'s
-  `object` interface + `plugin-object`/`plugin-object-compose` worlds, ADR-0023) so existing
-  components keep linking. No declaration in `world.wit` changes; comment-only edits are allowed until outside
-  adopters exist, then it is byte-unchanged (ADR-0116). The host binds the superset world.
+- **WIT package (ADR-0116).** `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first
+  public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
+  comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
+  (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
+  SDK and its vendored copy, both runners, the examples, conformance, docs and cheat-sheets, plus a
+  restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
+  interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
+  breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
+  binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
 - **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you

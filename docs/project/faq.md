@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against is frozen. See [Status and roadmap](status.md) for what is frozen and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against freezes at the first public release. See [Status and roadmap](status.md) for what freezes and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 

@@ -56,6 +56,15 @@ pub struct WireRequest {
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// What each lifecycle-hook registrant may still spend under the parent's caps. The worker
+    /// holds no caps, so it refuses a registrant's hook once that registrant's usage in this
+    /// invocation reaches the remainder. Absent when no fuel or calls cap is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_allowance: Option<Vec<crate::quota::HookAllowance>>,
+    /// Unix-epoch milliseconds by which the worker must have stopped running wasm: the parent's
+    /// kill time less a margin ([`wasm_deadline_margin_ms`]). Absent: no worker-side clamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -148,6 +157,26 @@ pub struct WireResponse {
     /// same as absent.
     #[serde(default)]
     pub outcome: Option<WireOutcomeTag>,
+    /// Lifecycle-hook compute the worker ran: one `(registrant, fuel)` entry per hook, for the
+    /// parent to debit on its ledger. Carried in the response, never on any other stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_usage: Vec<(String, u64)>,
+}
+
+/// How long before the parent's kill the worker must stop running wasm: 5% of the kill timeout,
+/// at least 100 ms (an epoch tick plus writing the response and exiting) and at most 1 s, and
+/// never more than half the timeout so a short timeout still leaves wasm time to run.
+fn wasm_deadline_margin_ms(timeout_ms: u64) -> u64 {
+    (timeout_ms / 20).clamp(100, 1_000).min(timeout_ms / 2)
+}
+
+/// The worker's wasm deadline as unix-epoch milliseconds, measured from now.
+fn wasm_deadline_unix_ms(timeout_ms: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    now.saturating_add(timeout_ms - wasm_deadline_margin_ms(timeout_ms))
 }
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -346,6 +375,13 @@ impl ProcessExecutor {
     ) {
         use crate::telemetry::facade::WorkerExit;
         let cache_wire = self.inner.compile_cache_for_worker();
+        let hook_allowance = self.inner.hook_allowances();
+        let hook_allowance_present = hook_allowance.is_some();
+        let spawn_owners: std::collections::HashSet<String> = hook_allowance
+            .iter()
+            .flatten()
+            .map(|a| a.owner.clone())
+            .collect();
         let req = WireRequest {
             root: route.to_string(),
             input_b64: b64(&input),
@@ -358,6 +394,8 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+            hook_allowance,
+            deadline_unix_ms: Some(wasm_deadline_unix_ms(self.worker_timeout_ms)),
         };
         // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
         // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
@@ -524,7 +562,10 @@ impl ProcessExecutor {
                 )
             }
         };
-        if timed_out {
+        // A worker killed at the deadline may already have written its whole response; that
+        // response, with its fuel and hook usage, is used. Only a kill with nothing complete
+        // to decode is a timeout.
+        if timed_out && serde_json::from_slice::<WireResponse>(&out).is_err() {
             return (Err(InvokeError::Timeout), 0, WorkerExit::Timeout, None);
         }
         let resp: WireResponse = match serde_json::from_slice(&out) {
@@ -550,6 +591,29 @@ impl ProcessExecutor {
             }
         };
         let consumed = resp.consumed_fuel;
+        // Charge each hook the worker ran to its registrant. The worker is host code, but the
+        // entries are still checked: only a registrant of a hook deployed when the worker was
+        // spawned, or deployed now, is debited (a hook undeployed mid-run is still charged).
+        // Without a cap there is nothing to debit and nothing to check.
+        if hook_allowance_present && !resp.hook_usage.is_empty() {
+            let mut current: Option<std::collections::HashSet<String>> = None;
+            let mut ignored = 0usize;
+            for (owner, fuel) in &resp.hook_usage {
+                if spawn_owners.contains(owner)
+                    || current.get_or_insert_with(|| self.inner.hook_owners()).contains(owner)
+                {
+                    self.inner.quota_debit(owner, *fuel);
+                } else {
+                    ignored += 1;
+                }
+            }
+            if ignored > 0 {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WORKER,
+                    "worker hook usage ignored: n={ignored} entries name no hook registrant"
+                );
+            }
+        }
         // Republish the worker's events to the PARENT's bus so SSE subscribers see
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
@@ -631,6 +695,36 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy_source(route, source, opts)
     }
+    fn withdraw_script_runtime(&self, media_type: &str) {
+        self.inner.withdraw_script_runtime(media_type)
+    }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_deploy(route, bytes, want_wasm, opts)
+    }
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: crate::wasm_exec::PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
+        self.inner.commit_deploy(route, bytes, prepared, opts)
+    }
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError> {
+        self.inner.object_create_held(object_path, principal)
+    }
+    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
+        self.inner.object_fire_created(object_path, principal)
+    }
+    fn object_discard_created(&self, object_path: &str) {
+        self.inner.object_discard_created(object_path)
+    }
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, DeployError> {
         self.inner.register_script_runtime(media_type, wasm)
     }
@@ -673,8 +767,9 @@ impl Executor for ProcessExecutor {
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_code(route, wasm, deployed_by, via)
+        self.inner.replace_code(route, wasm, deployed_by, via, hint)
     }
     fn replace_source(
         &self,
@@ -683,8 +778,21 @@ impl Executor for ProcessExecutor {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, media_type, deployed_by, via)
+        self.inner.replace_source(route, source, media_type, deployed_by, via, hint)
+    }
+    fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_replace(route, bytes, media_type)
+    }
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_rollback(route, target_sha256, target_source_sha256, target_source_media_type)
     }
     fn set_policy(
         &self,
@@ -726,6 +834,7 @@ impl Executor for ProcessExecutor {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.rollback(
             route,
@@ -734,6 +843,7 @@ impl Executor for ProcessExecutor {
             target_source_media_type,
             deployed_by,
             via,
+            hint,
         )
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
@@ -781,9 +891,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put(object_path, principal, incoming, if_match)
+        self.inner.object_put(object_path, principal, incoming, pre)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
@@ -794,11 +904,12 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
+        pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError> {
-        self.inner.secret_mount_put(object_path, principal, value, other)
+        self.inner.secret_mount_put(object_path, principal, value, other, pre)
     }
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError> {
-        self.inner.secret_mount_delete(object_path, principal)
+    fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(object_path, principal, pre, cascade)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(
@@ -822,10 +933,11 @@ impl Executor for ProcessExecutor {
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
         // Data plane runs in the parent (shared store), so delegate to the in-process
         // executor — the blob lands in the shared content-addressed store.
-        self.inner.object_put_blob(object_path, principal, content_type, bytes)
+        self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
     }
     fn object_get_blob(
         &self,
@@ -888,9 +1000,9 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError> {
-        self.inner.object_delete(object_path, principal, cascade, if_match)
+        self.inner.object_delete(object_path, principal, cascade, pre)
     }
     fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
         self.inner.quota_exceeded(tenant)
@@ -1006,7 +1118,15 @@ impl Executor for ProcessExecutor {
         // isolation, not just the call-count cap (SEC-H2 / ADR-0019).
         let (result, consumed_fuel, wire_outcome) =
             self.run_in_worker(route, required, principal, input);
-        self.inner.quota_debit(&label, consumed_fuel);
+        // A worker the parent had to kill reports nothing, so the caller is charged the root
+        // verb's whole fuel limit: a run cut off outside wasm is never free.
+        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
+        // the limit is a charge, not consumption.
+        let charged_fuel = match (&result, &info) {
+            (Err(InvokeError::Timeout), Some(i)) => i.limits.fuel,
+            _ => consumed_fuel,
+        };
+        self.inner.quota_debit(&label, charged_fuel);
         if let Some(span) = &span {
             // Record the WORKER's own native
             // classification when it sent one — computed in-process, on the
@@ -1066,6 +1186,8 @@ mod tests {
             actor: None,
             compile_cache_root: None,
             compile_cache_key_b64: None,
+            hook_allowance: None,
+            deadline_unix_ms: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -1506,9 +1628,9 @@ mod tests {
             Some(Ok(()))
         ));
         // replace_code on the existing verb succeeds; replace on a missing verb is None.
-        assert!(matches!(pe.replace_code("pe:op", &demo, None, None), Some(Ok(_))));
-        assert!(pe.replace_code("nope:nope", &demo, None, None).is_none());
-        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None).is_none());
+        assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));
+        assert!(pe.replace_code("nope:nope", &demo, None, None, None).is_none());
+        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None, None).is_none());
 
         // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
         // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
@@ -1516,16 +1638,16 @@ mod tests {
         let wc = wc_bytes();
         if let Some(wc) = wc {
             let demo_sha = crate::store::sha256_hex(&demo);
-            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None), Some(Ok(_))));
+            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None, None), Some(Ok(_))));
             let hist = pe.verb_history("pe:op").expect("history delegates");
             assert_eq!(hist.history.len(), 1);
             assert_eq!(hist.history[0].sha256, demo_sha);
             assert!(matches!(
-                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None),
+                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None, None),
                 Some(Ok(_))
             ));
             assert!(pe.verb_history("nope:nope").is_none());
-            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None).is_none());
+            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
         } else {
             crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
         }
@@ -1637,7 +1759,9 @@ mod tests {
             features.push("otel");
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.args(["build", "--bin", "restactd"]);
+        // restact#411: cargo test's per-package env would flip ring's fingerprint.
+        crate::require_artifact::scrub_nested_cargo_env(&mut cmd);
+        cmd.args(["build", "-p", "restactd", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
         }
@@ -1754,6 +1878,40 @@ mod tests {
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    /// A worker whose wasm deadline has already passed starts no frame: the response is a
+    /// timeout (408) that consumed no fuel. Drives the real worker binary with a raw request, so
+    /// it pins the call site in `invoke_core`, not only the deadline helper.
+    #[test]
+    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_408_with_no_fuel() {
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        pe.deploy("pw:echo", &demo, opts()).expect("deploy");
+        let mut req = serde_json::json!({
+            "root": "pw:echo", "input_b64": b64(b"echo hi"), "principal": null, "required": null,
+        });
+        let run = |req: &serde_json::Value| -> WireResponse {
+            let mut child = pe.worker_command().spawn().expect("spawn worker");
+            child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+            let mut out = Vec::new();
+            child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+            let _ = child.wait();
+            serde_json::from_slice(&out).expect("a WireResponse on stdout")
+        };
+        let ok = run(&req);
+        assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
+        req["deadline_unix_ms"] = serde_json::json!(1);
+        let late = run(&req);
+        assert!(!late.ok);
+        assert_eq!(late.status, Some(408), "{:?}", late.detail);
+        assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 
     /// ADR-0108 D7 (Task 10), process backend: the `readers:<path>` execute gate
@@ -3006,5 +3164,46 @@ mod tests {
                 invokes[0].fields
             );
         }
+    }
+    /// The parent decodes a NON-EMPTY `hook_usage` from the worker's reply and debits each entry
+    /// to its registrant's ledger; an entry naming anyone who is not a deployed hook's registrant
+    /// debits nothing. A stub worker (a shell script that ignores stdin and prints a canned reply)
+    /// stands in for the real worker, so this is the decode-and-charge round trip alone.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_charges_a_nonempty_hook_usage_to_the_registrant_and_ignores_a_stranger() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"ok":true,"output_b64":"","consumed_fuel":0,"hook_usage":[["bob",1000],["mallory",1000]]}"#;
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{reply}'\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let mut inner = WasmtimeExecutor::new(store).unwrap();
+        inner.set_quotas(Some(500), None); // one 1000-fuel hook run is over the cap
+        let mut pe =
+            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+
+        let mut hook_opts = opts();
+        hook_opts.policy = Policy::default_for("bob");
+        pe.deploy("hq/{id}:onChange", &demo, hook_opts).expect("bob deploys a hook");
+        assert!(pe.quota_exceeded("bob").is_none(), "control: bob starts within quota");
+
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+
+        assert!(
+            pe.quota_exceeded("bob").is_some(),
+            "hook compute the worker reported for its registrant must be debited on the parent ledger"
+        );
+        assert!(
+            pe.quota_exceeded("mallory").is_none(),
+            "usage naming a principal who registered no hook must debit nothing"
+        );
     }
 }

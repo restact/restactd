@@ -26,7 +26,7 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 |---|---|---|
 | Run a function | `GET /v1/<obj>:<fn>` | pure, safe, cacheable. Input = request body, or `?input=` (body wins) |
 | Run an action | `POST /v1/<obj>:<action>` | side-effecting. Input = request body |
-| Wrong method | → `405` | functions are GET-only, actions POST-only |
+| Wrong method | → `405` with an `Allow` header | functions are GET-only, actions POST-only |
 | Long-running | → `202` + `Location: /operations/{id}` | see async below |
 
 Output `Content-Type` is the verb's declared `produces` (default
@@ -42,7 +42,7 @@ discovery descriptor.
 |---|---|---|
 | Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
-| Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to bound verbs |
+| Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
 | Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |
 | List objects | `GET /v1?pageSize=&pageToken=` | feature `object-listing`; ACL-filtered, path-ordered; `pageToken` is server-issued, never built (else `400 invalid-input`) |
 | List under a prefix | `GET /v1?prefix=library/book/` | feature `object-listing-prefix`; ends in `/` (else `400 invalid-input`), `%2B` for `+`, same prefix on every page; send only when advertised |
@@ -93,7 +93,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
 | Cancel | `DELETE /operations/{id}` |
 | Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
-| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`) |
+| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`) |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
 

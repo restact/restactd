@@ -189,6 +189,10 @@ pub enum DeployError {
     /// The uploaded source failed the compile-only validation at deploy (e.g. a
     /// JavaScript syntax error; ADR-0024) → 422. Carries the engine's message.
     InvalidSource(String),
+    /// Compile-only validation hit the operator's `RESTACT_SOURCE_VALIDATE_WALL_MS`
+    /// window. Not a verdict on the source → 503 `unavailable` + `Retry-After`,
+    /// nothing stored (restact#491, ADR-0123).
+    ValidationTimeout,
     /// A reserved representation-accessor name (`get`/`list`/`create`/`update`/
     /// `set`/`delete`, ADR-0012/ADR-0031) was deployed with the wrong kind — a read
     /// accessor must be a function, a mutating one an action → 400.
@@ -215,6 +219,7 @@ impl std::fmt::Display for DeployError {
             DeployError::Conflict(m) => write!(f, "conflict: {m}"),
             DeployError::UnsupportedLanguage(l) => write!(f, "unsupported source language: {l}"),
             DeployError::InvalidSource(m) => write!(f, "invalid source: {m}"),
+            DeployError::ValidationTimeout => write!(f, "source validation timed out"),
             DeployError::InvalidAccessor(m) => write!(f, "invalid accessor: {m}"),
             DeployError::InvalidCallGraph(m) => write!(f, "invalid call graph: {m}"),
             DeployError::FunctionEffectfulImport(m) => write!(f, "forbidden side effect: {m}"),
@@ -228,6 +233,9 @@ impl std::error::Error for DeployError {}
 pub struct DeployInfo {
     pub sha256: String,
     pub imports: Vec<String>,
+    /// Fuel the compile-only source validation actually consumed (0 for a wasm deploy), so
+    /// the quota debit for an accepted deploy can cover it (restact#491, ADR-0123).
+    pub validate_fuel: u64,
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into

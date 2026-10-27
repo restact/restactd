@@ -91,6 +91,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -259,7 +265,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -321,72 +327,68 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     /// `PUT` a JSON object body to a data-plane path; returns the status.
     fn put_json(&self, path: &str, body: &str) -> u16 {
         let url = format!("{}{path}", self.base);
         status_of(
-            ureq::put(&url)
-                .set("Content-Type", "application/json")
-                .send_string(body),
+            http().put(&url)
+                .header("Content-Type", "application/json")
+                .send(body),
         )
     }
 
     fn deploy_js_as(&self, tok: &str, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Authorization", &format!("Bearer {tok}"))
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Authorization", &format!("Bearer {tok}"))
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn put_json_as(&self, tok: &str, path: &str, body: &str) -> u16 {
         let url = format!("{}{path}", self.base);
         status_of(
-            ureq::put(&url)
-                .set("Authorization", &format!("Bearer {tok}"))
-                .set("Content-Type", "application/json")
-                .send_string(body),
+            http().put(&url)
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Content-Type", "application/json")
+                .send(body),
         )
     }
 
     fn post_route_as(&self, tok: &str, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
         status_of(
-            ureq::post(&url)
-                .set("Authorization", &format!("Bearer {tok}"))
-                .send_string(body),
+            http().post(&url)
+                .header("Authorization", &format!("Bearer {tok}"))
+                .send(body),
         )
     }
 
     fn post_json_as(&self, tok: &str, path: &str, body: &str) -> (u16, Option<String>) {
         let url = format!("{}{path}", self.base);
-        let r = ureq::post(&url)
-            .set("Authorization", &format!("Bearer {tok}"))
-            .set("Content-Type", "application/json")
-            .send_string(body);
+        let r = http().post(&url)
+            .header("Authorization", &format!("Bearer {tok}"))
+            .header("Content-Type", "application/json")
+            .send(body);
         match r {
             Ok(resp) => (
-                resp.status(),
-                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
-            ),
-            Err(ureq::Error::Status(code, resp)) => (
-                code,
-                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
+                resp.status().as_u16(),
+                resp.headers().get("Location").and_then(|v| v.to_str().ok()).and_then(|l| l.rsplit('/').next()).map(str::to_string),
             ),
             Err(e) => panic!("request failed to even get a status: {e}"),
         }
@@ -394,7 +396,7 @@ impl HostProc {
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        status_of(ureq::post(&url).send_string(body))
+        status_of(http().post(&url).send(body))
     }
 
     /// `GET` an arbitrary `/v1/...` path and parse the body as JSON — used to
@@ -403,11 +405,11 @@ impl HostProc {
     /// it only from stderr's absence (m-4).
     fn get_json(&self, path: &str) -> serde_json::Value {
         let url = format!("{}{path}", self.base);
-        let resp = ureq::get(&url)
+        let resp = http().get(&url)
             .call()
             .unwrap_or_else(|e| panic!("GET {path} failed: {e}"));
         let body = resp
-            .into_string()
+            .into_body().read_to_string()
             .unwrap_or_else(|e| panic!("GET {path}: response body is not valid UTF-8: {e}"));
         serde_json::from_str(&body)
             .unwrap_or_else(|e| panic!("GET {path}: response body is not valid JSON: {e}\n{body}"))
@@ -419,33 +421,24 @@ impl HostProc {
     /// (the registration id) when present.
     fn post_json(&self, path: &str, body: &str) -> (u16, Option<String>) {
         let url = format!("{}{path}", self.base);
-        match ureq::post(&url)
-            .set("Content-Type", "application/json")
-            .send_string(body)
+        match http().post(&url)
+            .header("Content-Type", "application/json")
+            .send(body)
         {
             Ok(resp) => {
                 let loc = resp
-                    .header("Location")
-                    .and_then(|l| l.rsplit('/').next())
+                    .headers().get("Location").and_then(|v| v.to_str().ok()).and_then(|l| l.rsplit('/').next())
                     .map(str::to_string);
-                (resp.status(), loc)
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let loc = resp
-                    .header("Location")
-                    .and_then(|l| l.rsplit('/').next())
-                    .map(str::to_string);
-                (code, loc)
+                (resp.status().as_u16(), loc)
             }
             Err(e) => panic!("request failed to even get a status: {e}"),
         }
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }

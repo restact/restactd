@@ -165,7 +165,7 @@ Facts gathered by a systematic sweep of `host/src` at the time of this research.
   verification burden** — the type system covers it, and the verification target reduces to
   *logic* correctness (exactly where Kani/Verus effort pays off).
 - Dependencies: axum 0.8, tokio 1, wasmtime/wasmtime-wasi 45, serde/serde_json, sha2/hmac,
-  jsonwebtoken 10 (`rust_crypto`), ureq 2, optional sqlx 0.8 (`postgres` feature).
+  jsonwebtoken 10 (`rust_crypto`), ureq 3, optional sqlx 0.8 (`postgres` feature).
 
 ### 2.2 The policy/ACL kernel — `policy.rs` (755 LOC) — **fully pure**
 

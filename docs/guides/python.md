@@ -127,8 +127,46 @@ Property values are strings. `obj.get` returns `None` when the property is absen
 | `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
 | `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
 | `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
+| `obj.get_bytes()`, `obj.get_bytes_at(path)` | The binary value of the bound or another object as `(content_type, data)`, or `None` when there is none. |
+| `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`, or `None` for an unbound verb. |
+| `obj.set_at_if(path, name, value, expected=None)` | Write only if the current value equals `expected` (`None` means absent). Raises an error carrying `precondition-failed` otherwise. |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | A page of objects under a path prefix. See below. |
 
-The Python tier does not bridge `obj.path()`, `obj.set_at_if()` or `obj.query()`. For those, use [JavaScript](javascript.md) or a [Rust verb](rust.md).
+`get_bytes` returns a `BinaryValue` named tuple, so `content_type, data = obj.get_bytes()` unpacks. A value over 6 MiB (a quarter of the script heap) raises `RuntimeError` with the code `memory-limit`; read it from a [Rust verb](rust.md). Return `bytes` to send them back unchanged.
+
+`obj.query` returns a page with `.objects` and `.cursor`. Each row has `.path`, `.properties` (a dict of the properties the caller may read) and `.order_value`. `predicate` is a dict `{"key": ..., "value": ...}`. `.cursor` is `None` once the result is exhausted; otherwise pass it straight back as `cursor=` to read the next page:
+
+```python
+def invoke(input):
+    paths = []
+    cursor = None
+    while True:
+        page = obj.query(prefix=obj.path() + "/", order_by="title", limit=200, cursor=cursor)
+        for row in page.objects:
+            paths.append(row.path)
+        cursor = page.cursor
+        if cursor is None:
+            return paths
+```
+
+The host clamps `limit` to a per-call maximum. See [Store and query object data](object-data.md) for ordering, predicates and the cursor.
+
+## Ask a model
+
+`llm.complete(request)` makes one text completion through a connector. The verb needs the `llm` grant and cannot be a `function`. The request is one dict:
+
+```python
+def invoke(input):
+    r = llm.complete({
+        "connector": "ws/1/connectors/anthropic",
+        "system": "Answer in one sentence.",
+        "messages": [{"role": "user", "content": input}],
+        "max_output_tokens": 200,
+    })
+    return {"text": r.text, "tokens": r.usage.output_tokens}
+```
+
+`connector` and `messages` (a non-empty list of `role`/`content` dicts, where `role` is `"user"` or `"assistant"` and the host refuses any other) are required; `system`, `model`, `max_output_tokens` and `temperature` are optional, and `None` counts as left out. The result has `.text`, `.stop_reason`, `.model` and `.usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `estimated_usd_micros`, `meter_tier`). A bad field raises `RuntimeError` with the code `invalid-input` and the field named. Treat `.text` as untrusted input.
 
 ## Read the caller
 
@@ -141,10 +179,14 @@ def invoke(input):
         "scopes": caller.scopes(),
         "groups": caller.groups(),
         "dept": caller.claim("dept"),
+        "actor": caller.actor(),
+        "invoker": caller.invoker(),
     }
 ```
 
-On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+`caller.actor()` is the delegated client's id when the request runs under a delegated token, else `None`. `caller.invoker()` is the principal on whose behalf the whole call tree runs; it is `None` unless the verb was deployed with `?invoker=1`.
+
+On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null,"actor":null,"invoker":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
 
 ## Call another verb
 
@@ -200,6 +242,10 @@ Each invocation runs under per-request limits that discovery reports under `defa
 - A loop that never ends, or a very large comprehension, stops with `429` and `restact_code: cpu-budget`.
 - Unbounded recursion stops with a Python `RecursionError` traceback in a `script-error`.
 - Source is parsed on every invocation, so keep hot scripts small.
+
+## Editor completion and type checks
+
+`obj`, `caller`, `llm`, `log` and `compose` are installed by the runner, so an editor reports them as undefined. [`sdk/python/restact.pyi`](../../sdk/python/restact.pyi) and [`sdk/python/__builtins__.pyi`](../../sdk/python/__builtins__.pyi) declare them for Pyright and Pylance; mypy needs a `TYPE_CHECKING` import. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the setup. The stubs list only what the Python runner provides.
 
 ## Next steps
 

@@ -1,0 +1,104 @@
+{
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason.",
+  "version": 1,
+  "functions": {
+    "host.log": {
+      "js": "log",
+      "py": "log"
+    },
+    "compose.invoke": {
+      "js": "compose",
+      "py": "compose"
+    },
+    "event.publish": {
+      "js": "publish",
+      "py": "publish"
+    },
+    "llm.complete": {
+      "js": "llm.complete",
+      "py": "llm.complete"
+    },
+    "identity.subject": {
+      "js": "caller.subject",
+      "py": "caller.subject"
+    },
+    "identity.is-anonymous": {
+      "js": "caller.isAnonymous",
+      "py": "caller.is_anonymous"
+    },
+    "identity.roles": {
+      "js": "caller.roles",
+      "py": "caller.roles"
+    },
+    "identity.scopes": {
+      "js": "caller.scopes",
+      "py": "caller.scopes"
+    },
+    "identity.groups": {
+      "js": "caller.groups",
+      "py": "caller.groups"
+    },
+    "identity.claim": {
+      "js": "caller.claim",
+      "py": "caller.claim"
+    },
+    "identity.invoker": {
+      "js": "caller.invoker",
+      "py": "caller.invoker"
+    },
+    "identity.actor": {
+      "js": "caller.actor",
+      "py": "caller.actor"
+    },
+    "object.path": {
+      "js": "obj.path",
+      "py": "obj.path"
+    },
+    "object.get": {
+      "js": "obj.get",
+      "py": "obj.get"
+    },
+    "object.set": {
+      "js": "obj.set",
+      "py": "obj.set"
+    },
+    "object.get-at": {
+      "js": "obj.getAt",
+      "py": "obj.get_at"
+    },
+    "object.set-at": {
+      "js": "obj.setAt",
+      "py": "obj.set_at"
+    },
+    "object.set-at-if": {
+      "js": "obj.setAtIf",
+      "py": "obj.set_at_if"
+    },
+    "object.shape": {
+      "js": "obj.shape",
+      "py": "obj.shape"
+    },
+    "object.shape-at": {
+      "js": "obj.shapeAt",
+      "py": "obj.shape_at"
+    },
+    "object.get-bytes": {
+      "js": "obj.getBytes",
+      "py": "obj.get_bytes"
+    },
+    "object.get-bytes-at": {
+      "js": "obj.getBytesAt",
+      "py": "obj.get_bytes_at"
+    },
+    "object.query": {
+      "js": "obj.query",
+      "py": "obj.query"
+    }
+  },
+  "extras": {
+    "js": [
+      "console.log"
+    ],
+    "py": []
+  }
+}

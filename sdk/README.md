@@ -1,7 +1,7 @@
 # Guest SDKs
 
 Guidance and (eventually) libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component targeting the frozen [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
+component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
 minimal `plugin` world (host/log only) or `plugin-compose` (adds the gated `compose`).
 
 ## Authoring a verb in Rust (the current reference path)
@@ -98,12 +98,57 @@ the world — this is reported accurately and still grant-gated by the host (whi
 from the binary's real imports, not any guest claim), so it is never a silent escalation, but keep
 verb crates lean to keep the manifest minimal.
 
-The crate is **self-contained**: it vendors the frozen WIT under `sdk/rust/wit/` (kept in sync with
+The crate is **self-contained**: it vendors the WIT under `sdk/rust/wit/` (kept in sync with
 the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. It is not
 yet published to crates.io (the examples use a `path` dependency); that is a noted follow-up.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature).
+
+## Editor types for JavaScript and Python verbs
+
+The script tiers have no import line, so an editor reports `obj`, `caller`, `log`, `compose`, `publish` and `llm` as
+undefined. Two type files declare them. They list exactly what the two runners install, and
+`make check-verb-types` fails when a runner, the WIT or a type file drifts from
+[`bindings.json`](bindings.json).
+
+**JavaScript.** [`js/restact.d.ts`](js/restact.d.ts) is a global script file. Copy it next to your
+verb and reference it from the verb file:
+
+```js
+/// <reference path="restact.d.ts" />
+```
+
+or list it in `jsconfig.json` or `tsconfig.json`. The runner is QuickJS with no DOM, so leave the
+browser and Node typings out; the `Console` declaration merges with them if you keep them:
+
+```json
+{ "compilerOptions": { "checkJs": true, "lib": ["ES2023"], "types": [] },
+  "files": ["restact.d.ts", "my-verb.js"] }
+```
+
+**Python.** [`python/restact.pyi`](python/restact.pyi) holds the types and
+[`python/__builtins__.pyi`](python/__builtins__.pyi) makes the names visible without an import.
+For Pyright and Pylance, put both files in a stub directory and name it in `pyrightconfig.json`:
+
+```json
+{ "stubPath": "typings" }
+```
+
+with the files at `typings/restact.pyi` and `typings/__builtins__.pyi`. mypy has no builtins hook, so a verb file that uses the names bare is reported as undefined. Put
+the stub where mypy can find it (`mypy_path = typings` in `mypy.ini`, or `MYPYPATH=typings`) and
+import the names under a guard, because the runner has no module called `restact`:
+
+```python
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from restact import obj, caller, log, compose, publish, llm
+```
+
+The Python runner provides `obj.path()`, `obj.set_at_if(path, name, value, expected=None)`,
+`obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)`,
+`caller.actor()` and `caller.invoker()`, and the stubs declare them. `query` and `set_at_if` take their
+arguments by keyword as well as by position; every other call is positional only.
 
 ## Status
 

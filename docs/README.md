@@ -57,7 +57,7 @@ and C4 views ([context](architecture/c4-context.md), [containers](architecture/c
 
 ## Project
 
-[Status](project/status.md), [stability and versioning](project/stability.md), [limits](project/limits.md), the [glossary](reference/glossary.md), the [FAQ](project/faq.md) and [contributing](project/contributing.md).
+[Status](project/status.md), [stability and versioning](project/stability.md), [limits](project/limits.md), the [glossary](reference/glossary.md), the [FAQ](project/faq.md), [contributing](project/contributing.md) and [releasing](project/releasing.md).
 Deferred work is tracked in [GitHub issues](https://github.com/stackumi/restactd/issues).
 
 ## Visual identity

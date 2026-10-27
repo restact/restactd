@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [29, 30, 31, 62, 79, 111, 113]
 summary: >-
   Under a coupled binding mode or policy inheritance, a create above another principal's stored
@@ -9,11 +9,13 @@ summary: >-
 ---
 # ADR-0118 — Ancestor claims and verb shadowing (restact#292, restact#213)
 
-Proposed 2026-10-17; nothing here is implemented. Revised 2026-10-17 to apply the expert board's
-adopted amendments ([board/board-report.md](board/board-report.md), 2026-10-17; the vote record is
-[board/votes.md](board/votes.md)) and Chris's rulings of the same day on the report's "What the
-board could not settle", C1 to C8, and C9 (D1's invariant text, after a single review:
+Proposed 2026-10-17; accepted 2026-10-21 (Chris), restact#373 shipping first. Revised 2026-10-17 to apply the expert board's
+adopted amendments ([board/board-report.md](board/board-report.md); votes in
+[board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
 [board/c9-review.md](board/c9-review.md)).
+
+**Implementation (2026-10-22).** Steps 1a (restact#370) and 1c (restact#373) are implemented; steps 1b
+(restact#292, #371), 1d and restact#213 are not, so the guard and `409 ancestor-claim` are design only.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
 restact#213 (may an entity owner shadow an inherited verb?) and stackumi/stackumi#631 (the same
@@ -23,7 +25,7 @@ prefix-squatting residual, ADR-0031 §4 "Not covered", ADR-0030 (coupled `DELETE
 (the reown selection, D6) and ADR-0029.
 
 Feature token: `ancestor-creation-guard` (provisional name), advertised exactly when the guard is
-on (D5). Env flag: `RESTACT_ANCESTRY_AUDIT` (one value, `only`; D11). The operator exemption reuses
+on (D5). Command: `restactd audit ancestry` (D11, amended by ADR-0124). The operator exemption reuses
 `RESTACT_ADMIN_REOWN` (D1). Sealing (D10, token `verb-sealing`) is not accepted by this ADR and
 moves to its own proposed ADR.
 
@@ -355,10 +357,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
   - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /v1/X` also removes every
-    definition anchored at X, under ADR-0030's fail-closed precheck. Today it removes only the
-    verbs bound exactly to X (`registry.rs:826`), so `X/{id}:…` patterns outlive X
-    (restact#373). Step 1c implements the cascade as `Registry::verbs_anchored_at(X)` and closes
-    restact#373; until it ships, the docs state the gap. There are no deployments to keep
+    definition anchored at X, under ADR-0030's fail-closed precheck, as
+    `Registry::verbs_anchored_at(X)` (step 1c, restact#373, implemented). It once removed only the
+    verbs bound exactly to X, so `X/{id}:…` patterns outlived X. There are no deployments to keep
     compatible, so the cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
@@ -485,18 +486,17 @@ The defender is the owner of an existing object, plus every visitor who acts on 
 
 - **D11 — Forward-only, with an audit.** No existing object, verb or owner is refused, removed or
   re-owned at upgrade. A read-only audit lists what the upgrade would leave in place.
-  - **How it runs.** `RESTACT_ANCESTRY_AUDIT` has one value, `only`; there is no serve-and-audit
-    mode. With it set, the new binary runs the audit against the store before the listener binds,
-    prints `ancestry-audit:` lines and exits before `serve()`. Any other non-empty value refuses to
-    start: `error: RESTACT_ANCESTRY_AUDIT='<v>' is not recognized (expected 'only'); unset it to serve`,
-    exit 1.
-  - **Exit codes.** 0, no findings; 3, findings; 1, the audit itself could not complete.
-  - **Beside a live server.** It opens the store as the isolation worker does: on PG it connects
-    without migrations (`PgStore::connect_worker`), and on Fs it shares the data directory with a
-    live server. It performs no object write, so it can run beside a live server as a one-off
-    container, Job or `docker run` while the previous binary still serves. That gives operators
-    D8's flips before D8's order serves traffic: run the new binary with `=only` against the store
-    before that binary serves. On PG, run it from one node or one Job.
+  - **How it runs** (amended by ADR-0124 D1; Chris, 2026-10-20). `restactd audit ancestry` audits
+    the store and exits, with no listener and no serve-and-audit mode, and prints `ancestry-audit:`
+    lines. It never creates or stamps a store.
+  - **Exit codes.** 0, no findings; 3, findings; 1, the audit could not complete, including a data
+    directory that holds `RESTORE-IN-PROGRESS.json`; 2, usage, or a data directory that is missing,
+    empty or without a `format.json` naming a format the binary reads.
+  - **Beside a live server.** It opens the store as the isolation worker does (on PG without
+    migrations, `pg::connect_worker`; on Fs with no data-directory lock, ADR-0125 D1) and writes no
+    object, so it can run as a one-off container, Job or `docker run` while the previous binary
+    still serves. That gives operators D8's flips before D8's order serves traffic: run the new
+    binary's audit before that binary serves. On PG, run it from one node or one Job.
   - **Items.**
     1. Claims: each ancestor A that has at least one descendant owned by someone else, found with
        the guard's own probe (D3), which also catches pre-auth `anonymous` owners. Operator-matched
@@ -512,8 +512,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
     `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
-  - **With the variable unset,** the host prints one boot line, built from the registry alone and
-    only when N > 0: `N same-level pattern pairs resolve differently since ADR-0118; set RESTACT_ANCESTRY_AUDIT=only to list them`.
+  - **When serving,** the host prints one boot line, built from the registry alone and only when
+    N > 0: `N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
   - **Remediation** uses existing tools: `POST /admin/reown` on A (ADR-0111 pauses hooks and
     withdraws runs-as-owner), deleting the reaching verbs, or accepting the pair. An orphan
     definition is reowned with `subtree: true`, or with a plain reown of its anchor path, which
@@ -596,8 +596,9 @@ would be retroactive and destructive. An operator admin route
 at the cost of a new HTTP surface, a new auth path, OpenAPI entries and tests. A background audit
 after the listener binds would add a second run mode, a full-store scan on a serving node and
 duplicate runs across PostgreSQL replicas, and its test would have to scrape logs on a live host.
-The `=only` mode is the smaller change: it runs the new binary against the store, beside a live
-server, and reports by exit code. The route can follow if operators ask for it.
+A one-shot run of the new binary, `restactd audit ancestry` (ADR-0124), is the smaller change: it
+runs against the store, beside a live server, and reports by exit code. The route can follow if
+operators ask for it.
 
 **Q6. Off-switch.** A dedicated guard kill switch would make reopening #292 a one-line change, so
 the guard has none beyond its premise (D7). A seeder allowlist (`RESTACT_ANCESTOR_CREATORS`) would
@@ -730,9 +731,9 @@ advertise `ancestor-creation-guard`; without that companion the server predates 
   probed (the ADR-0085 D3 precedent).
 - A principal with K or more own objects and definitions at or below an absent X needs the operator
   to create X.
-- D8 can change the winner for overlapping same-level patterns. Running the new binary with
-  `RESTACT_ANCESTRY_AUDIT=only` against the store lists them before that binary serves, and with
-  the variable unset the host prints one line when such pairs exist.
+- D8 can change the winner for overlapping same-level patterns. Running the new binary's
+  `restactd audit ancestry` against the store lists them before that binary serves, and a serving
+  host prints one line when such pairs exist.
 - Every creating write on a host with the guard on gains a probe bounded by K: one empty seek for a
   leaf, at most K of the writer's own rows and definitions otherwise. Fs creation is already O(n) in
   the index, and PG gains one indexed query per creating write.
@@ -744,8 +745,8 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 - `docs/http-api.md`: split the 409 row by `restact_code`.
 - `docs/configuration.md`: the "Who may define a verb where" section (its "create every collection
   root" mitigation becomes an enforced rule), the `RESTACT_ADMIN_REOWN` row with the operator
-  signal beside it, the `RESTACT_ANCESTRY_AUDIT` row, the "Recovering from `ancestor-claim`"
-  runbook (D11) and the deletion note (Consequences).
+  signal beside it, the "Recovering from `ancestor-claim`" runbook (D11, which runs
+  `restactd audit ancestry`) and the deletion note (Consequences).
 - `mcp/src/guide/authoring-core.md`: "What fails when" rows for `object-binding` and
   `ancestor-claim`, plus "bind a forged verb to an object you own".
 - The 409 row split by `restact_code` in the client
@@ -975,8 +976,8 @@ that touches storage runs Mem, Fs and PostgreSQL.
 4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
    (`Registry::verbs_anchored_at(X)`) and the plain reown's selection of deployments anchored at
    its path. Tests: the F2 sequence. Closes restact#373.
-5. **Step 1d, the audit** (D11): `RESTACT_ANCESTRY_AUDIT=only`, exit codes, the three items, the
-   unset boot line. Tests: exit 3 on a seeded claim, exit 0 on a clean store.
+5. **Step 1d, the audit** (D11): the `restactd audit ancestry` command (ADR-0124), exit codes, the
+   three items, the serving boot line. Tests: exit 3 on a seeded claim, exit 0 on a clean store.
 6. **Docs and the standard** (docs-keeper). The configuration, runbook, `host/CLAUDE.md` text and
    the Channel reach edits. The restact-specs PR and the schema enum carry the approved text, with
    or after step 1b-ii.

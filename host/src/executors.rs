@@ -33,7 +33,7 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, VerbKind};
 
 /// A bare object's representation for one data-plane GET: its binary value, its
 /// caller-readable JSON properties, or nothing (absent/read-denied). Returned by
@@ -101,10 +101,49 @@ pub trait Executor: Send + Sync {
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
 
+    /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
+    /// component when `want_wasm`, else source), touching neither the store nor the
+    /// registry. [`Self::commit_deploy`] finishes it.
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<PreparedDeploy, DeployError>;
+
+    /// The short half of a deploy: persist and index what [`Self::prepare_deploy`]
+    /// validated. `deploy`/`deploy_source` are the two halves back to back.
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError>;
+
+    /// Create bare object `object_path` for `principal` while the CALLER holds that
+    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
+    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
+    /// object was newly created.
+    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
+
+    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
+    /// the object's lock is released.
+    fn object_fire_created(&self, object_path: &str, principal: &Principal);
+
+    /// Remove an object [`Self::object_create_held`] just created, because the work it
+    /// was created for failed. The caller still holds the object's lock.
+    fn object_discard_created(&self, object_path: &str);
+
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
     fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
         -> Result<String, DeployError>;
+
+    /// Withdraw a source media type's interpreter tier from new deploys and discovery
+    /// (a runner pin the file did not match). Verbs already deployed keep their runner.
+    fn withdraw_script_runtime(&self, media_type: &str);
 
     /// Invoke a verb as a request root for `principal` (enforces method/kind,
     /// authorization, attenuation, limits, and the per-tenant quota).
@@ -164,6 +203,7 @@ pub trait Executor: Send + Sync {
         wasm: &[u8],
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace a source-language verb's source (ADR-0024), preserving its other
@@ -176,7 +216,24 @@ pub trait Executor: Send + Sync {
         media_type: &str,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
+
+    /// Compile a replacement of `route`'s code ahead of the locks that serialize it, so the
+    /// slow half runs outside them: `media_type` is `None` for a wasm component, else the
+    /// source language. The result goes to `replace_code` / `replace_source` as their `hint`.
+    /// `None` when the verb does not exist.
+    fn prepare_replace(&self, route: &str, bytes: &[u8], media_type: Option<&str>) -> Option<PreparedReplace>;
+
+    /// [`Self::prepare_replace`] for a rollback to the named history entry; the result goes to
+    /// `rollback` as its `hint`. `None` when the verb or the target cannot be resolved.
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        target_sha256: &str,
+        target_source_sha256: Option<&str>,
+        target_source_media_type: Option<&str>,
+    ) -> Option<PreparedReplace>;
 
     /// Replace an existing verb's policy. `deployed_by` — see `replace_code`
     /// (ADR-0089 D2 discards it here since the code itself is unchanged).
@@ -214,6 +271,7 @@ pub trait Executor: Send + Sync {
     /// Roll `route` back to a prior deployment named by its full hash triple,
     /// which must currently appear in its history ring (ADR-0089 D4). See
     /// `WasmtimeExecutor::rollback`'s doc comment for the full contract.
+    #[allow(clippy::too_many_arguments)]
     fn rollback(
         &self,
         route: &str,
@@ -222,6 +280,7 @@ pub trait Executor: Send + Sync {
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
         via: Option<crate::store::DelegatedWrite>,
+        hint: Option<PreparedReplace>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
@@ -271,16 +330,19 @@ pub trait Executor: Send + Sync {
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
     /// **newly created** by this write (no prior stored data), decided under the
     /// object lock — the data plane uses it to fire the right lifecycle hook (ADR-0035).
-    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
-    /// against the object's caller-readable ETag INSIDE the write lock (ADR-0061,
-    /// feature `atomic-conditional`) so two racing conditional writers resolve to
-    /// exactly one success + one `PreconditionFailed` (412). `None` = unconditional.
+    /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair (ADR-0061,
+    /// feature `atomic-conditional`; restact#182), evaluated against the object's
+    /// caller-readable ETag INSIDE the write lock and AFTER the write authorization
+    /// gate (RFC 9110 13.2.1: a caller who may not write gets `403`, never `412`), so
+    /// two racing conditional writers resolve to exactly one success + one
+    /// `PreconditionFailed` (412) and `If-None-Match: *` is a create-only write.
+    /// `None` = unconditional.
     fn object_put(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
-        if_match: Option<&str>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
@@ -305,12 +367,16 @@ pub trait Executor: Send + Sync {
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
     /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
+    /// `pre` is the data-plane `If-Match` / `If-None-Match` pair, evaluated against
+    /// the current ETag (a blob's is its content hash, as `GET` serves) under the
+    /// write lock after the write authorization gate.
     fn object_put_blob(
         &self,
         object_path: &str,
         principal: &Principal,
         content_type: &str,
         bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
@@ -437,15 +503,16 @@ pub trait Executor: Send + Sync {
     /// exactly to this object and their shared state — but ONLY if `principal` may
     /// delete every such verb (fail-closed; else `Forbidden`), so the cascade is not
     /// an authority escalation past the per-verb `:code` DELETE.
-    /// `if_match` is the optional data-plane `If-Match` precondition, evaluated
-    /// against the object's caller-readable ETag INSIDE the delete lock (ADR-0061)
-    /// so a conditional delete and a racing conditional write can't both win.
+    /// `pre` is the optional data-plane `If-Match` / `If-None-Match` pair, evaluated
+    /// INSIDE the delete lock (ADR-0061), after the existence and delete-authority
+    /// gates, so a conditional delete and a racing conditional write can't both win
+    /// and a caller who may not delete gets `403`, never `412`.
     fn object_delete(
         &self,
         object_path: &str,
         principal: &Principal,
         cascade: bool,
-        if_match: Option<&str>,
+        pre: Option<&crate::Preconditions>,
     ) -> Result<(), InvokeError>;
 
     /// `Some(hit)` when `tenant` is over its per-tenant quota (for metering
@@ -481,7 +548,9 @@ pub trait Executor: Send + Sync {
     /// no-op; the in-process executor tallies it.
     fn quota_debit_storage(&self, _tenant: &str, _bytes: u64) {}
 
-    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `value`
+    /// ADR-0087 D4: the mediated secrets mount's create/rotate `PUT`. `create_only`
+    /// is `If-None-Match: *` (restact#182): an existing slot is refused
+    /// `PreconditionFailed` before the backend is touched. `value`
     /// forwards to the configured backend and is zeroized; the persisted
     /// object write carries metadata only. Callers (`data_plane.rs`) invoke
     /// this ONLY when the request path matches the configured mount
@@ -495,11 +564,20 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         value: zeroize::Zeroizing<Vec<u8>>,
         other: std::collections::BTreeMap<String, String>,
+        pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError>;
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
     /// backend before removing the reference.
-    fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError>;
+    /// `cascade` removes the verbs anchored at the object, as the ordinary `DELETE` does under
+    /// a coupled binding mode.
+    fn secret_mount_delete(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        pre: &crate::Preconditions,
+        cascade: bool,
+    ) -> Result<(), InvokeError>;
 }
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates

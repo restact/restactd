@@ -35,6 +35,7 @@ pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse}
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
 pub use page_token::PageTokenError;
+pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
@@ -52,6 +53,7 @@ mod checkpoint;
 mod compile_cache;
 mod coordinator;
 mod data_plane;
+mod datadir_lock;
 mod delegation;
 mod provenance;
 mod discovery;
@@ -79,8 +81,11 @@ mod mcp_facet;
 mod object_list;
 mod origin_guard;
 mod page_token;
+mod preconditions;
 #[cfg(test)]
 mod page_token_tests;
+#[cfg(test)]
+mod store_checkpoint_tests;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]
@@ -130,6 +135,8 @@ mod require_artifact;
 #[cfg(test)]
 mod grants_tests;
 #[cfg(test)]
+mod schedule_delete_tests;
+#[cfg(test)]
 mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]
@@ -140,6 +147,10 @@ mod hook_read_gate_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]
+mod anchored_definitions_tests;
+#[cfg(test)]
+mod same_level_precedence_tests;
+#[cfg(test)]
 mod delegation_edge_tests;
 #[cfg(test)]
 mod delegation_stamp_tests;
@@ -149,6 +160,9 @@ mod delegation_advert_tests;
 mod delegation_client_subject_tests;
 #[cfg(test)]
 mod fault_store_tests;
+// restact#612: a write dropped entirely at commit leaves no trace.
+#[cfg(test)]
+mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
 #[cfg(test)]
@@ -158,11 +172,24 @@ mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
 #[cfg(test)]
+mod source_validate_budget_tests;
+#[cfg(test)]
 mod sec_principal_tests;
+#[cfg(test)]
+mod reserved_external_subject_tests;
+// restact#419 / #199: custom-route credential refusal and the /v1 shadowing refusal.
+#[cfg(test)]
+mod custom_route_credential_tests;
 // ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
 // `compile_cache` and the `restact-cwasm` crate exist.
 #[cfg(test)]
 mod compile_cache_tests;
+// The secrets-mount DELETE is one critical section (restact#584).
+#[cfg(test)]
+mod secret_mount_lock_tests;
+/// restact#571: the index load reads each distinct blob at most once.
+#[cfg(test)]
+mod blob_read_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -227,7 +254,7 @@ use discovery::discovery;
 use invoke::{
     cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
 };
-use management::{options_for, property_op, upload_module};
+use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
 // Re-exported at the crate root so the in-crate HTTP tests reach them as
@@ -247,8 +274,10 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Representative fuel cost debited to a tenant per accepted deploy (wasm or source),
 /// so the validate/compile work + durable storage on the upload path is metered
-/// against the per-tenant quota (security-F1 / MOD-D1). Matches the compile-only
-/// validation budget; the actual work is bounded well under it.
+/// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
+/// source deploy debits the larger of this and the fuel its validation actually consumed
+/// (up to 1.44G for a 256 KiB source, ADR-0123). A refused deploy debits nothing
+/// (restact#541).
 const DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,
@@ -273,6 +302,25 @@ struct Backends {
     /// once the bus / executor / RegState exist — PostgreSQL only, invoked once after
     /// backend selection + bootstrap.
     listeners: Option<ListenerSpawner>,
+    /// The one-server-per-directory lock (restact#508, ADR-0125 D1); held for the process's
+    /// life, `None` unless the store is a locked filesystem directory.
+    data_dir_lock: Option<Arc<datadir_lock::DataDirLock>>,
+}
+
+/// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
+/// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
+/// `restore` all word it this way.
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
+
+/// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
+/// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
+pub(crate) fn checkpoint_dir_setting(data_dir: Option<&str>) -> std::path::PathBuf {
+    env_opt("RESTACT_CHECKPOINT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| match data_dir {
+            Some(dir) => std::path::Path::new(dir).join("snapshots"),
+            None => std::env::temp_dir().join("restact-snapshots"),
+        })
 }
 
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
@@ -305,6 +353,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                         transport.spawn_deployment_listener(exec);
                         transport.spawn_registration_listener(regs);
                     })),
+                    data_dir_lock: None,
                 };
             }
             Err(e) => {
@@ -320,7 +369,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     if pg_url.is_some() {
         tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL"
+            "fatal: {NO_POSTGRES_MESSAGE}"
         );
         std::process::exit(1);
     }
@@ -328,6 +377,10 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     // can want cross-process locks: a fallback to `MemStore` shares nothing between
     // processes, so there would be nothing for a file lock to protect.
     let mut fs_dir: Option<&str> = None;
+    // Decided once, from the parsed environment, and handed to the data-directory lock and the
+    // coordinator alike, so the two cannot disagree about process isolation.
+    let cross_process = env_wants_cross_process_locks(data_dir);
+    let data_dir_lock = data_dir.and_then(|dir| lock_data_dir(dir, cross_process));
     let store: Arc<dyn Store> = match data_dir {
         Some(dir) => match FsStore::open(dir) {
             Ok(s) => {
@@ -336,23 +389,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
-                // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
-                // falling back to an ephemeral MemStore would lose every write at
-                // the next restart, which is data loss disguised as a working
-                // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
-                // corrupt format.json, or a corrupt deployments.json/
-                // registrations.json), matching the bad-RESTACT_DATABASE_URL
-                // precedent above and the lock-establishment fatal pair below.
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
-                );
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
-                );
-                std::process::exit(1);
+                fatal_cannot_open_data_dir(dir, &e);
             }
         },
         None => {
@@ -360,7 +397,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
             Arc::new(MemStore::new())
         }
     };
-    let coordinator = select_fs_coordinator(fs_dir, store.clone());
+    let coordinator = select_fs_coordinator(fs_dir, cross_process, store.clone());
     let shared: Arc<dyn SharedState> = Arc::new(InProcessSharedState::new());
     let quotas = Arc::new(Quotas::from_env());
     Backends {
@@ -370,7 +407,107 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
         quotas,
         event_transport: None,
         listeners: None,
+        data_dir_lock,
     }
+}
+
+/// The fatal pair for a data directory that cannot be opened (ADR-0100's F-2 amendment). Used
+/// for the store's own open and for the lock file's.
+fn fatal_cannot_open_data_dir(dir: &str, e: &dyn std::fmt::Display) -> ! {
+    // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
+    // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
+    // falling back to an ephemeral MemStore would lose every write at
+    // the next restart, which is data loss disguised as a working
+    // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
+    // corrupt format.json, or a corrupt deployments.json/
+    // registrations.json), matching the bad-RESTACT_DATABASE_URL
+    // precedent above and the lock-establishment fatal pair below.
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
+    );
+    std::process::exit(1);
+}
+
+/// Take the one-server-per-directory lock before the store opens (restact#508, ADR-0125 D1).
+/// A lock file that cannot be opened is the same fatal as an unopenable data directory, and a
+/// directory another process holds is fatal. The lock comes before the restore-marker check, so a
+/// live restore reports "in use"; a marker found under the lock is an interrupted restore. Only a
+/// filesystem that cannot lock warns, and under process isolation (`cross_process`) the
+/// coordinator's probe then refuses the same filesystem. Under process isolation a non-directory
+/// standing in `locks` exits through the coordinator's own fatal pair; any other failure to create
+/// it is the cannot-open pair. Parent-only: a worker
+/// never calls this and inherits the descriptor instead.
+fn lock_data_dir(dir: &str, cross_process: bool) -> Option<Arc<datadir_lock::DataDirLock>> {
+    let path = std::path::Path::new(dir);
+    let held = match datadir_lock::acquire_server(path, &datadir_lock::FlockProbe) {
+        Ok(datadir_lock::ServerLock::Held(lock)) => Some(lock),
+        Ok(datadir_lock::ServerLock::Unlocked { warning }) => {
+            tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: {warning}");
+            None
+        }
+        // Under process isolation a `locks` directory that cannot be created is the
+        // coordinator's own fatal, in its own words (ADR-0072).
+        // Only a non-directory standing in `locks` goes there; any other failure (a permissions
+        // problem) gets the cannot-open pair and its advice, in both modes.
+        Err(datadir_lock::ServerRefusal::LocksDir(e))
+            if cross_process
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
+            let locks = path.join(coordinator::LOCK_SUBDIR);
+            fatal_cross_process_locks(&coordinator::locks_dir_error(&locks, &e))
+        }
+        Err(
+            datadir_lock::ServerRefusal::LocksDir(e) | datadir_lock::ServerRefusal::Open(e),
+        ) => fatal_cannot_open_data_dir(dir, &e),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    if datadir_lock::restore_marker_present(path) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: data directory {} holds {}, an interrupted restore; finish or roll it back with `restactd restore --from {}` before starting the server",
+            datadir_lock::one_line(&path.display().to_string()),
+            datadir_lock::RESTORE_MARKER,
+            datadir_lock::interrupted_restore_source(path)
+        );
+        std::process::exit(1);
+    }
+    let lock = held?;
+    if cross_process {
+        lock.inherit_across_exec();
+    }
+    Some(Arc::new(lock))
+}
+
+/// Whether this process coordinates object writes with other processes over `data_dir`, read
+/// from `RESTACT_ISOLATION` and `RESTACT_WORKER` (see [`wants_cross_process_locks`]).
+fn env_wants_cross_process_locks(data_dir: Option<&str>) -> bool {
+    let isolation = std::env::var("RESTACT_ISOLATION").ok();
+    let worker = std::env::var("RESTACT_WORKER").ok();
+    wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), data_dir)
+}
+
+/// The fatal pair for cross-process object-write locks that cannot be established (ADR-0072).
+fn fatal_cross_process_locks(e: &dyn std::fmt::Display) -> ! {
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "fatal: cannot establish cross-process object-write locks: {e}"
+    );
+    tracing::error!(
+        target: telemetry::facade::TARGET_BOOT,
+        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
+    );
+    std::process::exit(1);
 }
 
 /// Pick the coordinator for a **filesystem** (or in-memory) deployment: the cross-process
@@ -395,10 +532,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
 /// The PostgreSQL backend never reaches here (`open_backends` returns on that branch, and
 /// `pg_advisory_lock` already spans processes and nodes). Diagnostics go to **stderr**:
 /// this runs on the `RESTACT_WORKER` path too, where stdout carries only the response.
-fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn Coordinator> {
-    let isolation = std::env::var("RESTACT_ISOLATION").ok();
-    let worker = std::env::var("RESTACT_WORKER").ok();
-    let wanted = wants_cross_process_locks(isolation.as_deref(), worker.as_deref(), fs_dir);
+fn select_fs_coordinator(
+    fs_dir: Option<&str>,
+    wanted: bool,
+    store: Arc<dyn Store>,
+) -> Arc<dyn Coordinator> {
     match (wanted, fs_dir) {
         (true, Some(dir)) => {
             match FileLockCoordinator::open(std::path::Path::new(dir), store.clone()) {
@@ -409,17 +547,7 @@ fn select_fs_coordinator(fs_dir: Option<&str>, store: Arc<dyn Store>) -> Arc<dyn
                     );
                     Arc::new(c)
                 }
-                Err(e) => {
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "fatal: cannot establish cross-process object-write locks: {e}"
-                    );
-                    tracing::error!(
-                        target: telemetry::facade::TARGET_BOOT,
-                        "       RESTACT_ISOLATION=process runs each verb in a separate process, so object-write atomicity — including the advertised `atomic-conditional` / `object-cas` guarantees and the integrity of `$policy`, which degrades OPEN when its state file is torn — depends on these locks. Refusing to start rather than corrupt object state; unset RESTACT_ISOLATION, or use RESTACT_DATABASE_URL, to run without them."
-                    );
-                    std::process::exit(1);
-                }
+                Err(e) => fatal_cross_process_locks(&e),
             }
         }
         _ => Arc::new(InProcessCoordinator::new(store)),
@@ -471,7 +599,7 @@ impl RouteExecutor {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<bool, wasm_exec::InvokeError> {
-        self.inner.object_put_blob(path, principal, content_type, bytes)
+        self.inner.object_put_blob(path, principal, content_type, bytes, None)
     }
     /// An ordered, prefix-scoped, ACL-filtered object query (the Collections primitive).
     #[allow(clippy::too_many_arguments)]
@@ -508,8 +636,10 @@ impl RouteExecutor {
 /// axum-free view so an embedding crate's handler stays decoupled from the HTTP
 /// framework: the method/path/query/headers/body plus a narrowed [`RouteExecutor`]
 /// handle (so the route can read the data plane, query, or invoke verbs — but not reach
-/// the control plane). Auth resolution is the handler's own concern — a federation route
-/// verifies its HTTP signatures. **The one exception is
+/// the control plane). The host authenticates the request first: a presented
+/// credential that fails verification is answered `401` before the handler runs, and a request
+/// with none runs as anonymous. Beyond that, auth is the handler's own concern (a federation
+/// route verifies its HTTP signatures). **The one exception is
 /// [`RouteContext::mediated_call`]** (ADR-0094): it resolves the principal ITSELF from
 /// the headers below, through the host's identity chain, and takes no `Principal` — a
 /// handler that could name one could spend any principal's credential.
@@ -533,7 +663,8 @@ pub struct RouteContext {
     /// which is exactly the "any native route can spend any principal's
     /// credential" hole A1 exists to close. Resolved once, in
     /// `custom_route_handler`, from the REQUEST's own `parts.headers`; anonymous
-    /// when the request carried no credential or one that did not verify.
+    /// when the request carried no credential (a credential that fails
+    /// verification is answered `401` before the handler runs).
     pub(crate) principal: Principal,
     /// The request method (`GET`/`POST`/…).
     pub method: String,
@@ -646,12 +777,17 @@ struct RouteSpec {
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
+    /// Paths `register_route` refused (at or under `/v1`); `serve()` stops on any.
+    rejected_routes: Vec<String>,
     // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
     // the correct default under the ruling. `with_builtin_site()` below flips it;
     // `build_router_with` (below) merges the site block + `repo_doc` fallback only
     // when it's set, and `serve()` reads it via `builtin_site()` before building the
     // router.
     builtin_site: bool,
+    // Subject prefixes the embedder reserves against external identity sources
+    // (restact#325); validated and merged with the environment's in `serve()`.
+    reserved_prefixes: Vec<String>,
 }
 
 impl HostBuilder {
@@ -665,6 +801,17 @@ impl HostBuilder {
     /// the default, so nothing needs to turn the site off again.
     pub fn with_builtin_site(mut self) -> Self {
         self.builtin_site = true;
+        self
+    }
+
+    /// Reserve a subject prefix (restact#325): a subject from OIDC or the trusted identity
+    /// header that starts with `prefix` is refused `401`. An HS256 bearer is exempt, which
+    /// is how an embedder's own principals in that namespace authenticate. Chainable and
+    /// consuming. The entry is validated in `serve()`, with the environment's: an empty
+    /// prefix, or one holding whitespace or a control character, stops the host at boot.
+    /// End the prefix with its separator (`agent:`, not `agent`).
+    pub fn reserve_subject_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.reserved_prefixes.push(prefix.into());
         self
     }
 
@@ -688,7 +835,8 @@ impl HostBuilder {
     /// Register a custom HTTP route (ADR-0052 Phase 2) at `path` for `method` — one of
     /// `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`. The path is an axum route
     /// pattern — `/.well-known/webfinger` or `/users/{id}` — so an embedder can mount
-    /// federation surfaces beside `/v1`. A `method` that is unparseable OR that the
+    /// federation surfaces beside `/v1`; a `path` at or under `/v1` would shadow the
+    /// object plane, so it is recorded and the host refuses to start. A `method` that is unparseable OR that the
     /// router can't dispatch (e.g. `CONNECT`/`TRACE`/an extension method, which have no
     /// `axum` `MethodFilter`) is warned to stderr and the route is **skipped** — never
     /// silently downgraded to another method.
@@ -722,7 +870,15 @@ impl HostBuilder {
             eprintln!("restact: register_route ignored — unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)");
             return self;
         }
-        self.routes.push(RouteSpec { method: parsed, path: path.into(), handler });
+        let path = path.into();
+        // A route at or under `/v1` would shadow the object plane. It is recorded
+        // here and the host refuses to start (see `check_routes`), so a dropped
+        // route's path never silently becomes an ordinary object path.
+        if path == "/v1" || path.starts_with("/v1/") {
+            self.rejected_routes.push(path);
+            return self;
+        }
+        self.routes.push(RouteSpec { method: parsed, path, handler });
         self
     }
 
@@ -732,6 +888,18 @@ impl HostBuilder {
         for (route, spec, handler) in &self.native_verbs {
             exec.register_native_verb(route, spec.clone(), handler.clone());
         }
+    }
+
+    /// `Err` naming the paths `register_route` refused; `serve()` turns it into a
+    /// fatal startup error.
+    pub(crate) fn check_routes(&self) -> Result<(), String> {
+        if self.rejected_routes.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "register_route: {} is at or under /v1, which is the object plane; mount custom routes beside /v1",
+            self.rejected_routes.join(", ")
+        ))
     }
 
     /// Take the collected custom routes (the parent mounts these in its router).
@@ -1061,8 +1229,16 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     println!("{}", crate::cli::VERSION_LINE);
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
+    //
+    // `serve` leaves the data-directory lock in this slot instead of dropping it: a verb that
+    // outlived its request keeps writing on a blocking thread until the runtime is dropped, and
+    // the directory must stay locked until then (ADR-0125 D1). The slot is declared BEFORE the
+    // runtime so an unwind (a panic in `serve`) drops the runtime first, as the normal path does.
+    let mut data_dir_lock = None;
     let rt = tokio::runtime::Runtime::new()?;
-    let result = rt.block_on(serve(builder));
+    let result = rt.block_on(serve(builder, &mut data_dir_lock));
+    drop(rt);
+    drop(data_dir_lock);
     // Outside the runtime by choice, not necessity (see the guard comment above).
     // Known cosmetic residual (review C.7b m-5/R2-4, non-blocking, same shape as
     // the pre-existing one for spans): a `spawn_blocking` invocation still running
@@ -1085,7 +1261,10 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
 
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
-async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
+async fn serve(
+    mut builder: HostBuilder,
+    lock_out: &mut Option<Arc<datadir_lock::DataDirLock>>,
+) -> anyhow::Result<()> {
     // Governed-creation boot interlock (ADR-0085 D2): RESTACT_GOVERNED_CREATION=1
     // without RESTACT_POLICY_INHERITANCE=1 is refused at startup — fail-safe,
     // never half-on. Without inheritance, `nearest_marked_anchor` never resolves
@@ -1111,6 +1290,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
+    // A custom route under `/v1` would shadow the object plane: refuse to start.
+    if let Err(e) = builder.check_routes() {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        std::process::exit(1);
+    }
     // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
     // (before bootstrap and the runner compile) so a misconfigured host fails fast;
     // parent-only, like every fatal check here (a worker returns through `run_worker`
@@ -1125,7 +1309,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if host_allowlist.is_any() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
     }
-    let bind_setting = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let bind_setting = bind_setting();
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
         if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
@@ -1136,6 +1320,18 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     if cors_origins.lists_null() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
     }
+    // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
+    // refuses boot, with the other env checks, before the store opens.
+    let source_validate_wall_ms = match wasm_exec::resolve_source_validate_wall_ms(
+        std::env::var("RESTACT_SOURCE_VALIDATE_WALL_MS").ok().as_deref(),
+        env_u64("RESTACT_MAX_VERB_WALL_MS", wasm_exec::DEFAULT_MAX_VERB_WALL_MS),
+    ) {
+        Ok(ms) => ms,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
     // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
     // unreachable/unusable backend, or an OpenBao URL this binary can't yet
@@ -1158,7 +1354,11 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         quotas,
         event_transport,
         listeners,
+        data_dir_lock,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
+    // directory locked until the runtime is gone.
+    lock_out.clone_from(&data_dir_lock);
     // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
     // `off` revokes every stored grant (in the shared store on a multi-node
     // backend) BEFORE the first request, and a revocation that cannot be
@@ -1182,6 +1382,12 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // RESTACT_DISABLE_EVENTS is read through `events_enabled()` everywhere; a value that is
+    // not a boolean switch refuses boot, like every other switch.
+    if let Err(e) = env_switch("RESTACT_DISABLE_EVENTS") {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        std::process::exit(1);
+    }
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -1241,6 +1447,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
+    wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
@@ -1300,7 +1507,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let isolate = std::env::var("RESTACT_ISOLATION")
         .map(|v| v == "process")
         .unwrap_or(false);
-    let exec: Arc<dyn Executor> = if isolate && (data_dir.is_some() || pg_active) {
+    let process_isolation = isolate && (data_dir.is_some() || pg_active);
+    let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process (ADR-0019){}",
             if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
@@ -1388,6 +1596,31 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             target: telemetry::facade::TARGET_BOOT,
             "auth: WARNING — RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."
         );
+    }
+    // Reserved subjects from external identity sources (restact#325): the builder's
+    // prefixes plus `RESTACT_RESERVED_SUBJECT_PREFIXES`, and the operator's relaxations of
+    // the colon and whitespace rules. A bad value is fatal, never silently ignored.
+    let subject_rules = {
+        let rules = env_set("RESTACT_RESERVED_SUBJECT_PREFIXES")
+            .and_then(|raw| {
+                auth::parse_reserved_prefixes(raw.as_deref()).map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
+            })
+            .and_then(|env| auth::merge_reserved_prefixes(&builder.reserved_prefixes, env))
+            .and_then(|prefixes| {
+                env_set("RESTACT_EXTERNAL_SUBJECT_ALLOW")
+                    .and_then(|raw| auth::parse_external_allow(raw.as_deref()))
+                    .map(|allow| auth::SubjectRules { prefixes, allow })
+            });
+        match rules {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    if let Some(line) = subject_rules.boot_line(oidc.is_some() || trusted_headers.subject_header.is_some()) {
+        tracing::info!(target: telemetry::facade::TARGET_BOOT, "{line}");
     }
     // The optional remote MCP facet (ADR-0093 D1): off by default, a single env
     // gate mounts `/mcp` (`mcp_facet::mount`, called from `build_router` below)
@@ -1516,12 +1749,13 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
     // diagnostics only, nothing durable to snapshot).
     let checkpoint_policy = policy::parse_admin_matchers("RESTACT_ADMIN_CHECKPOINT");
-    let checkpoint_dir = env_opt("RESTACT_CHECKPOINT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| match &data_dir {
-            Some(dir) => std::path::Path::new(dir).join("snapshots"),
-            None => std::env::temp_dir().join("restact-snapshots"),
-        });
+    let checkpoint_dir = checkpoint_dir_setting(data_dir.as_deref());
+    // A copy cut off by an earlier run left `.partial-*` behind; none can be running yet. Only a
+    // filesystem-store host owns its checkpoint directory (the data-dir lock makes it the sole
+    // writer); an in-memory host dumps under a shared temp path and must not sweep it.
+    if data_dir.is_some() && !pg_active {
+        checkpoint::remove_stale_partials(&checkpoint_dir);
+    }
     match &checkpoint_policy {
         Some(subs) => println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
@@ -1559,6 +1793,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         exec,
         jwt_secret,
         trusted_headers,
+        subject_rules,
         oidc,
         // HTTP-layer shared state (idempotency + async ops) behind the SharedState
         // seam (ADR-0050) — the PG-backed `shared` when clustered, else in-process.
@@ -1594,6 +1829,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         accessor_dispatch,
         lifecycle_hooks,
         events_enabled: events_enabled(),
+        process_isolation,
         // Prefix-inherited object policy (ADR-0062): the discovery advert, from the
         // same env source the engine's resolver reads, so they can't disagree.
         policy_inheritance: crate::wasm_exec::policy_inheritance_from_env(),
@@ -1789,13 +2025,24 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // readiness, and binds only IP literals, is unaffected either way.
     let bound_addr = listener.local_addr()?;
     println!("REST:ACT host on http://{bound_addr}");
+    if let Some(lock) = &data_dir_lock {
+        lock.mark_serving();
+    }
+    // `run` holds the lock past this function (see `lock_out`), so the directory stays locked until the
+    // drain is over; the shutdown future holds a second handle only to rewrite the holder text.
+    let stopping_lock = data_dir_lock.clone();
     // Connect info: the delegation token endpoints rate-limit per source address
     // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        if let Some(lock) = &stopping_lock {
+            lock.mark_stopping();
+        }
+    })
         .await?;
     println!("shutdown complete");
     Ok(())
@@ -2226,59 +2473,34 @@ fn custom_route_handler(
             let handler = handler.clone();
             async move {
                 let (parts, body) = req.into_parts();
-                // ADR-0092 v1 amendment (M6): a sub-token has NO authority on ANY
-                // embedder-registered custom route — refused BEFORE the embedder's
-                // own handler ever runs. `RouteContext` exposes the full
-                // `RouteExecutor` (read/write/query/invoke), and a handler resolves
-                // its own auth however it likes (a federation route verifies HTTP
-                // signatures, not bearers), so it cannot be trusted to individually
-                // re-derive sub-token confinement — the host enforces it centrally
-                // here instead. Deliberately does NOT propagate an authentication
-                // ERROR (invalid/expired token, wrong secret, no-such-scheme, ...) —
-                // only a request that actually, cryptographically VERIFIES as a
-                // sub-token is refused; anonymous, an ordinary bearer, or a token
-                // the embedder's own logic would reject differently all reach the
-                // handler exactly as before this fix (zero behavior change for
-                // every principal that isn't a genuine sub-token).
-                // ADR-0094 A1 (fix round 1): this ONE resolution is also the
-                // principal `RouteContext::mediated_call` spends. It reads the
-                // REQUEST's headers, here, before the handler can touch
-                // anything. An authentication ERROR (invalid/expired token,
-                // wrong secret, ...) still reaches the handler exactly as
-                // before — it just carries the anonymous principal, which the
-                // mediated call refuses.
+                // A sub-token has no authority on any custom route (refused below,
+                // before the handler runs), and a request that presents a credential
+                // which fails verification is refused here with the same `401` body
+                // `/v1` answers. A request with no credential runs as anonymous. This
+                // one resolution is also the principal `RouteContext::mediated_call`
+                // spends.
                 let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
                     Ok(x) => x,
                     Err(refusal) => {
-                        // A bearer that names the delegated audience is refused here,
-                        // whatever made authentication fail (revoked, lapsed, never
-                        // exchanged, a failing grant store): D7 refuses custom routes
-                        // under delegation, and the handler would otherwise run as
-                        // anonymous and still be handed the bearer. Refusal-only use
-                        // of the unverified `aud`, as in the trusted-header branch.
-                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud) {
-                            // A router that recognises delegation answers D7's 403.
-                            // One that does not (switched off, no signing; D12,
-                            // N1) answers the authentication refusal itself, `401`:
-                            // it knows no delegated tokens, and the handler must not
-                            // run as anonymous holding the bearer.
-                            if delegation_recognised() {
-                                return delegation::bound(
-                                    parts.uri.path(),
-                                    "a delegated token may not use this surface (ADR-0109 D7)",
-                                );
-                            }
-                            return refusal;
+                        // A bearer naming the delegated audience: a router that
+                        // recognises delegation answers the surface refusal (`403`);
+                        // one that does not answers the authentication refusal.
+                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud)
+                            && delegation_recognised()
+                        {
+                            return delegation::bound(
+                                parts.uri.path(),
+                                "a delegated token may not use this surface (ADR-0109 D7)",
+                            );
                         }
-                        (Principal::anonymous(), None)
+                        return refusal;
                     }
                 };
                 // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
-                // for every custom route (the doc comment above) — an
-                // adopted-or-linked traceparent here covers the whole D8
-                // surface for this site, including the swallowed-error
-                // (forged bearer) case, which correctly stays a link since
-                // `principal` is anonymous by then.
+                // for every custom route — an adopted-or-linked traceparent here
+                // covers the whole D8 surface for this site. A failed credential
+                // never gets this far (refused above), so it neither parents nor
+                // links.
                 telemetry::decide_graft(
                     parts.headers.get("traceparent").and_then(|v| v.to_str().ok()),
                     !principal.is_anonymous(),
@@ -2288,9 +2510,9 @@ fn custom_route_handler(
                 }
                 // ADR-0109 D7: embedder custom routes are refused under delegation.
                 // The host cannot know what a handler touches. The refusal keys on
-                // the delegation record, never on the principal: an authentication
-                // error above becomes an anonymous principal (and no record), so
-                // the principal alone could not tell a delegated caller.
+                // the delegation record, never on the principal: an anonymous
+                // principal carries no record, so the principal alone could not tell
+                // a delegated caller.
                 if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
                     return resp;
                 }
@@ -2389,8 +2611,10 @@ fn env_bool(key: &str) -> bool {
 /// Is eventing enabled? The SAME flag (`RESTACT_DISABLE_EVENTS`) that suppresses the
 /// discovery `event-subscriptions` token and host auto-publish; when disabled the
 /// SSE endpoint is inert too (M5 — a complete kill-switch).
-fn events_enabled() -> bool {
-    !env_bool("RESTACT_DISABLE_EVENTS")
+pub(crate) fn events_enabled() -> bool {
+    // Boot refuses a value `parse_switch` rejects, so the fallback is never reached on a
+    // serving host; every reader of this switch goes through here.
+    !env_switch("RESTACT_DISABLE_EVENTS").unwrap_or(false)
 }
 
 /// Is this request the SSE subscribe path (M2.1)? Only a `GET` on a BARE object
@@ -2568,13 +2792,13 @@ fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     // The JWKS is the crypto trust root: a plaintext fetch is MITM-able (an
     // on-path attacker substitutes signing keys and forges any token). Require
     // HTTPS, except explicit loopback for the dev/test harness.
-    if !jwks_url_is_secure(&jwks_url) {
+    let Some(jwks_url) = secure_jwks_url(&jwks_url) else {
         // ADR-0100 ruling 9 (2026-09-24, P-3): redact the URL (it may carry userinfo).
         let shown = crate::telemetry::redact_url(&jwks_url);
         return Err(format!(
             "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
         ));
-    }
+    };
     // The token header must be a syntactically valid HTTP header name, or it
     // would silently never match and leave OIDC inert.
     let header = nonblank("RESTACT_OIDC_JWT_HEADER")?.unwrap_or_else(oidc::OidcConfig::default_header);
@@ -2673,40 +2897,35 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
 /// separate guard (`oidc.rs`'s agent pins `.redirects(0)` so no such second
 /// hop exists to worry about — see its own doc comment).
 ///
-/// Decided entirely by `url::Url::parse` — the SAME parser **ureq 2** (the
-/// crate version that actually fetches the JWKS today) uses internally;
-/// `cargo tree -i url` resolves both `restactd` and `ureq` to one `url`
-/// version in the dependency graph. A hand-written string scan previously
-/// did this job and disagreed with `url::Url::parse` on what a URL's
-/// *authority* is whenever the input carried a `#` fragment, a `?` query, or
-/// a literal `\` before an `@`-delimited tail — each of those ends the
-/// authority under RFC 3986 / the WHATWG URL spec (which `url`/ureq follow),
-/// but the hand scan's `/`-only split read past them and found the smuggled
-/// loopback literal placed after the delimiter. That let e.g.
-/// `http://evil.invalid#@127.0.0.1/` pass as loopback-secure while ureq
-/// actually dialed `evil.invalid` in the clear — a JWKS MITM. Parsing with
-/// the real parser closes that class by construction, for the first hop:
-/// there is no second, independent notion of "the host" left to disagree
-/// with the one ureq 2 dials.
+/// Decided entirely by `url::Url::parse`. A hand-written string scan once did
+/// this job and disagreed with `url::Url::parse` on what a URL's *authority* is
+/// whenever the input carried a `#` fragment, a `?` query, or a literal `\`
+/// before an `@`-delimited tail, so `http://evil.invalid#@127.0.0.1/` passed as
+/// loopback-secure while the client dialed `evil.invalid` in the clear (a JWKS
+/// MITM). Using the real parser closes that class for the first hop.
 ///
-/// **ureq-3 caveat.** This premise is ureq-2-specific: ureq 2 always parses
-/// the target with the `url` crate and dials `url::Url::host()`
-/// (`ureq-2.12.1/src/unit.rs:248-250`, `stream.rs:361`). ureq 3 makes `url`
-/// optional and dials `http::Uri`'s host instead
-/// (`ureq-3.4.2/src/unversioned/transport/connect.rs:92`) — a DIFFERENT
-/// parser with its own authority-splitting rules, which this function does
-/// not consult. `docs/dependency-majors-2026-09.md` O3 plans a ureq 3 bump;
-/// this function MUST be re-derived (a fresh differential re-check against
-/// whatever `http::Uri` accepts) at that bump, not assumed to still agree.
-fn jwks_url_is_secure(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false; // unparseable → refused (fail-closed)
-    };
-    match parsed.scheme() {
+/// **Why the client dials a canonical string.** ureq 3 dials `http::Uri`'s
+/// host, a different parser from `url::Url` with its own authority-splitting and
+/// host-normalisation rules (`http://127.1/` and `http://0x7f.1/` are loopback
+/// to `url` but unresolved names to `Uri`). So [`secure_jwks_url`] parses the
+/// configured value ONCE with `url::Url` at boot, runs this check on that
+/// value, and returns its `as_str()` serialization; that string is what the
+/// provider dials and what error text is redacted against. The checked host and
+/// the dialed host are then the same by construction, and anything `url` and
+/// `Uri` would disagree on is already normalised away.
+fn secure_jwks_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?; // unparseable → refused (fail-closed)
+    let secure = match parsed.scheme() {
         "https" => true,
         "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
         _ => false, // any other scheme (or none) → refused
-    }
+    };
+    secure.then(|| parsed.as_str().to_string())
+}
+
+#[cfg(test)]
+fn jwks_url_is_secure(url: &str) -> bool {
+    secure_jwks_url(url).is_some()
 }
 
 /// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
@@ -2772,6 +2991,7 @@ async fn shutdown_signal() {
 /// which is why that predicate also keys on `RESTACT_WORKER`.
 fn build_worker_executor(
     compile_cache: Option<compile_cache::CompileCacheConfig>,
+    hook_allowance: Option<Vec<quota::HookAllowance>>,
 ) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
@@ -2779,7 +2999,7 @@ fn build_worker_executor(
         .filter(|s| !s.is_empty())
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
-        let quotas = Arc::new(Quotas::from_env());
+        let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
         return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key);
@@ -2788,8 +3008,12 @@ fn build_worker_executor(
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
-    let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
-    let quotas = Arc::new(Quotas::from_env());
+    let coordinator = select_fs_coordinator(
+        Some(dir.as_str()),
+        env_wants_cross_process_locks(Some(dir.as_str())),
+        store.clone(),
+    );
+    let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
 }
@@ -2811,7 +3035,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // WASI stderr), which panics inside a tokio runtime. The builder is cloned in (the
     // handler Arcs are cheap to clone) so the worker can register the native verbs.
     let builder = builder.clone();
-    let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
+    std::thread::spawn(move || -> anyhow::Result<()> {
         // ADR-0100 C.8 (D9): held for the whole invocation so every span
         // this worker creates gets a real trace id for stderr correlation
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
@@ -2822,7 +3046,10 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
             _ => None,
         };
-        let exec = build_worker_executor(compile_cache)?;
+        if let Some(ms) = req.deadline_unix_ms {
+            wasm_exec::set_worker_deadline(ms);
+        }
+        let exec = build_worker_executor(compile_cache, req.hook_allowance.clone())?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -2856,6 +3083,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             exec.invoke_metered(&req.root, required, &principal, input)
         });
         let events = bus.drain_captured();
+        let hook_usage = exec.take_hook_usage();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
         // guest could otherwise steer — via the SAME `facade::invoke_outcome`
@@ -2867,7 +3095,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // class`, `telemetry/facade.rs`) call, so the oracle actually pins
         // THIS call site rather than a copy of its logic.
         let outcome = telemetry::facade::wire_tag_for(&result);
-        Ok(match result {
+        let resp = match result {
             Ok(out) => process_exec::WireResponse {
                 ok: true,
                 output_b64: Some(process_exec::b64(&out)),
@@ -2877,6 +3105,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 consumed_fuel,
                 events,
                 outcome: None,
+                hook_usage,
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
@@ -2889,17 +3118,21 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     consumed_fuel,
                     events,
                     outcome: Some(outcome),
+                    hook_usage,
                 }
             }
-        })
+        };
+        // The response goes out before the executor and the telemetry guard are dropped, which
+        // takes a noticeable part of the margin before the parent's kill; a kill that lands
+        // after this point still finds the whole response in the pipe.
+        let json = serde_json::to_vec(&resp)?;
+        let mut out = std::io::stdout();
+        out.write_all(&json)?;
+        out.flush()?;
+        Ok(())
     })
     .join()
     .map_err(|_| anyhow::anyhow!("worker execution thread panicked"))??;
-
-    let json = serde_json::to_vec(&resp)?;
-    let mut out = std::io::stdout();
-    out.write_all(&json)?;
-    out.flush()?;
     Ok(())
 }
 
@@ -3030,7 +3263,7 @@ async fn authenticate_request_inner(
                 "",
             ));
         }
-        return reserve_subject(p, D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
+        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -3039,7 +3272,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return reserve_subject(p, D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
+                Ok(Ok(p)) => return reserve_subject(state, p, "oidc", D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -3087,7 +3320,7 @@ async fn authenticate_request_inner(
         }
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => reserve_subject(p, D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
+        Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -3097,45 +3330,31 @@ async fn authenticate_request_inner(
     }
 }
 
-/// The subject reservations, applied to every ORDINARY authentication path. Two:
-/// the exact subject `anonymous` (restact#276, always) and, per ADR-0109 D8, "On a
-/// server advertising this token, no ordinary credential whose
-/// subject begins with `client:` authenticates (`401`)", so that no principal can
-/// pose as a client actor in `actor()` and provenance. Applied to the principal of
-/// every ORDINARY authentication path (trusted header, OIDC, HS256 bearer including
-/// the path-scoped sub-token). The `client:` prefix is never applied to the delegated
-/// principal, whose subject is the grant's and whose client actor is carried beside it;
-/// `anonymous` is (see `delegated_principal`). "Advertising" is
-/// [`client_subjects_reserved`]: the router's recognition is the same predicate
-/// (`grants::delegation_live`) that advertises `delegated-client-actors`. The refusal
-/// is the ordinary unauthenticated problem and does not say why, so the reserved
-/// prefix is not an oracle.
+/// The subject rules, applied to every ORDINARY authentication path (trusted header,
+/// OIDC, HS256 bearer including the path-scoped sub-token). Host rules apply on every
+/// path: the exact subject `anonymous` (restact#276), the `client:` prefix while
+/// delegation is live ([`client_subjects_reserved`], ADR-0109 D8) and any control
+/// character. The external rules (a reserved prefix, a format character, `:`, whitespace)
+/// apply only to the trusted header and OIDC; see [`auth::SubjectRules::classify`]. The
+/// `client:` prefix is never applied to the delegated principal, whose subject is the
+/// grant's; `anonymous` is (see `delegated_principal`). A refusal is the ordinary
+/// invalid-credential problem and does not say why, so no rule is an oracle.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn reserve_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
+fn reserve_subject(state: &AppState, p: Principal, mechanism: &'static str, detail: &str) -> Result<Principal, Response> {
     let Some(sub) = p.subject.as_deref() else { return Ok(p) };
-    if reserved_subject_refused(sub) {
-        // One operator-visible line (like the OIDC rejection above); it names neither the
-        // subject nor any token byte, so the log is no oracle either.
-        tracing::warn!(
-            target: telemetry::facade::TARGET_AUTH,
-            "auth: refused a credential whose subject is reserved (ADR-0109 D8)"
-        );
+    if let Some(class) = state.subject_rules.classify(sub, mechanism, client_subjects_reserved()) {
+        // One operator-visible line naming the mechanism and the rule class, never the
+        // subject, the matched prefix or a token byte, so the log is no oracle either.
+        tracing::warn!(target: telemetry::facade::TARGET_AUTH, "{}", auth::SubjectRules::refusal_log(mechanism, class));
         return Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", detail.into(), ""));
     }
     Ok(p)
 }
 
-/// The reserved-subject predicate behind [`reserve_subject`]. Two reservations:
-/// * the exact, untrimmed, case-sensitive subject `anonymous` (restact#276), always:
-///   an absent `$owner` resolves to `"anonymous"` and `Subject::Owner` would match a
-///   named subject of that spelling, so it would own every ownerless object and pass M3;
-///   it is not conditional on delegation or on the router task-local;
-/// * the `client:` prefix (ADR-0109 D8), only where the host advertises
-///   `delegated-client-actors` ([`client_subjects_reserved`]).
-///
-/// A later reserved prefix (restact#325) joins here.
-fn reserved_subject_refused(sub: &str) -> bool {
-    sub == ANONYMOUS_SUBJECT || (client_subjects_reserved() && sub.starts_with("client:"))
+/// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes
+/// it, so both read the one definition.
+pub(crate) fn bind_setting() -> String {
+    std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
 /// The host's encoding of the anonymous identity, which no credential may carry.
@@ -4051,13 +4270,20 @@ async fn handle_v1_inner(
             let delegated = deleg.is_some();
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
-            let if_match = header_str(&headers, IF_MATCH).map(String::from);
-            let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
+            // One parser for the data plane's `If-Match` / `If-None-Match`. A
+            // malformed value is carried down and refused with a 400 only after
+            // the caller's authority is established (RFC 9110 13.2.1), so a
+            // caller without authority gets the 403/404 it would get anyway.
+            let pre = if matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE) {
+                Preconditions::from_headers_deferred(&headers)
+            } else {
+                Preconditions::default()
+            };
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated)
                 })
             })
             .await
@@ -4121,7 +4347,10 @@ async fn handle_v1_inner(
         return resp;
     }
 
-    match property {
+    // The 405 sites below (a wrong-method invocation, a method the property does
+    // not support) all get the OPTIONS method set as `Allow`.
+    let allow_prop = property.clone();
+    let resp = match property {
         Some(prop) => {
             // M3: a `:verb` management mutation (PUT/DELETE on code/policy/props) is
             // owner-gated, so an anonymous caller may not perform it when auth is
@@ -4148,13 +4377,33 @@ async fn handle_v1_inner(
             // are silently dropped by a thread-local-only subscriber.
             let carry_span = tracing::Span::current();
             let carry_dispatch = tracing::dispatcher::get_default(Clone::clone);
-            tokio::task::spawn_blocking(move || {
+            // restact#491 / ADR-0123: the three writes that re-validate a source verb hold an
+            // in-flight wasm permit like an invocation. It is taken HERE, before the blocking
+            // task takes the per-verb lock, so the order (permit, then lock) matches
+            // `POST /v1/modules`; a bounded wait, then 503 + Retry-After.
+            let validates = matches!(
+                (prop.as_str(), &method),
+                ("code", &Method::PUT) | ("policy", &Method::PUT) | ("rollback", &Method::POST)
+            );
+            let permit = if validates {
+                match invoke::acquire_wasm_permit(&state.wasm_limiter, Some(std::time::Duration::from_secs(5))).await {
+                    Some(p) => Some(p),
+                    None => return http_util::wasm_saturated_problem(&route),
+                }
+            } else {
+                None
+            };
+            let run = move || {
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
                     property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
                 })
-            })
-                .await
+            };
+            let joined = match permit {
+                Some(p) => invoke::run_with_permit(p, run).await,
+                None => tokio::task::spawn_blocking(run).await,
+            };
+            joined
                 .unwrap_or_else(|j| {
                     problem(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -4223,7 +4472,8 @@ async fn handle_v1_inner(
                 &route,
             ),
         },
-    }
+    };
+    with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {

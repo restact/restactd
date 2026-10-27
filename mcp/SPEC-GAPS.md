@@ -70,11 +70,11 @@ narrative section) — whichever the REST:ACT maintainers consider the "real" na
 recorded via an ADR the way other naming decisions are (`spec/decisions/`).
 
 **Interim:** `openapi/x-restact-extension.schema.json` (`$defs.serviceConfig`) is
-authoritative for the wire shape, so `discovery.rs`'s `ServiceInfo` models the field as
+authoritative for the wire shape, so `cli/src/discovery.rs`'s `ServiceInfo` models the field as
 `default_capabilities` (camelCase `defaultCapabilities` on the wire); the draft's prose calls the
 equivalent concept `limits`. The bridge only ever summarizes this value in a tool description,
 never interprets it, so it stays opaque `serde_json::Value` rather than a typed struct — see
-`src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
+`cli/src/discovery.rs`'s `ServiceInfo::default_capabilities` doc comment.
 
 ## (c) Discovery should advertise the service's own OpenAPI document location — SHIPPED (restact ADR-0054)
 
@@ -116,7 +116,7 @@ serve itself, or to pin a specific version); it is no longer the ONLY way to get
 ## (d) No standardized runtime authoring/binding documentation — OPEN
 
 **Wanted:** a REST:ACT-standard, host-agnostic reference for *how* to author a verb against the
-frozen `rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
+`rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
 grammar, the accepted source languages, the `obj`/`caller`/`compose`/`event` interfaces a
 component may import — so an agent (or a human) doesn't have to reverse-engineer it from a
 particular host's error messages, one 400/422 at a time (exactly the gap M5's own guide resource

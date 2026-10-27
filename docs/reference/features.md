@@ -51,7 +51,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |
-| `object-binding` | The coupling between deploying a verb and the object it binds to is reported in `objectBinding`: `implicit`, `auto-create` or `strict`. | **default**; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |
+| `object-binding` | A coupled binding mode is in effect: deploying a verb relates to its object's existence and `DELETE` cascades to every verb anchored at the object. `objectBinding` reports the mode and is always present. | **only under** `auto-create` or `strict`; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |
 | `object-provenance` | `GET /v1/<object>?meta=provenance` reports who created and last updated the object. | **default** | [HTTP API](../http-api.md) |
 | `active-properties` | Accessor verbs (`:get`, `:update`, `:create`, `:delete`) mediate access to an object's data. | **default**; off with `RESTACT_ACCESSOR_DISPATCH=off` | [Authoring reference](../authoring-verbs.md) |
 | `bare-path-accessor-dispatch` | A request to a bare object path goes to the matching accessor verb instead of the stored data. | **default**; same switch | [Authoring reference](../authoring-verbs.md) |
@@ -84,7 +84,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
 | `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
-| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
+| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch, and omitted under `RESTACT_ISOLATION=process`, where a worker's reads never reach the parent | [Schedules and subscriptions](../guides/schedules.md) |
 | `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
 
 ## Outbound calls and secrets
