@@ -174,6 +174,8 @@ pub(super) fn build_query(q: &Query) -> BuiltQuery {
 /// multi-node deployment points all nodes at one database.
 pub struct PgStore {
     backend: Arc<PgBackend>,
+    /// The per-owner creation cap, fixed at construction (`None`: no cap).
+    object_cap: Option<u64>,
 }
 
 /// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
@@ -188,10 +190,133 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 
 impl PgStore {
     /// Build over an already-connected backend, so the store + coordinator share one
-    /// runtime + pool (the `pg::connect` path).
-    pub(crate) fn from_backend(backend: Arc<PgBackend>) -> Self {
-        Self { backend }
+    /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
+    /// store's life (`None`: no cap).
+    pub(crate) fn from_backend_with_object_cap(backend: Arc<PgBackend>, object_cap: Option<u64>) -> Self {
+        Self { backend, object_cap }
     }
+
+    /// One write set in one transaction, the counts moving with the rows. The old owners are read
+    /// with the rows locked, the net per-owner change is checked against the cap (unless `cap` is
+    /// `None`) and applied to `object_counts` in ascending owner order (so two writers never wait
+    /// on each other in a cycle), and only then are the rows upserted. A refusal rolls back with
+    /// nothing written.
+    fn write_rows(&self, writes: &[(String, BTreeMap<String, String>)], cap: Option<u64>) -> io::Result<()> {
+        // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
+        let rows: Vec<(String, Option<String>, serde_json::Value)> = writes
+            .iter()
+            .map(|(k, a)| {
+                serde_json::to_value(a).map(|v| (k.clone(), a.get("$owner").cloned(), v)).map_err(to_io)
+            })
+            .collect::<io::Result<_>>()?;
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            // A repeat write by the owner the row already has moves no count: one statement, no
+            // transaction. The WHERE is judged on the locked row, so a racing owner change makes
+            // it match nothing and the write falls through to the full path below.
+            if let [(key, owner, value)] = rows.as_slice() {
+                let updated = sqlx::query(
+                    "UPDATE object_attrs SET attrs = $2 \
+                     WHERE object_path = $1 AND attrs->>'$owner' IS NOT DISTINCT FROM $3::text",
+                )
+                .bind(key)
+                .bind(value)
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+                if updated.rows_affected() == 1 {
+                    return Ok(());
+                }
+            }
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
+            let stored: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT object_path, attrs->>'$owner' FROM object_attrs WHERE object_path = ANY($1) \
+                 ORDER BY object_path FOR UPDATE",
+            )
+            .bind(&keys)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            // The owner each path holds as the set is applied in order (a path may repeat).
+            let mut held: std::collections::HashMap<String, Option<String>> = stored.into_iter().collect();
+            let mut deltas: BTreeMap<String, i64> = BTreeMap::new();
+            for (key, new, _) in &rows {
+                let old = held.get(key).cloned().flatten();
+                if old != *new {
+                    if let Some(o) = old {
+                        *deltas.entry(o).or_insert(0) -= 1;
+                    }
+                    if let Some(n) = new {
+                        *deltas.entry(n.clone()).or_insert(0) += 1;
+                    }
+                }
+                held.insert(key.clone(), new.clone());
+            }
+            for (owner, d) in deltas.iter().filter(|(_, d)| **d != 0) {
+                if *d > 0 {
+                    // `n + d <= cap` is judged on the locked row; a brand-new owner has no row to
+                    // lock, so its first insert is judged here and a racing insert falls into the
+                    // conflict branch, which re-checks against the committed row.
+                    let cap_i = cap.map(|c| i64::try_from(c).unwrap_or(i64::MAX));
+                    if cap_i.is_some_and(|c| *d > c) {
+                        return Err(crate::store::object_quota_error(owner));
+                    }
+                    let applied: Option<i64> = sqlx::query_scalar(
+                        "INSERT INTO object_counts (owner, n) VALUES ($1, $2) \
+                         ON CONFLICT (owner) DO UPDATE SET n = object_counts.n + $2 \
+                         WHERE $3::bigint IS NULL OR object_counts.n + $2 <= $3 RETURNING n",
+                    )
+                    .bind(owner)
+                    .bind(*d)
+                    .bind(cap_i)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                    if applied.is_none() {
+                        return Err(crate::store::object_quota_error(owner));
+                    }
+                } else {
+                    // The clamp at zero keeps a drifted tally from going negative; it is logged
+                    // because it means the tally had already drifted (a recount repairs it).
+                    let before: Option<i64> = sqlx::query_scalar(
+                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0) WHERE c.owner = $1 \
+                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
+                    )
+                    .bind(owner)
+                    .bind(*d)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                    if before.is_some_and(|n| n + *d < 0) {
+                        warn_count_drift();
+                    }
+                }
+            }
+            for (key, _, value) in &rows {
+                sqlx::query(
+                    "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
+                     ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
+                )
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            }
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
+    }
+}
+
+/// The tally was about to go below zero and was clamped: it had already drifted from the rows.
+fn warn_count_drift() {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE_PG,
+        "warning: an owner's object count was already at zero when a row was removed; the tally has drifted and a recount repairs it"
+    );
 }
 
 impl Store for PgStore {
@@ -400,21 +525,11 @@ impl Store for PgStore {
     }
 
     fn put_attrs(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
-        let pool = self.backend.pool();
-        let key = object_path.to_string();
-        let value = serde_json::to_value(attrs).map_err(to_io)?;
-        self.backend.block(async move {
-            sqlx::query(
-                "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
-                 ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
-            )
-            .bind(&key)
-            .bind(&value)
-            .execute(&pool)
-            .await
-            .map_err(to_io)?;
-            Ok(())
-        })
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], self.object_cap)
+    }
+
+    fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()> {
+        self.write_rows(&[(object_path.to_string(), attrs.clone())], None)
     }
 
     /// The whole write set commits in ONE transaction (review C1): all-or-nothing on a
@@ -427,39 +542,70 @@ impl Store for PgStore {
         if writes.is_empty() {
             return Ok(());
         }
-        // Pre-serialize: the spawned future must be `'static` (the cross-runtime bridge).
-        let rows: Vec<(String, serde_json::Value)> = writes
-            .iter()
-            .map(|(k, a)| serde_json::to_value(a).map(|v| (k.clone(), v)).map_err(to_io))
-            .collect::<io::Result<_>>()?;
-        let pool = self.backend.pool();
-        self.backend.block(async move {
-            let mut tx = pool.begin().await.map_err(to_io)?;
-            for (key, value) in &rows {
-                sqlx::query(
-                    "INSERT INTO object_attrs (object_path, attrs) VALUES ($1, $2) \
-                     ON CONFLICT (object_path) DO UPDATE SET attrs = EXCLUDED.attrs",
-                )
-                .bind(key)
-                .bind(value)
-                .execute(&mut *tx)
-                .await
-                .map_err(to_io)?;
-            }
-            tx.commit().await.map_err(to_io)?;
-            Ok(())
-        })
+        self.write_rows(writes, self.object_cap)
     }
 
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let pool = self.backend.pool();
         let key = object_path.to_string();
         self.backend.block(async move {
-            sqlx::query("DELETE FROM object_attrs WHERE object_path = $1")
-                .bind(&key)
-                .execute(&pool)
+            // One statement: the row goes and its owner's count is credited together.
+            let before: Option<i64> = sqlx::query_scalar(
+                "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
+                 RETURNING attrs->>'$owner' AS owner) \
+                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0) \
+                 WHERE c.owner = (SELECT owner FROM gone) \
+                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
+            )
+            .bind(&key)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            if before.is_some_and(|n| n < 1) {
+                warn_count_drift();
+            }
+            Ok(())
+        })
+    }
+
+    fn object_cap(&self) -> Option<u64> {
+        self.object_cap
+    }
+    fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
+        let pool = self.backend.pool();
+        let owner = owner.to_string();
+        self.backend.block(async move {
+            let n: Option<i64> = sqlx::query_scalar("SELECT n FROM object_counts WHERE owner = $1")
+                .bind(&owner)
+                .fetch_optional(&pool)
                 .await
                 .map_err(to_io)?;
+            Ok(n.unwrap_or(0).max(0) as u64)
+        })
+    }
+
+    /// Rebuild the tally from the rows in one transaction (the counts normally move with the
+    /// rows, so this only repairs drift, e.g. after an operator edited the tables).
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            // Lock order matches the reset's TRUNCATE (object_attrs, then object_counts): taking the
+            // rows' table first means the two cannot each hold one and wait for the other (40P01).
+            sqlx::query("LOCK TABLE object_attrs IN ACCESS SHARE MODE").execute(&mut *tx).await.map_err(to_io)?;
+            // Writers take the table's row locks in owner order; the exclusive lock keeps a
+            // concurrent write from landing between the delete and the reinsert.
+            sqlx::query("LOCK TABLE object_counts IN EXCLUSIVE MODE").execute(&mut *tx).await.map_err(to_io)?;
+            sqlx::query("DELETE FROM object_counts").execute(&mut *tx).await.map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO object_counts (owner, n) \
+                 SELECT attrs->>'$owner', count(*) FROM object_attrs \
+                 WHERE attrs->>'$owner' IS NOT NULL GROUP BY 1",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1031,7 +1177,7 @@ impl Store for PgStore {
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
             sqlx::query(
-                "TRUNCATE blobs, deployments, object_attrs, registrations, grants, \
+                "TRUNCATE blobs, deployments, object_attrs, object_counts, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, subscription_fires",
             )
             .execute(&pool)
@@ -2070,5 +2216,172 @@ mod tests {
             let cond = scan["Index Cond"].as_str().unwrap_or("");
             assert!(cond.contains("~>=~") && cond.contains("~<~"), "({mode}) cond {cond:?}");
         }
+    }
+
+    // ---- restact#391: the per-owner object-count quota on PostgreSQL ----
+    //
+    // The scenarios are shared with the Mem and Fs tests (`store::objcount_scenarios`). The CI
+    // database is shared and tests run in parallel, so every scenario namespaces its paths and
+    // owners by a unique tag. There is no PostgreSQL `wipe_all` scenario here: a reset truncates
+    // every table and would race the other tests; the admin-reset cell covers it end to end.
+
+    use crate::store::objcount_scenarios as oc;
+    use std::sync::Arc;
+
+    fn oc_url(what: &str) -> Option<String> {
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+        if url.is_none() {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+        }
+        url
+    }
+
+    fn oc_store(url: &str, cap: Option<u64>) -> Arc<dyn crate::store::Store> {
+        let backend = {
+            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+            super::PgBackend::connect(url).expect("connect postgres")
+        };
+        Arc::new(super::PgStore::from_backend_with_object_cap(backend, cap))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s1_counts() {
+        let Some(url) = oc_url("pg_oc_s1_counts") else { return };
+        oc::s1_counts(&|cap| oc_store(&url, cap), &ancestry_tag("oc1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s2_uncounted_rows() {
+        let Some(url) = oc_url("pg_oc_s2_uncounted_rows") else { return };
+        oc::s2_uncounted_rows(&|cap| oc_store(&url, cap), &ancestry_tag("oc2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s3_cap() {
+        let Some(url) = oc_url("pg_oc_s3_cap") else { return };
+        oc::s3_cap(&|cap| oc_store(&url, cap), &ancestry_tag("oc3"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s4_batch() {
+        let Some(url) = oc_url("pg_oc_s4_batch") else { return };
+        oc::s4_batch(&|cap| oc_store(&url, cap), &ancestry_tag("oc4"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s5_owner_move() {
+        let Some(url) = oc_url("pg_oc_s5_owner_move") else { return };
+        oc::s5_owner_move(&|cap| oc_store(&url, cap), &ancestry_tag("oc5"));
+    }
+
+    /// Two store instances (two nodes) over one database, the last slot of an owner who already
+    /// holds `cap - 1` rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s6_race_last_slot_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s6_race_last_slot_two_nodes") else { return };
+        oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 5, 4, &ancestry_tag("oc6a"));
+    }
+
+    /// The insert branch of the counts row: a brand-new owner, cap 1, two nodes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
+        oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s10_delete_race_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s10_delete_race_two_nodes") else { return };
+        oc::s10_delete_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), &ancestry_tag("oc10"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s11_batch_repeat() {
+        let Some(url) = oc_url("pg_oc_s11_batch_repeat") else { return };
+        oc::s11_batch_repeat(&|cap| oc_store(&url, cap), &ancestry_tag("oc11"));
+    }
+
+    /// A recount rebuilds the tally from the rows: drift in either direction is repaired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_recount_repairs_drift() {
+        use sqlx::{Connection, Executor};
+        let Some(url) = oc_url("pg_oc_recount_repairs_drift") else { return };
+        let tag = ancestry_tag("oc13");
+        let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
+        let s = oc_store(&url, None);
+        let row = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let paths = [format!("{tag}/a1"), format!("{tag}/a2")];
+        for p in &paths {
+            s.put_attrs(p, &row(&alice)).unwrap();
+        }
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::query("UPDATE object_counts SET n = 99 WHERE owner = $1").bind(&alice)).await.unwrap();
+        conn.execute(sqlx::query("INSERT INTO object_counts (owner, n) VALUES ($1, 7)").bind(&ghost)).await.unwrap();
+        s.recount_owner_objects().unwrap();
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "an inflated count is rebuilt from the rows");
+        assert_eq!(s.owner_object_count(&ghost).unwrap(), 0, "an owner with no rows ends at zero");
+        for p in &paths {
+            s.delete_attrs(p).unwrap();
+        }
+    }
+
+    /// S9: the migration that creates `object_counts` seeds it from the rows already present
+    /// (owned rows only), and the table refuses a negative count. The migration is found by what
+    /// it creates, not by its number, and run in a scratch schema over seeded rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s9_migration_seeds_counts_from_existing_rows() {
+        use sqlx::{Connection, Executor, Row};
+        let Some(url) = oc_url("pg_oc_s9_migration_seeds_counts_from_existing_rows") else { return };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
+        let migration = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .find(|sql| sql.contains("object_counts"))
+            .expect("a migration under src/pg/migrations creates and seeds object_counts");
+        let schema = format!("oc9_{}", ancestry_tag("s"));
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
+            .await
+            .unwrap();
+        let outcome = async {
+            conn.execute(sqlx::raw_sql(
+                "CREATE TABLE object_attrs (object_path text PRIMARY KEY, attrs jsonb NOT NULL);
+                 INSERT INTO object_attrs VALUES
+                   ('a', '{\"$owner\":\"alice\",\"k\":\"v\"}'),
+                   ('b', '{\"$owner\":\"alice\"}'),
+                   ('c', '{\"$owner\":\"bob\"}'),
+                   ('d', '{\"k\":\"v\"}'),
+                   ('@shared/x', '{\"k\":\"v\"}');",
+            ))
+            .await
+            .map_err(|e| format!("seeding the rows: {e}"))?;
+            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))).await.map_err(|e| format!("the migration: {e}"))?;
+            let rows = sqlx::query("SELECT owner, n FROM object_counts ORDER BY owner")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(|e| format!("reading object_counts: {e}"))?;
+            let got: Vec<(String, i64)> =
+                rows.iter().map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1))).collect();
+            let negative = sqlx::query("INSERT INTO object_counts (owner, n) VALUES ('neg', -1)")
+                .execute(&mut conn)
+                .await;
+            Ok::<_, String>((got, negative.is_err()))
+        }
+        .await;
+        let _ = conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))).await;
+        let (got, negative_refused) = outcome.expect("migration run");
+        assert_eq!(
+            got,
+            vec![("alice".to_string(), 2), ("bob".to_string(), 1)],
+            "the seed counts owned rows per owner and nothing else"
+        );
+        assert!(negative_refused, "object_counts refuses a negative count");
     }
 }

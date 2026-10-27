@@ -185,6 +185,7 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_QUOTA_FUEL",
         "RESTACT_QUOTA_CALLS",
         "RESTACT_QUOTA_STORAGE_BYTES",
+        "RESTACT_QUOTA_OBJECTS",
         "RESTACT_QUOTA_WINDOW_SECS",
         "RESTACT_JS_RUNNER_WASM",
         "RESTACT_JS_RUNNER_SHA",

@@ -327,6 +327,7 @@ fn a_worker_process_never_sweeps() {
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .env("RESTACT_DATA_DIR", data.path())
         .env_remove("RESTACT_COMPILE_CACHE_DIR")
