@@ -54,11 +54,46 @@
 /// `rest-act:plugin@0.1.0` contract) and read from the crate-relative `wit`
 /// directory, so the crate builds standalone, independent of the repo layout.
 /// `make check-sdk-wit` guards it against drift from the canonical top-level `wit/`.
+///
+/// The `include!` must stay inside this module: the generated code has a `#[macro_export]`
+/// macro and a sibling `pub use` of the same name, which collide (E0255) at the crate root.
 pub mod bindings {
     #![allow(clippy::all)]
 
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+
+// Compile-time check that build.rs picked the world this feature set names, so a wrong
+// mapping fails the build instead of silently widening a verb's capabilities.
+const _: () = {
+    const WORLD: &str = env!("RESTACT_SDK_WORLD");
+    const fn eq(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(any(feature = "compose", feature = "object")))]
+    assert!(eq(WORLD, "plugin"));
+    #[cfg(all(feature = "compose", not(feature = "object")))]
+    assert!(eq(WORLD, "plugin-compose"));
+    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
+    assert!(eq(WORLD, "plugin-object"));
+    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
+    assert!(eq(WORLD, "plugin-object-compose"));
+    #[cfg(all(feature = "event", not(feature = "compose")))]
+    assert!(eq(WORLD, "plugin-object-event"));
+    #[cfg(all(feature = "event", feature = "compose"))]
+    assert!(eq(WORLD, "plugin-object-compose-event"));
+};
 
 // Surface the generated WIT types under stable, ergonomic names. The world-level
 // exported `invoke` becomes a `Guest` trait; the world-used `Payload`/
@@ -291,11 +326,6 @@ pub trait Verb {
     /// the verb's kind is declared at deploy, not in code.
     fn invoke(input: Payload) -> Result<Payload, Error>;
 }
-
-// The gated `object` data capability + the ambient `identity` capability are
-// reachable under the `object` feature via the raw `bindings` module
-// (`restact_sdk::bindings::rest_act::plugin::{object, identity}`); first-class
-// ergonomic wrappers for them are a planned follow-up (see sdk/README.md).
 
 /// Wire a [`Verb`] implementation up as the component's exported `invoke`. Call
 /// this EXACTLY once, at the crate root of a verb crate:

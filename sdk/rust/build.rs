@@ -12,6 +12,7 @@ fn main() {
         (false, true, false) => "plugin-compose",
         (false, false, false) => "plugin",
     };
+    println!("cargo:rustc-env=RESTACT_SDK_WORLD={world}");
     let opts = wit_bindgen_rust::Opts {
         pub_export_macro: true,
         export_macro_name: Some("__export_verb_impl".to_string()),

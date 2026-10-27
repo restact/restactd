@@ -3,14 +3,14 @@ name = "restact-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 [dependencies]
 # The bindings are generated in build.rs (see build.rs), so only the runtime half of
-# wit-bindgen is needed here. `default-features = false` drops `realloc`, safe ONLY on
-# wasm32-wasip2 (the target this crate builds for), where the wasip2 runtime provides
-# `cabi_realloc`; do not build this crate for non-wasip2 targets without re-enabling it.
+# wit-bindgen is needed here. `default-features = false` drops `macros`, `async`, `std`,
+# `bitflags` and `macro-string`, none of which the generated code uses (the WIT has no
+# `flags` types). `cabi_realloc` is linked by wit-bindgen's build script from the target.
 wit-bindgen = { version = "0.63", default-features = false }
 
 [build-dependencies]

@@ -1,7 +1,7 @@
 # restact-sdk cheatsheet
 
 Verified against `sdk/rust/src/lib.rs`, `sdk/rust/Cargo.toml`, `examples/word-count-sdk`,
-`examples/summarize-sdk`. Crate version 0.1.0, edition 2021, `rust-version = "1.85"`.
+`examples/summarize-sdk`. Crate version 0.1.0, edition 2021, `rust-version = "1.88"`.
 
 ## Cargo features → worlds
 
@@ -108,7 +108,8 @@ componentizes the cdylib directly.
 ## Gotchas
 
 - **`default-features = false` on wit-bindgen.** The SDK's Cargo.toml sets this deliberately
-  (`realloc` is dropped because wasip2 provides `cabi_realloc`). Don't change it in your verb crate;
+  (it drops wit-bindgen's `macros`, `async`, `std`, `bitflags` and `macro-string`
+  features, which the generated bindings don't use). Don't change it in your verb crate;
   you only depend on the SDK.
 - **`[workspace]` in the verb Cargo.toml** — an empty `[workspace]` table detaches the crate
   from any parent workspace (verbs build for a different target with a different profile).

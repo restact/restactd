@@ -3,7 +3,7 @@ name = "clock-probe-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 # Test fixture (restact#306): a FUNCTION authored with `restact-sdk` that reports what the WASI

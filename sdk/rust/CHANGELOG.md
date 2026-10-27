@@ -4,3 +4,7 @@ All notable changes to `restact-sdk` are recorded here. The SDK versions on its 
 restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Changed
+
+- The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.63 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).
