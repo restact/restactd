@@ -59,7 +59,7 @@ neither document answers.
 
 > A token over plain `http://` to a non-loopback host is refused. Use https, or
 > `restact context add NAME --url http://… --allow-plaintext`,
-> then target it with `--context NAME` (or `--use` it), not `--url`.
+> then target it with `--context NAME`, not `--url` or `RESTACT_URL`.
 
 ## Workflow
 

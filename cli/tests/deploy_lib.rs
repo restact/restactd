@@ -244,6 +244,7 @@ async fn a_first_lib_over_max_bytes_is_named() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("big.js"), "{err}");
     assert!(!err.contains("l15.js"), "{err}");
+    assert!(!err.contains("libraries"), "{err}");
     assert!(uploads(&h).is_empty(), "nothing may be deployed");
 }
 
@@ -265,5 +266,24 @@ async fn the_newline_after_the_last_lib_counts_toward_max_bytes() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-bytes"));
+    assert!(uploads(&h).is_empty(), "nothing may be deployed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remaining_budget_shrinks_with_each_lib_read() {
+    let w = Work::new("budget");
+    let a = w.file("a10.js", &[b'a'; 10]);
+    let b = w.file("b15.js", &[b'b'; 15]); // 10 + 1 + 15 is over 20
+    let s = w.file("s1.js", b"s");
+    let h = host().await;
+    let out = run(
+        &w,
+        &h.url,
+        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--lib", &a, "--lib", &b, &s],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("b15.js"), "{err}");
+    assert!(!err.contains("s1.js"), "{err}");
     assert!(uploads(&h).is_empty(), "nothing may be deployed");
 }
