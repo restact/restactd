@@ -104,6 +104,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         &target.url,
         bearer.is_some() || listening,
         target.allow_plaintext,
+        target.context.is_some(),
     )
     .map_err(|e| {
         if listening && bearer.is_none() {

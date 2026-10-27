@@ -375,7 +375,12 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     if let Some((t, _)) = &token {
         context::check_token(t, "the stored token")?;
     }
-    check_plaintext(&target.url, token.is_some(), target.allow_plaintext)?;
+    check_plaintext(
+        &target.url,
+        token.is_some(),
+        target.allow_plaintext,
+        target.context.is_some(),
+    )?;
     if cli.verbose {
         let how = match &token {
             Some((_, TokenSource::Env)) => "token from RESTACT_TOKEN",
