@@ -1176,7 +1176,8 @@ pub trait Store: Send + Sync {
     /// for the `atomic-invocation` commit (ADR-0046), whose caller holds all the keys'
     /// write locks across this call. The default writes each key in turn — the
     /// `MemStore`/`FsStore` per-key best-effort, the same crash semantics as before (no
-    /// multi-key journal). The PostgreSQL backend overrides it with a single transaction,
+    /// multi-key journal); both override it only to check the owners' caps over the whole set
+    /// before any row is written. The PostgreSQL backend overrides it with a single transaction,
     /// so on PG the multi-key commit is genuinely atomic + isolated.
     fn put_attrs_batch(&self, writes: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
         let mut result = Ok(());
@@ -2552,17 +2553,34 @@ impl FsStore {
             before = Some(snapshot);
         }
         // The state file is written first so a crash between the two writes just leaves the
-        // path unindexed until its next write (NOTE: `write_atomic` is rename-atomic, not
-        // fsync'd). The index is read-merge-written under the lock, so a parent and an
-        // isolation worker (each its own `FsStore`) never clobber each other's additions.
-        let written = write_atomic(&self.state_path(object_path), &data).and_then(|_| self.index_add_locked(object_path));
-        if let Err(e) = written {
+        // path unindexed until its next write (`write_atomic` is rename-atomic and syncs the
+        // file). The index is read-merge-written under the lock, so a parent and an isolation
+        // worker (each its own `FsStore`) never clobber each other's additions.
+        if let Err(e) = write_atomic(&self.state_path(object_path), &data) {
+            // Nothing landed: put the count back. Once the state file is stored the owner stays
+            // charged even if the index write below fails (never an undercount).
             if let Some(b) = before {
                 let _ = self.write_counts(&b);
             }
             return Err(e);
         }
-        Ok(())
+        self.index_add_locked(object_path)
+    }
+
+    /// The (old, new) owner of every write of a batch, applied in order (a path may repeat).
+    fn batch_moves<'a>(&self, writes: &'a [(String, BTreeMap<String, String>)]) -> Vec<(Option<String>, Option<&'a str>)> {
+        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
+        let mut moves = Vec::with_capacity(writes.len());
+        for (key, attrs) in writes {
+            let old = match seen.get(key.as_str()) {
+                Some(o) => o.clone(),
+                None => self.stored_owner(key),
+            };
+            let new = row_owner(attrs);
+            seen.insert(key.as_str(), new.map(str::to_string));
+            moves.push((old, new));
+        }
+        moves
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
@@ -2899,19 +2917,25 @@ impl Store for FsStore {
         if writes.is_empty() {
             return Ok(());
         }
-        let _guard = self.index_lock()?;
-        // The owner each path holds as the batch is applied in order (a path may repeat).
-        let mut seen: HashMap<&str, Option<String>> = HashMap::new();
-        let mut moves: Vec<(Option<String>, Option<&str>)> = Vec::with_capacity(writes.len());
-        for (key, attrs) in writes {
-            let old = match seen.get(key.as_str()) {
-                Some(o) => o.clone(),
-                None => self.stored_owner(key),
-            };
-            let new = row_owner(attrs);
-            seen.insert(key.as_str(), new.map(str::to_string));
-            moves.push((old, new));
+        // A batch that moves no count and adds no index entry needs no index lock (as `put_row`).
+        let prelim = self.batch_moves(writes);
+        if owner_deltas(prelim.iter().map(|(o, n)| (o.as_deref(), *n))).is_empty() && {
+            let cached = self.objects.lock_safe();
+            writes.iter().all(|(k, _)| cached.contains(k.as_str()))
+        } {
+            let mut result = Ok(());
+            for (key, attrs) in writes {
+                let one = serde_json::to_vec(attrs)
+                    .map_err(io::Error::other)
+                    .and_then(|data| write_atomic(&self.state_path(key), &data));
+                if let Err(e) = one {
+                    result = Err(e);
+                }
+            }
+            return result;
         }
+        let _guard = self.index_lock()?;
+        let moves = self.batch_moves(writes);
         let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
         if !deltas.is_empty() {
             let mut counts = self.counts_locked()?;
@@ -3120,6 +3144,7 @@ pub(crate) const STORE_FORMAT: &str = "restact-fsstore/1";
 /// `wipe_all` empties and what `restactd restore` replaces (ADR-0125 D3). Everything else in a data
 /// directory (`locks/`, `snapshots/`, `pre-restore-*`) is not a store artifact. `page-token.key`
 /// is not one either: a snapshot never carries it (ADR-0071 A4) and only a restore moves it aside.
+/// The derived `object-counts.json` is left out on purpose: the boot recount rebuilds it from the rows.
 pub(crate) const STORE_ARTIFACTS: [&str; 7] =
     ["blobs", "state", "deployments.json", "objects.json", "registrations.json", "grants.json", FORMAT_FILE];
 
@@ -6171,6 +6196,67 @@ pub(crate) mod objcount_scenarios {
         assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "and the cap's room is whole again");
         cleanup(&*s, &[a1, a2, a3]);
     }
+
+    /// S10: a delete racing a create at the cap. Either order is legal (the create is admitted
+    /// after the delete, or refused before it); the count is exact afterwards and never past the cap.
+    pub(crate) fn s10_delete_race(pair: Pair, tag: &str) {
+        let cap = 2u64;
+        let (h1, h2) = pair(Some(cap));
+        for i in 0..50 {
+            let owner = format!("{tag}-r{i}");
+            let (a, b, x) = (p(tag, &format!("r{i}/a")), p(tag, &format!("r{i}/b")), p(tag, &format!("r{i}/x")));
+            let paths = [a.clone(), b.clone(), x.clone()];
+            h1.put_attrs(&a, &owned(&owner)).unwrap();
+            h1.put_attrs(&b, &owned(&owner)).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (rd, rc) = std::thread::scope(|sc| {
+                let td = sc.spawn(|| {
+                    barrier.wait();
+                    h1.delete_attrs(&a)
+                });
+                let tc = sc.spawn(|| {
+                    barrier.wait();
+                    h2.put_attrs(&x, &owned(&owner))
+                });
+                (td.join().unwrap(), tc.join().unwrap())
+            });
+            rd.unwrap();
+            if let Err(e) = &rc {
+                assert!(object_quota_refusal(e).is_some(), "round {i}: the create is admitted or typed-refused: {e:?}");
+            }
+            let n = h1.owner_object_count(&owner).unwrap();
+            assert!(n <= cap, "round {i}: the count {n} never passes the cap");
+            assert_exact(&*h2, &paths, &[&owner]);
+            // Whatever the order, the freed slot is usable once the delete has landed.
+            if rc.is_err() {
+                h2.put_attrs(&x, &owned(&owner)).unwrap();
+                assert_eq!(h1.owner_object_count(&owner).unwrap(), cap);
+            }
+            cleanup(&*h1, &paths);
+            assert_eq!(h1.owner_object_count(&owner).unwrap(), 0, "round {i}: everything credited back");
+        }
+    }
+
+    /// S11: a batch that repeats a path counts the path once, and the last write's owner wins.
+    pub(crate) fn s11_batch_repeat(open: Open, tag: &str) {
+        let s = open(Some(2));
+        let (alice, bob) = (format!("{tag}-alice"), format!("{tag}-bob"));
+        let (a1, a2) = (p(tag, "a1"), p(tag, "a2"));
+        let all = [a1.clone(), a2.clone()];
+        s.put_attrs_batch(&[(a1.clone(), owned(&alice)), (a1.clone(), owned(&alice)), (a2.clone(), owned(&alice))])
+            .expect("two distinct paths fit a cap of 2 though the batch has three writes");
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "a repeated path is one object");
+        assert_exact(&*s, &all, &[&alice, &bob]);
+        s.put_attrs_batch(&[(a1.clone(), owned(&bob)), (a1.clone(), owned(&alice))]).unwrap();
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "the last write of a path decides its owner");
+        assert_eq!(s.owner_object_count(&bob).unwrap(), 0);
+        assert_exact(&*s, &all, &[&alice, &bob]);
+        s.put_attrs_batch(&[(a1.clone(), owned(&bob)), (a1.clone(), owned(&bob))]).unwrap();
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 1);
+        assert_eq!(s.owner_object_count(&bob).unwrap(), 1);
+        assert_exact(&*s, &all, &[&alice, &bob]);
+        cleanup(&*s, &all);
+    }
 }
 
 #[cfg(test)]
@@ -6251,6 +6337,40 @@ mod objcount_tests {
     fn objcount_s6_race_new_owner_cap_one_fs_two_handles() {
         let tmp = tempfile::tempdir().unwrap();
         sc::s6_race(&fs_pair(tmp.path()), 1, 0, "oc6b");
+    }
+
+    on_both!(objcount_s11_batch_repeat_mem, objcount_s11_batch_repeat_fs, |open, _dir| {
+        sc::s11_batch_repeat(open, "oc11")
+    });
+    #[test]
+    fn objcount_s10_delete_race_mem() {
+        sc::s10_delete_race(&mem_pair, "oc10");
+    }
+    #[test]
+    fn objcount_s10_delete_race_fs_two_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        sc::s10_delete_race(&fs_pair(tmp.path()), "oc10");
+    }
+
+    /// A failed index write after the state file landed leaves the row stored, so its owner stays
+    /// charged: the count equals the stored rows, never fewer.
+    #[test]
+    fn objcount_index_write_failure_keeps_the_charge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        s.put_attrs("oc12/a1", &owned("alice")).unwrap();
+        // The index can no longer be replaced: a directory sits where the file was.
+        std::fs::remove_file(tmp.path().join("objects.json")).unwrap();
+        std::fs::create_dir(tmp.path().join("objects.json")).unwrap();
+        assert!(s.put_attrs("oc12/a2", &owned("alice")).is_err(), "the index write fails");
+        let stored = ["oc12/a1", "oc12/a2"].iter().filter(|p| !s.get_attrs(p).unwrap().is_empty()).count() as u64;
+        assert_eq!(stored, 2, "the state file landed before the index write failed");
+        assert_eq!(s.owner_object_count("alice").unwrap(), stored, "the count never undercounts a stored row");
+        // The same through a batch.
+        assert!(s.put_attrs_batch(&[("oc12/a3".to_string(), owned("alice"))]).is_err());
+        let stored = ["oc12/a1", "oc12/a2", "oc12/a3"].iter().filter(|p| !s.get_attrs(p).unwrap().is_empty()).count() as u64;
+        assert_eq!(s.owner_object_count("alice").unwrap(), stored);
     }
 
     // ---- S7: the Fs recount ----

@@ -216,6 +216,24 @@ impl PgStore {
             .collect::<io::Result<_>>()?;
         let pool = self.backend.pool();
         self.backend.block(async move {
+            // A repeat write by the owner the row already has moves no count: one statement, no
+            // transaction. The WHERE is judged on the locked row, so a racing owner change makes
+            // it match nothing and the write falls through to the full path below.
+            if let [(key, owner, value)] = rows.as_slice() {
+                let updated = sqlx::query(
+                    "UPDATE object_attrs SET attrs = $2 \
+                     WHERE object_path = $1 AND attrs->>'$owner' IS NOT DISTINCT FROM $3::text",
+                )
+                .bind(key)
+                .bind(value)
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+                if updated.rows_affected() == 1 {
+                    return Ok(());
+                }
+            }
             let mut tx = pool.begin().await.map_err(to_io)?;
             let keys: Vec<String> = rows.iter().map(|(k, _, _)| k.clone()).collect();
             let stored: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -265,12 +283,20 @@ impl PgStore {
                         return Err(crate::store::object_quota_error(owner));
                     }
                 } else {
-                    sqlx::query("UPDATE object_counts SET n = GREATEST(n + $2, 0) WHERE owner = $1")
-                        .bind(owner)
-                        .bind(*d)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(to_io)?;
+                    // The clamp at zero keeps a drifted tally from going negative; it is logged
+                    // because it means the tally had already drifted (a recount repairs it).
+                    let before: Option<i64> = sqlx::query_scalar(
+                        "UPDATE object_counts c SET n = GREATEST(c.n + $2, 0) WHERE c.owner = $1 \
+                         RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
+                    )
+                    .bind(owner)
+                    .bind(*d)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+                    if before.is_some_and(|n| n + *d < 0) {
+                        warn_count_drift();
+                    }
                 }
             }
             for (key, _, value) in &rows {
@@ -288,6 +314,14 @@ impl PgStore {
             Ok(())
         })
     }
+}
+
+/// The tally was about to go below zero and was clamped: it had already drifted from the rows.
+fn warn_count_drift() {
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_STORE_PG,
+        "warning: an owner's object count was already at zero when a row was removed; the tally has drifted and a recount repairs it"
+    );
 }
 
 impl Store for PgStore {
@@ -471,16 +505,20 @@ impl Store for PgStore {
         let key = object_path.to_string();
         self.backend.block(async move {
             // One statement: the row goes and its owner's count is credited together.
-            sqlx::query(
+            let before: Option<i64> = sqlx::query_scalar(
                 "WITH gone AS (DELETE FROM object_attrs WHERE object_path = $1 \
                  RETURNING attrs->>'$owner' AS owner) \
-                 UPDATE object_counts SET n = GREATEST(n - 1, 0) \
-                 WHERE owner = (SELECT owner FROM gone)",
+                 UPDATE object_counts c SET n = GREATEST(c.n - 1, 0) \
+                 WHERE c.owner = (SELECT owner FROM gone) \
+                 RETURNING (SELECT o.n FROM object_counts o WHERE o.owner = c.owner)",
             )
             .bind(&key)
-            .execute(&pool)
+            .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
+            if before.is_some_and(|n| n < 1) {
+                warn_count_drift();
+            }
             Ok(())
         })
     }
@@ -498,9 +536,27 @@ impl Store for PgStore {
         })
     }
 
-    /// The counts move with the rows in one transaction, so there is nothing to rebuild.
+    /// Rebuild the tally from the rows in one transaction (the counts normally move with the
+    /// rows, so this only repairs drift, e.g. after an operator edited the tables).
     fn recount_owner_objects(&self) -> io::Result<()> {
-        Ok(())
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            // Writers take the table's row locks in owner order; the exclusive lock keeps a
+            // concurrent write from landing between the delete and the reinsert.
+            sqlx::query("LOCK TABLE object_counts IN EXCLUSIVE MODE").execute(&mut *tx).await.map_err(to_io)?;
+            sqlx::query("DELETE FROM object_counts").execute(&mut *tx).await.map_err(to_io)?;
+            sqlx::query(
+                "INSERT INTO object_counts (owner, n) \
+                 SELECT attrs->>'$owner', count(*) FROM object_attrs \
+                 WHERE attrs->>'$owner' IS NOT NULL GROUP BY 1",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(())
+        })
     }
 
     fn list_objects(&self) -> io::Result<Vec<String>> {
@@ -2172,6 +2228,42 @@ mod tests {
     async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
         let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
         oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s10_delete_race_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s10_delete_race_two_nodes") else { return };
+        oc::s10_delete_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), &ancestry_tag("oc10"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s11_batch_repeat() {
+        let Some(url) = oc_url("pg_oc_s11_batch_repeat") else { return };
+        oc::s11_batch_repeat(&|cap| oc_store(&url, cap), &ancestry_tag("oc11"));
+    }
+
+    /// A recount rebuilds the tally from the rows: drift in either direction is repaired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_recount_repairs_drift() {
+        use sqlx::{Connection, Executor};
+        let Some(url) = oc_url("pg_oc_recount_repairs_drift") else { return };
+        let tag = ancestry_tag("oc13");
+        let (alice, ghost) = (format!("{tag}-alice"), format!("{tag}-ghost"));
+        let s = oc_store(&url, None);
+        let row = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let paths = [format!("{tag}/a1"), format!("{tag}/a2")];
+        for p in &paths {
+            s.put_attrs(p, &row(&alice)).unwrap();
+        }
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::query("UPDATE object_counts SET n = 99 WHERE owner = $1").bind(&alice)).await.unwrap();
+        conn.execute(sqlx::query("INSERT INTO object_counts (owner, n) VALUES ($1, 7)").bind(&ghost)).await.unwrap();
+        s.recount_owner_objects().unwrap();
+        assert_eq!(s.owner_object_count(&alice).unwrap(), 2, "an inflated count is rebuilt from the rows");
+        assert_eq!(s.owner_object_count(&ghost).unwrap(), 0, "an owner with no rows ends at zero");
+        for p in &paths {
+            s.delete_attrs(p).unwrap();
+        }
     }
 
     /// S9: the migration that creates `object_counts` seeds it from the rows already present
