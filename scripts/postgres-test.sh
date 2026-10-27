@@ -1050,23 +1050,27 @@ if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
 else
   for mode in "" "RESTACT_ISOLATION=process"; do
     lbl="${mode:-in-process}"
+    # truncate_all is a no-op against CI's service container, so each pass uses its own object, topic
+    # and verb: a second pass on the first pass's object would be an update, and a host onChange is
+    # then correctly on the stream.
+    o_pass=$(( ${o_pass:-0} + 1 )); T="evpg/t$o_pass"; V="evpgv$o_pass"
     truncate_all
     start_two $mode || exit 2
-    PUBJS='function invoke(i){ var a = JSON.parse(i); publish("evpg/t", a.n, a.d); return "ok"; }'
-    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/evpg/t")
-    [ "$c" = 204 ] && ok "[$lbl] create evpg/t on A" || bad "[$lbl] create evpg/t: HTTP $c"
+    PUBJS='function invoke(i){ var a = JSON.parse(i); publish("'"$T"'", a.n, a.d); return "ok"; }'
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/$T")
+    [ "$c" = 204 ] && ok "[$lbl] create $T on A" || bad "[$lbl] create $T: HTTP $c"
     c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$PUBJS" \
-      "$A/v1/modules?verb=evpgv:pub&kind=action&lang=text/javascript&exec=public&$WALL")
-    [ "$c" = 201 ] && ok "[$lbl] deploy evpgv:pub" || bad "[$lbl] deploy evpgv:pub: HTTP $c"
-    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"stamped","d":"{\"z\":1,\"n\":12345678901234567890}"}' "$A/v1/evpgv:pub")
+      "$A/v1/modules?verb=$V:pub&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] deploy $V:pub" || bad "[$lbl] deploy $V:pub: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"stamped","d":"{\"z\":1,\"n\":12345678901234567890}"}' "$A/v1/$V:pub")
     [ "$c" = 200 ] && ok "[$lbl] publish a stamped event" || bad "[$lbl] publish: HTTP $c"
-    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"onChange","d":"{}"}' "$A/v1/evpgv:pub")
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"onChange","d":"{}"}' "$A/v1/$V:pub")
     [ "$c" = 403 ] && ok "[$lbl] a verb publishing onChange is refused" || bad "[$lbl] forged onChange: HTTP $c (want 403)"
-    WANTD='data: {"$publisher":{"kind":"verb","verb":"evpgv:pub"},"z":1,"n":12345678901234567890}'
-    replay() { curl -sN -m 4 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$1/v1/evpg/t" 2>/dev/null; }
+    WANTD='data: {"$publisher":{"kind":"verb","verb":"'"$V"':pub"},"z":1,"n":12345678901234567890}'
+    replay() { curl -sN -m 4 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$1/v1/$T" 2>/dev/null; }
     gotb=""; for _ in $(seq 1 20); do gotb=$(replay "$B"); case "$gotb" in *"event: stamped"*) break;; esac; sleep 0.3; done
     case "$gotb" in *"$WANTD"*) ok "[$lbl] node B replays the stamped bytes from event_log";; *) bad "[$lbl] node B replay lacks the stamp (got: ${gotb:0:400})";; esac
-    case "$gotb" in *"event: onChange"*) { bad "[$lbl] a forged onChange is on the stream (got: ${gotb:0:600})"; docker exec "$PG_CONTAINER" psql -U postgres -d restact -c "select * from event_log order by 1" 2>&1 | cut -c1-300 | head -30; tail -n 30 "$LOGA" "$LOGB"; };; *) ok "[$lbl] the refused onChange never reached event_log";; esac
+    case "$gotb" in *"event: onChange"*) { bad "[$lbl] a forged onChange is on the stream (got: ${gotb:0:600})"; tail -n 30 "$LOGA" "$LOGB"; };; *) ok "[$lbl] the refused onChange never reached event_log";; esac
     start_two $mode || exit 2
     gotr=""; for _ in $(seq 1 20); do gotr=$(replay "$A"); case "$gotr" in *"event: stamped"*) break;; esac; sleep 0.3; done
     case "$gotr" in *"$WANTD"*) ok "[$lbl] the stamped bytes survive a restart of both nodes";; *) bad "[$lbl] restart replay lacks the stamp (got: ${gotr:0:400})";; esac
