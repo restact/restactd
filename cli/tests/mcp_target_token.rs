@@ -203,6 +203,30 @@ fn restact_token_to_an_ad_hoc_url_does_not_read_the_config_trust() {
 
 // ---- B3 ------------------------------------------------------------------------------------
 
+/// Kills and reaps the child on every exit path, panics included: an orphaned `restact mcp`
+/// would keep the test run's file descriptors (and a shared cargo lock) open.
+struct KillOnDrop(std::process::Child);
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -259,12 +283,13 @@ async fn listen_run(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < deadline, "the listener never came up");
@@ -400,13 +425,15 @@ fn listen_with_an_ad_hoc_url_does_not_read_the_config_trust() {
     add_context(&work, "http://127.0.0.1:1");
     untrusted(&work);
     let port = free_port();
-    let mut child = base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
-        .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        base_cmd(&["mcp", "--url", "http://127.0.0.1:1"], &work.config())
+            .env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{port}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         if let Some(st) = child.try_wait().unwrap() {
