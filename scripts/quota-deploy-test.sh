@@ -20,6 +20,7 @@ SECRET="test-secret-$$-padding-to-32-bytes"
 JSH='Content-Type: text/javascript'
 WASMH='Content-Type: application/wasm'
 B=localhost:$RESTACT_TEST_PORT
+ZERO_SHA=0000000000000000000000000000000000000000000000000000000000000000
 WALL=wall_ms=30000
 CAP="${QD_FUEL_CAP:-150000000}"
 PASS=0; FAIL=0; HOST=
@@ -180,7 +181,25 @@ matrix() { # matrix <label> [KEY=VAL env...]
     j1="$(status -X POST -H "$Ju" -H "$JSH" -H 'If-Match: "x"' --data-binary "$GOODJS" "$B/v1/modules?verb=qj:op&kind=action&exec=public&lang=text/javascript&$WALL")"
     [ "$a1" = 401 ] && [ "$a2" = 401 ] && [ "$j1" = 400 ] || An_bad=1
   done
+  # (The two anonymous rows pin the response ORDER, 401 before anything else; the quota is proved
+  # by the junk If-Match rows and the no-auth host below.)
   [ "$An_bad" = 0 ] && ok "[$p] 8 anonymous deploys, 8 anonymous code replaces (401) and 8 junk If-Match POSTs (400) are all refused as such, never 429" || bad "[$p] a credential-less or malformed-precondition request was not a plain 401/400 (last $a1 $a2 $j1)"
+  # A non-ASCII If-Match on a code replace and on a rollback is a 400 with no validation run.
+  local Lo="Authorization: Bearer $(mint leo)" lo_bad=0 lo_c lo_r
+  code "[$p] leo deploys a verb (50M)" 201 \
+    -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  for n2 in $(seq 1 8); do
+    lo_c="$(status -X PUT -H "$Lo" -H "$JSH" -H $'If-Match: \xe9' --data-binary "$GOODJS" "$B/v1/ql:op/code")"
+    lo_r="$(status -X POST -H "$Lo" -H 'Content-Type: application/json' -H $'If-Match: \xe9' --data-binary "{\"sha256\":\"$ZERO_SHA\"}" "$B/v1/ql:op/rollback")"
+    [ "$lo_c" = 400 ] && [ "$lo_r" = 400 ] || lo_bad=1
+  done
+  [ "$lo_bad" = 0 ] && ok "[$p] 8 malformed If-Match code replaces and 8 rollbacks are each 400" || bad "[$p] a malformed If-Match was not a plain 400 (last $lo_c $lo_r)"
+  code "[$p] leo's second deploy still lands (nothing was charged)" 201 \
+    -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql2:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] leo's third deploy reaches the cap exactly" 201 \
+    -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql3:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] leo's next deploy is the 429" 429 \
+    -X POST -H "$Lo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=ql4:op&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] judy, whose junk If-Match requests cost nothing, still has her whole quota" 201 \
     -X POST -H "$Ju" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qj2:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
@@ -199,6 +218,29 @@ matrix() { # matrix <label> [KEY=VAL env...]
   [ "$bad_seen" = 0 ] && ok "[$p] 36 refusals before any work never reach the quota" || bad "[$p] a refusal before any work was quota-limited"
   code "[$p] dave, who sent them, can still deploy (nothing was debited)" 201 \
     -X POST -H "$Da" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qd:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  rm -rf "$QD_DATA"
+}
+
+noauth_anonymous() { # on a host with no auth configured, a credential-less refusal is free too
+  local p="$1"; shift
+  local Al="Authorization: Bearer $(mint alice)" n c bad_seen=0
+  start_host none "$@" || return 1
+  code "[$p] alice deploys a verb on an authenticated host" 201 \
+    -X POST -H "$Al" -H "$JSH" --data-binary 'function invoke(i){ return "x"; }' "$B/v1/modules?verb=qz:op&kind=action&lang=text/javascript&$WALL"
+  # Restart on the same data directory with no secret (no auth) and a quota: the verb is owned by
+  # alice, so an anonymous redeploy is answered 401 by the write gate.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  env RESTACT_DATA_DIR="$QD_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_OBJECT_BINDING=implicit \
+      RESTACT_QUOTA_FUEL="$CAP" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  for n in $(seq 1 8); do
+    c="$(status -X POST -H "$JSH" --data-binary 'function invoke(i){ return "y"; }' "$B/v1/modules?verb=qz:op&kind=action&lang=text/javascript&$WALL")"
+    [ "$c" = 401 ] || bad_seen=1
+  done
+  [ "$bad_seen" = 0 ] && ok "[$p] 8 anonymous redeploys over another owner's verb on a no-auth host are each 401, never 429" || bad "[$p] an anonymous refusal was not a plain 401 (last $c)"
+  code "[$p] the shared anonymous tenant is untouched: an anonymous deploy of a new verb lands" 201 \
+    -X POST -H "$JSH" --data-binary 'function invoke(i){ return "z"; }' "$B/v1/modules?verb=qz2:op&kind=action&lang=text/javascript&$WALL"
   rm -rf "$QD_DATA"
 }
 
@@ -225,6 +267,9 @@ matrix "deploy-inproc"
 say "Failed deploys are debited: process isolation"
 matrix "deploy-iso" RESTACT_ISOLATION=process
 grep -q 'per-request worker process' "$LOG" && ok "[deploy-iso] worker isolation enabled" || bad "[deploy-iso] isolation not enabled (see $LOG)"
+say "No auth configured: anonymous refusals are free"
+noauth_anonymous "noauth-inproc"
+noauth_anonymous "noauth-iso" RESTACT_ISOLATION=process
 say "No quota configured: in-process backend"
 control_no_quota "noquota-inproc"
 say "No quota configured: process isolation"

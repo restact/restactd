@@ -936,7 +936,14 @@ async fn upload_module_inner(
         // sees the authorization answer first.
         // A malformed precondition is refused below with no validation run, so nothing is
         // prepared (and nothing charged) for it.
-        let prepared = if bad_precondition.is_some() {
+        // An anonymous caller the registered verb's write policy refuses is answered 401 by the
+        // gate below with no validation run, so nothing is prepared for it either.
+        let readers_resolver = crate::executors::ExecutorReaders(&*exec);
+        let anon_refused = who.is_anonymous()
+            && exec
+                .verb_registration_at(&verb)
+                .is_some_and(|reg| !reg.policy.allows(policy::Action::Write, &who, &readers_resolver));
+        let prepared = if bad_precondition.is_some() || anon_refused {
             Err(DeployError::Io("not prepared".to_string()))
         } else {
             exec.prepare_deploy(&verb, &bytes, want_wasm, &opts)
@@ -1422,6 +1429,7 @@ fn replace_hint(
     }
     if non_canonical_object_path(route)
         || (principal.is_anonymous() && state.auth_configured())
+        || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {

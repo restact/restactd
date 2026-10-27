@@ -23,7 +23,7 @@
 //!    evaluation path to wire, not several.
 //!
 //! The verified inventory at 3a064cf (7 sites), by `git grep -n 'allows(' -- host/src`:
-//!   management.rs        x2  verb-replacement `write` gate; `deny()` (every management read/write gate)
+//!   management.rs        x3  verb-replacement `write` gate (and its pre-validation 401 shortcut); `deny()` (every management read/write gate)
 //!   process_exec.rs      x1  observability pre-check (real enforcement runs in the worker's wasm_exec.rs)
 //!   registrations.rs     x1  `validate_target` (registrant's attenuated authority, create time)
 //!   wasm_exec.rs         x2  `invoke_core` execute gate (direct + every compose hop + firings); observability pre-check
@@ -38,7 +38,7 @@ const WINDOW: usize = 25;
 
 /// The exact, pinned inventory: (path under host/src, number of `.allows(` sites).
 const PINNED: [(&str, usize); 5] = [
-    ("management.rs", 2),
+    ("management.rs", 3),
     ("process_exec.rs", 1),
     ("registrations.rs", 1),
     ("wasm_exec.rs", 2),
