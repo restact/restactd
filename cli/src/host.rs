@@ -80,10 +80,7 @@ pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> Redi
 pub fn http_client_for(
     target: Option<&str>,
     timeout: Duration,
-) -> reqwest::Result<reqwest::Client> {
-    // reqwest's `rustls-no-provider` panics at build when no process provider is installed.
-    // Idempotent: an Err only means one is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+) -> anyhow::Result<reqwest::Client> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         match redirect_decision(attempt.previous(), attempt.url()) {
             RedirectDecision::Follow => attempt.follow(),
@@ -98,7 +95,45 @@ pub fn http_client_for(
     if target.is_some_and(bypasses_ambient_proxy) {
         b = b.no_proxy();
     }
-    b.build()
+    build_client(b, target.is_none_or(|t| !bypasses_ambient_proxy(t)))
+}
+
+/// Installs the `ring` rustls provider as the process default, once. reqwest is built with
+/// `rustls-no-provider` (no aws-lc-rs), and panics at client build when no provider is set, so
+/// every client builder in this crate goes through [`build_client`], which calls this, and the
+/// binary calls it first thing in `main`. An already-installed provider is left alone. The side
+/// effect is process-wide: an embedding app that later calls `install_default().unwrap()` itself
+/// would panic, so it should install its own provider first.
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Builds a client from `b`. An `https` client verifies servers against the operating system's CA
+/// store (rustls-platform-verifier; on Linux `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it). A
+/// plain-http client gets an empty root set, so it never loads or depends on a trust store.
+pub fn build_client(mut b: reqwest::ClientBuilder, https: bool) -> anyhow::Result<reqwest::Client> {
+    ensure_tls_provider();
+    if !https {
+        b = b.tls_certs_only(Vec::new());
+    }
+    b.build().map_err(|e| {
+        let mut chain = e.to_string();
+        let mut src = std::error::Error::source(&e);
+        while let Some(s) = src {
+            chain.push_str(": ");
+            chain.push_str(&s.to_string());
+            src = s.source();
+        }
+        if https {
+            anyhow::anyhow!(
+                "cannot build the HTTPS client: {chain}. https servers are verified against the \
+                 operating system's CA store: install ca-certificates, or set SSL_CERT_FILE (or \
+                 SSL_CERT_DIR) to a CA bundle"
+            )
+        } else {
+            anyhow::anyhow!("cannot build the HTTP client: {chain}")
+        }
+    })
 }
 
 /// A host request that outlived the client's whole-request deadline. A distinct error

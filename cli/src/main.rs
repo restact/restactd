@@ -217,7 +217,44 @@ fn is_mcp_invocation() -> bool {
     false
 }
 
+/// The message a `--json` usage error carries: clap's whole text minus the `error: ` prefix and the
+/// trailing usage block and help hint (always the LAST `\n\nUsage:`, so a user-supplied value that
+/// contains that text is kept). A missing subcommand, which clap answers with the command's help,
+/// is rewritten to say what is missing.
+fn usage_message(e: &clap::Error, msg: &str) -> String {
+    use clap::error::ErrorKind;
+    if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        let path: Vec<&str> = msg
+            .lines()
+            .find_map(|l| l.strip_prefix("Usage: "))
+            .map(|u| u.split_whitespace().take_while(|t| !t.starts_with(['[', '<'])).collect())
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        let mut in_cmds = false;
+        for l in msg.lines() {
+            if l == "Commands:" {
+                in_cmds = true;
+            } else if in_cmds {
+                match l.strip_prefix("  ").and_then(|r| r.split_whitespace().next()) {
+                    Some(n) if n != "help" && !l.starts_with("   ") => names.push(n),
+                    _ if l.trim().is_empty() => break,
+                    _ => {}
+                }
+            }
+        }
+        if !path.is_empty() && !names.is_empty() {
+            return format!("`{}` requires a subcommand: {}", path.join(" "), names.join(", "));
+        }
+    }
+    let body = msg.strip_prefix("error: ").unwrap_or(msg);
+    let body = body.rfind("\n\nUsage:").map_or(body, |i| &body[..i]);
+    let body = body.rfind("\n\nFor more information").map_or(body, |i| &body[..i]);
+    let body = body.trim();
+    if body.is_empty() { "usage error".to_string() } else { body.to_string() }
+}
+
 fn main() -> ExitCode {
+    restact::host::ensure_tls_provider();
     let cli = match Cli::try_parse_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => {
@@ -227,13 +264,7 @@ fn main() -> ExitCode {
                 {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
-                    // The whole message (the missing argument is named on a later line), minus the
-                    // `error: ` prefix and the trailing usage block and help hint.
-                    let body = msg.strip_prefix("error: ").unwrap_or(&msg);
-                    let body = body.split("\nUsage:").next().unwrap_or(body);
-                    let body = body.split("\nFor more information").next().unwrap_or(body);
-                    let body = body.trim();
-                    let err = CliError::usage(if body.is_empty() { "usage error" } else { body }.to_string());
+                    let err = CliError::usage(usage_message(&e, &msg));
                     out(&format!("{}\n", json_text(&err.envelope(), true)));
                 } else {
                     eprint!("{}", e.render());
