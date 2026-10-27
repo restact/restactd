@@ -20,7 +20,7 @@ make build-all             # host, example verbs, and both scripting-tier runner
 make run                   # serves http://127.0.0.1:8080
 ```
 
-`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema). Without it, the first `git commit` fails in the secret-scan hook.
+`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema). Without gitleaks, the first `git commit` fails in the secret-scan hook that bootstrap enables.
 
 Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml` and the workspace `rust-version`. `make check-toolchain-pin` fails if the three disagree.
 
@@ -43,11 +43,11 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 10 minutes on CI's runner with a warm cache, 17 to 20 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 12 to 18 minutes on CI's runner with a warm build directory, about 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
 
 ## Rules that protect compatibility
 
-- The WIT package `rest-act:plugin@0.1.0` is not frozen until the first public release, but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After release, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0` is not frozen until outside adoption (the first public release, or earlier if the maintainer declares it), but a change to anything under `wit/` needs the maintainer's approval first. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. A change to an existing declaration touches every component built against the package and lands as one change set. After the freeze, existing declarations are never edited. See [WIT interfaces](../reference/wit.md#stability).
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.

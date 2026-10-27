@@ -1,6 +1,6 @@
 # Status and roadmap
 
-restactd is pre-1.0 software. The WIT contract that compiled verbs depend on freezes at the first public release; until then it changes rarely and only with the maintainer's approval. The HTTP surface and the optional features are still moving.
+restactd is pre-1.0 software. The WIT contract that compiled verbs depend on freezes at outside adoption, the first public release or earlier if the maintainer declares it; until then it changes rarely and only with the maintainer's approval. The HTTP surface and the optional features are still moving.
 
 ## What freezes at release
 

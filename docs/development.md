@@ -21,7 +21,10 @@ component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the vers
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
 (the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
-get it. The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
+get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
+installed it but your shell cannot see it, the script says so and exits non-zero. Add
+`eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
+The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
 script installs with `pip` when they are absent.
 
 ### Formatting
@@ -34,12 +37,14 @@ Makefile). Clippy with `-D warnings` is the enforced style gate.
 
 ### How long `make ci` takes
 
-On the project's CI runner (six dedicated CPUs, a persistent build directory) the jobs that make up
-`make ci` take about 10 minutes with a warm cache: roughly 1.5 for the static guards, 5 for clippy
-and the unit tests, 1 for cargo-deny and the secrets scan, and under 1 for the plugin lint. With a
-cold build cache the clippy and unit-test job takes 12 to 14 minutes, so expect 17 to 20 minutes.
-These are CI's job durations, not a local measurement; a laptop with fewer cores takes longer on the
-first build. `make suites`, the black-box suites, add about 35 minutes on top.
+On the project's CI runner (six dedicated CPUs) with a warm build directory, the parts of `make ci`
+take roughly: 1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for
+restactd's own suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for
+cargo-deny and the secrets scan, and under 1 for the plugin lint. That is about 12 to 18 minutes.
+With a cold build directory clippy and the unit tests take 12 to 14 minutes and `host-tests` rebuilds
+the host test binary too, so expect about 30 minutes. These are CI's job durations, not a local
+measurement; a laptop with fewer cores takes longer on the first build. `make suites`, the black-box
+suites, add about 35 minutes on top.
 
 ### Gotchas (read these first)
 

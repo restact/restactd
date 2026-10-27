@@ -31,8 +31,8 @@ gitleaks = "8.30.1"
 # shellcheck and cargo-deny: `make plugins-check` lints the shell scripts and `make deny` runs
 # cargo-deny. cargo-deny is pinned to the version CI's supply-chain job installs
 # (taiki-e/install-action, `tool: cargo-deny@...` in .github/workflows/ci.yml;
-# scripts/ci/test-bootstrap.sh fails if the two differ). CI installs shellcheck from apt and does not
-# pin it, so this is the current release.
+# scripts/ci/test-bootstrap.sh fails if the two differ). shellcheck is pinned at 0.11.0 here and in
+# CI's plugins-static job (`tool: shellcheck@0.11.0`); the same script fails if those differ too.
 shellcheck = "0.11.0"
 cargo-deny = "0.19.8"
 
