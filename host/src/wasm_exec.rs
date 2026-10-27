@@ -146,6 +146,11 @@ pub(crate) struct ExecCtx {
     page_token_key: Arc<PageTokenKey>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// Component content hash -> the import that does not link, for a stored verb the host can no
+    /// longer link. Consulted before `pre_cache` so a repeat call neither loads nor links again;
+    /// its insertion is also the once-per-hash guard for the operator log line. Bounded to
+    /// `UNLINKABLE_CAP` entries (a miss past the cap just re-links and re-answers).
+    unlinkable: Arc<Mutex<HashMap<String, String>>>,
     /// Import ids of each registered script runner, by content hash (restact#381). Like
     /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
     /// without a second load. Written only by `register_script_runtime` (boot), so it is
@@ -387,24 +392,67 @@ impl ExecCtx {
     /// component from its stored bytes on first use (lazy; PERF-C2) and caches
     /// the `InstancePre` by content hash, so identical components share one and
     /// the hot path only instantiates.
-    fn verb_pre(&self, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
-        self.pre_for_sha(&dv.sha256)
+    fn verb_pre(&self, route: &str, dv: &DeployedVerb) -> std::result::Result<VerbPre, InvokeError> {
+        // Script verbs run on a shared runner that the host registers itself; only a stored
+        // component can have gone stale.
+        if dv.source_sha256.is_some() {
+            return self.pre_for_sha(&dv.sha256);
+        }
+        if let Some(import) = self.unlinkable.lock_safe().get(&dv.sha256) {
+            return Err(unlinkable_error(route, import));
+        }
+        if let Some(import) = undefined_host_interface(&dv.imports) {
+            self.remember_unlinkable(&dv.sha256, route, &import);
+            return Err(unlinkable_error(route, &import));
+        }
+        self.pre_for_sha_linked(&dv.sha256).map_err(|e| match e {
+            PreError::Link(text) => {
+                let import = deploy::unlinked_import(&text);
+                self.remember_unlinkable(&dv.sha256, route, &import);
+                unlinkable_error(route, &import)
+            }
+            PreError::Other(e) => e,
+        })
+    }
+
+    /// Remember that the component `sha` does not link, and log it the first time only.
+    fn remember_unlinkable(&self, sha: &str, route: &str, import: &str) {
+        let mut cache = self.unlinkable.lock_safe();
+        if cache.len() < UNLINKABLE_CAP && cache.insert(sha.to_string(), import.to_string()).is_none() {
+            log_unlinkable(route, import);
+        }
+    }
+
+    /// Boot-time form of [`remember_unlinkable`](Self::remember_unlinkable): every verb whose
+    /// stored import names show a removed interface is logged (several verbs can share one
+    /// component), and the hash is remembered so a call answers without loading it.
+    fn note_unlinkable_at_boot(&self, sha: &str, route: &str, import: &str) {
+        log_unlinkable(route, import);
+        let mut cache = self.unlinkable.lock_safe();
+        if cache.len() < UNLINKABLE_CAP {
+            cache.insert(sha.to_string(), import.to_string());
+        }
     }
 
     /// Like [`verb_pre`](Self::verb_pre) but keyed directly on a content hash —
     /// used to run the shared script runtime (which has no `DeployedVerb` of its
     /// own) for compile-only source validation (ADR-0024).
     fn pre_for_sha(&self, sha: &str) -> std::result::Result<VerbPre, InvokeError> {
+        self.pre_for_sha_linked(sha).map_err(|e| match e {
+            PreError::Link(text) => InvokeError::Trap(text),
+            PreError::Other(e) => e,
+        })
+    }
+
+    /// [`pre_for_sha`](Self::pre_for_sha) that tells a link failure apart from a load failure.
+    fn pre_for_sha_linked(&self, sha: &str) -> std::result::Result<VerbPre, PreError> {
         let mut cache = self.pre_cache.lock_safe();
         if let Some(p) = cache.get(sha) {
             return Ok(p.clone());
         }
         let bytes = self.load_blob(sha)?;
         let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
-        let ip = self
-            .linker
-            .instantiate_pre(&component)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let ip = self.linker.instantiate_pre(&component).map_err(|e| PreError::Link(e.to_string()))?;
         let pre = Arc::new(
             PluginObjectComposeEventLlmPre::new(ip).map_err(|e| InvokeError::Trap(e.to_string()))?,
         );
@@ -422,6 +470,52 @@ impl ExecCtx {
     fn script_runtime(&self, media_type: &str) -> Option<ScriptRuntime> {
         self.script_runners.lock_safe().get(media_type).cloned()
     }
+}
+
+/// Most component hashes whose link failure is remembered.
+const UNLINKABLE_CAP: usize = 1024;
+
+/// Why a component's pre-instantiation could not be built.
+enum PreError {
+    /// The linker (or the world) rejected the component; the text names the import.
+    Link(String),
+    Other(InvokeError),
+}
+impl From<InvokeError> for PreError {
+    fn from(e: InvokeError) -> Self {
+        PreError::Other(e)
+    }
+}
+
+/// The first stored import naming a `rest-act:plugin/` interface the host does not define.
+fn undefined_host_interface(imports: &[String]) -> Option<String> {
+    imports.iter().find_map(|i| {
+        let iface = i.split('@').next().unwrap_or(i);
+        let n = iface.strip_prefix("rest-act:plugin/")?;
+        (!HOST_INTERFACES.contains(&n)).then(|| i.clone())
+    })
+}
+
+fn unlinkable_error(route: &str, import: &str) -> InvokeError {
+    InvokeError::Refused {
+        code: "verb-unlinkable".to_string(),
+        detail: format!(
+            "the stored verb '{route}' no longer links against this host (import {import}); redeploy it against this host or delete it"
+        ),
+    }
+}
+
+/// The one operator line for an unlinkable verb (stderr through the log layer, never stdout).
+fn log_unlinkable(route: &str, import: &str) {
+    // Once per verb, so the cost is nil: re-derive the call site's cached interest so a
+    // subscriber installed after another thread first reached this line still sees it.
+    tracing::callsite::rebuild_interest_cache();
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "verb-unlinkable: route={} import={}",
+        crate::egress::escape_field(route),
+        crate::egress::escape_field(import)
+    );
 }
 
 /// Composition guard rails.
@@ -3029,7 +3123,7 @@ fn invoke_core(
 
     // Instantiate + run the verb component under the same Store-level
     // fuel/epoch/memory limits.
-    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(&dv) {
+    let run: std::result::Result<Vec<u8>, InvokeError> = match ctx.verb_pre(route, &dv) {
         Err(e) => Err(e),
         Ok(pre) => {
             // Reserve this frame's fuel slice from the shared pool (C3): take

@@ -121,6 +121,9 @@ fn restact_status(code: &str) -> StatusCode {
         | "delegation-bound" => {
             StatusCode::FORBIDDEN
         } // 403
+        // A stored verb that no longer links against this host: a host-side fault the operator
+        // fixes by redeploying or deleting it.
+        "verb-unlinkable" => StatusCode::INTERNAL_SERVER_ERROR,       // 500
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's

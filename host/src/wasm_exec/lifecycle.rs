@@ -179,6 +179,7 @@ impl WasmtimeExecutor {
             page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
+            unlinkable: Arc::new(Mutex::new(HashMap::new())),
             runner_imports: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
             store: store.clone(),
@@ -456,7 +457,15 @@ impl WasmtimeExecutor {
         let route_esc = crate::egress::escape_field(&rec.route);
         let indexed = match blobs.get(self.store.as_ref(), &rec.sha256) {
             Ok(Some(is_component)) => match self.index_record_checked(rec, is_component) {
-                Ok(()) => true,
+                Ok(()) => {
+                    // The stored import NAMES alone show a removed interface; no compile needed.
+                    if rec.source_sha256.is_none() {
+                        if let Some(import) = undefined_host_interface(&rec.imports) {
+                            self.ctx.note_unlinkable_at_boot(&rec.sha256, &rec.route, &import);
+                        }
+                    }
+                    true
+                }
                 Err(e) => {
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,

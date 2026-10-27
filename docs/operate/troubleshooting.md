@@ -155,6 +155,14 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are strings, so `{"a":1}` is refused with `400` and `property 'a' must be a string value`.
 
+### `500 verb-unlinkable` when invoking a verb
+
+```json
+{"detail":"the stored verb 'docs/1:summarize' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it against this host or delete it","restact_code":"verb-unlinkable",…}
+```
+
+The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
+
 ### `405` when invoking a verb
 
 ```json

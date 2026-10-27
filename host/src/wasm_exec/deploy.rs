@@ -10,7 +10,7 @@ use super::*;
 /// The import a link failure names: the backticked instance after "component imports instance",
 /// plus the member after "instance export" when the linker names one. The whole message when it
 /// has neither.
-fn unlinked_import(text: &str) -> String {
+pub(super) fn unlinked_import(text: &str) -> String {
     fn quoted<'a>(text: &'a str, after: &str) -> Option<&'a str> {
         let rest = &text[text.find(after)? + after.len()..];
         let rest = rest.strip_prefix(" `")?;
