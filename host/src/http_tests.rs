@@ -25583,3 +25583,106 @@ async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the
         assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
     }
 }
+
+// ---- restact#660: a non-empty data-plane write with no Content-Type is refused ---------------
+
+/// PUT `body` at `uri` as alice, with `ct` as the Content-Type or none at all.
+async fn put_typed_as_alice(
+    st: &Arc<AppState>,
+    uri: &str,
+    ct: Option<&str>,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")));
+    if let Some(ct) = ct {
+        rb = rb.header(header::CONTENT_TYPE, ct);
+    }
+    let (s, _, b) = send(st, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+#[tokio::test]
+async fn unlabelled_json_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        // A new object stays absent.
+        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/new", None, br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
+        assert!(body.contains("application/json"), "[{n}] the detail asks for application/json: {body}");
+        assert_eq!(
+            get_as(&st, "/v1/nolabel660/new", &crate::grants_tests::token("alice")).await.0,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing was written"
+        );
+        // An existing object keeps its old value.
+        let (s, body) =
+            put_typed_as_alice(&st, "/v1/nolabel660/old", Some("application/json"), br#"{"k":"old"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/old", None, br#"{"k":"new"}"#).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        let (s, got) = get_as(&st, "/v1/nolabel660/old", &crate::grants_tests::token("alice")).await;
+        assert_eq!(s, StatusCode::OK, "[{n}]");
+        assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
+    }
+}
+
+/// Green pin: every labelled JSON body still merges.
+#[tokio::test]
+async fn labelled_json_puts_still_merge() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (i, ct) in ["application/json", "application/merge-patch+json", "text/json"].iter().enumerate() {
+            let uri = format!("/v1/labelled660/o{i}");
+            let (s, body) = put_typed_as_alice(&st, &uri, Some(ct), br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {ct}: {body}");
+            let (s, got) = get_as(&st, &uri, &crate::grants_tests::token("alice")).await;
+            assert_eq!(s, StatusCode::OK, "[{n}] {ct}");
+            assert!(got.contains("\"k\""), "[{n}] {ct} stored as properties: {got}");
+        }
+    }
+}
+
+/// Green pin: a non-JSON type still stores a binary value.
+#[tokio::test]
+async fn binary_put_with_a_type_still_stores_a_blob() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let (s, body) =
+            put_typed_as_alice(&st, "/v1/blob660/x", Some("application/octet-stream"), &[1, 2, 3]).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/blob660/x")
+            .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")))
+            .body(Body::empty())
+            .unwrap();
+        let (s, h, bytes) = send(&st, req).await;
+        assert_eq!(s, StatusCode::OK, "[{n}]");
+        assert_eq!(bytes, vec![1, 2, 3], "[{n}]");
+        assert_eq!(
+            h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream"),
+            "[{n}]"
+        );
+    }
+}
+
+/// Green pin: an empty body with no type is not the unlabelled-write refusal. Today it is a
+/// 400 `invalid-input` (an empty body is not a JSON object), and it must stay that, not 415.
+#[tokio::test]
+async fn empty_unlabelled_put_keeps_its_current_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let (s, body) = put_typed_as_alice(&st, "/v1/empty660/x", None, b"").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] {body}");
+    }
+}
