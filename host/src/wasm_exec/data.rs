@@ -4494,6 +4494,271 @@ mod tests {
         assert!(node_b.resolve_kind("ghost:boo").is_none(), "reload_all drops store-absent entries");
     }
 
+    /// restact#580 (d): a reconcile converges the registry on the store, and a verb that
+    /// is in the store is never dropped from the registry. A deploy on this node that commits
+    /// and indexes after the reconcile read its snapshot must survive the reconcile; an entry
+    /// the store never had is still dropped.
+    #[test]
+    fn reload_all_keeps_a_verb_deployed_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("early:run", &demo, deploy_opts()).expect("early deploy");
+        node.ctx.registry.insert("ghost", "boo", verb_with_prop(inherit_pdef("x", "y")));
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.deploy("late:run", &racer_demo, deploy_opts()).expect("deploy racing the reconcile");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1, "the racing deploy must have run inside the reconcile");
+        assert!(
+            store.deployments().expect("store").iter().any(|r| r.route == "late:run"),
+            "the racing deploy is in the store"
+        );
+        assert_eq!(
+            node.resolve_kind("late:run"),
+            Some(VerbKind::Action),
+            "a verb that is in the store must not be dropped by a concurrent reconcile"
+        );
+        assert_eq!(node.resolve_kind("early:run"), Some(VerbKind::Action));
+        assert!(node.resolve_kind("ghost:boo").is_none(), "an entry the store never had is still dropped");
+    }
+
+    /// restact#579/#580: read-your-writes on the writing node. A policy change and a removal
+    /// that complete after a reconcile read its snapshot are not undone by that (older)
+    /// snapshot when the reconcile applies it.
+    #[test]
+    fn reload_all_does_not_undo_a_local_write_made_after_its_snapshot() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("pol:run", &demo, deploy_opts()).expect("deploy pol");
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy gone");
+        assert!(!node.verb_policy("pol:run").expect("policy").execute.is_empty());
+
+        let racer = node.clone();
+        let racer_demo = demo.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let mut o = deploy_opts();
+            o.policy.execute.clear();
+            racer.deploy("pol:run", &racer_demo, o).expect("policy change racing the reconcile");
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_all();
+
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(
+            node.verb_policy("pol:run").expect("policy").execute.is_empty(),
+            "an older snapshot must not restore a policy this node has since changed"
+        );
+        assert!(node.resolve_kind("gone:run").is_none(), "an older snapshot must not resurrect a removed verb");
+    }
+
+    /// A local removal is not undone by a reload that read the store before the removal
+    /// (the single-route reload path).
+    #[test]
+    fn reload_route_does_not_undo_a_local_removal() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let racer = node.clone();
+        store.after_next_deployments_snapshot(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node.reload_route("gone:run");
+        assert_eq!(store.snapshot_hooks_run(), 1);
+        assert!(node.resolve_kind("gone:run").is_none(), "a reload re-added a verb this node removed after its read");
+    }
+
+    /// A removal that lands between a reconcile's snapshot and its insert (during the code
+    /// blob read of a changed record) is not undone.
+    #[test]
+    fn reload_all_does_not_undo_a_removal_during_its_blob_read() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let other = match word_count_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("gone:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_route("gone:run");
+        assert!(node_b.resolve_kind("gone:run").is_some());
+        // The peer ships new code, so B's reconcile must read the new blob.
+        node_a.deploy("gone:run", &other, deploy_opts()).expect("redeploy");
+        let racer = node_b.clone();
+        store.after_next_get_blob(Box::new(move || {
+            racer.remove("gone:run").expect("known").expect("removed");
+        }));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("gone:run").is_none(), "reload_all re-added a verb removed during the reconcile");
+    }
+
+    /// A reconcile of a record whose code the node already runs reads no blob, and still
+    /// applies the record's changed policy.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_code() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("same:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("same:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged record must not re-read its code");
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("same:run", &demo, o).expect("policy change");
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert!(node_b.verb_policy("same:run").unwrap().execute.is_empty(), "the policy change is applied");
+        assert_eq!(store.blob_reads(), reads, "a policy-only change must not re-read its code");
+    }
+
+    /// The same-code shortcut also covers a record whose persisted `imports` is empty (a
+    /// component with no imports): no blob read, and the route still resolves after reload.
+    #[test]
+    fn reload_all_skips_the_blob_read_for_unchanged_no_import_code() {
+        let bytes = wat::parse_str(r#"(component (core module (func (export "f"))))"#).expect("wat");
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("noimp:run", &bytes, deploy_opts()).expect("deploy");
+        let rec = store.deployments().expect("records").into_iter().find(|r| r.route == "noimp:run").expect("record");
+        assert!(rec.imports.is_empty(), "the fixture component imports nothing");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        node_b.reload_all();
+        assert!(node_b.resolve_kind("noimp:run").is_some());
+        let reads = store.blob_reads();
+        node_b.reload_all();
+        assert_eq!(store.blob_reads(), reads, "an unchanged no-import record must not re-read its code");
+        assert!(node_b.resolve_kind("noimp:run").is_some(), "the route still resolves after reload");
+    }
+
+    /// Reconciles are serialized: a periodic reconcile that began with an older snapshot cannot
+    /// outrank, or be outranked by, a peer-notification reload of a newer record.
+    #[test]
+    fn a_concurrent_reconcile_does_not_suppress_a_peer_policy_change() {
+        use std::sync::mpsc::channel;
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
+        node_a.deploy("pol:run", &demo, deploy_opts()).expect("deploy");
+        let node_b = Arc::new(WasmtimeExecutor::new(store.clone()).expect("b"));
+        assert!(!node_b.verb_policy("pol:run").unwrap().execute.is_empty());
+        let (snap_tx, snap_rx) = channel::<()>();
+        let (go_tx, go_rx) = channel::<()>();
+        // B's periodic reconcile: pause after its snapshot, until the route reload has read the
+        // newer record (or, if reconciles are serialized, a short wait elapses).
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let _ = snap_tx.send(());
+            let _ = go_rx.recv_timeout(std::time::Duration::from_millis(600));
+        }));
+        let periodic = node_b.clone();
+        let t = std::thread::spawn(move || periodic.reload_all());
+        snap_rx.recv().expect("snapshot taken");
+        // The peer revokes execute after the periodic snapshot.
+        let mut o = deploy_opts();
+        o.policy.execute.clear();
+        node_a.deploy("pol:run", &demo, o).expect("peer revoke");
+        // B's NOTIFY-driven reload reads the new record; at that store read the periodic
+        // reconcile is released to apply its older snapshot. With reconciles serialized the
+        // reload waits for the lock and this hook runs only after the periodic one is done.
+        // Coupling: `reload_route` reads the record through the default `Store::deployment`, which
+        // filters `deployments()`, so this hook fires on that read. The count assert below keeps
+        // the test from passing vacuously if that path changes.
+        store.after_next_deployments_snapshot(Box::new(move || {
+            let _ = go_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }));
+        node_b.reload_route("pol:run");
+        t.join().expect("periodic");
+        assert_eq!(store.snapshot_hooks_run(), 2, "both the periodic and the route reload hooks must have run");
+        assert!(store.deployment("pol:run").unwrap().unwrap().execute.is_empty());
+        assert!(
+            node_b.verb_policy("pol:run").unwrap().execute.is_empty(),
+            "the peer's revoke was suppressed by a concurrent reconcile's older snapshot"
+        );
+    }
+
+    /// The operator reset holds the reconcile lock from the registry clear through the wipe: a
+    /// reconcile started in between waits, so it cannot re-add a verb from the not-yet-wiped store.
+    #[test]
+    fn reset_shuts_out_a_reconcile_between_the_clear_and_the_wipe() {
+        let demo = match demo_component() {
+            Some(b) => b,
+            None => {
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            }
+        };
+        let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let node = Arc::new(WasmtimeExecutor::new(store.clone()).expect("node"));
+        node.deploy("wipe:run", &demo, deploy_opts()).expect("deploy");
+        let seen = Arc::new(std::sync::Mutex::new(None::<bool>));
+        let (hook_node, hook_seen) = (node.clone(), seen.clone());
+        let reconciler = Arc::new(std::sync::Mutex::new(None));
+        let hook_slot = reconciler.clone();
+        store.before_next_wipe(Box::new(move || {
+            // The registry is cleared and the store is not yet wiped. Start a reconcile and give
+            // it time to read the store; it must not have re-added the verb.
+            let r = hook_node.clone();
+            *hook_slot.lock().unwrap() = Some(std::thread::spawn(move || r.reload_all()));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            *hook_seen.lock().unwrap() = Some(hook_node.resolve_kind("wipe:run").is_some());
+        }));
+        node.reset().expect("reset");
+        let handle = reconciler.lock().unwrap().take().expect("the wipe hook ran");
+        handle.join().expect("reconcile");
+        assert_eq!(*seen.lock().unwrap(), Some(false), "a reconcile re-added a verb between the clear and the wipe");
+        assert!(node.resolve_kind("wipe:run").is_none(), "the verb is back after the reset");
+    }
+
     /// ADR-0089 D4: `rollback` routes through `deploy` — the SAME persist +
     /// `registry.insert` + `notify_registry_change` path an ordinary redeploy
     /// takes (D4's own text: "a direct write would leave PG peer nodes serving

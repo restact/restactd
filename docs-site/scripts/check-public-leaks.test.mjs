@@ -12,8 +12,6 @@ const CHECK = path.join(HERE, 'check-public-leaks.mjs');
 const EMBARGO = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).patterns;
 const { scan } = await import(pathToFileURL(CHECK).href);
 const hits = (t) => scan(t, EMBARGO);
-// The issue numbers come from the shipped list, so this file never has to state them.
-const IDS = /\(\?:((?:\d+\|)+\d+)\)/.exec(EMBARGO[0])[1].split('|');
 
 test('scan: returns match and index, ordered by index', () => {
   const r = scan('xx foo yy bar', ['bar', 'foo']);
@@ -21,13 +19,13 @@ test('scan: returns match and index, ordered by index', () => {
   assert.deepEqual(scan('clean', ['foo']), []);
 });
 
-test('embargo: issue references in every form, word-bounded', () => {
-  for (const n of IDS) {
-    for (const t of [`see #${n}.`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`]) {
+test('embargo: every issue and PR reference is refused, in every form, word-bounded', () => {
+  for (const n of ['1', '42', '195', '419', '2910', '12345']) {
+    for (const t of [`see #${n}.`, `#${n}`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`, `[#${n}](/x)`, `>#${n}<`, `"#${n}"`, `Refs: #${n}`, `title="#${n}"`, `PR#${n}`, `<code>"#${n}"</code>`, `stackumi#${n}`, `restact-specs#${n}`, `--ref=#${n}`]) {
       assert.ok(hits(t).length > 0, t);
     }
   }
-  for (const t of ['#2910', 'issues/2910', 'restactd#3750', '&#195;', 'color:#213', '#195abc', '#194', 'issues/1950']) {
+  for (const t of ['&#195;', '&#x2014;', 'color:#213', 'fill:#000', 'color: #333', 'stroke="#666"', "fill='#999'", 'flood-color="#000000"', 'stop-color="#000"', 'background-color:#111', 'C# 12', '#195abc', '#a3b0b8', 'href="#409-object-binding-when-deploying-a-verb"', 'issues/abc', 'pull/x1', 'restactd#x', 'C#', 'issues/']) {
     assert.deepEqual(hits(t), [], t);
   }
 });
@@ -43,11 +41,11 @@ test('embargo: any spec/decisions/ path is a leak', () => {
 });
 
 test('embargo: cross-repository references and ADR spellings', () => {
-  for (const t of ['restact-specs#13', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
+  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
     'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121', 'the known gaps', 'a known gap']) {
     assert.ok(hits(t).length > 0, t);
   }
-  for (const t of ['restact-specs#130', 'restact-specs/issues/130', 'stackumi#6870', 'HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
+  for (const t of ['HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
     assert.deepEqual(hits(t), [], t);
   }
 });
@@ -95,14 +93,16 @@ const MSGS = [
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
 
-test('allow: the three quoted server messages pass on the troubleshooting page only', () => {
+test('allow: the three quoted server messages pass on the troubleshooting page and llms-full.txt only', () => {
   for (const q of MSGS) {
     assert.deepEqual(scanFile(TROUBLE, `<span>${q}</span>`), [], q);
     assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
   assert.equal(SHIPPED_ALLOW.length, 3);
-  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^operate/troubleshooting/index\\.html$'));
+  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$'));
+  for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
+  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
 });
 
 test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {
@@ -195,15 +195,15 @@ test('CLI: clean tree exits 0', () => {
 
 test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; css and js are not scanned', () => {
   const d = dist({
-    'index.html': '<p>ok</p>', 'deep/page/index.html': '<p>see #195</p>', 'robots.txt': 'pathfinder',
-    'sitemap.xml': '<a>restact#419</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #195', 'x.css': 'tailscale',
+    'index.html': '<p>ok</p>', 'deep/page/index.html': '<p>see #123</p>', 'robots.txt': 'pathfinder',
+    'sitemap.xml': '<a>restact#456</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #123', 'x.css': 'tailscale',
   });
   const r = cli('--dir', d);
   assert.equal(r.status, 1);
   const o = r.stdout + r.stderr;
-  assert.match(o, /deep\/page\/index\.html: #195/);
+  assert.match(o, /deep\/page\/index\.html: #123/);
   assert.match(o, /robots\.txt: pathfinder/);
-  assert.match(o, /sitemap\.xml: restact#419/);
+  assert.match(o, /sitemap\.xml: restact#456/);
   assert.match(o, /pagefind\/meta\.json: residual risk/);
   assert.doesNotMatch(o, /app\.js|x\.css/);
 });

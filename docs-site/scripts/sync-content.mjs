@@ -76,6 +76,38 @@ export function stripOmitted(md, srcPath = '') {
   return out.join('\n');
 }
 
+/* Issue/PR refs and design-record ids, as the leak scan reads them. */
+const REF = String.raw`(?:#\d+|ADR-\d{1,4})`;
+const REF_ONLY_PAREN = new RegExp(String.raw`(?<!\]) ?\(\s*${REF}(?:\s*,\s*${REF})*\s*\)`, 'g');
+const REF_TRAILING = new RegExp(String.raw`\s*,\s*${REF}(?:\s*,\s*${REF})*(?=\s*\))`, 'g');
+/* One source of truth with the leak scan: its issue/PR and decision-id patterns (the first four in embargo.json). */
+const REF_LEFT = new RegExp(
+  JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).patterns.slice(0, 4).map((p) => `(?:${p})`).join('|'),
+  'i',
+);
+
+/**
+ * For a manifest entry with `stripRefs: true` (CHANGELOG.md, which keeps its issue numbers and
+ * decision ids as the repo's record): drop a parenthesised list made only of refs, and a trailing
+ * `, #n` / `, ADR-nnnn` inside a parenthesis that has other words. Code spans and fenced code are
+ * left alone. A ref still present outside code afterwards throws, so prose that cannot be cleaned
+ * mechanically fails the build instead of being published.
+ */
+export function stripRefs(md, srcPath = '') {
+  const spans = [];
+  const clean = (line) => {
+    spans.length = 0;
+    const masked = line.replace(/`+[^`]*`+/g, (m) => `\u0000${spans.push(m) - 1}\u0000`);
+    const out = masked.replace(REF_ONLY_PAREN, '').replace(REF_TRAILING, '');
+    const left = REF_LEFT.exec(out);
+    if (left) throw new Error(`${srcPath}: reference left in published prose: ${left[0]} (in: ${line.trim()})`);
+    const bullet = /^\s*(?:[-*+]|\d+[.)])\s*$/;
+    if (bullet.test(out) && !bullet.test(masked)) throw new Error(`${srcPath}: list item left empty after removing its refs: ${line.trim()}`);
+    return out.replace(/\u0000(\d+)\u0000/g, (_, i) => spans[Number(i)]);
+  };
+  return mapLines(md, (line, inFence) => (inFence ? undefined : [clean(line)]));
+}
+
 function stripInline(s) {
   return s
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -351,7 +383,8 @@ export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-si
         outputs.push([entry.slug, `${frontmatter({ title: entry.label, description: '' }, entry)}This page is a stub: ${entry.src} has not been written yet.\n`]);
         continue;
       }
-      const md = stripOmitted(fs.readFileSync(file, 'utf8'), entry.src);
+      let md = stripOmitted(fs.readFileSync(file, 'utf8'), entry.src);
+      if (entry.stripRefs) md = stripRefs(md, entry.src);
       const { frontmatter: fmv, body } = toStarlight(md, entry.src);
       let b = convertAlerts(body);
       b = rewriteLinks(b, { srcPath: entry.src, pages: manifest, repoUrl, base, root });

@@ -1,8 +1,8 @@
 {
   "patterns": [
-    "(?<![\\w&:])#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?![\\w-])",
-    "\\brestactd?#(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\w)",
-    "\\b(?:issues|pull)/(?:195|213|230|292|295|310|311|325|370|371|373|409|410|417|418|419)(?!\\d)",
+    "(?<![\\w&])(?<!(?:color|fill|stroke|background)\\s*[:=]\\s*[\"']?)#\\d+(?![\\w-])",
+    "\\b[\\w.-]+#\\d+(?![\\w-])",
+    "\\b(?:issues|pull)/\\d+(?!\\d)",
     "\\bADRs?[\\s#\\u2010-\\u2015\\u2212-]{0,3}\\d{1,4}\\b",
     "(?<![0-9])012[01]-[a-z]",
     "residual risk",
@@ -25,19 +25,19 @@
   ],
   "allow": [
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"
     },
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"
     },
     {
-      "file": "^operate/troubleshooting/index\\.html$",
+      "file": "^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$",
       "text": "Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)",
       "max": 2,
       "why": "server message quoted verbatim; remove when #425 lands"

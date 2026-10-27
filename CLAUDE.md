@@ -246,8 +246,9 @@ features and runs against any compliant server.
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
 - **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
-  light CI jobs (`arc-restact` runs one heavy job at a time, and never beside an `arc-stackumi`
-  one: they split discovery's CPU). Iterate on the local tiers, then `gh pr ready` starts the
+  light CI jobs (heavy jobs run one per node on discovery and pathfinder, so at most two at once
+  across `arc-restact` and `arc-stackumi`, first come, first served; since 2026-10-26,
+  stackumi/infra `arc/README.md`). Iterate on the local tiers, then `gh pr ready` starts the
   authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
   pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR

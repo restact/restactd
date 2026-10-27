@@ -327,5 +327,34 @@
     "group": "Project",
     "order": 40,
     "label": "Status and roadmap"
+  },
+  {
+    "src": "docs/reference/glossary.md",
+    "slug": "reference/glossary",
+    "group": "Reference",
+    "order": 70,
+    "label": "Glossary"
+  },
+  {
+    "src": "docs/project/stability.md",
+    "slug": "project/stability",
+    "group": "Project",
+    "order": 34,
+    "label": "Stability and versioning"
+  },
+  {
+    "src": "docs/project/limits.md",
+    "slug": "project/limits",
+    "group": "Project",
+    "order": 36,
+    "label": "Limits, and when not to use restactd"
+  },
+  {
+    "src": "CHANGELOG.md",
+    "slug": "project/changelog",
+    "group": "Project",
+    "order": 50,
+    "label": "Changelog",
+    "stripRefs": true
   }
 ]
