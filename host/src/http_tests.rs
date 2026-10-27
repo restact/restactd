@@ -20421,6 +20421,11 @@ impl crate::store::Store for R5FailPut {
     fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
@@ -20468,6 +20473,11 @@ impl crate::store::Store for R5FailDel {
     fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
+    fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, std::collections::BTreeMap<String, String>)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
     fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
