@@ -144,25 +144,27 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
-/// What an accepted deploy debits from the tenant's quota: the flat `DEPLOY_FUEL`, or the
-/// fuel the source validation actually consumed when that is more (ADR-0123).
-fn deploy_debit(info: &crate::wasm_exec::DeployInfo) -> u64 {
-    DEPLOY_FUEL.max(info.validate_fuel)
+/// Charges the validation work a request ran, when it ends, whatever its outcome (restact#541).
+/// Created at the start of the request thread's work; on drop it debits
+/// `DEPLOY_FUEL.max(fuel the validation consumed)` if preparation reached the compile or the
+/// validation run, and nothing if the request was refused before that.
+struct ValidationDebit<'a> {
+    exec: &'a Arc<dyn crate::executors::Executor>,
+    tenant: &'a str,
 }
 
-/// What a deploy refused after validation began debits: the flat `DEPLOY_FUEL` (the fuel a
-/// refusal consumed is not carried on the error). `None` for refusals that cost no work: a
-/// store failure, a missing runtime, a stale precondition.
-fn deploy_refusal_debit(e: &DeployError) -> Option<u64> {
-    match e {
-        DeployError::InvalidComponent(_)
-        | DeployError::DisallowedImport(_)
-        | DeployError::InvalidSource(_)
-        | DeployError::ValidationTimeout
-        | DeployError::InvalidAccessor(_)
-        | DeployError::InvalidCallGraph(_)
-        | DeployError::FunctionEffectfulImport(_) => Some(DEPLOY_FUEL),
-        DeployError::Io(_) | DeployError::Conflict(_) | DeployError::UnsupportedLanguage(_) => None,
+impl<'a> ValidationDebit<'a> {
+    fn begin(exec: &'a Arc<dyn crate::executors::Executor>, tenant: &'a str) -> Self {
+        crate::wasm_exec::begin_validation_ledger();
+        ValidationDebit { exec, tenant }
+    }
+}
+
+impl Drop for ValidationDebit<'_> {
+    fn drop(&mut self) {
+        if let Some(spent) = crate::wasm_exec::take_validation_spend() {
+            self.exec.quota_debit(self.tenant, DEPLOY_FUEL.max(spent));
+        }
     }
 }
 
@@ -911,6 +913,8 @@ async fn upload_module_inner(
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = crate::invoke::run_wasm_blocking(&state.wasm_limiter, move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
+        // MOD-D1 / restact#541: every deploy that ran validation is charged, whatever its outcome.
+        let _debit = ValidationDebit::begin(&exec, &tenant);
         // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
         // inside the verb's critical section, in both the owner and non-owner branches.
         // A definition is anchored at the object its route hangs from. Under a coupled
@@ -1183,17 +1187,6 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    match &result {
-        // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
-        Ok(info) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
-        // A deploy refused after validation began is charged like an accepted one (restact#541).
-        Err(GateOrDeploy::Deploy(e)) => {
-            if let Some(n) = deploy_refusal_debit(e) {
-                state.exec.quota_debit(principal.label(), n);
-            }
-        }
-        Err(_) => {}
-    }
     match result {
         Ok(info) => {
             // MIN-8: a `201` carries a `Location` for the created verb (RFC 9110
@@ -1288,6 +1281,9 @@ pub(crate) fn property_op(
     };
     let _entered = span.enter();
     let lifecycle_op = crate::telemetry::facade::property_lifecycle_op(prop, method);
+    // Any validation this request runs (code replace, rollback, a policy write that re-validates
+    // the source) is charged to the caller when it ends, whatever the outcome (restact#541).
+    let _debit = ValidationDebit::begin(&state.exec, principal.label());
     // ADR-0100 review B1: resolve the route's registered PATTERN — never
     // `route` itself, which is the caller's CONCRETE path (`lib.rs`'s
     // `handle_v1` builds it as `format!("{obj}:{verb}")` from the raw URL) —
@@ -1675,6 +1671,11 @@ fn property_op_locked(
             let ct = header_str(headers, CONTENT_TYPE).unwrap_or("");
             let media = ct.split(';').next().unwrap_or(ct).trim();
             let is_wasm = media.is_empty() || media == "application/wasm";
+            // The over-quota refusal comes before the `If-Match` answer: a replacement the
+            // caller is already charged for must not be answerable as a free 412 probe.
+            if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+                return invoke_error_to_problem(route, InvokeError::Quota(hit));
+            }
             // Optimistic concurrency (F-2): If-Match compares the representation
             // being replaced — the source hash for a source verb, else the wasm.
             if let Some(im) = match parse_if_match(headers) {
@@ -1703,12 +1704,9 @@ fn property_op_locked(
             // upload (security-F1 / MOD-D1): BOTH a wasm replace (`replace_code`
             // re-compiles the component + writes a new content-addressed blob) and a
             // source replace (`replace_source` re-validates/re-parses) do unbounded
-            // work, so refuse an over-quota tenant and debit on success either way —
+            // work, so refuse an over-quota tenant before the work; the request's validation is debited when it ends —
             // otherwise repeated `PUT :verb/code` is an unmetered denial-of-wallet /
             // disk-exhaustion channel parallel to `POST /v1/modules`.
-            if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
-                return invoke_error_to_problem(route, InvokeError::Quota(hit));
-            }
             // The in-flight wasm permit for this validation is held by the caller
             // (`lib.rs`, taken before the verb lock like POST /v1/modules).
             let put_result = if is_wasm {
@@ -1716,16 +1714,6 @@ fn property_op_locked(
             } else {
                 state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
             };
-            // A refused replace is charged like an accepted one once validation began (restact#541).
-            match &put_result {
-                Some(Ok(info)) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
-                Some(Err(e)) => {
-                    if let Some(n) = deploy_refusal_debit(e) {
-                        state.exec.quota_debit(principal.label(), n);
-                    }
-                }
-                None => {}
-            }
             match put_result {
                 Some(Ok(info)) => {
                     let etag = format!("\"{}\"", info.sha256);
@@ -1853,6 +1841,11 @@ fn property_op_locked(
                     )
                 }
             };
+            // A policy write re-validates the stored code or source, so it is metered like a
+            // deploy: refused before that work when the tenant is over quota (restact#541).
+            if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
+                return invoke_error_to_problem(route, InvokeError::Quota(hit));
+            }
             match state.exec.set_policy(route, np.clone(), deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
@@ -2043,16 +2036,6 @@ fn property_op_locked(
                 via.clone(),
                 hint,
             );
-            // A refused rollback is charged like an accepted one once validation began (restact#541).
-            match &rollback_result {
-                Some(Ok(info)) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
-                Some(Err(e)) => {
-                    if let Some(n) = deploy_refusal_debit(e) {
-                        state.exec.quota_debit(principal.label(), n);
-                    }
-                }
-                None => {}
-            }
             match rollback_result {
                 Some(Ok(info)) => {
                     let etag = format!("\"{}\"", info.sha256);
@@ -2693,30 +2676,5 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
-    }
-}
-
-#[cfg(test)]
-mod deploy_refusal_debit_tests {
-    use super::{deploy_refusal_debit, DeployError, DEPLOY_FUEL};
-
-    /// restact#541: a refusal after validation began costs the flat deploy charge; one that
-    /// did no validation work costs nothing.
-    #[test]
-    fn validation_refusals_are_charged_and_workless_ones_are_free() {
-        for e in [
-            DeployError::InvalidComponent("x".into()),
-            DeployError::DisallowedImport("x".into()),
-            DeployError::InvalidSource("x".into()),
-            DeployError::ValidationTimeout,
-            DeployError::InvalidAccessor("x".into()),
-            DeployError::InvalidCallGraph("x".into()),
-            DeployError::FunctionEffectfulImport("x".into()),
-        ] {
-            assert_eq!(deploy_refusal_debit(&e), Some(DEPLOY_FUEL), "{e:?}");
-        }
-        for e in [DeployError::Io("x".into()), DeployError::Conflict("x".into()), DeployError::UnsupportedLanguage("x".into())] {
-            assert_eq!(deploy_refusal_debit(&e), None, "{e:?}");
-        }
     }
 }

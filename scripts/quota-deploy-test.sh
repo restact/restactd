@@ -60,23 +60,27 @@ start_host() { # start_host <quota-fuel|none> [KEY=VAL env...]
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
 }
 
-# until_429 <desc> <max> <first-status-want-regex> <curl-args...>: repeat a failing request. The
-# first answer must be the validation refusal (proving the request reached the work, so a later
-# route or status change breaks this loudly), and a 429 must arrive within <max> attempts.
+# until_429 <desc> <want-attempt> <first-status-want-regex> <curl-args...>: repeat a failing request.
+# The first answer must be the validation refusal (proving the request reached the work, so a later
+# route or status change breaks this loudly), and the 429 must arrive on EXACTLY attempt <want-attempt>.
+# Every refused attempt is debited the flat deploy charge (50M; a source that fails to parse consumes
+# far less fuel than that, so the floor applies), and the cap is 150M, so the cap is reached after
+# (3 - debits already on the principal) refusals and the next attempt is the 429. Hence 4 for a
+# principal with a clean slate, 3 after one earlier accepted deploy, 2 after two.
 until_429() {
-  local desc="$1" max="$2" firstre="$3"; shift 3
+  local desc="$1" want="$2" firstre="$3"; shift 3
   local i c first=""
-  for i in $(seq 1 "$max"); do
+  for i in $(seq 1 $((want + 2))); do
     c="$(status "$@")"
     [ -z "$first" ] && first="$c"
     [ "$c" = 429 ] && break
   done
   if ! printf '%s' "$first" | grep -Eq "^($firstre)$"; then
     bad "$desc — the first attempt should be a validation refusal ($firstre), got $first"
-  elif [ "$c" = 429 ] && [ "$i" -gt 1 ]; then
+  elif [ "$c" = 429 ] && [ "$i" -eq "$want" ]; then
     ok "$desc (first $first, over-quota 429 on attempt $i)"
   else
-    bad "$desc — wanted a 429 within $max attempts after a $firstre first answer, last was $c on attempt $i"
+    bad "$desc — wanted the 429 on attempt $want after a $firstre first answer, last was $c on attempt $i"
   fi
 }
 
@@ -88,7 +92,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
   local FIRST='400|415|422|503'
 
   # An invalid wasm component fails validation after the host has spent work on it.
-  until_429 "[$p] repeated invalid-component deploys by alice reach the over-quota refusal" 8 "$FIRST" \
+  until_429 "[$p] repeated invalid-component deploys by alice reach the over-quota refusal" 4 "$FIRST" \
     -X POST -H "$Al" -H "$WASMH" --data-binary 'not a wasm component' "$B/v1/modules?verb=qa:op&$WALL"
   # The refusal is the quota's, not a general one: alice is shut out of a valid deploy too.
   code "[$p] alice, over quota from failed deploys, is refused a valid deploy" 429 \
@@ -98,7 +102,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
     -X POST -H "$Bo" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=bobok:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
   # A source deploy whose source does not compile.
-  until_429 "[$p] repeated failing source deploys by bob reach the over-quota refusal" 8 "$FIRST" \
+  until_429 "[$p] repeated failing source deploys by bob reach the over-quota refusal" 3 "$FIRST" \
     -X POST -H "$Bo" -H "$JSH" --data-binary "$BADJS" "$B/v1/modules?verb=qb:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
   # A code replace that fails validation.
@@ -106,8 +110,42 @@ matrix() { # matrix <label> [KEY=VAL env...]
     -X POST -H "$Ca" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qc:op&kind=action&exec=public&lang=text/javascript&$WALL"
   code "[$p] control: a valid code replace by carol lands" 204 \
     -X PUT -H "$Ca" -H "$JSH" --data-binary "$GOODJS" "$B/v1/qc:op/code"
-  until_429 "[$p] repeated failing code replaces by carol reach the over-quota refusal" 8 "$FIRST" \
+  until_429 "[$p] repeated failing code replaces by carol reach the over-quota refusal" 2 "$FIRST" \
     -X PUT -H "$Ca" -H "$JSH" --data-binary "$BADJS" "$B/v1/qc:op/code"
+
+  # A refusal decided AFTER validation ran is charged too. Each principal below starts clean, so the
+  # 429 lands on attempt 4 (three debits reach the cap), except where an earlier accepted deploy counts.
+  local Ev="Authorization: Bearer $(mint eve)" Fr="Authorization: Bearer $(mint frank)" Mal="Authorization: Bearer $(mint mallory)" Gr="Authorization: Bearer $(mint grace)"
+  # A junk If-Match on a POST is a 400 decided after the source was validated.
+  until_429 "[$p] a POST with a junk If-Match is charged" 4 '400' \
+    -X POST -H "$Ev" -H "$JSH" -H 'If-Match: "x"' --data-binary "$GOODJS" "$B/v1/modules?verb=qe:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  # A stale If-Match on a code replace is a 412 decided after the replacement was validated.
+  code "[$p] frank deploys a verb (control)" 201 \
+    -X POST -H "$Fr" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qf:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  until_429 "[$p] a code replace with a stale If-Match is charged" 3 '412' \
+    -X PUT -H "$Fr" -H "$JSH" -H 'If-Match: "stale"' --data-binary "$GOODJS" "$B/v1/qf:op/code"
+  # A non-owner redeploy over carol's verb is a 403 decided after the upload was validated.
+  until_429 "[$p] a non-writer POST over someone else's verb is charged" 4 '403' \
+    -X POST -H "$Mal" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qc:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  # An accepted rollback is debited like a deploy: two deploys and a rollback reach the cap.
+  local V1='function invoke(i){ return "one"; }' V2='function invoke(i){ return "two"; }' hist runner v1sha
+  code "[$p] grace deploys v1" 201 \
+    -X POST -H "$Gr" -H "$JSH" --data-binary "$V1" "$B/v1/modules?verb=qg:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] grace deploys v2 over v1" 201 \
+    -X POST -H "$Gr" -H "$JSH" --data-binary "$V2" "$B/v1/modules?verb=qg:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  # The history entry for v1 names the rollback target: the runner's hash and v1's source hash.
+  hist="$(curl -gs -H "$Gr" "$B/v1/qg:op/history" | sed -n 's/.*"history":\[{[^]]*"sha256":"\([0-9a-f]*\)","sourceMediaType":"[^"]*","sourceSha256":"\([0-9a-f]*\)".*/\1 \2/p')"
+  runner="${hist% *}"; v1sha="${hist#* }"
+  code "[$p] grace rolls back to v1 (accepted)" 204 \
+    -X POST -H "$Gr" -H 'Content-Type: application/json' --data-binary "{\"sha256\":\"$runner\",\"sourceSha256\":\"$v1sha\",\"sourceMediaType\":\"text/javascript\"}" "$B/v1/qg:op/rollback"
+  code "[$p] the rollback was debited: grace is at the cap" 429 \
+    -X POST -H "$Gr" -H "$JSH" --data-binary "$V1" "$B/v1/modules?verb=qg2:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  # A rollback refused before validation (a triple that is not in the history) is free.
+  local k bad_rb=0
+  for k in $(seq 1 8); do
+    [ "$(status -X POST -H "$Da" -H 'Content-Type: application/json' --data-binary '{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' "$B/v1/qd:op/rollback")" = 429 ] && bad_rb=1
+  done
+  [ "$bad_rb" = 0 ] && ok "[$p] rollbacks refused before validation never reach the quota" || bad "[$p] a rollback refused before validation was quota-limited"
 
   # Refusals before any work cost nothing: dave sends many of them and can still deploy.
   local n bad_seen=0

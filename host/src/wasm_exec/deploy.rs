@@ -278,6 +278,31 @@ impl ReplaceKey {
     }
 }
 
+thread_local! {
+    /// The fuel the validation work of the current request spent on this thread, `None` while no
+    /// validation has started. Preparation notes it when the work begins (the compile of a
+    /// component, the validation run of a source) and again with the fuel the run consumed, so
+    /// the management plane can charge a request that ran validation whatever its outcome
+    /// (restact#541). One request runs on one thread from [`begin_validation_ledger`] to
+    /// [`take_validation_spend`].
+    static VALIDATION_SPEND: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start a fresh ledger for the request about to run on this thread.
+pub(crate) fn begin_validation_ledger() {
+    VALIDATION_SPEND.with(|c| c.set(None));
+}
+
+fn note_validation_spend(fuel: u64) {
+    VALIDATION_SPEND.with(|c| c.set(Some(c.get().unwrap_or(0).max(fuel))));
+}
+
+/// The fuel validation consumed on this thread since [`begin_validation_ledger`], or `None` when
+/// the request was refused before any validation ran. Clears the ledger.
+pub(crate) fn take_validation_spend() -> Option<u64> {
+    VALIDATION_SPEND.with(|c| c.take())
+}
+
 impl WasmtimeExecutor {
     /// The lock-free half of a replacement, for a caller that takes the object and verb locks
     /// before it commits: compile `bytes` against the options the verb is registered with now.
@@ -372,6 +397,8 @@ impl WasmtimeExecutor {
         validate_accessor_kind(route, kind)?;
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
+        // Past the cheap name and call-graph checks: the compile below is validation work.
+        note_validation_spend(0);
         // Validate + introspect the component.
         let (component, imports) = self.compile_code(wasm)?;
         // Deny-by-default import allow-list.
@@ -715,6 +742,7 @@ impl WasmtimeExecutor {
             )));
         }
 
+        note_validation_spend(0);
         // Compile-only syntax check at upload (ADR-0024): reject a source that
         // won't parse — with the engine's message — rather than accepting it and
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
@@ -723,6 +751,7 @@ impl WasmtimeExecutor {
         let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
         let (validated, validate_fuel) =
             self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits);
+        note_validation_spend(validate_fuel);
         match validated {
             Ok(_) => {}
             // The operator's window elapsed: not a verdict on the source (restact#491).
@@ -1281,6 +1310,52 @@ mod tests {
             Some("Counts the words (source)."),
             "a description must survive a durable reload for a SOURCE-backed verb too"
         );
+    }
+
+    /// restact#541: the validation ledger records the fuel a FAILING source validation consumed
+    /// (the amount the management plane charges), notes a bare start for a refused component
+    /// compile, and stays empty for a refusal decided before any validation work.
+    #[test]
+    fn the_validation_ledger_records_what_a_refused_deploy_spent() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let runner_path = repo_root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let Ok(runner_bytes) = std::fs::read(&runner_path) else {
+            if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+                panic!("RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}", runner_path.display());
+            }
+            eprintln!("  (skip) js-runner unavailable");
+            return;
+        };
+        let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
+        exec.register_script_runtime("text/javascript", &runner_bytes).expect("register js runtime");
+        let mut o = opts(VerbKind::Action, false);
+        o.source_media_type = "text/javascript".to_string();
+
+        begin_validation_ledger();
+        let r = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        assert!(matches!(r, Err(DeployError::InvalidSource(_))), "{:?}", r.as_ref().err());
+        let spent = take_validation_spend().expect("a source that failed validation ran it");
+        assert!(spent > 0, "the ledger must carry the fuel the validation consumed, got {spent}");
+
+        begin_validation_ledger();
+        let r = exec.deploy("ledger:junk", b"not a component", opts(VerbKind::Action, false));
+        assert!(matches!(r, Err(DeployError::InvalidComponent(_))), "{:?}", r.as_ref().err());
+        assert_eq!(take_validation_spend(), Some(0), "a refused compile is validation work with no fuel figure");
+
+        begin_validation_ledger();
+        let r = exec.deploy_source("ledger:ok", b"function invoke(i){ return 1; }", {
+            let mut o2 = o.clone();
+            o2.kind = VerbKind::Action;
+            o2
+        });
+        assert!(r.is_ok(), "{:?}", r.as_ref().err());
+        take_validation_spend();
+
+        // A verb name the registry refuses is decided before any validation work.
+        begin_validation_ledger();
+        let r = exec.deploy_source("not a verb name", b"function invoke(i){}", o);
+        assert!(r.is_err(), "{:?}", r.as_ref().err());
+        assert_eq!(take_validation_spend(), None, "a refusal before validation ran is free");
     }
 
     /// The T24b.70 review's M-5 probe, pasted in verbatim as a permanent test:
