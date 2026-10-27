@@ -667,12 +667,12 @@ fn a_context_target_keeps_the_context_hint() {
 
 // ---- restact#640 item 3: the plaintext rule for RESTACT_MCP_HOST_URL / RESTACT_MCP_HOSTS ---------
 
-/// Run `restact mcp` with exactly `envs` (plus a loopback LISTEN when `listen`), no config, no
-/// stdin. A refusal exits at once; a bridge that starts is killed at the deadline. Returns
-/// (exit code if it exited on its own, stdout, stderr).
 /// `probe`'s code for a bridge that died by a signal.
 const SIGNALED: i32 = -1;
 
+/// Run `restact mcp` with exactly `envs` (plus a loopback LISTEN when `listen`), no config, no
+/// stdin. A refusal exits at once; a bridge that starts is killed at the deadline. Returns
+/// (exit code if it exited on its own, stdout, stderr).
 fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
     let work = Work::new(&format!("640-env-{}", free_port()));
     let mut cmd = base_cmd(&["mcp"], &work.config());

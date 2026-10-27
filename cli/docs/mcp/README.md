@@ -189,7 +189,8 @@ one-time local setup cost, not a per-push one.
   bearer, or any entry under `RESTACT_MCP_LISTEN`) is refused by name. Each entry's URL must also meet
   the URL rule above, token or not. Each name must match
   `^[a-zA-Z0-9_-]{1,32}$`; duplicate names, empty names/URLs and entries not in `name=url` form are
-  startup errors (exit 2) that name the entry by position and never quote its text. **Any** named
+  startup errors (exit 2) that never quote the entry's text: an entry is named by its position, or by its
+  name once that name has passed the name rule. **Any** named
   entry — even a single one — switches the whole bridge into multi-host mode: every bridged tool
   name becomes `<name>--<encoded-route>` (e.g. `alpha--demo__greet`), and `resources/list` entries
   get a `<name>:` prefix on their `name` field (URIs stay the object's real absolute per-host URL,
