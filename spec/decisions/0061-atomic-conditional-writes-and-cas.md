@@ -206,6 +206,33 @@ them too. No new feature token: `atomic-conditional` already covers the data pla
 `If-Match` applies on the HTTP data plane; `set-at-if` on the verb `object` capability (js-runner
 and Rust SDK; not the Python tier). Both are discovery-gated by their tokens.
 
+## Amendment (2026-10-27, restact#576, restact#659): routes where a verb makes the write
+
+The rule "a precondition is honoured or refused, never ignored" covers every route that can carry
+one. Where the host evaluates a stored tag it honours the header (the plain data plane above).
+Where a verb makes the write it refuses it, because no stored tag decides the outcome and a
+`412` there could not mean "nothing changed".
+
+- **Writes.** A `PUT`, `PATCH`, `POST` or `DELETE` that an accessor verb serves (ADR-0031,
+  ADR-0037), and a verb-route action `POST /v1/<obj>:<action>`, that carries any `If-Match` or
+  `If-None-Match` is `400 invalid-input`, well-formed or not. The check reads only the headers
+  and the resolved route, so no store is touched and both executors agree. It sits after the
+  authentication, sub-token, delegation and M3 gates and before the verb is invoked, so the verb
+  does not run and no idempotency record is written. `RESTACT_ACCESSOR_DISPATCH=off` leaves the
+  plain path, which honours both headers.
+- **Reads.** An accessor-served `GET` (`:get`, `:list`) and a verb-route function evaluate both
+  headers with the data plane's parser against the sha256 tag of the verb's output: `412` for a
+  failed `If-Match`, `304` for a matching `If-None-Match`, `400` for a malformed value. A function
+  has no side effects (C2), so evaluating after the run is sound, and the verb's own policy has
+  already decided. `?meta=<facet>` evaluates them after its manage gate against no tag, and a
+  subscribe to the event stream refuses either header with `400` after its read gate.
+
+Considered and rejected: comparing the stored tag before the accessor runs (two racing writers
+both pass, and a held lock deadlocks against the verb's own commit), and checking at the write-set
+commit (the preconditions would cross the invoke API and the worker wire, and the `412` would
+follow committed side effects). A guard on such a write is a version field in the body, or
+`set-at-if`.
+
 ## Residual risk
 
 The synchronous commit is outside the invocation's atomic write set (except where refused at

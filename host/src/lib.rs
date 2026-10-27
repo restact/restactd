@@ -3886,6 +3886,7 @@ fn sse_subscribe(
     principal: &crate::auth::Principal,
     after: u64,
     subtree_scope: bool,
+    has_precondition: bool,
 ) -> Response {
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
@@ -3912,6 +3913,16 @@ fn sse_subscribe(
             StatusCode::NOT_FOUND,
             "not-found",
             format!("no readable topic at '{topic}'"),
+            topic,
+        );
+    }
+    // A stream has no entity-tag to compare, so a precondition is refused, after the
+    // read gate above (a caller who can't read the topic is answered as without it).
+    if has_precondition {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("an event subscription to /v1/{topic} does not accept If-Match or If-None-Match"),
             topic,
         );
     }
@@ -4196,7 +4207,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope);
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers));
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),
@@ -4240,6 +4251,7 @@ async fn handle_v1_inner(
                     // defect, confirmed under both subscriber shapes).
                     let span = tracing::Span::current();
                     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                    let pre = Preconditions::from_headers_deferred(&headers);
                     let resp = tokio::task::spawn_blocking(move || {
                         tracing::dispatcher::with_default(&dispatch, || {
                             let _entered = span.enter();
@@ -4255,6 +4267,26 @@ async fn handle_v1_inner(
                             &path,
                         )
                     });
+                    // The facet has no entity-tag, so a tag list never matches and `*`
+                    // sees it exist. Evaluated only on a served facet: the manage / read
+                    // gate inside `meta_op` has already answered anyone it refuses.
+                    let resp = if resp.status() == StatusCode::OK {
+                        match pre.evaluate_read(None) {
+                            Ok(()) => resp,
+                            Err(preconditions::ReadPrecondition::Invalid(m)) => {
+                                problem(StatusCode::BAD_REQUEST, "invalid-input", m, &path)
+                            }
+                            Err(preconditions::ReadPrecondition::Failed) => problem(
+                                StatusCode::PRECONDITION_FAILED,
+                                "precondition-failed",
+                                format!("If-Match did not match ?meta={facet} of /v1/{path}"),
+                                &path,
+                            ),
+                            Err(preconditions::ReadPrecondition::NotModified) => empty_response(StatusCode::NOT_MODIFIED),
+                        }
+                    } else {
+                        resp
+                    };
                     access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                     return resp;
                 }
@@ -4283,6 +4315,16 @@ async fn handle_v1_inner(
                         state.exec.resolve_kind(&route).map(|_| route)
                     });
                     if let Some(route) = resolved {
+                        // A write an accessor serves can't honour a precondition (the
+                        // accessor, not the host, decides what is stored), and a request
+                        // that carries one must not be run as if it were unconditional:
+                        // refuse it before the accessor runs. No store is read, so every
+                        // backend and both executors agree.
+                        if kind == VerbKind::Action && Preconditions::any_header(&headers) {
+                            let resp = precondition_refused(&format!("/v1/{path}"), &route);
+                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            return resp;
+                        }
                         let resp = match kind {
                             VerbKind::Function => {
                                 // Mirror the verb GET input rule: body, else `?input=`.
@@ -4293,8 +4335,8 @@ async fn handle_v1_inner(
                                 } else {
                                     body
                                 };
-                                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                let pre = Preconditions::from_headers_deferred(&headers);
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
                                     .await
                             }
                             VerbKind::Action => {
@@ -4484,16 +4526,24 @@ async fn handle_v1_inner(
                 } else {
                     body
                 };
-                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
+                let pre = Preconditions::from_headers_deferred(&headers);
                 // ADR-0100 D10: capture the subject before `principal` moves
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
             Method::POST => {
+                // An action's writes are buffered and committed by the verb, not
+                // checked against a stored tag, so a precondition on it can't be
+                // honoured: refuse it rather than run the action unconditionally.
+                if Preconditions::any_header(&headers)
+                    && state.exec.resolve_kind(&route) == Some(VerbKind::Action)
+                {
+                    return precondition_refused(&format!("/v1/{route}"), &route);
+                }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")
@@ -4530,6 +4580,19 @@ async fn handle_v1_inner(
         },
     };
     with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
+}
+
+/// `400 invalid-input` for an `If-Match` / `If-None-Match` on a request whose
+/// route can't evaluate it (an accessor-served write, a verb-route action).
+fn precondition_refused(route: &str, instance: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        format!(
+            "{route} does not accept If-Match or If-None-Match: the write is made by a verb, not checked against a stored ETag. Resend without the header"
+        ),
+        instance,
+    )
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {

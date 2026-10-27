@@ -543,6 +543,21 @@ verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's
 is checked after the authority gates and before the backend is purged, and the purge and the reference
 removal run in the same critical section, so a refused request leaves the secret in place.
 
+Where a verb makes the write, the host has no stored tag to compare. A `PUT`, `PATCH`, `POST` or `DELETE`
+that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a verb-route action
+(`POST /v1/<obj>:<action>`, including `Prefer: respond-async`), is refused with `400 invalid-input` when it
+carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
+is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
+refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
+from a verb. A read that a verb serves evaluates both headers against the sha256 `ETag` of its output: `GET`
+on an accessor-served object (`:get`, `:list`) and `GET /v1/<obj>:<function>` answer `412` for an `If-Match`
+that does not match, `304` for an `If-None-Match` that does (a `W/` form, a list or `*`), and `400` for a
+malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj>?meta=<facet>` evaluates them
+after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
+`If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
+once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
+plane described above.
+
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.

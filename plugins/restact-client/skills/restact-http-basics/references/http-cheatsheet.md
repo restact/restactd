@@ -93,7 +93,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
 | Cancel | `DELETE /operations/{id}` |
 | Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
-| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`) |
+| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
 
