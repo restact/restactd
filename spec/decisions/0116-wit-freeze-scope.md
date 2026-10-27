@@ -89,36 +89,22 @@ not.
 
 ### D4. What happens to a stored verb after a breaking change
 
-This is the reference host's behaviour today, read from the code. It is poor, and it is untested.
+The reference host's behaviour, covered by tests on both executor backends:
 
-- **Boot.** Stored deployments are indexed from their records without compiling or linking
-  (`index_one` and `index_record_checked`, `host/src/wasm_exec/lifecycle.rs:452` and `:515`). A
-  verb that no longer links stays listed in discovery and in `/openapi.json` as if it were healthy.
-- **First call.** `invoke_core` asks for the pre-instantiation (`host/src/wasm_exec.rs:3000`), and
-  `pre_for_sha` (`host/src/wasm_exec.rs:397`) fails at `instantiate_pre` (`:406`). The error becomes
-  `InvokeError::Trap`, which the HTTP layer answers as `500` `trap` with the text "guest trapped"
-  (`host/src/http_util.rs:89`), although no guest code ran.
-- **Every later call.** Only a success is cached (`host/src/wasm_exec.rs:411`), so each call loads
-  the component again, and compiles it again when the compile cache is off or cold, while holding the
-  pre-instantiation cache's lock (`:398`). With the in-process backend there is one such lock per
-  host and every component or script verb call takes it, so all of them wait behind the reload, not
-  only calls to the broken verb. Under process isolation each call runs in a fresh worker that
-  loads its component anyway, so the cost there is the repeated failed load. #625 keeps such a
-  component from being stored, and #626 caches the link failure for one already stored.
-- **Script verbs.** A script verb's record names the runner blob it was deployed with
-  (`host/src/wasm_exec/deploy.rs:707`), so a stored JavaScript or Python verb keeps its old runner.
-  After a breaking change that runner fails to link the same way until the verb's source is
-  redeployed.
-- **Upload.** The import check matches import names by prefix only
-  (`check_imports`, `host/src/wasm_exec/types.rs:406`), and the deploy path ignores a link failure
-  (`host/src/wasm_exec/deploy.rs:445`, and `:813` for a runner). A component built against a WIT this
-  host does not bind is accepted with `201` and fails only when first called. That contradicts the
-  draft's rule that an unsupported import is refused at upload and never left as a silent link
-  failure.
-- Both executor backends give the same answers, because the process-isolation worker runs the same
-  `invoke_core`. They differ only in what the repeated load costs, as above.
-
-Restactd [#625](https://github.com/stackumi/restactd/issues/625) (refuse a component that does not link against the host world at deploy and runner registration) and [#626](https://github.com/stackumi/restactd/issues/626) (report a stored verb that no longer links, and stop recompiling it on every call) fix this before adoption.
+- **Upload.** A component is linked against the host's world at deploy, at a code replace and at
+  runner registration. An import the host does not provide, or any link failure, is refused `403`
+  `disallowed-import` naming the import; a component that links but lacks the verb world's export is
+  refused `400` `invalid-component`. Nothing is stored when the check fails.
+- **Boot.** Stored deployments are indexed from their records without compiling. Their import names
+  are checked against the host's interface list, and each verb that names an interface the host no
+  longer provides gets one `verb-unlinkable:` operator line. The verb stays listed in discovery.
+- **Call.** A stored verb that no longer links answers `500` `verb-unlinkable`, naming the deployed
+  route pattern and the import; no guest code runs. The failure is remembered per component hash,
+  so later calls neither load nor link it again. ADR-0128 records the details, including how a
+  process-isolation worker reports the failure to its parent.
+- **Script verbs.** A script verb's record names the runner blob it was deployed with, so a stored
+  JavaScript or Python verb keeps its old runner. After a breaking change that runner fails to link
+  until the verb's source is redeployed; rebinding such verbs is restact#517.
 
 ### D5. After adoption
 
