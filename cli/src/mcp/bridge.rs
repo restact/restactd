@@ -983,11 +983,13 @@ impl BridgeServer {
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
     /// at all — `call_invoke_verb_impl`'s cheap first look before it pays for a fresh
     /// discovery fetch.
-    async fn route_kind(&self, host_idx: usize, route: &str) -> Option<VerbKind> {
+    async fn route_kind(&self, host_idx: usize, route: &str) -> restact::route::RouteKind {
         let guard = self.catalog.read().await;
         guard
             .as_ref()
-            .and_then(|catalog| catalog.kind_for_route(host_idx, route))
+            .map_or(restact::route::RouteKind::NoMatch, |catalog| {
+                catalog.resolve_route_kind(host_idx, route)
+            })
     }
 
     /// Dispatch for the M8 static generic invoker (`invoke_verb`), called by
@@ -1030,30 +1032,38 @@ impl BridgeServer {
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
-        let kind = match self.route_kind(host_idx, &args.route).await {
-            Some(kind) => kind,
-            None => {
-                self.refresh_catalog(bearer).await?;
-                match self.route_kind(host_idx, &args.route).await {
-                    Some(kind) => kind,
-                    None => {
-                        return Err(McpError::invalid_params(
-                            format!(
-                                "unknown route '{}' on host '{}': not present in the host's \
-                                 discovery document (/.well-known/restact) even after \
-                                 re-discovery, and it doesn't match any wildcard-templated \
-                                 route discovery advertises there either (a template like \
-                                 \"ws/{{id}}:rowCreate\" matches a concrete route such as \
-                                 \"ws/m11fixture:rowCreate\" — pass the CONCRETE route, never \
-                                 the literal template) — check the spelling \
-                                 (\"<object>:<verb>\", matching discovery's segment shape), or \
-                                 deploy it first",
-                                args.route, self.host_names[host_idx]
-                            ),
-                            None,
-                        ));
-                    }
-                }
+        use restact::route::RouteKind;
+        let mut found = self.route_kind(host_idx, &args.route).await;
+        if found == RouteKind::NoMatch {
+            self.refresh_catalog(bearer).await?;
+            found = self.route_kind(host_idx, &args.route).await;
+        }
+        // A conflict is final: a refresh would list the same entries again.
+        if let Some(why) = found.conflict_message(&args.route) {
+            let mut result = CallToolResult::structured_error(
+                serde_json::json!({"title": "ambiguous route kind", "detail": why}),
+            );
+            result.content = vec![rmcp::model::ContentBlock::text(why)];
+            return Ok(result);
+        }
+        let kind = match found {
+            RouteKind::Kind(kind) => kind,
+            _ => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "unknown route '{}' on host '{}': not present in the host's \
+                         discovery document (/.well-known/restact) even after \
+                         re-discovery, and it doesn't match any wildcard-templated \
+                         route discovery advertises there either (a template like \
+                         \"ws/{{id}}:rowCreate\" matches a concrete route such as \
+                         \"ws/m11fixture:rowCreate\" — pass the CONCRETE route, never \
+                         the literal template) — check the spelling \
+                         (\"<object>:<verb>\", matching discovery's segment shape), or \
+                         deploy it first",
+                        args.route, self.host_names[host_idx]
+                    ),
+                    None,
+                ));
             }
         };
 
@@ -2876,6 +2886,35 @@ mod tests {
         assert_eq!(captured[1].path, "/v1/ws/m11fixture:rowCreate");
         let sent: serde_json::Value = serde_json::from_slice(&captured[1].body).unwrap();
         assert_eq!(sent, serde_json::json!({"table": "t1"}));
+    }
+
+    /// restact#630: two entries that resolve a route but disagree on kind (identically shaped
+    /// templates here; the same exact route twice is the CLI's case) leave the method
+    /// unresolvable. `invoke_verb` answers with a tool error naming the route and both kinds,
+    /// never a guess, never "unknown route", and sends nothing to the route.
+    #[tokio::test]
+    async fn invoke_verb_refuses_a_route_whose_entries_disagree_on_kind() {
+        let (url, handle) = mock_sequence(vec![(
+            200,
+            "content-type: application/json\r\n".to_string(),
+            br#"{"service": {}, "verbs": [{"route": "amb/{id}:go", "verb": {"name": "go", "kind": "function"}}, {"route": "amb/{a}:go", "verb": {"name": "go", "kind": "action"}}]}"#,
+        )])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+
+        let result = server
+            .call_invoke_verb_impl(invoke_args("amb/x:go", None), None)
+            .await
+            .expect("a conflict is a tool error, not a protocol error");
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result.content).unwrap();
+        for want in ["amb/x:go", "function", "action"] {
+            assert!(text.contains(want), "{want} missing from: {text}");
+        }
+        assert!(!text.contains("unknown route"), "{text}");
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 1, "only discovery was fetched");
     }
 
     /// The unknown-route error, once the wildcard-template match ALSO fails, must still

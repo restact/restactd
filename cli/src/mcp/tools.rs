@@ -189,8 +189,15 @@ impl Catalog {
     /// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
     /// lookup (M8). The rules (exact match first, then the wildcard template the host's
     /// leftmost-literal precedence picks) live in [`restact::route::kind_for_route`].
+    #[cfg(test)]
     pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
         restact::route::kind_for_route(self.by_name.values(), host, route)
+    }
+
+    /// Like [`Self::kind_for_route`], but tells "no such route" from "entries that disagree
+    /// on kind" (restact#630).
+    pub fn resolve_route_kind(&self, host: usize, route: &str) -> restact::route::RouteKind {
+        restact::route::resolve_route_kind(self.by_name.values(), host, route)
     }
 }
 

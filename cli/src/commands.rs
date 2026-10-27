@@ -14,7 +14,7 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use restact::route::{drop_empty_segments, kind_for_route, CatalogEntry};
+use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
@@ -529,7 +529,15 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 kind: v.verb.kind,
             })
             .collect();
-        kind_for_route(&entries, 0, &drop_empty_segments(&a.route))
+        let route = drop_empty_segments(&a.route);
+        match resolve_route_kind(&entries, 0, &route) {
+            RouteKind::Kind(kind) => Some(kind),
+            RouteKind::NoMatch => None,
+            conflict => {
+                let why = conflict.conflict_message(&route).unwrap_or_default();
+                return Err(CliError::usage(why));
+            }
+        }
     };
     let method = call_method(kind, a.get, a.post).map_err(CliError::usage)?;
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();

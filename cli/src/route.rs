@@ -177,57 +177,133 @@ pub struct CatalogEntry {
     pub kind: VerbKind,
 }
 
+/// What [`resolve_route_kind`] found for a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteKind {
+    /// One kind decides the route.
+    Kind(VerbKind),
+    /// No exact entry and no wildcard template matches.
+    NoMatch,
+    /// Two entries that rank equally (the same exact route, or identically shaped templates)
+    /// disagree on kind, so the method is not decidable from discovery. Carries both
+    /// entries as `(route text, kind)`.
+    Conflict {
+        first: (String, VerbKind),
+        second: (String, VerbKind),
+    },
+}
+
+impl RouteKind {
+    /// The user-facing refusal for a [`RouteKind::Conflict`] on `route`, or `None` for the
+    /// other two outcomes.
+    pub fn conflict_message(&self, route: &str) -> Option<String> {
+        let RouteKind::Conflict { first, second } = self else {
+            return None;
+        };
+        Some(format!(
+            "discovery lists '{route}' twice with different kinds ('{}' as {}, '{}' as {}), so \
+             the method cannot be chosen from it; nothing was sent. Pass --get or --post",
+            first.0,
+            kind_word(first.1),
+            second.0,
+            kind_word(second.1),
+        ))
+    }
+}
+
+fn kind_word(kind: VerbKind) -> &'static str {
+    match kind {
+        VerbKind::Function => "function",
+        VerbKind::Action => "action",
+    }
+}
+
+/// [`resolve_route_kind`] for callers that only need the kind: a conflict reads as `None`,
+/// the same as no match. A caller that must tell the two apart uses [`resolve_route_kind`].
+pub fn kind_for_route<'a>(
+    entries: impl IntoIterator<Item = &'a CatalogEntry>,
+    host: usize,
+    route: &str,
+) -> Option<VerbKind> {
+    match resolve_route_kind(entries, host, route) {
+        RouteKind::Kind(kind) => Some(kind),
+        _ => None,
+    }
+}
+
 /// Resolve a route to its verb kind on the given host. The lookup is template-aware:
 /// `route` may be exactly what discovery advertises (including a wildcard template like
 /// `ws/{id}:rowCreate` itself) or a concrete instantiation of one of discovery's wildcard
 /// templates (`ws/m11fixture:rowCreate`), the shape a real caller has in hand, since
 /// nothing calls a literal `{id}` placeholder. Resolution order:
 ///
-/// 1. An exact `entry.route == route` match always wins outright, even over a
-///    template that would also structurally match — a concrete route that happens
-///    to also BE one of discovery's advertised entries is never second-guessed.
+/// 1. Exact `entry.route == route` matches win outright, even over a template that would
+///    also structurally match. When they agree on kind that kind is returned; when two
+///    exact entries disagree the result is [`RouteKind::Conflict`], never the first one
+///    listed.
 /// 2. Otherwise, every entry whose route is a wildcard template is tried via
 ///    [`route_matches_template`] (segment-wise: a `{param}` segment matches any one
 ///    concrete segment, every other segment and the `:verb` tail must match
 ///    literally). When several match, the host's precedence picks one: compare the
 ///    templates segment by segment from the left, and at the first segment where one
 ///    has a literal and the other a placeholder, the literal wins (`counters/2` beats
-///    `counters/{id}`; `ws/1/{id}/{id}` beats `ws/{id}/pages/{id}`). Discovery's
-///    listing order never matters. Only that template's `kind` is returned; the
-///    concrete route itself is what a caller forwards to the host. Identically shaped
-///    top templates that disagree on `kind` leave the method unresolvable: refuse
-///    (`None`) rather than let listing order decide.
+///    `counters/{id}`; `ws/1/{id}/{id}` beats `ws/{id}/pages/{id}`). Only that
+///    template's `kind` is returned. Identically shaped top templates that disagree on
+///    `kind` are a [`RouteKind::Conflict`].
 ///
-/// A linear scan over the entries rather than a second route-keyed map: a catalog
-/// is rebuilt from scratch on every listing and holds at most a few hundred entries, so a
-/// parallel index would be bookkeeping without a measurable win.
-pub fn kind_for_route<'a>(
+/// Discovery's listing order never changes the result. A linear scan over the entries
+/// rather than a second route-keyed map: a catalog is rebuilt from scratch on every
+/// listing and holds at most a few hundred entries.
+pub fn resolve_route_kind<'a>(
     entries: impl IntoIterator<Item = &'a CatalogEntry>,
     host: usize,
     route: &str,
-) -> Option<VerbKind> {
+) -> RouteKind {
+    let pair = |a: &CatalogEntry, b: &CatalogEntry| RouteKind::Conflict {
+        first: (a.route.clone(), a.kind),
+        second: (b.route.clone(), b.kind),
+    };
+    let mut exact: Option<&CatalogEntry> = None;
+    let mut exact_conflict: Option<&CatalogEntry> = None;
     let mut best: Option<&CatalogEntry> = None;
     // An identically shaped match for `best` that disagrees on kind.
-    let mut tied = false;
+    let mut tied: Option<&CatalogEntry> = None;
     for entry in entries.into_iter().filter(|entry| entry.host == host) {
         if entry.route == route {
-            return Some(entry.kind);
+            match exact {
+                None => exact = Some(entry),
+                Some(cur) if cur.kind != entry.kind => exact_conflict = Some(entry),
+                Some(_) => {}
+            }
+            continue;
         }
-        if !route_matches_template(route, &entry.route) {
+        if exact.is_some() || !route_matches_template(route, &entry.route) {
             continue;
         }
         match best {
             Some(cur) if template_outranks(&cur.route, &entry.route) => {}
             Some(cur) if !template_outranks(&entry.route, &cur.route) => {
-                tied |= entry.kind != cur.kind;
+                if entry.kind != cur.kind {
+                    tied = Some(entry);
+                }
             }
             _ => {
                 best = Some(entry);
-                tied = false;
+                tied = None;
             }
         }
     }
-    if tied { None } else { best.map(|entry| entry.kind) }
+    if let Some(exact) = exact {
+        return match exact_conflict {
+            Some(other) => pair(exact, other),
+            None => RouteKind::Kind(exact.kind),
+        };
+    }
+    match (best, tied) {
+        (Some(cur), Some(other)) => pair(cur, other),
+        (Some(cur), None) => RouteKind::Kind(cur.kind),
+        _ => RouteKind::NoMatch,
+    }
 }
 
 /// Whether template `a` outranks template `b` (both already known to match one concrete
