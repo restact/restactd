@@ -293,9 +293,9 @@ empty_write_authority() {
 anchored_definitions() {
   local L="$1"; shift
   command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] anchored definitions need openssl to mint JWTs"; return 0; }
-  local ALICE BOB CAROL OP AH BH CH OH
-  ALICE="$(mint alice)"; BOB="$(mint bob)"; CAROL="$(mint carol)"; OP="$(mint op)"
-  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"; CH="Authorization: Bearer $CAROL"; OH="Authorization: Bearer $OP"
+  local ALICE BOB CAROL OPT AH BH CH OH
+  ALICE="$(mint alice)"; BOB="$(mint bob)"; CAROL="$(mint carol)"; OPT="$(mint op)"
+  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"; CH="Authorization: Bearer $CAROL"; OH="Authorization: Bearer $OPT"
   start_host strict RESTACT_JWT_SECRET="$SECRET" RESTACT_ADMIN_REOWN=sub:op "$@" || return 0
   local DEP="$B/v1/modules"
 
@@ -309,6 +309,7 @@ anchored_definitions() {
   code "[$L] bob creates zzanc/0"                         204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzanc/0"
   # The control: the pattern verb dispatches under the anchor now, so a 404 below means it was removed.
   body "[$L] control: bob's pattern verb runs for alice under zzanc" "hi" -H "$AH" -X POST --data-binary 'echo hi' "$B/v1/zzanc/0:x"
+  code "[$L] bob deletes his child first"                204 -H "$BH" -X DELETE "$B/v1/zzanc/0"
   code "[$L] bob deletes the anchor"                      204 -H "$BH" -X DELETE "$B/v1/zzanc"
   code "[$L] the anchor is gone"                          404 -H "$BH" -X GET "$B/v1/zzanc"
   code "[$L] zzanc/{id}:x was removed with it"            404 -H "$BH" -X GET "$B/v1/zzanc/{id}:x/code"

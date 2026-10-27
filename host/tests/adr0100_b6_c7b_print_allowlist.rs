@@ -208,6 +208,24 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
+            "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
+            object_binding.as_str(),
+            if wasm_exec::policy_inheritance_from_env() { "on" } else { "off" },
+        )"#,
+        "D3 residual: ancestor-creation guard posture (on)",
+    ),
+    ("src/lib.rs", r#"println!("ancestor-creation guard: off (no authentication configured)")"#, "D3 residual: ancestor-creation guard posture (no auth)"),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "ancestor-creation guard: off ({} binding, policy inheritance off)",
+            object_binding.as_str()
+        )"#,
+        "D3 residual: ancestor-creation guard posture (inheritance off)",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
             "isolation: per-request worker process (ADR-0019){}",
             if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
         )"#,
@@ -871,7 +889,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 41, "the D3 residual is 32 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 44, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

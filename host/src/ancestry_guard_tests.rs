@@ -85,13 +85,19 @@ impl crate::secrets::SecretsBackend for Sink {
     }
 }
 
-/// IMPLEMENTER: arm the executor's copy of the switch here.
-#[allow(unused_variables)]
-fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {}
+/// Arm the executor's copy of the switch, as `serve()` does.
+fn arm_exec(exec: &mut WasmtimeExecutor, cfg: &Cfg) {
+    exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::from_config(
+        cfg.auth,
+        cfg.binding.is_coupled(),
+        cfg.inheritance,
+    ));
+}
 
-/// IMPLEMENTER: arm the state's copy of the switch here.
-#[allow(unused_variables)]
-fn arm_state(st: &mut AppState, cfg: &Cfg) {}
+/// Arm the state's copy of the switch, as `serve()` does.
+fn arm_state(st: &mut AppState, cfg: &Cfg) {
+    st.ancestry_guard = cfg.auth && (cfg.binding.is_coupled() || cfg.inheritance);
+}
 
 /// An auth-on (unless `cfg.auth` is false) host over `store` whose executor and state share ONE
 /// coordinator, with the JS tier, a secrets mount, and `RESTACT_ADMIN_REOWN=sub:op`.
@@ -677,4 +683,61 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
         let r = call(&st, "PATCH", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#).await;
         assert_claim(&r, &x, &format!("[{n}] an operator PATCH that dispatches to :set"));
     }
+}
+
+// ---- the operator signal's edge decision and the bootstrap degrade ---------------------------
+
+fn principal_of(sub: &str) -> crate::auth::Principal {
+    crate::auth::Principal { subject: Some(sub.to_string()), ..crate::auth::Principal::anonymous() }
+}
+
+/// The exemption is decided once at the edge, and only a direct, unscoped, undelegated request by an
+/// operator carrying the exact signal gets it.
+#[test]
+fn the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_signal() {
+    use crate::ancestry_guard::{operator_origin, CreateOrigin};
+    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::STRICT, None);
+    let mut signalled = axum::http::HeaderMap::new();
+    signalled.insert("x-restact-operator-exempt", "ancestor-claim".parse().expect("value"));
+    let mut other = axum::http::HeaderMap::new();
+    other.insert("x-restact-operator-exempt", "yes".parse().expect("value"));
+    let none = axum::http::HeaderMap::new();
+    let op = principal_of("op");
+    let exempt = CreateOrigin::Request { operator_exempt: true, signal_absent: false };
+    assert_eq!(operator_origin(&st, &signalled, &op, false), exempt, "the control: direct, unscoped, signalled");
+    // A sub-scoped credential is refused.
+    let mut scoped = principal_of("op");
+    scoped.sub_scope = Some(crate::auth::SubScope { prefix: "ws/".to_string(), read_only: false });
+    assert_eq!(operator_origin(&st, &signalled, &scoped, false), CreateOrigin::REQUEST, "a sub-scoped operator");
+    // A delegated request is refused.
+    assert_eq!(operator_origin(&st, &signalled, &op, true), CreateOrigin::REQUEST, "a delegated operator");
+    // The signal must be exact; an operator without it is told so; a non-operator is nobody special.
+    assert_eq!(
+        operator_origin(&st, &other, &op, false),
+        CreateOrigin::Request { operator_exempt: false, signal_absent: true }
+    );
+    assert_eq!(
+        operator_origin(&st, &none, &op, false),
+        CreateOrigin::Request { operator_exempt: false, signal_absent: true }
+    );
+    assert_eq!(operator_origin(&st, &signalled, &principal_of("bob"), false), CreateOrigin::REQUEST);
+}
+
+/// A guard refusal while bootstrapping a backing object prints a boot `warning:` and boot goes on.
+#[test]
+fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(
+        tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()),
+    );
+    let st = state(Arc::new(crate::store::MemStore::new()), Cfg::AUTO, None);
+    let t = tag();
+    seed(&st, &format!("{t}/bk/child"), Some("alice"));
+    crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
+    assert!(!exists(&st, &format!("{t}/bk")), "the refused backing object was not created");
+    let lines: Vec<String> = layer.events().iter().filter_map(|e| e.fields.get("message").cloned()).collect();
+    assert!(
+        lines.iter().any(|m| m.starts_with("warning:") && m.contains(&format!("{t}/bk"))),
+        "a boot warning names the object: {lines:?}"
+    );
 }
