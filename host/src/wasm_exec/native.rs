@@ -19,7 +19,7 @@ use super::*;
 
 /// Trusted execution context for a native verb. The verb body receives
 /// `&mut NativeCtx` and returns `Result<Vec<u8>, InvocationError>` — exactly the shape
-/// of the frozen `invoke(payload) -> result<payload, invocation-error>` export.
+/// of the 0.1.0 `invoke(payload) -> result<payload, invocation-error>` export.
 pub struct NativeCtx {
     inner: HostState,
     input: Vec<u8>,

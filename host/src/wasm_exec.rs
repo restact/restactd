@@ -83,7 +83,7 @@ pub(crate) use data::capture_store_fault;
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
 /// returns the verb's output payload or a structured `invocation-error` — exactly the
-/// shape of the frozen `invoke(payload) -> result<payload, invocation-error>` export,
+/// shape of the 0.1.0 `invoke(payload) -> result<payload, invocation-error>` export,
 /// so a native verb is indistinguishable from a wasm one at the boundary.
 pub type NativeHandler = std::sync::Arc<
     dyn Fn(&mut NativeCtx) -> std::result::Result<Vec<u8>, InvocationError> + Send + Sync,
@@ -2981,7 +2981,7 @@ fn invoke_core(
 
     // Script-backed verb (ADR-0024): the executable is the shared interpreter
     // component, so frame its stored source ahead of the request input — the
-    // frozen `invoke(payload)` then carries both. Done before the call-stack push
+    // 0.1.0 `invoke(payload)` then carries both. Done before the call-stack push
     // so a missing-source blob is a clean early return.
     let input = match &dv.source_sha256 {
         None => input,

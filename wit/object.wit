@@ -8,7 +8,7 @@ package rest-act:plugin@0.1.0;
 // previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
 // specified.
 //
-// Added as a NEW, separately-gated interface in the SAME package: the frozen
+// Added as a NEW, separately-gated interface in the SAME package: the existing
 // `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
 // in world.wit keep their contract, so already-compiled components keep linking (their
 // imports are untouched). Deny-by-default falls out for free: only a verb whose
@@ -155,7 +155,7 @@ interface object {
     /// object has no binary value or the caller may not read it (object-level read
     /// policy, same gate as `get`). Lets a verb transform stored media at read time
     /// (e.g. an `avatar:get` accessor) — the verb's OUTPUT is already binary, so no
-    /// write capability is needed. An ADDITIVE method on the frozen interface (the
+    /// write capability is needed. An ADDITIVE method on the existing interface (the
     /// `identity.groups` precedent); advertised as the `object-binary` feature.
     get-bytes: func() -> option<tuple<string, list<u8>>>;
 

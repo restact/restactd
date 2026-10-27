@@ -2,7 +2,7 @@
 //!
 //! A source-language verb's executable is the shared interpreter component, so
 //! the host frames the verb's stored source ahead of the request input into the
-//! single payload the runner's frozen `invoke(payload)` receives. These helpers
+//! single payload the runner's 0.1.0 `invoke(payload)` receives. These helpers
 //! pin that wire layout and the compile-only-validation budget; the host side of
 //! the cross-crate contract is unit-tested against the runner's mirror parser.
 

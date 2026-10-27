@@ -14,8 +14,8 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use restact::route::{CatalogEntry, drop_empty_segments, kind_for_route};
-use serde_json::{Value, json};
+use restact::route::{drop_empty_segments, kind_for_route, CatalogEntry};
+use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
 /// The most pages `ls objects` follows before it gives up on a server that never stops.
@@ -184,6 +184,8 @@ pub struct Ctx<'a> {
     pub client: &'a Client,
     pub json: bool,
     pub max_bytes: u64,
+    /// `--timeout` in seconds: the whole-request limit, and the idle limit of a stream.
+    pub timeout_secs: u64,
 }
 
 /// The name clap gives a `ValueEnum` variant, which is the word the server takes.
@@ -193,7 +195,7 @@ fn value_name<T: ValueEnum>(v: &T) -> String {
         .unwrap_or_default()
 }
 
-fn print_json(v: &Value) {
+pub(crate) fn print_json(v: &Value) {
     out(&format!("{}\n", json_text(v, true)));
 }
 
@@ -220,7 +222,7 @@ pub async fn read_discovery(client: &Client) -> Result<DiscoveryDoc, CliError> {
     discovery_doc(base, discovery_value(base, &reply.body)?)
 }
 
-fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
+pub(crate) fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
     if v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         Ok(())
     } else {
@@ -265,7 +267,7 @@ fn is_json(body: &[u8]) -> bool {
 
 /// 404 and 405 where the registry says absence is not proof (deploy, verb properties) mean the
 /// server does not support this: exit 3 with a hint.
-fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
+pub(crate) fn unsupported_on_absent(mut e: CliError, what: &str) -> CliError {
     if matches!(e.status, Some(404 | 405)) {
         e.exit = exit::UNSUPPORTED;
         e.message.push_str(&format!(" ({what})"));
@@ -622,7 +624,7 @@ async fn ls_verbs(cx: &Ctx<'_>, prefix: Option<&str>) -> Result<(), CliError> {
     Ok(())
 }
 
-fn unsupported(m: impl Into<String>) -> CliError {
+pub(crate) fn unsupported(m: impl Into<String>) -> CliError {
     CliError::new(exit::UNSUPPORTED, m)
 }
 
@@ -798,24 +800,40 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Refuse early when a confirmation could not be asked: the prompt goes to stderr and the answer
+/// comes from stdin, so both must be terminals. A piped `y` is not the user's consent.
+pub(crate) fn need_terminal(refusal: String) -> Result<(), CliError> {
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        Ok(())
+    } else {
+        Err(CliError::usage(refusal))
+    }
+}
+
+/// Ask `prompt` on the terminal; anything but `y` or `yes` is `declined`.
+pub(crate) fn ask(prompt: &str, declined: &str) -> Result<(), CliError> {
+    eprint!("{prompt} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().take(256).read_line(&mut line);
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(CliError::usage(declined))
+    }
+}
+
 pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
     let path = rm_url_path(&a.path).map_err(CliError::usage)?;
     if !a.yes {
-        // The prompt goes to stderr and the answer comes from stdin, so both must be terminals.
-        // A piped `y` is not the user's consent.
-        if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-            return Err(CliError::usage(format!(
-                "refusing to remove {} without confirmation: pass --yes when stdin is not a terminal",
-                sanitize_line(&a.path)
-            )));
-        }
-        eprint!("Remove {}? [y/N] ", sanitize_line(&a.path));
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().take(256).read_line(&mut line);
-        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Err(CliError::usage("not confirmed; nothing was removed"));
-        }
+        need_terminal(format!(
+            "refusing to remove {} without confirmation: pass --yes when stdin is not a terminal",
+            sanitize_line(&a.path)
+        ))?;
+        ask(
+            &format!("Remove {}?", sanitize_line(&a.path)),
+            "not confirmed; nothing was removed",
+        )?;
     }
     let reply = cx
         .client

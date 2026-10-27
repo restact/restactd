@@ -116,7 +116,7 @@ serve itself, or to pin a specific version); it is no longer the ONLY way to get
 ## (d) No standardized runtime authoring/binding documentation — OPEN
 
 **Wanted:** a REST:ACT-standard, host-agnostic reference for *how* to author a verb against the
-frozen `rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
+`rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
 grammar, the accepted source languages, the `obj`/`caller`/`compose`/`event` interfaces a
 component may import — so an agent (or a human) doesn't have to reverse-engineer it from a
 particular host's error messages, one 400/422 at a time (exactly the gap M5's own guide resource

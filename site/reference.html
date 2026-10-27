@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>REST:ACT · reference</title>
-  <meta name="description" content="The REST:ACT developer surface: the live discovery document, the protocol draft, the OpenAPI x-restact extension, the frozen WIT contract, the conformance suite, and the ADRs.">
+  <meta name="description" content="The REST:ACT developer surface: the live discovery document, the protocol draft, the OpenAPI x-restact extension, the WIT contract, the conformance suite, and the ADRs.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%20width='32'%20height='32'%3E%3Crect%20width='64'%20height='64'%20rx='14'%20fill='%230d1418'/%3E%3Cg%20transform='translate%28-6.347%20-1.554%29%20scale%281.198%29'%3E%3Cdefs%3E%3CclipPath%20id='rh'%20clipPathUnits='userSpaceOnUse'%3E%3Crect%20x='32'%20y='0'%20width='40'%20height='64'/%3E%3C/clipPath%3E%3C/defs%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2018%2033%29'%20fill='%232a3740'/%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2046%2033%29'%20fill='%232a3740'/%3E%3Crect%20x='21.757'%20y='17'%20width='20.485'%20height='4'%20fill='%232a9e93'/%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2015%29'%20fill='%232a9e93'/%3E%3Cg%20clip-path='url%28%23rh%29'%3E%3Crect%20x='21.757'%20y='17'%20width='20.485'%20height='4'%20fill='%231f7a72'/%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2015%29'%20fill='%231f7a72'/%3E%3C/g%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2011%29'%20fill='%2356d5c9'/%3E%3Crect%20x='21.757'%20y='35'%20width='20.485'%20height='4'%20fill='%232a9e93'/%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2033%29'%20fill='%232a9e93'/%3E%3Cg%20clip-path='url%28%23rh%29'%3E%3Crect%20x='21.757'%20y='35'%20width='20.485'%20height='4'%20fill='%231f7a72'/%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2033%29'%20fill='%231f7a72'/%3E%3C/g%3E%3Crect%20width='12'%20height='12'%20rx='3'%20transform='matrix%281%20.5%20-1%20.5%2032%2029%29'%20fill='%2356d5c9'/%3E%3C/g%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -37,7 +37,7 @@
       <h1 class="reveal d1">The protocol<br>surface.</h1>
       <p class="lede reveal d2">Everything an implementer needs in one place: the <em>live</em>
         discovery document this host is serving right now, the protocol draft, the OpenAPI
-        <code class="inline">x-restact</code> extension, the frozen WIT contract, and the conformance
+        <code class="inline">x-restact</code> extension, the WIT contract, and the conformance
         suite that defines &ldquo;compliant.&rdquo;</p>
     </div>
   </header>
@@ -84,7 +84,7 @@
     <div class="wrap">
       <h2><span class="num">03</span>OpenAPI <code class="inline">x-restact</code> extension</h2>
       <p class="section-lede">An OpenAPI 3.1 extension that lets an ordinary OpenAPI document carry the
-        machine-readable verb declarations REST:ACT needs — aligned field-for-field with the frozen
+        machine-readable verb declarations REST:ACT needs — aligned field-for-field with the
         WIT contract below. The live discovery document in §01 is an instance of its
         <code class="inline">info.x-restact</code> and <code class="inline">x-restact-verb</code>
         shapes.</p>
@@ -120,12 +120,12 @@
     </div>
   </section>
 
-  <!-- 04 — WIT contract (rendered live from the frozen world.wit). -->
+  <!-- 04 — WIT contract (rendered live from world.wit). -->
   <section id="wit">
     <div class="wrap">
       <h2><span class="num">04</span>The WIT contract</h2>
       <p class="section-lede">The package <code class="inline">rest-act:plugin@0.1.0</code> is the
-        single source of truth shared by the host and every guest SDK — <strong>frozen at 0.1.0</strong>.
+        single source of truth shared by the host and every guest SDK — <strong>version 0.1.0</strong>.
         A verb targets exactly one world, and the world it targets <em>is</em> its capability manifest.</p>
       <div class="duo">
         <div class="card fn">
@@ -143,10 +143,10 @@
         </div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:24px 0 8px;">
-        <label style="margin:0;">wit/world.wit · the frozen contract</label>
+        <label style="margin:0;">wit/world.wit · the contract</label>
         <button class="btn ghost" data-copy="wit-src" style="padding:7px 13px;font-size:12px;">copy</button>
       </div>
-      <pre><code id="wit-src">loading the frozen contract…</code></pre>
+      <pre><code id="wit-src">loading the contract…</code></pre>
       <p class="section-lede" style="margin-top:6px;">Inspect it yourself with
         <code class="inline">wasm-tools component wit wit/</code>. New capabilities arrive as separate,
         individually-gated worlds so a verb's world stays an exact, auditable manifest.</p>
