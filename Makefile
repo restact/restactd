@@ -213,6 +213,7 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 	./scripts/ci/test-classify-changes.sh
 	./scripts/ci/test-classify-jobs.sh
 	./scripts/ci/test-pr-draft.sh
+	./scripts/ci/test-last-green-main.sh
 
 .PHONY: ci-workdir-test
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)

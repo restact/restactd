@@ -85,3 +85,15 @@ fn the_hop_limit_wins_over_a_downgrade() {
         RedirectDecision::Error(_)
     ));
 }
+
+#[test]
+fn http_to_https_is_a_named_error() {
+    let seen = chain(&["http://a.example/1"]);
+    match redirect_decision(&seen, &u("https://a.example/2")) {
+        RedirectDecision::Error(m) => {
+            assert!(m.contains("https://a.example"), "{m}");
+            assert!(m.contains("configure the https URL"), "{m}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+}

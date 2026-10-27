@@ -4,7 +4,10 @@
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites' host-tests
 # step + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
 # `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
-#   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a DRAFT PR is never
+#   classify       arc-light   decides `heavy`: manual runs and pushes to other refs are always heavy, a push to main is
+#                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
+#                              of the newest successful main push run (scripts/ci/last-green-main.sh,
+#                              restact#675; no such run, or one that is not an ancestor of HEAD, is heavy), a DRAFT PR is never
 #                              heavy (heavy CI starts at ready_for_review), and a ready PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
 #                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
@@ -16,7 +19,7 @@
 #                              runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
-#                              use of shared_state); push, manual runs and any classify failure run all
+#                              use of shared_state); a heavy push, manual runs and any classify failure run all
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the OpenAPI x-restact validator, the playground
@@ -71,6 +74,8 @@ permissions:
 # A new push to a PR branch cancels that branch's in-flight run. A main run always finishes
 # (Chris, 2026-10-27): a merge waits behind it, and a newer merge replaces the waiting run, so
 # every merge's code is checked by a completed run, at a cost of at most one extra run per burst.
+# The docs-only skip for main stays true to that: classify diffs against the last SUCCESSFUL main run,
+# so a replaced run's code is still covered by whichever later run is heavy (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -94,6 +99,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read   # last-green-main.sh lists this workflow's runs
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
       otel: ${{ steps.c.outputs.otel }}
@@ -103,17 +109,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}   # 0 (full history) for a PR, whose diff needs the merge base; `&& 0 ||` would always yield 1, since 0 is falsy
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && 1 || 0 }}   # 0 (full history) for a PR (merge base) and a push (so the last-green base commit is present); `&& 0 ||` would always yield 1, since 0 is falsy
       - id: c
         shell: bash
         env:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_AFTER: ${{ github.sha }}
+          REF: ${{ github.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        # The decision (push / manual / failed diff => heavy; draft PR => nothing heavy) lives in the
+        # The decision (manual / other-ref push / no usable last-green base / failed diff => heavy; docs-only push to
+        # main or draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
         # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
@@ -121,7 +130,10 @@ jobs:
         run: |
           DRAFT=false
           if [ "$EVENT" = pull_request ]; then DRAFT="$(scripts/ci/pr-draft.sh "$PR_NUMBER")"; fi
-          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" | tee -a "$GITHUB_OUTPUT"
+          # A push diffs the last SUCCESSFUL main run's head..HEAD, never `before` (restact#675): a docs-only
+          # merge replacing a queued code merge must not hide that code from every heavy run. No base => heavy.
+          if [ "$EVENT" = push ]; then BASE_SHA="$(scripts/ci/last-green-main.sh)"; HEAD_SHA="$PUSH_AFTER"; fi
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
@@ -655,7 +667,8 @@ jobs:
         # `http_tests::hook_` is the 12 hook cases (restact#440): the hook_*_pg ones skip without the
         # URL and fail under REQUIRE_PG.
         # `link_at_deploy` runs the deploy-time link checks on the PostgreSQL store too (restact#625).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_ link_at_deploy
+        # `object_count_tests` runs the per-owner object-count cap over the host's write sites on PostgreSQL too (restact#391).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component

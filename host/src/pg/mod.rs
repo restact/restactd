@@ -263,12 +263,18 @@ pub struct PgBackends {
 
 /// Connect the PostgreSQL backend (running migrations once) and build all the backends
 /// over the shared connection backend. Also starts the background prune loop.
+#[cfg(test)]
 pub fn connect(url: &str) -> io::Result<PgBackends> {
+    connect_with_object_cap(url, None)
+}
+
+/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap).
+pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
     Ok(PgBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())),
         shared: Arc::new(PgSharedState::new(backend.clone())),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
@@ -294,10 +300,10 @@ pub struct PgWorkerBackends {
 /// cluster-wide against the parent's data-plane writes through the same advisory locks
 /// — strictly better than the FsStore worker's per-process locks. Skips migrations
 /// (the parent applied them) and starts no prune loop / LISTEN loop.
-pub fn connect_worker(url: &str) -> io::Result<PgWorkerBackends> {
+pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
     })
 }

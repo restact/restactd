@@ -110,9 +110,9 @@ impl Client {
         if restact::host::bypasses_ambient_proxy(base) {
             stream_builder = stream_builder.no_proxy();
         }
+        let https = !restact::host::bypasses_ambient_proxy(base);
         let build = |b: reqwest::ClientBuilder| {
-            b.build()
-                .map_err(|e| CliError::usage(format!("cannot build the HTTP client: {e}")))
+            restact::host::build_client(b, https).map_err(|e| CliError::usage(format!("{e}")))
         };
         let http = build(builder)?;
         let stream_http = build(stream_builder)?;

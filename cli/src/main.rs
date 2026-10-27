@@ -217,7 +217,67 @@ fn is_mcp_invocation() -> bool {
     false
 }
 
+/// The message a `--json` usage error carries: clap's whole text minus the `error: ` prefix and the
+/// trailing usage block and help hint (always the LAST `\n\nUsage:`, so a user-supplied value that
+/// contains that text is kept). A missing subcommand, which clap answers with the command's help,
+/// is rewritten to say what is missing.
+fn usage_message(e: &clap::Error, msg: &str) -> String {
+    use clap::error::ErrorKind;
+    if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        let path: Vec<&str> = msg
+            .lines()
+            .find_map(|l| l.strip_prefix("Usage: "))
+            .map(|u| u.split_whitespace().take_while(|t| !t.starts_with(['[', '<'])).collect())
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        let mut in_cmds = false;
+        for l in msg.lines() {
+            if l == "Commands:" {
+                in_cmds = true;
+            } else if in_cmds {
+                match l.strip_prefix("  ").and_then(|r| r.split_whitespace().next()) {
+                    Some(n) if n != "help" && !l.starts_with("   ") => names.push(n),
+                    _ if l.trim().is_empty() => break,
+                    _ => {}
+                }
+            }
+        }
+        if !path.is_empty() && !names.is_empty() {
+            return format!("`{}` requires a subcommand: {}", path.join(" "), names.join(", "));
+        }
+    }
+    let body = msg.strip_prefix("error: ").unwrap_or(msg);
+    if e.kind() == ErrorKind::MissingSubcommand {
+        // The same wording when extra flags keep clap from answering with the command's help.
+        let path = body.strip_prefix('\'').and_then(|r| r.split_once('\'')).map(|(p, _)| p);
+        let names: Vec<&str> = body
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("[subcommands: ")?.strip_suffix(']'))
+            .map(|l| l.split(", ").filter(|n| *n != "help").collect())
+            .unwrap_or_default();
+        if let (Some(path), false) = (path, names.is_empty()) {
+            return format!("`{path}` requires a subcommand: {}", names.join(", "));
+        }
+    }
+    // Strip only clap's own trailer: the help hint is one line, and the usage block is the text
+    // clap itself holds for this error, so a value containing either phrase is left whole.
+    let body = match body.rfind("\n\nFor more information") {
+        Some(i) if !body[i + 2..].trim_end().contains('\n') => &body[..i],
+        _ => body,
+    };
+    let body = match e.get(clap::error::ContextKind::Usage) {
+        Some(clap::error::ContextValue::StyledStr(u)) => {
+            let usage = u.to_string();
+            body.strip_suffix(usage.trim_end()).map_or(body, |b| b.trim_end_matches('\n'))
+        }
+        _ => body,
+    };
+    let body = body.trim();
+    if body.is_empty() { "usage error".to_string() } else { body.to_string() }
+}
+
 fn main() -> ExitCode {
+    restact::host::ensure_tls_provider();
     let cli = match Cli::try_parse_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => {
@@ -227,8 +287,7 @@ fn main() -> ExitCode {
                 {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
-                    let first = msg.lines().next().unwrap_or("usage error");
-                    let err = CliError::usage(first.trim_start_matches("error: ").to_string());
+                    let err = CliError::usage(usage_message(&e, &msg));
                     out(&format!("{}\n", json_text(&err.envelope(), true)));
                 } else {
                     eprint!("{}", e.render());

@@ -605,7 +605,19 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
              host may still be working on it",
             timeout.after.as_secs()
         ),
-        None => err.to_string(),
+        None => {
+            // The wrapped causes (a refused redirect, a TLS failure) are what tell the user
+            // what to change; the top-level reqwest message alone does not.
+            let mut text = err.to_string();
+            for cause in err.chain().skip(1) {
+                let c = cause.to_string();
+                if !text.contains(&c) {
+                    text.push_str(": ");
+                    text.push_str(&c);
+                }
+            }
+            text
+        }
     }
 }
 
