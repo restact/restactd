@@ -222,8 +222,11 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   `?after=<id>`) to replay only events after it. A subscriber that falls behind receives a `gap` event
   whose data is `{"$publisher":{"kind":"host"},"missed":<n>}`, signalling it should reconnect. A resume
   whose `Last-Event-ID` is older than the oldest retained event of the topic (evicted by the event-count,
-  per-topic byte or across-topic byte bound) starts with the same `gap`, `missed` counting the evicted events
-  after the cursor (an upper bound when many have been evicted, when the topic was dropped and recreated meanwhile, or when the PostgreSQL log pruned rows after the cursor). A fresh subscribe gets none, and a host that
+  per-topic byte or across-topic byte bound, or trimmed from the PostgreSQL log) starts with the same `gap`,
+  `missed` counting the evicted events after the cursor (an upper bound when many have been evicted or when
+  the topic was dropped and recreated meanwhile). On PostgreSQL `missed` is absent when a replay query
+  failed and the count is unknown, and a clean reset also gives a stale cursor a `gap`. A `gap` frame carries
+  no `id:` line, so it never moves the client's `Last-Event-ID`. A fresh subscribe gets none, and a host that
   has restarted without the durable log has no memory of what it dropped, so it sends none either.
 - **Publisher stamp:** every frame's `data` is a JSON object carrying a `$publisher` member. It is
   `{"kind":"host"}` for an event the server publishes (data-plane lifecycle events, checkpoint events)
