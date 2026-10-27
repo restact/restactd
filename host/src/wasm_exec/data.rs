@@ -8469,6 +8469,37 @@ mod tests {
         assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
     }
 
+    /// The ancestor-creation guard's commit-time refusal (restact#292) discards the whole
+    /// invocation: the `@shared` scope's buffered writes do not merge either, so a caller who
+    /// gets the `409` finds nothing of the invocation stored.
+    #[test]
+    fn a_commit_time_claim_leaves_the_shared_scope_unmerged() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_ancestry_guard(crate::ancestry_guard::AncestryGuard::Objects);
+        put_protected(&exec, "m1/1/c", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with(
+            "carol",
+            vec![
+                acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public),
+                acl_pdef("sp", PropScope::Shared, Subject::Public, Subject::Public),
+            ],
+        );
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.instance_attrs.insert("ip".into(), "i".into());
+        d.wrote_instance.insert("ip".into());
+        d.shared_attrs.insert("sp".into(), "s".into());
+        d.wrote_shared.insert("sp".into());
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        assert!(
+            matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
+            "the commit's creation is refused: {r:?}"
+        );
+        assert!(exec.ctx.store.get_attrs("m1/1").expect("attrs").is_empty(), "the refused create stored nothing");
+        let shared = exec.ctx.store.get_attrs("@shared/m1/1").unwrap_or_default();
+        assert!(!shared.contains_key("sp"), "the shared write must not merge after a claim: {shared:?}");
+    }
+
     /// RED (#450): the same race under `RESTACT_CONSISTENCY=atomic-invocation`:
     /// `persist_atomic`'s shared Pending never runs the caps, so the oversize shared
     /// state is committed.

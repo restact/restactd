@@ -50,12 +50,15 @@ impl AncestryGuard {
         }
     }
 
-    /// The worker's side. Unset reads as off; an unrecognised value fails closed (the strictest).
-    pub(crate) fn from_env_value(v: Option<&str>) -> AncestryGuard {
+    /// The worker's side, the only place the variable is read. A worker the parent did not hand a
+    /// value is a broken spawn, and it refuses to start; an unrecognised value fails closed (the
+    /// strictest).
+    pub(crate) fn for_worker(v: Option<&str>) -> Result<AncestryGuard, String> {
         match v {
-            None | Some("off") => AncestryGuard::Off,
-            Some("objects") => AncestryGuard::Objects,
-            Some(_) => AncestryGuard::ObjectsAndDefinitions,
+            None => Err("worker refused to start: RESTACT_ANCESTRY_GUARD is not set (the parent hands it to every isolation worker)".to_string()),
+            Some("off") => Ok(AncestryGuard::Off),
+            Some("objects") => Ok(AncestryGuard::Objects),
+            Some(_) => Ok(AncestryGuard::ObjectsAndDefinitions),
         }
     }
 }
@@ -125,9 +128,9 @@ mod tests {
     #[test]
     fn the_worker_value_round_trips_and_fails_closed() {
         for g in [AncestryGuard::Off, AncestryGuard::Objects, AncestryGuard::ObjectsAndDefinitions] {
-            assert_eq!(AncestryGuard::from_env_value(Some(g.as_env())), g);
+            assert_eq!(AncestryGuard::for_worker(Some(g.as_env())), Ok(g));
         }
-        assert_eq!(AncestryGuard::from_env_value(None), AncestryGuard::Off);
-        assert_eq!(AncestryGuard::from_env_value(Some("garbage")), AncestryGuard::ObjectsAndDefinitions);
+        assert!(AncestryGuard::for_worker(None).is_err(), "a worker without the value refuses to start");
+        assert_eq!(AncestryGuard::for_worker(Some("garbage")), Ok(AncestryGuard::ObjectsAndDefinitions));
     }
 }

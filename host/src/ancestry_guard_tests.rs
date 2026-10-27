@@ -741,3 +741,174 @@ fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
         "a boot warning names the object: {lines:?}"
     );
 }
+
+// ---- the signal is honoured only on a direct, full-authority request (HTTP wiring) ------------
+
+async fn put_with_bearer(st: &Arc<AppState>, bearer: &str, path: &str) -> R {
+    let b = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{path}"))
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(SIGNAL.0, SIGNAL.1);
+    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(r#"{"k":"v"}"#)).expect("request")).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    R { status, text, json }
+}
+
+/// A delegated token for operator `op`, acted on by `actor`, over a stored write-capable grant;
+/// `None` on a store without grant support.
+fn delegated_op_token(st: &Arc<AppState>, op: &str, actor: &str) -> Option<String> {
+    let mut g = crate::grants_tests::rec(op, actor);
+    g.read_only = false;
+    if st.store.put_grant(&g).is_err() {
+        return None;
+    }
+    crate::grants_tests::mark_exchanged(&st.store, &g.id);
+    let now = crate::store::now_unix();
+    Some(crate::auth::mint_hs256(
+        &serde_json::json!({"sub": op, "aud": "restact-delegated", "act": {"sub": actor}, "grant": g.id, "iat": now, "exp": now + 600}),
+        SECRET,
+    ))
+}
+
+/// A delegated token and a path-scoped sub-token naming an operator get no exemption even with
+/// the signal: the refusal is the same as for anyone.
+#[tokio::test]
+async fn a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_signal() {
+    for cfg in [Cfg::INHERIT, Cfg::STRICT] {
+        for b in backends() {
+            let n = b.name;
+            let st = state(b.store.clone(), cfg, None);
+            let t = tag();
+            seed(&st, &format!("{t}/d/c"), Some("alice"));
+            seed(&st, &format!("{t}/s/c"), Some("alice"));
+            // Control: the operator's own full bearer with the signal is exempt.
+            let r = put_with_bearer(&st, &token("op"), &format!("{t}/ctl")).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: no foreign descendant: {}", r.text);
+            seed(&st, &format!("{t}/e/c"), Some("alice"));
+            let r = put_with_bearer(&st, &token("op"), &format!("{t}/e")).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: the operator with the signal is exempt: {}", r.text);
+
+            if let Some(dt) = delegated_op_token(&st, "op", "bob") {
+                let x = format!("{t}/d");
+                let r = put_with_bearer(&st, &dt, &x).await;
+                assert_claim(&r, &x, &format!("[{n}] a delegated operator token with the signal"));
+                assert!(!exists(&st, &x), "[{n}] nothing stored");
+            }
+            let sub = crate::grants_tests::token_with("op", serde_json::json!({"aud": "restact-subtoken", "prefix": t}));
+            let x = format!("{t}/s");
+            let r = put_with_bearer(&st, &sub, &x).await;
+            assert!(!r.status.is_success(), "[{n}] a sub-scoped operator token with the signal: {} {}", r.status, r.text);
+            assert!(!exists(&st, &x), "[{n}] nothing stored");
+        }
+    }
+}
+
+/// An operator's exempt direct create fires its `onCreate` hook; the hook's own create above a
+/// foreign descendant is refused: the hook is a verb frame and carries no exemption.
+#[tokio::test]
+async fn a_hook_fired_by_an_exempt_create_is_not_itself_exempt() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
+        let t = tag();
+        let (sa, mk) = (format!("{t}/sa"), format!("{t}/mk"));
+        seed(&st, &format!("{sa}/c"), Some("alice"));
+        let hook = format!(
+            r#"function invoke(i){{ var r = "none"; try {{ obj.setAt("{sa}","k","v"); r = "no-error"; }} catch(e) {{ r = String(e && e.message).indexOf("ancestor-claim") >= 0 ? "claim" : "other"; }} obj.setAt("{mk}","r",r); return "ok"; }}"#
+        );
+        let r = deploy_js(&st, "carol", &format!("verb={t}/{{id}}:onCreate&kind=action"), &hook).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        // The operator's own create is exempt (alice owns something below it).
+        let x = format!("{t}/x");
+        seed(&st, &format!("{x}/c"), Some("alice"));
+        let r = call(&st, "PUT", &format!("/v1/{x}"), Some("op"), &[SIGNAL], Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] the exempt create: {}", r.text);
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen = st.store.get_attrs(&mk).expect("get_attrs").get("r").cloned().unwrap_or_default();
+            if !seen.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, "claim", "[{n}] the hook ran (else this is vacuous) and its create was refused");
+        assert!(!exists(&st, &sa), "[{n}] the hook's refused create stored nothing");
+    }
+}
+
+// ---- the operator log lines --------------------------------------------------------------------
+
+fn capture_lines() -> (crate::telemetry::test_capture::CaptureLayer, tracing::subscriber::DefaultGuard) {
+    let layer = crate::telemetry::test_capture::CaptureLayer::new();
+    let g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+    (layer, g)
+}
+
+fn claim_lines(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String> {
+    layer
+        .events()
+        .iter()
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.starts_with("ancestor-claim: refused create of"))
+        .collect()
+}
+
+/// A walk that reaches its check limit refuses, and the operator line says so.
+#[test]
+fn the_check_limit_refusal_logs_the_bound() {
+    for b in backends() {
+        let n = b.name;
+        let fs = crate::fault_store_tests::FaultStore::new(b.store.clone());
+        let st = state(fs.clone(), Cfg::AUTO, None);
+        let t = tag();
+        fs.force_probe_bound();
+        let (layer, _g) = capture_lines();
+        crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
+        assert!(!exists(&st, &format!("{t}/bk")), "[{n}] the refused backing object was not created");
+        let lines = claim_lines(&layer);
+        assert!(lines.iter().any(|m| m.contains("check limit reached") && m.contains(&format!("{t}/bk"))), "[{n}] {lines:?}");
+    }
+}
+
+/// An ownerless descendant is foreign, and the line says the owner is `(none)`.
+#[test]
+fn an_ownerless_descendant_logs_none_as_its_owner() {
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::AUTO, None);
+        let t = tag();
+        seed(&st, &format!("{t}/bk/child"), None);
+        let (layer, _g) = capture_lines();
+        crate::bootstrap::ensure_backing_object(&st, &format!("{t}/bk:act"));
+        let lines = claim_lines(&layer);
+        assert!(
+            lines.iter().any(|m| m.contains("first foreign object") && m.contains(&format!("{t}/bk/child")) && m.contains("owned by (none)")),
+            "[{n}] {lines:?}"
+        );
+    }
+}
+
+/// A foreign definition refuses, and the line names the `definition` kind.
+#[tokio::test]
+async fn a_foreign_definition_logs_the_definition_kind() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let x = format!("{t}/p");
+        let before = state(b.store.clone(), Cfg { binding: ObjectBinding::Implicit, inheritance: false, atomic: false, auth: true }, Some(&runner));
+        let r = deploy_js(&before, "alice", &format!("verb={x}/{{id}}:v&kind=action&exec=public"), BOUND_SET).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
+        let st = state(b.store.clone(), Cfg::AUTO, Some(&runner));
+        let (layer, _g) = capture_lines();
+        crate::bootstrap::ensure_backing_object(&st, &format!("{x}:act"));
+        let lines = claim_lines(&layer);
+        assert!(lines.iter().any(|m| m.contains("first foreign definition")), "[{n}] {lines:?}");
+    }
+}

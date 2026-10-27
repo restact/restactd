@@ -1233,7 +1233,8 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         Ok(())
         });
     }
-    if !d.wrote_shared.is_empty() {
+    // A refused creation discards the whole invocation, shared scope included.
+    if claim.is_none() && !d.wrote_shared.is_empty() {
         let key = format!("@shared/{}", d.def_path);
         merge(&key, &d.wrote_shared, &d.shared_attrs);
     }

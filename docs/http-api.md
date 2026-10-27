@@ -474,7 +474,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `404` | no such verb/property/resolution |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
-| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), or a concurrent management write |
+| `409` | conflict: an `Idempotency-Key` request whose first execution is still running, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), a create above another principal's object or verb definition (`ancestor-claim`, when the host advertises `ancestor-creation-guard`), or a concurrent management write |
 | `412` | precondition (`If-Match` / `If-None-Match`) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |

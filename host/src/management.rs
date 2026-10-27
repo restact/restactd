@@ -372,8 +372,7 @@ fn absent_object_decision(binding: crate::policy::ObjectBinding, obj: String) ->
             code: "object-binding",
             detail: format!(
                 "object '{obj}' does not exist; create it (PUT /v1/{obj}) before \
-                 deploying a verb on it (strict object-binding); creating it is refused \
-                 (ancestor-claim) when it lies above an object or verb another principal owns"
+                 deploying a verb on it (strict object-binding)"
             ),
         },
         crate::policy::ObjectBinding::AutoCreate => GateDecision::AutoCreate(obj),
