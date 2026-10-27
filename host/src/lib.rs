@@ -1822,6 +1822,7 @@ async fn serve(
         checkpoint_policy,
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(
@@ -1901,6 +1902,7 @@ async fn serve(
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
     let state_host_configured = state.host_allowlist.is_configured();
+    let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -1963,7 +1965,11 @@ async fn serve(
                         )
                     }
                 });
-                let resp = if events_on && is_sse_subscribe(&req) {
+                // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
+                // should get the real result; the body deadline above still applies.
+                let exempt_checkpoint = req.method() == axum::http::Method::POST
+                    && req.uri().path() == "/admin/checkpoint";
+                let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -2061,6 +2067,8 @@ async fn serve(
         }
     })
         .await?;
+    // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits.
+    admin_lock_for_shutdown.wait_idle(std::time::Duration::from_secs(120)).await;
     println!("shutdown complete");
     Ok(())
 }

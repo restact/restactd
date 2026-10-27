@@ -215,3 +215,49 @@ fn control_parked_checkpoint_without_a_reset_verifies() {
     let (code, err) = restore_into_fresh_dir(&only_snapshot(ckpt.path()));
     assert_eq!(code, 0, "{err}");
 }
+
+/// D5, the other order: a checkpoint that finds a reset running is refused 409 `conflict` naming
+/// the reset, and the reset still completes. `RESTACT_TEST_RESET_PAUSE_DIR` parks the reset after
+/// it took the lock (same debug-only hook shape as the checkpoint one).
+fn checkpoint_during_reset(backend: &[(&str, &str)]) {
+    let data = private_tempdir::private_tempdir();
+    let ckpt = private_tempdir::private_tempdir();
+    let pause = private_tempdir::private_tempdir();
+    let rpause = private_tempdir::private_tempdir();
+    // Releasing the checkpoint hook up front: this test never parks a checkpoint.
+    std::fs::write(pause.path().join("release"), b"").unwrap();
+    let rp = rpause.path().to_str().unwrap().to_string();
+    let mut env: Vec<(&str, &str)> = backend.to_vec();
+    env.push(("RESTACT_TEST_RESET_PAUSE_DIR", &rp));
+    let h = boot(data.path(), ckpt.path(), pause.path(), &env);
+    seed_blob(&h);
+
+    let base = h.base.clone();
+    let reset = std::thread::spawn(move || send(&base, "POST", "/admin/reset", "application/json", b"{}"));
+    let reached = rpause.path().join("reached");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !reached.exists() {
+        assert!(Instant::now() < end, "the reset never reached its pause\n{}", text(&h.stderr));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (st, body) = send(&h.base, "POST", "/admin/checkpoint", "application/json", b"{}");
+    std::fs::write(rpause.path().join("release"), b"").unwrap();
+    let (rst, rbody) = reset.join().unwrap();
+
+    assert_eq!(st, 409, "checkpoint during a reset: {body}");
+    assert!(body.contains("conflict"), "{body}");
+    assert!(body.to_lowercase().contains("reset"), "the detail names the reset: {body}");
+    assert_eq!(rst, 200, "the reset finishes: {rbody}");
+    let snaps = std::fs::read_dir(ckpt.path()).unwrap().flatten().count();
+    assert_eq!(snaps, 0, "the refused checkpoint left nothing behind");
+}
+
+#[test]
+fn checkpoint_during_a_reset_is_refused_inprocess() {
+    checkpoint_during_reset(INPROC);
+}
+
+#[test]
+fn checkpoint_during_a_reset_is_refused_process_isolation() {
+    checkpoint_during_reset(PROCESS);
+}

@@ -83,6 +83,19 @@ pub(crate) async fn admin_reset(
             ROUTE,
         );
     }
+    // ADR-0125 D5: one admin operation at a time, taken before the quiesce so a refused reset
+    // never drains the wasm permits. The guard moves into the wipe task below.
+    let guard = match state.admin_lock.try_acquire("reset") {
+        Ok(g) => g,
+        Err(op) => {
+            return problem(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("a {op} is in progress; retry when it finishes"),
+                ROUTE,
+            )
+        }
+    };
     // Best-effort quiesce: hold the entire wasm in-flight budget so running
     // invocations drain before the wipe (new ones 404 the moment the registry
     // clears). Skipped when the cap is unbounded; a timeout proceeds anyway.
@@ -103,16 +116,17 @@ pub(crate) async fn admin_reset(
     // The wipe + reseed do synchronous store I/O — run them off the reactor.
     let st = state.clone();
     let wiped = tokio::task::spawn_blocking(move || {
+        crate::store::test_pause("RESTACT_TEST_RESET_PAUSE_DIR");
         st.exec.reset()?;
         // RegState may hold a store handle distinct from the executor's (the
         // test harness does); clear it through its own handle — idempotent with
         // the executor's wipe when they share one store.
         st.regs.clear();
-        Ok::<(), crate::wasm_exec::InvokeError>(())
+        Ok::<_, crate::wasm_exec::InvokeError>(guard)
     })
     .await;
-    match wiped {
-        Ok(Ok(())) => {}
+    let guard = match wiped {
+        Ok(Ok(g)) => g,
         Ok(Err(e)) => {
             // A partial wipe is possible here; the operator retries or restarts.
             return problem(
@@ -130,15 +144,18 @@ pub(crate) async fn admin_reset(
                 ROUTE,
             )
         }
-    }
+    };
     // Fresh idempotency cache + operations table behind the SharedState seam (both
     // attacker-influenced; entries vanishing mid-flight is already tolerated by
     // their consumers). The op COUNTER survives so async op ids stay unique.
     state.shared.reset();
     // Reseed: the exact startup sequence (idempotent, best-effort).
     let st = state.clone();
-    if let Err(join) =
-        tokio::task::spawn_blocking(move || crate::bootstrap::bootstrap_all(&st)).await
+    if let Err(join) = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        crate::bootstrap::bootstrap_all(&st)
+    })
+    .await
     {
         return problem(
             StatusCode::INTERNAL_SERVER_ERROR,

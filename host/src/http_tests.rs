@@ -156,6 +156,7 @@ pub(crate) fn mk_state_bound(
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         // Operator OpenAPI base (ADR-0055): off by default; tests that need a
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
@@ -603,6 +604,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -11103,6 +11105,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -13467,6 +13470,23 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
         .body(Body::empty())
         .unwrap();
     assert_eq!(status_only(&open, shared).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn checkpoint_is_refused_while_the_admin_lock_is_held() {
+    // ADR-0125 D5: the interval loop and the endpoint both go through run_checkpoint, so a
+    // held lock turns either into `Busy` naming the operation in progress.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
+    let held = st.admin_lock.try_acquire("reset").unwrap();
+    match crate::checkpoint::run_checkpoint(&st, "interval").await {
+        Err(crate::checkpoint::CheckpointError::Busy("reset")) => {}
+        other => panic!("expected Busy(reset), got {other:?}"),
+    }
+    assert!(st.admin_lock.try_acquire("checkpoint").is_err(), "two operations never overlap");
+    drop(held);
+    crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+    assert!(st.admin_lock.try_acquire("reset").is_ok(), "the lock is released after a checkpoint");
 }
 
 #[tokio::test]

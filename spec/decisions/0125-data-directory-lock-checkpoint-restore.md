@@ -9,9 +9,8 @@ summary: >-
 ---
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
-Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Not implemented
-yet: the lock is restact#508, and the commands and the admin-operation lock are restact#522 and
-restact#551. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line (argv
+Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. The admin-operation
+lock (D5, restact#551) is built; the data-directory lock is restact#508 and the commands are restact#522. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line (argv
 rules, the version line, `healthcheck`, `token mint`, `audit ancestry`). Amends ADR-0048 (the live
 copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it is
 written; D2, D5) and ADR-0047 (a reset is refused while a checkpoint runs; D5). No feature token and
@@ -173,7 +172,7 @@ The live copy order (amends ADR-0048 D2): `FsStore::checkpoint` copies the index
 (`deployments.json`, `objects.json`, `registrations.json`, `grants.json`, `format.json`), then
 `state/`, then `blobs/`. Blobs are write-once outside `POST /admin/reset`, and every writer stores
 a blob before the record that names it, so each blob a copied record names is on disk before the
-blob copy starts. With D5 keeping resets out, every live snapshot is reference-closed, and the
+blob copy starts. With D5 keeping resets out (built), every live snapshot is reference-closed, and the
 verifier checks it. ADR-0048's crash-stop semantics are otherwise unchanged.
 
 A snapshot gets its name only when it is whole (amends ADR-0048 D3). Every copy, live or offline,
@@ -394,8 +393,9 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   reference-closed, not a transaction across artifacts. A write that lands mid-copy can appear in
   the object index but not in `state/`, or the reverse (restact#223). The offline path has no such
   gap.
-- restact#551 stays open until D5 lands with the checkpoint and restore commands (restact#522),
-  which closes it.
+- D5 is built: the lock, the 409 in both orders, the interval skip, the detached checkpoint task,
+  the `/admin/checkpoint` deadline exemption and the shutdown wait (restact#551). One gap: the
+  interval loop is not stopped at shutdown; it dies with the runtime once the checkpoint wait ends.
 - Two hosts that share one `RESTACT_CHECKPOINT_DIR` remove each other's `.partial-*` directories at
   boot and prune each other's snapshots; the storage guide gives each host its own.
 

@@ -52,6 +52,7 @@ pub(crate) fn checkpoint_interval_configured() -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug)]
 pub(crate) struct SnapshotInfo {
     pub(crate) name: String,
     pub(crate) duration_ms: u128,
@@ -79,20 +80,49 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
         tick.tick().await; // the first tick fires immediately — skip it
         loop {
             tick.tick().await;
-            // Failures are already announced on @host/checkpoint; keep looping.
-            let _ = run_checkpoint(&state, "interval").await;
+            // Failures are already announced on @host/checkpoint; keep looping. A tick that finds
+            // another admin operation running is skipped (ADR-0125 D5).
+            if let Err(CheckpointError::Busy(op)) = run_checkpoint(&state, "interval").await {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "interval checkpoint skipped: a {op} is in progress (ADR-0125 D5)"
+                );
+            }
         }
     });
+}
+
+/// Why a checkpoint did not produce a snapshot.
+#[derive(Debug)]
+pub(crate) enum CheckpointError {
+    /// Another admin operation (`checkpoint` or `reset`) holds the lock (ADR-0125 D5).
+    Busy(&'static str),
+    Failed(String),
 }
 
 /// Run one checkpoint: announce `checkpoint-started`, copy the store off the
 /// reactor, stamp the snapshot with `CHECKPOINT.json`, prune old snapshots,
 /// announce `checkpoint-finished{ok}` — failures are announced too (the world
 /// hears a failed save, the `$checkpoint_finished(success)` contract).
+///
+/// It takes the admin-operation lock (ADR-0125 D5) or returns [`CheckpointError::Busy`], and the
+/// copy runs in a detached task that owns the lock, so a caller that goes away leaves a complete,
+/// announced snapshot behind.
 pub(crate) async fn run_checkpoint(
     state: &Arc<AppState>,
     reason: &str,
-) -> Result<SnapshotInfo, String> {
+) -> Result<SnapshotInfo, CheckpointError> {
+    let guard = state.admin_lock.try_acquire("checkpoint").map_err(CheckpointError::Busy)?;
+    let (st, why) = (state.clone(), reason.to_string());
+    tokio::spawn(async move {
+        let _guard = guard;
+        checkpoint_locked(&st, &why).await
+    })
+    .await
+    .map_err(|e| CheckpointError::Failed(e.to_string()))?
+}
+
+async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<SnapshotInfo, CheckpointError> {
     let started = now_unix();
     let t0 = std::time::Instant::now();
     state.event_bus.publish(
@@ -145,7 +175,7 @@ pub(crate) async fn run_checkpoint(
                 "checkpoint-finished",
                 &serde_json::json!({ "at": now_unix(), "ok": false, "error": e }).to_string(),
             );
-            Err(e)
+            Err(CheckpointError::Failed(e))
         }
     }
 }
@@ -264,7 +294,13 @@ pub(crate) async fn admin_checkpoint(
         ),
         // checkpoint-finished{ok:false} was already published — the world hears
         // failures too.
-        Err(e) => problem(
+        Err(CheckpointError::Busy(op)) => problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("a {op} is in progress; retry when it finishes"),
+            ROUTE,
+        ),
+        Err(CheckpointError::Failed(e)) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "host-error",
             format!("checkpoint failed: {e}"),

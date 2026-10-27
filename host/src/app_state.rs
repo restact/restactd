@@ -239,6 +239,8 @@ pub(crate) struct AppState {
     /// Process-monotonic checkpoint sequence — disambiguates same-second
     /// snapshots in the directory name.
     pub(crate) checkpoint_seq: AtomicU64,
+    /// The admin-operation lock (ADR-0125 D5): a reset and a checkpoint never overlap.
+    pub(crate) admin_lock: AdminLock,
     /// The operator-supplied OpenAPI base document (ADR-0055), loaded once at
     /// startup from `RESTACT_OPENAPI_SPEC` by `openapi_doc::load_openapi_base`.
     /// `None` (the default — no env var set) → `/openapi.json` serves exactly
@@ -377,5 +379,41 @@ mod tests {
         m.insert("c".into(), 3); // evicts "a" (oldest by first insertion)
         assert!(m.get("a").is_none());
         assert_eq!(m.get("c"), Some(&3));
+    }
+}
+
+/// The one admin-operation lock (ADR-0125 D5). `POST /admin/reset` and every checkpoint take it;
+/// an operation that finds it held is refused with the name of the one in progress, never queued.
+#[derive(Clone, Default)]
+pub(crate) struct AdminLock(Arc<std::sync::Mutex<Option<&'static str>>>);
+
+/// Held while an admin operation runs; releases the lock when dropped.
+pub(crate) struct AdminGuard(AdminLock);
+
+impl AdminLock {
+    /// Take the lock for `op` (`"checkpoint"` or `"reset"`), or return the operation holding it.
+    pub(crate) fn try_acquire(&self, op: &'static str) -> Result<AdminGuard, &'static str> {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some(held) => Err(held),
+            None => {
+                *g = Some(op);
+                Ok(AdminGuard(self.clone()))
+            }
+        }
+    }
+
+    /// Wait until no admin operation runs, up to `max` (graceful shutdown).
+    pub(crate) async fn wait_idle(&self, max: std::time::Duration) {
+        let end = std::time::Instant::now() + max;
+        while self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some() && std::time::Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for AdminGuard {
+    fn drop(&mut self) {
+        *(self.0).0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

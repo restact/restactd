@@ -2749,12 +2749,33 @@ pub(crate) fn copy_plan(plan: &[PathBuf], dest: &Path, mut done: impl FnMut(&Pat
 /// failure removes a `dest` this call created.
 pub(crate) fn copy_store_root(src_root: &Path, dest: &Path) -> io::Result<()> {
     let existed = dest.exists();
-    let r = copy_plan(&checkpoint_plan(src_root), dest, |_| {});
+    let r = copy_plan(&checkpoint_plan(src_root), dest, |p| {
+        // Test hook: park after `state/`, before `blobs/` (restact#551). Debug builds only.
+        if p.file_name().is_some_and(|n| n == "state") {
+            test_pause("RESTACT_TEST_CHECKPOINT_PAUSE_DIR");
+        }
+    });
     if r.is_err() && !existed {
         let _ = fs::remove_dir_all(dest);
     }
     r
 }
+
+/// Test hook, compiled into debug builds only: when the environment variable `var` names a
+/// directory, create `<dir>/reached`, then wait (20 ms polls, at most 60 s) for `<dir>/release`.
+/// Unset, it does nothing.
+#[cfg(debug_assertions)]
+pub(crate) fn test_pause(var: &str) {
+    let Some(dir) = std::env::var_os(var).map(PathBuf::from) else { return };
+    let _ = fs::write(dir.join("reached"), b"");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("release").exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn test_pause(_var: &str) {}
 
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
