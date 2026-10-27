@@ -95,7 +95,7 @@ pub trait Coordinator: Send + Sync {
     /// deploy / remove / policy / property edit), so each peer reloads that route's
     /// in-memory registry entry from the shared store (ADR-0050 cross-node control
     /// plane). Best-effort: the record is already durably persisted, so a lost signal
-    /// only delays a peer until its next reconnect reconcile. In-process: a no-op
+    /// only delays a peer until its next reconcile (a reconnect or the periodic one). In-process: a no-op
     /// (single node — the registry is already current). PostgreSQL:
     /// `pg_notify('restact_deployments', route)`, which every node's deployment LISTEN
     /// loop receives. An empty `route` requests a FULL reconcile.

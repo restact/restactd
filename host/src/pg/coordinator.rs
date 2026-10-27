@@ -197,7 +197,7 @@ impl Coordinator for PgCoordinator {
         });
         if let Err(e) = r {
             // Best-effort: the deployment record is already committed, so peers still
-            // converge on their next (re)connect reconcile even if this NOTIFY is lost.
+            // converge on their next reconcile (a reconnect or the periodic one) even if this NOTIFY is lost.
             // ADR-0100 ruling 9 (2026-09-24, P-1): `route` is the deployer's
             // own route (same forgery risk as `lifecycle.rs`'s F-1 sites).
             let route = crate::egress::escape_field(&route);
@@ -219,7 +219,7 @@ impl Coordinator for PgCoordinator {
         });
         if let Err(e) = r {
             // Best-effort: the registration row is already committed; peers converge on
-            // their next reconnect reconcile even if this NOTIFY is lost. Targeted
+            // their next reconcile (a reconnect or the periodic one) even if this NOTIFY is lost. Targeted
             // `restact.registrations` (not `restact.store.pg`), by target-coherence
             // ruling (2026-09-23): this message shares the `LOG_PG_REGISTRATIONS`
             // text prefix with `registrations.rs`'s own postgres reload-failure site
