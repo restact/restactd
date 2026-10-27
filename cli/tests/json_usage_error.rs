@@ -63,3 +63,44 @@ fn json_usage_error_stays_one_document_on_stdout() {
     serde_json::from_str::<serde_json::Value>(out.trim()).expect("one JSON document");
     assert!(err.trim().is_empty(), "nothing on stderr under --json: {err:?}");
 }
+
+#[test]
+fn json_usage_message_has_no_usage_block() {
+    for args in [&["--json", "call"][..], &["--json", "--bogus"], &["--json", "--timeout", "abc", "discover"]] {
+        let (c, out, err) = run(args);
+        assert_ne!(c, 0);
+        let msg = message_of(&out);
+        assert!(!msg.contains("Usage:"), "{args:?}: {msg:?}");
+        assert!(!msg.contains("For more information"), "{args:?}: {msg:?}");
+        assert!(err.trim().is_empty(), "{args:?}: {err:?}");
+    }
+}
+
+#[test]
+fn json_unknown_flag_and_bad_value_name_the_offender() {
+    let (_c, out, _e) = run(&["--json", "--bogus-flag"]);
+    assert!(message_of(&out).contains("--bogus-flag"), "{out}");
+    let (_c, out, _e) = run(&["--json", "--timeout", "abc", "discover"]);
+    let m = message_of(&out);
+    assert!(m.contains("abc"), "{m}");
+}
+
+#[test]
+fn json_hostile_value_is_escaped_and_stays_one_document() {
+    // A value with quotes, a newline, "Usage:" and ESC must not cut the message or break the JSON.
+    let bad = "a\"b\nUsage: x\n\nUsage: y\u{1b}[31m";
+    let (_c, out, err) = run(&["--json", "--timeout", bad, "discover"]);
+    assert!(err.trim().is_empty(), "{err:?}");
+    assert!(!out.trim().is_empty());
+    let msg = message_of(&out);
+    assert!(!out.contains('\u{1b}'), "raw ESC on stdout: {out:?}");
+    assert!(msg.contains("Usage: y") || msg.contains("Usage: x"), "user text was cut: {msg:?}");
+}
+
+#[test]
+fn json_missing_subcommand_says_what_is_missing() {
+    let (_c, out, _e) = run(&["--json", "context"]);
+    let m = message_of(&out);
+    assert!(m.contains("subcommand") || m.contains("ls") || m.contains("use"), "{m}");
+    assert!(m.len() > 30, "{m}");
+}
