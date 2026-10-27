@@ -277,3 +277,38 @@ fn zero_or_garbage_total_bound_refuses_boot() {
         assert!(stderr.contains("RESTACT_EVENT_TOTAL_MAX_BYTES"), "{bad:?}: {stderr}");
     }
 }
+
+const CHAIN: &str = r#"function invoke(i){ var a = JSON.parse(i); var d = "{\"p\":\"" + "x".repeat(a.n) + "\"}"; for (var k = 0; k < a.k; k++) { publish(a.t, "v" + k, d); } obj.setAt("evt645hk", "a", String(a.v)); return "ok"; }"#;
+const HOOK: &str = r#"function invoke(i){ var d = "{\"p\":\"" + "x".repeat(61440) + "\"}"; for (var k = 0; k < 3; k++) { publish("evt645/t", "h" + k, d); } return "ok"; }"#;
+
+fn deploy(host: &HostProc, verb: &str, code: &str) {
+    let r = http()
+        .post(&format!("{}/v1/modules", host.base))
+        .header("Content-Type", "text/javascript")
+        .query("verb", verb)
+        .query("kind", "action")
+        .query("lang", "text/javascript")
+        .query("wall_ms", "30000")
+        .query("fuel", "100000000000")
+        .query("mem_mb", "256")
+        .send(code);
+    assert_eq!(c7a_host::status_of(r), 201, "{verb}");
+}
+
+/// A verb and the lifecycle hook its write fires answer to ONE total, the same on both backends.
+fn hook_shares_the_total(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
+    setup(&host);
+    assert_eq!(host.put("/v1/evt645hk", r#"{"a":"0"}"#), 204);
+    deploy(&host, "evt645:chain", CHAIN);
+    deploy(&host, "evt645hk:onChange", HOOK);
+    let body = serde_json::json!({ "t": TOPIC, "k": 3, "n": 61440, "v": 1 }).to_string();
+    let r = http().post(&format!("{}/v1/evt645:chain", host.base)).send(body);
+    assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
+    let names = replay_names(&host);
+    let verb = names.iter().filter(|n| n.starts_with('v')).count();
+    let hook = names.iter().filter(|n| n.starts_with('h')).count();
+    assert_eq!(verb, 3, "the verb's own events fit the total: {names:?} (isolation={isolation})");
+    assert!(hook <= 1, "the hook shares the verb's total, so most of its events are refused: {names:?} (isolation={isolation})");
+}
+both_backends!(a_hook_shares_its_invocations_published_total, hook_shares_the_total);

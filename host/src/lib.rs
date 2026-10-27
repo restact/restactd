@@ -3168,6 +3168,9 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             },
             Err(e) => {
                 let (status, code, detail) = invoke_error_parts(e);
+                // A guest picks both strings; the parent reads only a bounded reply.
+                let code = process_exec::truncate_to(code, process_exec::WORKER_CODE_MAX_BYTES);
+                let detail = process_exec::truncate_to(detail, process_exec::WORKER_DETAIL_MAX_BYTES);
                 process_exec::WireResponse {
                     ok: false,
                     output_b64: None,

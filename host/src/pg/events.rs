@@ -322,7 +322,9 @@ impl EventTransport for PgEventTransport {
                 kept.push(Event { seq: seq as u64, topic, name, data, ..Default::default() });
             }
             kept.reverse();
-            // A resume whose cursor predates the oldest row returned is told how many rows it missed.
+            // A resume whose cursor predates the oldest row returned is told how many rows it missed,
+            // and so is one whose cursor predates what the count-only prune left in the log at all (an
+            // upper bound: the removed rows may belong to other topics).
             let mut missed = 0u64;
             if after > 0 {
                 if let Some(oldest) = kept.first() {
@@ -337,6 +339,11 @@ impl EventTransport for PgEventTransport {
                     .map_err(to_io)?;
                     missed = n.max(0) as u64;
                 }
+                let first: i64 = sqlx::query_scalar("SELECT COALESCE(min(seq), 0) FROM event_log")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
+                missed += pruned_after(after, first.max(0) as u64);
             }
             Ok((kept, missed))
         });
@@ -348,6 +355,14 @@ impl EventTransport for PgEventTransport {
             (Vec::new(), 0)
         })
     }
+}
+
+/// How many seqs between a resume cursor and the oldest row the log still holds were pruned.
+fn pruned_after(after: u64, oldest_in_log: u64) -> u64 {
+    if oldest_in_log == 0 {
+        return 0;
+    }
+    oldest_in_log.saturating_sub(after.saturating_add(1))
 }
 
 #[cfg(test)]
@@ -423,5 +438,61 @@ mod tests {
         let held: usize = rows.iter().map(|e| e.data.len()).sum();
         assert!(held <= 4 * 1024 * 1024, "{held}");
         assert!(missed > 0 && (rows.len() as u64) + missed == 99, "{} rows, missed {missed}", rows.len());
+    }
+
+    /// Run `body` against a freshly created database, so a test may delete log rows the way the prune does
+    /// without touching rows any other test reads.
+    async fn with_scratch_db<F, Fut>(body: F)
+    where
+        F: FnOnce(crate::pg::PgBackends, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use sqlx::Connection;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            eprintln!("SKIP pg event replay: RESTACT_DATABASE_URL unset");
+            return;
+        };
+        let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+        let slash = base.rfind('/').expect("database url has a database name");
+        let name = format!("evgap{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let scratch = format!("{}/{name}{query}", &base[..slash]);
+        let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
+        let pg = {
+            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+            crate::pg::connect(&scratch).expect("connect scratch database")
+        };
+        body(pg, scratch).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await;
+    }
+
+    /// Rows the count-only prune removed are not silent: a resume whose cursor predates the oldest row
+    /// the log still holds is told of a gap, with or without retained rows on its topic.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_signals_a_gap_for_rows_the_prune_removed() {
+        with_scratch_db(|pg, url| async move {
+            use sqlx::Connection;
+            let t = &pg.event_transport;
+            let seqs: Vec<u64> = (0..5).map(|i| t.publish("pgev/a", &format!("e{i}"), "{}")).collect();
+            let other: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}")).collect();
+            let cut = seqs[2] as i64;
+            let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+            sqlx::query("DELETE FROM event_log WHERE seq <= $1").bind(cut).execute(&mut conn).await.expect("prune");
+            // Retained rows on the topic, cursor in the pruned span.
+            let (rows, missed) = t.replay("pgev/a", seqs[0], 256, 1 << 20);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(missed, 2, "the two pruned rows after the cursor");
+            // Nothing retained on the topic at all.
+            let (rows, missed) = t.replay("pgev/gone", seqs[0], 256, 1 << 20);
+            assert!(rows.is_empty());
+            assert!(missed > 0, "a topic with no rows still signals what the prune removed");
+            // A cursor inside the retained rows and a fresh subscriber see no gap.
+            assert_eq!(t.replay("pgev/a", seqs[3], 256, 1 << 20).1, 0);
+            assert_eq!(t.replay("pgev/b", other[0] - 1, 256, 1 << 20).1, 0);
+            assert_eq!(t.replay("pgev/a", 0, 256, 1 << 20).1, 0);
+        })
+        .await;
     }
 }
