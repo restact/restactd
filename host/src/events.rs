@@ -321,20 +321,21 @@ fn event_bytes(ev: &Event) -> usize {
         .as_ref()
         .map(|m| m.iter().map(|(k, v)| k.len() + v.len() + EVENT_OVERHEAD).sum::<usize>())
         .unwrap_or(0);
-    EVENT_OVERHEAD + ev.data.len() + ev.name.len() + ev.topic.len() + snapshot
+    event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
 }
 
-/// STUB (restact#669 test-engineer): the charge of an event without a delete snapshot. The implementer
-/// makes `event_bytes` call this.
-#[allow(dead_code)]
-pub(crate) fn event_charge(_topic: &str, _name: &str, _data: &str) -> usize {
-    unimplemented!("restact#669: event_charge")
+/// The charge of an event without a delete snapshot (the snapshot is never persisted): what the durable
+/// PostgreSQL log counts against its byte bound, so one figure bounds the ring and the log.
+pub(crate) fn event_charge(topic: &str, name: &str, data: &str) -> usize {
+    EVENT_OVERHEAD + data.len() + name.len() + topic.len()
 }
 
-/// STUB (restact#669 test-engineer): SHA-256 of the topic's UTF-8 bytes.
-#[allow(dead_code)]
-pub(crate) fn topic_key(_topic: &str) -> [u8; 32] {
-    unimplemented!("restact#669: topic_key")
+/// SHA-256 of the topic's UTF-8 bytes: the fixed-width key of a topic's prune mark in the PostgreSQL event
+/// log. The migration computes the same in SQL (`sha256(convert_to(topic, 'UTF8'))`).
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn topic_key(topic: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(topic.as_bytes()).into()
 }
 
 /// The longest topic a verb may publish to.
@@ -840,6 +841,28 @@ impl EventBus {
     /// subscription-delivery loop (ADR-0045).
     pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
         self.tap.subscribe()
+    }
+
+    /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this
+    /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
+    /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
+    /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    #[cfg(feature = "postgres")]
+    pub fn signal_gap(&self, missed: u64) {
+        let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
+        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() };
+        {
+            let rings = self.topics.lock_safe();
+            for (topic, t) in rings.map.iter() {
+                for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
+                    if tx.receiver_count() > 0 {
+                        let _ = tx.send(gap(topic));
+                    }
+                }
+            }
+        }
+        // The tap carries an empty topic, which no subscription matches.
+        let _ = self.tap.send(gap(""));
     }
 
     /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):

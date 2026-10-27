@@ -1176,13 +1176,37 @@ impl Store for PgStore {
             // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
+            //
+            // The event log's ledger is locked FIRST: a publish holds it and then needs event_log, so
+            // TRUNCATE's ACCESS EXCLUSIVE lock taken first would deadlock against one. The reset clears the
+            // ledger and the marks, and raises both `trimmed_to` and `marks_floor` to the highest seq the
+            // log ever held, so a cursor from before the reset (and a node still behind it) is told of a gap.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let (trimmed_to, floor): (i64, i64) =
+                sqlx::query_as("SELECT trimmed_to, marks_floor FROM event_log_ledger WHERE id = 1 FOR UPDATE")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
+            let top: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM event_log")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            let reset_at = top.max(trimmed_to).max(floor);
             sqlx::query(
                 "TRUNCATE blobs, deployments, object_attrs, object_counts, registrations, grants, \
-                 idempotency, operations, quota_usage, event_log, subscription_fires",
+                 idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_fires",
             )
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(to_io)?;
+            sqlx::query(
+                "UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = $1, marks_floor = $1 WHERE id = 1",
+            )
+            .bind(reset_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             Ok(())
         })
     }

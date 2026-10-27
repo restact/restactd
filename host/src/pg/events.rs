@@ -1,8 +1,9 @@
 //! `PgEventTransport` + the per-node LISTEN loop (ADR-0050): cross-node SSE / event
 //! fan-out over PostgreSQL.
 //!
-//! `publish` INSERTs into `event_log` (the `bigserial` is the cluster-wide seq) then
-//! `pg_notify`s a tiny seq pointer (dodging the ~8 KB NOTIFY payload cap). Every node
+//! `publish` runs `restact_event_append`: under one ledger lock it trims the oldest rows until the
+//! event fits the byte and row bounds, INSERTs it (the `bigserial` is the cluster-wide seq, allocated
+//! in commit order) and `pg_notify`s a tiny seq pointer (dodging the ~8 KB NOTIFY payload cap). Every node
 //! runs [`spawn_listener`](PgEventTransport::spawn_listener): on each notification it
 //! drains the new rows and re-injects them onto the LOCAL [`EventBus`] via
 //! `publish_local`, so SSE subscribers + the subscription-delivery loop on every node
@@ -17,21 +18,24 @@ use sqlx::postgres::PgListener;
 
 use crate::events::{Event, EventBus, EventTransport};
 
-use super::{to_io, PgBackend};
+use super::{to_io, EventLogBounds, PgBackend};
 
-/// An `event_log` row as selected for fan-out / replay.
-type EventRow = (i64, String, String, String);
+/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data)`
+/// (all `None` when the log is empty).
+type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>);
 
 pub struct PgEventTransport {
     backend: Arc<PgBackend>,
     /// How often the node re-reads the whole deployment registry from the store, whatever
     /// the LISTEN connection did (see [`spawn_deployment_listener`](Self::spawn_deployment_listener)).
     resync_interval: Duration,
+    /// The byte and row bounds each publish from this node applies.
+    bounds: EventLogBounds,
 }
 
 impl PgEventTransport {
-    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration) -> Self {
-        Self { backend, resync_interval }
+    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds) -> Self {
+        Self { backend, resync_interval, bounds }
     }
 
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
@@ -259,18 +263,31 @@ impl PgEventTransport {
 }
 
 /// Drain `event_log` rows with `seq > *last_seen` onto the local bus, advancing
-/// `last_seen`. Routing is by `ev.topic` inside `publish_local`.
+/// `last_seen`. Routing is by `ev.topic` inside `publish_local`. Rows commit in seq order, so
+/// nothing at or below the cursor can still arrive. The rows and the ledger's `trimmed_to` come from
+/// one statement; a cursor below `trimmed_to` means rows were trimmed before this node read them, and
+/// its live subscribers are told so with a `gap` rather than left in silence. A cursor of 0 is a node's
+/// first read, with nobody waiting on what came before.
 async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64) {
-    let rows: Result<Vec<EventRow>, _> =
-        sqlx::query_as("SELECT seq, topic, name, data FROM event_log WHERE seq > $1 ORDER BY seq")
-            .bind(*last_seen)
-            .fetch_all(pool)
-            .await;
+    let rows: Result<Vec<CatchUpRow>, _> = sqlx::query_as(
+        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data FROM event_log_ledger l \
+         LEFT JOIN event_log e ON e.seq > $1 ORDER BY e.seq",
+    )
+    .bind(*last_seen)
+    .fetch_all(pool)
+    .await;
     match rows {
         Ok(rows) => {
-            for (seq, topic, name, data) in rows {
-                bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
-                *last_seen = seq;
+            let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
+            if *last_seen > 0 && trimmed_to > *last_seen {
+                bus.signal_gap((trimmed_to - *last_seen) as u64);
+            }
+            *last_seen = (*last_seen).max(trimmed_to);
+            for (_, seq, topic, name, data) in rows {
+                if let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) {
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
+                    *last_seen = seq;
+                }
             }
         }
         Err(e) => tracing::warn!(
@@ -285,23 +302,23 @@ impl EventTransport for PgEventTransport {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
+        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let key = crate::events::topic_key(topic).to_vec();
+        let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
         let r: io::Result<u64> = self.backend.block(async move {
-            // INSERT allocates the cluster seq (bigserial); NOTIFY carries only the seq
-            // pointer, so arbitrary-size `data` is fine.
-            let seq: i64 = sqlx::query_scalar(
-                "INSERT INTO event_log (topic, name, data, created_at) \
-                 VALUES ($1, $2, $3, $4) RETURNING seq",
-            )
-            .bind(&t)
-            .bind(&n)
-            .bind(&d)
-            .bind(now)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)?;
-            sqlx::query("SELECT pg_notify('restact_events', $1)")
-                .bind(seq.to_string())
-                .execute(&pool)
+            // One statement: lock the ledger, trim the oldest rows until this event fits, INSERT it (the
+            // bigserial allocates the cluster seq under the lock) and NOTIFY the seq pointer, so
+            // arbitrary-size `data` is fine.
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8)")
+                .bind(&t)
+                .bind(&n)
+                .bind(&d)
+                .bind(now)
+                .bind(charge)
+                .bind(&key[..])
+                .bind(max_bytes)
+                .bind(max_rows)
+                .fetch_one(&pool)
                 .await
                 .map_err(to_io)?;
             Ok(seq as u64)
@@ -319,23 +336,39 @@ impl EventTransport for PgEventTransport {
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();
+        let key = crate::events::topic_key(topic).to_vec();
         let after_i = after as i64;
         let limit = max_events as i64;
         let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
-            // The newest rows first, so the read stops at the count cap whatever the log holds.
-            let rows: Vec<EventRow> = sqlx::query_as(
-                "SELECT seq, topic, name, data FROM event_log \
-                 WHERE topic = $1 AND seq > $2 ORDER BY seq DESC LIMIT $3",
+            // One statement, so the newest rows, the count of the topic's rows after the cursor, its
+            // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
+            // read stops at the count cap whatever the log holds.
+            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT e.seq, e.topic, e.name, e.data, \
+                        CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > $3) ELSE 0 END, \
+                        m.seq, m.n, l.marks_floor \
+                 FROM event_log_ledger l \
+                 LEFT JOIN event_prune_marks m ON m.topic_key = $1 \
+                 LEFT JOIN LATERAL (SELECT seq, topic, name, data FROM event_log \
+                                    WHERE topic_key = $1 AND topic = $2 AND seq > $3 ORDER BY seq DESC LIMIT $4) e ON true \
+                 ORDER BY e.seq DESC",
             )
+            .bind(&key[..])
             .bind(&t)
             .bind(after_i)
             .bind(limit)
             .fetch_all(&pool)
             .await
             .map_err(to_io)?;
+            let (total, mark, floor) = rows
+                .first()
+                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64))
+                .unwrap_or((0, None, 0));
             let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
             let mut bytes = 0usize;
-            for (seq, topic, name, data) in rows {
+            for (seq, topic, name, data, ..) in rows {
+                let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) else { continue };
                 bytes = bytes.saturating_add(data.len() + name.len() + topic.len());
                 if bytes > max_bytes && !kept.is_empty() {
                     break;
@@ -343,54 +376,37 @@ impl EventTransport for PgEventTransport {
                 kept.push(Event { seq: seq as u64, topic, name, data, ..Default::default() });
             }
             kept.reverse();
-            // A resume whose cursor predates the oldest row returned is told how many rows it missed,
-            // and so is one whose cursor predates what the count-only prune left in the log at all (an
-            // upper bound: the removed rows may belong to other topics).
+            // A resume is told how many of its topic's rows after the cursor it never gets: those cut by the
+            // replay bounds, plus those the log trimmed (an upper bound, from the topic's prune mark and the
+            // marks floor).
             let mut missed = 0u64;
             if after > 0 {
-                if let Some(oldest) = kept.first() {
-                    let n: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM event_log WHERE topic = $1 AND seq > $2 AND seq < $3",
-                    )
-                    .bind(&t)
-                    .bind(after_i)
-                    .bind(oldest.seq as i64)
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(to_io)?;
-                    missed = n.max(0) as u64;
-                }
-                let first: i64 = sqlx::query_scalar("SELECT COALESCE(min(seq), 0) FROM event_log")
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(to_io)?;
-                missed += pruned_after(after, first.max(0) as u64);
+                missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after, mark, floor));
             }
             Ok((kept, missed))
         });
         r.unwrap_or_else(|e| {
+            // A failed read is a gap, never silence: the cursor may have missed anything. Without a cursor
+            // there is nothing to have missed.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "event replay failed: {e}"
             );
-            (Vec::new(), 0)
+            (Vec::new(), if after > 0 { u64::MAX } else { 0 })
         })
     }
 }
 
-/// How many seqs between a resume cursor and the oldest row the log still holds were pruned.
-fn pruned_after(after: u64, oldest_in_log: u64) -> u64 {
-    if oldest_in_log == 0 {
-        return 0;
-    }
-    oldest_in_log.saturating_sub(after.saturating_add(1))
-}
-
-/// STUB (restact#669 test-engineer): rows a resume at `after` missed, given its topic's prune mark
-/// `(highest trimmed seq, rows trimmed)` and the marks floor.
-#[allow(dead_code)]
-fn pruned_missed(_after: u64, _mark: Option<(u64, u64)>, _floor: u64) -> u64 {
-    unimplemented!("restact#669: pruned_missed")
+/// How many rows a resume at `after` never gets because the log trimmed them: its topic's prune mark
+/// `(highest trimmed seq, rows trimmed since the mark was made)` bounds its own, and the marks floor
+/// (every mark at or below it was folded away) gaps any cursor below it. Saturating.
+fn pruned_missed(after: u64, mark: Option<(u64, u64)>, floor: u64) -> u64 {
+    let own = match mark {
+        Some((m, n)) if after < m => n.min(m - after),
+        _ => 0,
+    };
+    let below = floor.saturating_sub(after);
+    own.saturating_add(below)
 }
 
 #[cfg(test)]
@@ -953,6 +969,36 @@ mod tests {
         .await;
     }
 
+    /// The leader prune leaves `event_log` alone whatever `RESTACT_PG_EVENT_LOG_CAP` says at tick time: the
+    /// log is bounded on insert only. Here the variable is set far below the rows held and the cutoff is the
+    /// far future, so a prune that still trimmed by the old max-minus-cap rule, by age, or by count would
+    /// delete rows and the ledger would no longer match.
+    /// Kills: a prune that deletes from `event_log` by the old cap rule or by age.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_tick_never_deletes_from_the_event_log() {
+        with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}")).collect();
+            let saved = std::env::var_os("RESTACT_PG_EVENT_LOG_CAP");
+            {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
+            }
+            crate::pg::prune_tick(&mut c, i64::MAX).await;
+            {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                match saved {
+                    Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
+                    None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                }
+            }
+            assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
+            let l = ledger(&mut c).await;
+            assert_eq!((l.n_rows, l.trimmed_to), (6, 0));
+        })
+        .await;
+    }
+
     /// The Rust topic key and the migration's SQL agree, for a non-ASCII topic.
     #[tokio::test(flavor = "multi_thread")]
     async fn pg_topic_key_matches_sql() {
@@ -1018,13 +1064,49 @@ mod tests {
             .await
             .expect("terminate");
             assert_eq!(cut, 1, "node A's LISTEN connection was cut, or the test would not lag it");
-            let last = (0..12).map(|i| b.event_transport.publish(topic, &format!("e{i}"), "{}")).last().unwrap();
+            let last = *(0..12).map(|i| b.event_transport.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
             assert!(!retained_seqs(&mut c).await.contains(&first), "the log was trimmed past node A's cursor");
             let (gap, seen) = drain(&mut rx, last).await;
             assert!(seen.contains(&last), "node A caught up ({seen:?})");
             assert!(gap, "a live subscriber on a lagging node must be told of the gap (a Lagged error or a gap event), saw {seen:?}");
             let (gap, _) = drain(&mut tap, last).await;
             assert!(gap, "the subscription tap must be told too, or a delivery is skipped silently");
+        })
+        .await;
+    }
+
+    /// restact#682, deterministic: a catch-up whose cursor is below `trimmed_to` signals a gap to a topic's
+    /// live subscriber and to the tap, then delivers the retained rows; a catch-up at or above it signals
+    /// nothing, and neither does a node's first read (cursor 0). Calls the drain directly, so no reconnect
+    /// race decides whether the node lagged.
+    /// Kills: no signal; a signal on every drain; a signal on the first read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_catch_up_below_trimmed_to_signals_a_gap_682() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            let topic = "pgev/catchup";
+            let (_r, mut rx, _) = bus.subscribe_with_gap(topic, 0);
+            let mut tap = bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            let first = t.publish(topic, "first", "{}");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, first as i64);
+            let (gap, seen) = drain(&mut rx, first).await;
+            assert!(!gap && seen == vec![first], "the first read of a log with nothing trimmed signals nothing");
+            let last = *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, last as i64);
+            let (gap, seen) = drain(&mut rx, last).await;
+            assert!(gap && seen.len() == 3, "a lagging catch-up gaps, then delivers the 3 retained rows ({seen:?})");
+            let (gap, _) = drain(&mut tap, last).await;
+            assert!(gap, "the tap is told too");
+            // Caught up: the next drain is quiet.
+            let next = t.publish(topic, "next", "{}");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let (gap, seen) = drain(&mut rx, next).await;
+            assert!(!gap && seen == vec![next], "a node that kept up gets no gap ({seen:?})");
         })
         .await;
     }

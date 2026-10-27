@@ -268,8 +268,19 @@ pub fn connect(url: &str) -> io::Result<PgBackends> {
     connect_with_object_cap(url, None)
 }
 
-/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap).
+/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap). The event log's
+/// bounds come from the environment; a bad value is an error, so the host does not start.
 pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
+    connect_inner(url, object_cap, event_log_bounds_from_env()?)
+}
+
+/// [`connect`] with explicit event-log bounds (the test seam: several calls on one URL are several nodes).
+#[cfg(test)]
+pub(crate) fn connect_with_event_bounds(url: &str, bounds: EventLogBounds) -> io::Result<PgBackends> {
+    connect_inner(url, None, bounds)
+}
+
+fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
@@ -280,44 +291,70 @@ pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
             backend.clone(),
         )))),
-        event_transport: Arc::new(PgEventTransport::new(backend, resync)),
+        event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds)),
     })
 }
 
-/// STUB (restact#669 test-engineer): the event log's byte and row bounds.
-#[allow(dead_code)]
+const EVENT_LOG_MAX_BYTES_VAR: &str = "RESTACT_PG_EVENT_LOG_MAX_BYTES";
+const EVENT_LOG_CAP_VAR: &str = "RESTACT_PG_EVENT_LOG_CAP";
+const DEFAULT_EVENT_LOG_CAP: u64 = 10_000;
+/// The longest event name (`events::event_name_is_valid`), counted in the minimum byte bound.
+const MAX_EVENT_NAME_BYTES: usize = 128;
+
+/// The shared event log's bounds: the most bytes (counted as the ring counts them) and rows it holds.
+/// Both are enforced on every insert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EventLogBounds {
     pub max_bytes: u64,
     pub max_rows: u64,
 }
 
-/// STUB (restact#669 test-engineer): parse `RESTACT_PG_EVENT_LOG_MAX_BYTES` / `RESTACT_PG_EVENT_LOG_CAP`.
-#[allow(dead_code)]
+fn parse_positive(var: &str, raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    match t.parse::<u64>() {
+        Ok(n) if n > 0 && !t.starts_with('+') => Ok(n),
+        _ => Err(format!("{var} must be a positive whole number; got {raw:?}")),
+    }
+}
+
+/// Parse `RESTACT_PG_EVENT_LOG_MAX_BYTES` (default 64 MiB) and `RESTACT_PG_EVENT_LOG_CAP` (default 10 000
+/// rows). Both are positive whole numbers; the byte bound may not be smaller than the largest event a verb
+/// can publish (`max_data` of data, a longest topic and name, and the fixed charge), or the log could not
+/// hold it. An error names the variable.
 pub(crate) fn parse_event_log_bounds(
-    _max_bytes: Option<&str>,
-    _max_rows: Option<&str>,
-    _max_data: usize,
+    max_bytes: Option<&str>,
+    max_rows: Option<&str>,
+    max_data: usize,
 ) -> Result<EventLogBounds, String> {
-    unimplemented!("restact#669: parse_event_log_bounds")
+    let min_bytes = (crate::events::event_charge("", "", "") + max_data + crate::events::MAX_TOPIC_BYTES + MAX_EVENT_NAME_BYTES) as u64;
+    let max_bytes = match max_bytes {
+        None => crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES as u64,
+        Some(raw) => parse_positive(EVENT_LOG_MAX_BYTES_VAR, raw)?,
+    };
+    if max_bytes < min_bytes {
+        return Err(format!(
+            "{EVENT_LOG_MAX_BYTES_VAR} is {max_bytes}, below {min_bytes}, the largest event a verb may publish at the current RESTACT_EVENT_MAX_DATA_BYTES"
+        ));
+    }
+    let max_rows = match max_rows {
+        None => DEFAULT_EVENT_LOG_CAP,
+        Some(raw) => parse_positive(EVENT_LOG_CAP_VAR, raw)?,
+    };
+    Ok(EventLogBounds { max_bytes, max_rows })
 }
 
-/// STUB (restact#669 test-engineer): the bounds from the environment; `Err` on a bad value.
-#[allow(dead_code)]
+/// The bounds from the environment; `Err` on a bad value.
 pub(crate) fn event_log_bounds_from_env() -> io::Result<EventLogBounds> {
-    unimplemented!("restact#669: event_log_bounds_from_env")
-}
-
-/// STUB (restact#669 test-engineer): `connect` with explicit bounds (the test seam). Ignores them today.
-#[allow(dead_code)]
-pub(crate) fn connect_with_event_bounds(url: &str, _bounds: EventLogBounds) -> io::Result<PgBackends> {
-    connect_with_object_cap(url, None)
-}
-
-/// STUB (restact#669 test-engineer): one leader prune tick on the held connection.
-#[allow(dead_code)]
-pub(crate) async fn prune_tick(_conn: &mut sqlx::PgConnection, _cutoff: i64) {
-    unimplemented!("restact#669: prune_tick")
+    let read = |var: &str| -> io::Result<Option<String>> {
+        match std::env::var(var) {
+            Ok(v) => Ok(Some(v)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{var} must be a positive whole number; the value is not UTF-8"))),
+        }
+    };
+    let (bytes, rows) = (read(EVENT_LOG_MAX_BYTES_VAR)?, read(EVENT_LOG_CAP_VAR)?);
+    parse_event_log_bounds(bytes.as_deref(), rows.as_deref(), crate::events::max_event_data_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 /// The minimal PostgreSQL backends the process-isolation worker needs (ADR-0050
@@ -359,16 +396,14 @@ const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 ///
 /// Bounds (env-tunable): `RESTACT_PG_PRUNE_INTERVAL_SECS` (default 300); idempotency
 /// keys + SETTLED operations older than `RESTACT_PG_RETENTION_SECS` (default 3600) are
-/// dropped; the event_log is capped to the most recent `RESTACT_PG_EVENT_LOG_CAP` rows
-/// (default 10000) for SSE replay; and `subscription_fires` markers are dropped once
-/// their event has fallen out of that replay window (review SEC-M4: a marker outlives
-/// its event exactly, so a delayed delivery of a still-replayable event can never
-/// re-fire — the dedup window can't disagree with the replay window). All four tables
-/// stay bounded by the event_cap / retention.
+/// dropped; and `subscription_fires` markers are dropped once their event has been
+/// trimmed from the event log (review SEC-M4: a marker outlives its event exactly, so
+/// a delayed delivery of a still-replayable event can never re-fire — the dedup window
+/// can't disagree with the replay window). The event_log is not pruned here: every
+/// publish bounds it by bytes and rows (`restact_event_append`).
 fn spawn_prune_loop(backend: &PgBackend) {
     let interval = Duration::from_secs(env_u64("RESTACT_PG_PRUNE_INTERVAL_SECS", 300).max(1));
     let retention = env_u64("RESTACT_PG_RETENTION_SECS", 3600) as i64;
-    let event_cap = env_u64("RESTACT_PG_EVENT_LOG_CAP", 10_000) as i64;
     let pool = backend.pool();
     backend.spawn(async move {
         loop {
@@ -403,20 +438,23 @@ fn spawn_prune_loop(backend: &PgBackend) {
                     continue;
                 }
             }
-            let cutoff = crate::store::now_unix() as i64 - retention;
-            prune(&mut conn, "DELETE FROM idempotency WHERE created_at < $1", cutoff).await;
-            prune(&mut conn, "DELETE FROM operations WHERE done AND created_at < $1", cutoff).await;
-            // event_log: keep the most recent `event_cap` rows by seq. subscription_fires:
-            // drop a marker only once its `ev_seq` has fallen out of that same window, so a
-            // still-replayable event always retains its dedup marker (SEC-M4).
-            prune(&mut conn, "DELETE FROM event_log WHERE seq <= (SELECT COALESCE(max(seq), 0) FROM event_log) - $1", event_cap).await;
-            prune(&mut conn, "DELETE FROM subscription_fires WHERE ev_seq <= (SELECT COALESCE(max(seq), 0) FROM event_log) - $1", event_cap).await;
+            prune_tick(&mut conn, crate::store::now_unix() as i64 - retention).await;
             let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(PRUNE_LEADER_KEY)
                 .execute(&mut *conn)
                 .await;
         }
     });
+}
+
+/// One leader prune tick on the held connection: idempotency keys and settled operations older than
+/// `cutoff`, and the `subscription_fires` markers whose event the event log has already trimmed. The event
+/// log itself is bounded on every insert, never here. A marker outlives its event exactly (a delayed delivery
+/// of a still-retained event can never re-fire), because it goes only once `trimmed_to` has passed it.
+pub(crate) async fn prune_tick(conn: &mut sqlx::PgConnection, cutoff: i64) {
+    prune(conn, "DELETE FROM idempotency WHERE created_at < $1", Some(cutoff)).await;
+    prune(conn, "DELETE FROM operations WHERE done AND created_at < $1", Some(cutoff)).await;
+    prune(conn, "DELETE FROM subscription_fires WHERE ev_seq <= (SELECT trimmed_to FROM event_log_ledger)", None).await;
 }
 
 /// Run one prune `DELETE` (bound `$1`) on the leader's held connection, logging a
@@ -427,8 +465,13 @@ fn spawn_prune_loop(backend: &PgBackend) {
 /// Every call site above passes a literal, so taking `&'static str` here satisfies
 /// the bound WITHOUT asserting anything — and it keeps a future caller from
 /// handing this helper a runtime-built string without noticing.
-async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: i64) {
-    if let Err(e) = sqlx::query(sql).bind(bound).execute(&mut *conn).await {
+async fn prune(conn: &mut sqlx::PgConnection, sql: &'static str, bound: Option<i64>) {
+    let q = sqlx::query(sql);
+    let q = match bound {
+        Some(b) => q.bind(b),
+        None => q,
+    };
+    if let Err(e) = q.execute(&mut *conn).await {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_STORE_PG,
             "{} delete_failed sql={sql:?} err={e}",

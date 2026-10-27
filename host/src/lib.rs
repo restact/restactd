@@ -3816,6 +3816,11 @@ fn event_to_sse(
         );
         return None;
     }
+    // A `gap` the bus signals itself (seq 0) is no part of the topic's history, so it carries no id and
+    // leaves the client's resume cursor where it was.
+    if ev.name == "gap" && ev.seq == 0 {
+        return event_to_sse_no_id(ev);
+    }
     let data = if ev.data.is_empty() {
         "{}".to_string()
     } else {
