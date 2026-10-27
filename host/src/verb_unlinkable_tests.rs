@@ -345,10 +345,18 @@ impl Host {
             cmd.env("RESTACT_JWT_SECRET", sec);
         }
         let child = cmd.spawn().expect("spawn restactd");
-        let host = Host { child, port, errlog };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut host = Host { child, port, errlog };
+        // Boot compiles the JS runner in an unoptimised host: ~2.4 s idle, ~28 s on four saturated
+        // CPUs (measured), and CI's slower node ran this suite at twice its usual wall time. The
+        // window only bounds a host that never comes up, so it is generous; an exited host fails at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         while host.request("GET", "/healthz", &[], "").0 != 200 {
-            assert!(std::time::Instant::now() < deadline, "the host never became healthy");
+            if std::time::Instant::now() >= deadline || matches!(host.child.try_wait(), Ok(Some(_))) {
+                let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
+                let tail: Vec<&str> = log.lines().rev().take(40).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                panic!("the host never became healthy (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+            }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         host
