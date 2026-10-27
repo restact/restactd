@@ -4739,7 +4739,7 @@ mod tests {
     /// component with no imports): no blob read, and the route still resolves after reload.
     #[test]
     fn reload_all_skips_the_blob_read_for_unchanged_no_import_code() {
-        let bytes = wat::parse_str(r#"(component (core module (func (export "f"))))"#).expect("wat");
+        let bytes = crate::link_at_deploy_tests::verb_component("");
         let store = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let node_a = Arc::new(WasmtimeExecutor::new(store.clone()).expect("a"));
         node_a.deploy("noimp:run", &bytes, deploy_opts()).expect("deploy");
