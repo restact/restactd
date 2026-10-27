@@ -302,6 +302,27 @@ pub fn connect_worker(url: &str) -> io::Result<PgWorkerBackends> {
     })
 }
 
+/// [`connect_worker`] for a read-only command (`restactd audit ancestry`): refuses, with
+/// `InvalidData`, a database no restact node ever migrated (no `_sqlx_migrations` table), so the
+/// caller can say "not a restact database" instead of surfacing a missing-relation error.
+pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
+    let backend = PgBackend::connect_worker(url)?;
+    let pool = backend.pool();
+    let migrated: bool = backend.block(async move {
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))
+    })?;
+    if !migrated {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
+    }
+    Ok(PgWorkerBackends {
+        store: Arc::new(PgStore::from_backend(backend.clone())),
+        coordinator: Arc::new(PgCoordinator::new(backend)),
+    })
+}
+
 /// A fixed advisory-lock key so EXACTLY ONE node prunes per tick (review 4B-M3).
 const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 

@@ -606,11 +606,12 @@ impl Registry {
         Ok(())
     }
 
-    /// How many pairs [`for_each_precedence_change`](Self::for_each_precedence_change) would list.
+    /// How many pairs [`for_each_precedence_change`](Self::for_each_precedence_change) would list, or
+    /// `None` when `stop` was set first.
     /// Allocates per entry, never per pair: the entries are bucketed by verb name and segment count
     /// (only a bucket's members can cross) and each pair is judged in place. The registry lock is
     /// held only to copy the patterns, so a long count never delays a deploy or a lookup.
-    pub fn precedence_change_count(&self) -> u64 {
+    pub fn precedence_change_count(&self, stop: &std::sync::atomic::AtomicBool) -> Option<u64> {
         let shapes: Vec<(String, Vec<Seg>)> =
             self.inner.read_safe().iter().map(|e| (e.verb.clone(), e.path.clone())).collect();
         let mut buckets: std::collections::HashMap<(&str, usize), Vec<&[Seg]>> = std::collections::HashMap::new();
@@ -620,6 +621,10 @@ impl Registry {
         let mut n = 0u64;
         for members in buckets.values() {
             for (i, a) in members.iter().enumerate() {
+                // Once per outer step: a stop request ends the count without a result.
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
                 for b in &members[i + 1..] {
                     if precedence_facts(a, b).is_some() {
                         n += 1;
@@ -627,7 +632,7 @@ impl Registry {
                 }
             }
         }
-        n
+        Some(n)
     }
 
     /// The pairs of [`for_each_precedence_change`](Self::for_each_precedence_change), collected.

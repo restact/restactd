@@ -76,7 +76,16 @@ pub(super) fn run() -> Result<Done, Failure> {
             Vec::new()
         }
     };
-    let exec = crate::build_audit_executor().map_err(|e| fail(1, format!("cannot open the store: {e}")))?;
+    let exec = crate::build_audit_executor().map_err(|e| {
+        // A store this binary does not recognise (a database never migrated) is a usage error,
+        // like a directory that is not a store root.
+        match e.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::InvalidData && crate::env_opt("RESTACT_DATABASE_URL").is_some() => {
+                fail(2, format!("RESTACT_DATABASE_URL is not a restact database: {io}"))
+            }
+            _ => fail(1, format!("cannot open the store: {e}")),
+        }
+    })?;
     // Natives are part of the precedence audit (ADR-0118 D8).
     crate::configure_host().apply(&exec);
     // What this host's startup would write, from the same environment and files the server reads.
