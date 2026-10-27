@@ -1,5 +1,5 @@
 # scripts/rebrand/test_rebrand.py
-import json, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 TOOL = Path(__file__).with_name("rebrand.py")
@@ -10,6 +10,7 @@ def sh(*a, cwd):
 class RebrandTest(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)   # restact#535: no fixture repo left in /tmp
         files = {
             "README.md": "REST/ACT and REST/ACT/VIEW. Run restact-host or use restact_host::run.\n"
                          "See restact-host-config-deploy and restact-hosts. RESTACT_BIND stays. x-restact stays.\n",
@@ -68,13 +69,13 @@ class RebrandTest(unittest.TestCase):
 
     def test_excludes_frozen_wit_design_binary_untracked(self):
         self.run_tool("--set", "prose", "--set", "crate", "--set", "urls", "--set", "specpaths", "--apply")
-        self.assertEqual(self.read("wit/world.wit"), "// REST/ACT plugin contract\n")
+        self.assertEqual(self.read("wit/world.wit"), "// REST:ACT plugin contract\n")   # comments rewritten (f83764fa); only code tokens stay
         self.assertEqual(self.read("docs/design/restact-visual-identity.md"), "REST/ACT was the old name\n")
         self.assertEqual((self.d / "bin.dat").read_bytes(), b"REST/ACT\0binary")
         self.assertEqual(self.read("untracked.md"), "REST/ACT\n")
         for f in ("sdk/rust/wit/world.wit", "wit/object.wit", "examples/a/src/bindings.rs"):
-            self.assertIn("REST/ACT", self.read(f)); self.assertNotIn("REST:ACT", self.read(f))
-            self.assertNotIn("restactd", self.read(f)); self.assertNotIn("https://", self.read(f))
+            self.assertIn("REST:ACT", self.read(f)); self.assertNotIn("REST/ACT", self.read(f))
+            # f83764fa dropped the wit/ exclusion on purpose (ADR-0116: not frozen); the gate now guards these comments
         self.assertEqual(self.read(".gitignore"), "!/spec/concepts.md\n")   # left boundary
         self.assertEqual(self.read("run.log"), "REST/ACT\n")
         self.assertEqual(self.read("plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js"), "// REST/ACT\n")
@@ -187,6 +188,7 @@ class RebrandTest(unittest.TestCase):
         self.run_tool("--set", "prose", "--apply")
         sh("git", "add", "-A", "src", "bad.json", "ok.json", cwd=self.d)   # staged changes are still triaged
         out = self.d.parent / (self.d.name + "-triage.txt")
+        self.addCleanup(lambda: out.unlink(missing_ok=True))
         r = self.run_tool("--set", "prose", "--triage", str(out))
         pack = out.read_text()
         for sec in ("== CENSUS", "== BUCKETS", "== SAMPLE", "== RISKY", "== VALIDATION"):
@@ -200,6 +202,21 @@ class RebrandTest(unittest.TestCase):
         self.assertNotIn("ok.json [json]", pack)
         self.assertEqual(r.returncode, 0)                          # pre-existing failures don't fail triage
         self.assertIn("TRIAGE\t", r.stdout)
+
+    def test_triage_ignores_user_diff_prefix_config(self):
+        # A developer's `diff.mnemonicPrefix=true` rewrites `+++ b/` to `+++ w/`/`i/`, which silently
+        # empties the triage pack (0 changed lines). The tool must not depend on the user's git config.
+        (self.d / "src").mkdir()
+        (self.d / "src/lib.rs").write_text('fn t() -> &str {\n    "REST/ACT service"\n}\n')
+        sh("git", "add", "src/lib.rs", cwd=self.d)
+        sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "more", cwd=self.d)
+        self.run_tool("--set", "prose", "--apply")
+        out = self.d.parent / (self.d.name + "-triage2.txt")
+        self.addCleanup(lambda: out.unlink(missing_ok=True))
+        env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="diff.mnemonicPrefix", GIT_CONFIG_VALUE_0="true")
+        subprocess.run([sys.executable, str(TOOL), "--config", "cfg.json", "--root", ".", "--set", "prose",
+                        "--triage", str(out)], cwd=self.d, env=env, capture_output=True, text=True)
+        self.assertIn("--- src/lib.rs:2 [risky:rs]", out.read_text())
 
 if __name__ == "__main__":
     unittest.main()

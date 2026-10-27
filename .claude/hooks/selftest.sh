@@ -80,6 +80,26 @@ check "session-start exits 0" "$RC" 0
 has "prints the session's own handoff" "$OUT" "body-marker-own"
 has "names its path" "$OUT" ".superpowers/sdd/prog/HANDOFF.md"
 hasnt "does not print a handoff that only mentions the session below line 3" "$OUT" "body-marker-other"
+# restact#504: Claude Code saves hook output over 10,000 chars to a file and shows the model only a
+# preview. The session's OWN handoff must come first, and its "Next" line must land inside that
+# preview even when the handoff is 15 KB and the shared index is large too.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s. Rewritten just now.\n' "${SID:0:8}"
+  for i in $(seq 1 300); do printf 'history line %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf 'Next: NEXT-MARKER-resume-here\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+{ printf '# HANDOFF pointer index\n'
+  for i in $(seq 1 200); do printf 'index row %d: pointer to program file number %d under .claude\n' "$i" "$i"; done; } > "$P/.claude/HANDOFF.md"
+touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+run session-start.sh "$P" "{\"session_id\":\"$SID\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}"
+check "large resume: exits 0" "$RC" 0
+own_at=$(printf '%s' "$OUT" | grep -bo 'YOUR handoff' | head -1 | cut -d: -f1)
+idx_at=$(printf '%s' "$OUT" | grep -bo 'shared index' | head -1 | cut -d: -f1)
+check "large resume: the session's own handoff block is printed before the shared index" \
+  "$([ -n "$own_at" ] && { [ -z "$idx_at" ] || [ "$own_at" -lt "$idx_at" ]; } && echo before || echo "after (own=${own_at:-none} idx=${idx_at:-none})")" before
+has "large resume: the Next line is inside the 10,000-char preview" "$(printf '%s' "$OUT" | head -c 10000)" "NEXT-MARKER-resume-here"
+has "large resume: the own handoff's path is inside the preview" "$(printf '%s' "$OUT" | head -c 10000)" ".superpowers/sdd/prog/HANDOFF.md"
+has "large resume: the shared index is still pointed at" "$OUT" ".claude/HANDOFF.md"
+hasnt "large resume: the index body is trimmed, not dumped whole" "$OUT" "index row 200:"
 run session-start.sh "$P" "{\"session_id\":\"$NOBODY\",\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}"
 has "unowned session is told how to claim a handoff" "$OUT" "session ${NOBODY:0:8}"
 
