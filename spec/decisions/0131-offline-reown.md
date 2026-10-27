@@ -16,8 +16,8 @@ ADR-0124 D1's `restactd audit ancestry`. Amends ADR-0111 (a second, local door t
 list of commands; D1) and ADR-0125 D1 (a dry run reads without the lock; D3). It uses ADR-0125 D4's
 exit codes and ADR-0118 D6's anchor rule as they stand. No feature token and no discovery change,
 and nothing here changes the draft, the WIT package, the x-restact schema or a registry: the command
-runs where the store is and has no network surface. restact#391 (ADR-0129) changes the object owner
-write that D2 makes the single write site for both doors.
+runs where the store is and has no network surface. The object owner write that D2 makes the single
+write site for both doors also moves ADR-0129's per-owner object count.
 
 ## Context
 
@@ -33,9 +33,8 @@ The HTTP path is not callable without a server today. `host/src/admin_reown.rs` 
 selection and the loop (`reown_blocking`) over an `AppState`. The verb change is `Executor::reown`,
 which `WasmtimeExecutor::reown` (`host/src/wasm_exec/manage.rs`) implements together with
 re-indexing the node's registry. The object owner write is one `put_attrs` inside
-`coordinator.with_locks` (around `admin_reown.rs:264`). restact#391 keeps a per-owner object count
-and moves it in that write through `Store::put_attrs_owner_move`, so a second write site would let
-the count drift.
+`coordinator.with_locks`. ADR-0129 keeps a per-owner object count and moves it in that write through
+`Store::put_attrs_owner_move`, so a second write site would let the count drift.
 
 The two stores differ in what a running server holds. A filesystem server caches the manifest,
 registrations, grants and the object index in memory and is the store's only writer (ADR-0125 D1).
@@ -95,8 +94,8 @@ A new module, `host/src/reown.rs`, holds everything both doors share. Neither do
    moved, with the record, the blob and the `ReownVerbOutcome`.
 4. `move_object_owner(store, coordinator, path, from, to, updated_by)` is the object step: the
    object's lock, reload, re-check `$owner == from`, `$owner := to`, the provenance stamp and the
-   write. It returns whether it moved the object. This is the only object owner write in the host.
-   restact#391 switches its `put_attrs` to `put_attrs_owner_move` once, and both doors inherit it.
+   write through `put_attrs_owner_move`, which moves ADR-0129's count with the owner. It returns
+   whether it moved the object. This is the only object owner write in the host, and both doors use it.
 5. `run(env, request, progress, on_item)` is today's `reown_blocking` without the `AppState`: verbs
    then objects, each sorted, every verb inside `management::with_verb_key`, the secret-mount skip,
    dry-run counting, and `Progress` updated item by item. `on_item` is called after each item
@@ -135,9 +134,7 @@ blocking task with its span, the panic catch and the `tracing` call that writes 
 
 The extraction lands first, as a change with no observable effect: `admin_reown_tests.rs`,
 `adr0111_reown_log_lines.rs`, `object-binding-test.sh` and the conformance suite pass unchanged on
-both executor backends. restact#391 edits the same line, so whichever merges second carries
-`put_attrs_owner_move` into, or within, `move_object_owner`. The command does not land before the
-extraction.
+both executor backends. The command does not land before the extraction.
 
 ### D3. The filesystem store
 
@@ -191,7 +188,7 @@ Before selecting, the command compares the database's `_sqlx_migrations` with th
 into the binary. Every applied version must be one the binary knows, successful and with a matching
 checksum, and every built-in version must be applied. Otherwise it exits 2: `this restactd build
 does not match the database schema (database at <v>, build at <w>); run reown from the build the
-servers run`. An older build would write an owner without moving restact#391's count, and a newer
+servers run`. An older build would write an owner without moving ADR-0129's count, and a newer
 one would fail part-way on a table that does not exist. The command never migrates.
 
 A URL the server's TLS rule refuses exits 2 with the server's message. A failure to connect or a
@@ -209,7 +206,7 @@ hook or run an elevated verb from its old entry, the same window as a peer reown
 
 An object changes only in `$owner` and `$provenance`. No hook fires and no event is published.
 Schedules, subscriptions, grants, sub-tokens, explicit `sub:` entries and byte tallies stay where
-ADR-0111 D5 leaves them; the per-owner object count moves once restact#391 lands.
+ADR-0111 D5 leaves them; the per-owner object count (ADR-0129) moves with the owner.
 
 Secret-mount slots are skipped and counted, which needs the mount pattern. The command classifies
 `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` with the server's decision function and opens no
@@ -436,8 +433,8 @@ step runs under both executor backends.
   the verb's `meta`, then a create that does not fire the hook); a fake future row in
   `_sqlx_migrations` exits 2 with nothing changed; `sslmode=disable` without the opt-out exits 2;
   an unreachable database exits 1.
-- After restact#391: a move of N objects moves N from `from`'s count to `to`'s on both stores, is
-  never refused by `to`'s cap, a dry run moves nothing, and both doors move the same counts.
+- The per-owner count (ADR-0129): a move of N objects moves N from `from`'s count to `to`'s on both
+  stores, is never refused by `to`'s cap, a dry run moves nothing, and both doors move the same counts.
 
 ## Implementation plan
 
@@ -451,7 +448,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
    shared store-target helper, the print allowlist. Blocked by task 2.
 4. The command on PostgreSQL (host-engineer): the worker connection, the schema check, the
    notifying verb mover, the CI filter. Blocked by task 3.
-5. The restact#391 follow-on cells. Blocked by task 2 and restact#391.
+5. The per-owner count cells (ADR-0129). Blocked by task 2.
 6. Documentation (docs-keeper), at the program's close.
 
 ## References
