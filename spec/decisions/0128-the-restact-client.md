@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [122]
 summary: >-
   The restact client is the package restact in cli/: a client-core library, the restact binary, and
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0128 — The restact client (restact#486)
 
-Proposed 2026-10-27, from the client design Chris approved on 2026-10-20 and the bridge-plaintext ruling of
+Proposed 2026-10-27; accepted 2026-10-27 (Chris). From the client design Chris approved on 2026-10-20 and the bridge-plaintext ruling of
 2026-10-27 (restact#640). Driven by restact#486, restact#376 and restact#589. Amends
 [ADR-0122](0122-mcp-bridge-rename.md): the bridge it renamed is now the `restact mcp` subcommand, and the
 `restact-mcp` package and binary are gone. [ADR-0124](0124-restactd-command-line.md) is the server's side of
