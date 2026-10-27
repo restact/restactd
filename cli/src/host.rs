@@ -81,6 +81,9 @@ pub fn http_client_for(
     target: Option<&str>,
     timeout: Duration,
 ) -> reqwest::Result<reqwest::Client> {
+    // reqwest's `rustls-no-provider` panics at build when no process provider is installed.
+    // Idempotent: an Err only means one is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         match redirect_decision(attempt.previous(), attempt.url()) {
             RedirectDecision::Follow => attempt.follow(),

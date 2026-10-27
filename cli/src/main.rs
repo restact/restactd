@@ -227,8 +227,13 @@ fn main() -> ExitCode {
                 {
                     // Usage errors keep the --json contract: one error document on stdout.
                     let msg = e.render().to_string();
-                    let first = msg.lines().next().unwrap_or("usage error");
-                    let err = CliError::usage(first.trim_start_matches("error: ").to_string());
+                    // The whole message (the missing argument is named on a later line), minus the
+                    // `error: ` prefix and the trailing usage block and help hint.
+                    let body = msg.strip_prefix("error: ").unwrap_or(&msg);
+                    let body = body.split("\nUsage:").next().unwrap_or(body);
+                    let body = body.split("\nFor more information").next().unwrap_or(body);
+                    let body = body.trim();
+                    let err = CliError::usage(if body.is_empty() { "usage error" } else { body }.to_string());
                     out(&format!("{}\n", json_text(&err.envelope(), true)));
                 } else {
                     eprint!("{}", e.render());
