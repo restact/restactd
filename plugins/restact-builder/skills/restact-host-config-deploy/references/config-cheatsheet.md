@@ -8,7 +8,7 @@ same set.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). |
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). Use an IP literal; a name that resolves to several addresses (`localhost` on dual-stack) is refused. |
 | `RESTACT_ALLOWED_HOSTS` | *(unset)* | `Host` names served beyond the always-allowed `localhost`/`127.0.0.1`/`[::1]` (comma list of names or IP literals, IPv6 bracketed, any port). Any other `Host` → `403 forbidden` on every route and `/mcp` (not `/healthz`/`/readyz`); the DNS-rebinding defense. Entries with a port/scheme/path/wildcard are a boot error; `*` alone disables the check (boot warning). **Required** when `RESTACT_BIND` is non-loopback. The image sets `localhost`. Behind a proxy that forwards the public `Host`, list that name. |
 | `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, a corrupt manifest, or a `page-token.key` that is not a 32-byte owner-only regular file owned by the server user) → **fatal boot refusal, exit 1** — never a silent fallback. The key file is hard-linked into place, so a data dir on a filesystem without hard links also refuses boot. One server per directory: an exclusive lock on `<data-dir>/locks/data-dir.lock`; a second host on it is a fatal boot refusal (exit 1), and a filesystem that cannot lock only warns (under `RESTACT_ISOLATION=process` it refuses boot). A `RESTORE-IN-PROGRESS.json` in the directory also refuses boot. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (a binary without it refuses to start). Bad URL is fatal. |
@@ -40,7 +40,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`.** |
+| `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`**; without one the host exits 1 at boot. |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Worker kill deadline. |
 | `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd`, else `$HOME/.cache/restactd`; `off` (any case) disables | Verified compile cache shared with isolation workers (ADR-0119); entries are HMAC-sealed, a bad one is recompiled. Must be owned by the server user and not group/world-writable, else the cache is off with a warning. |
 | `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, 0600) | Operator HMAC key, 32 to 4096 bytes; keep it off the cache's filesystem. A bad file refuses boot. |
@@ -53,7 +53,7 @@ tokens `401`).
 | `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. Every deploy-time validation is charged, success or refusal, for the fuel it consumed (flat floor); a request refused before validation runs is free. Lifetime cumulative unless windowed (below). |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage is never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
-| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream is exempt, its request body is not. |
+| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |

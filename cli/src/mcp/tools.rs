@@ -148,8 +148,10 @@ fn if_match_property(what: &str) -> Value {
         "type": "string",
         "description": format!(
             "An ETag, sent as If-Match: {what} is refused with 412 unless the resource still \
-             has this ETag. Needs the host's `conditional-requests` feature; a host without \
-             it gets a tool error, never a silently unconditional write."
+             has this ETag. Where an accessor verb serves the object (`:update`, `:set`, \
+             `:create`, `:delete`), the host cannot evaluate it and refuses the call with 400 \
+             invalid-input, and nothing is written. Needs the host's `conditional-requests` \
+             feature; a host without it gets a tool error, never a silently unconditional write."
         )
     })
 }

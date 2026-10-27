@@ -551,7 +551,7 @@ impl RestactMcpServer {
                 VerbKind::Function,
                 principal,
                 body,
-                None,
+                crate::Preconditions::default(),
                 header_vec,
                 deleg.as_ref().map(|d| d.actor.clone()),
             )
