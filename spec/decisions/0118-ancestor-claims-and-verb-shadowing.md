@@ -14,8 +14,8 @@ adopted amendments ([board/board-report.md](board/board-report.md); votes in
 [board/votes.md](board/votes.md)) and Chris's rulings of the same day, C1 to C9 (C9:
 [board/c9-review.md](board/c9-review.md)).
 
-**Implementation (2026-10-22).** Steps 1a (restact#370) and 1c (restact#373) are implemented; steps 1b
-(restact#292, #371), 1d and restact#213 are not, so the guard and `409 ancestor-claim` are design only.
+**Implementation (2026-10-26).** Steps 1a (restact#370), 1b-i (the probe), 1b-ii (the guard, restact#292
+and #371) and 1c (restact#373) are implemented. Steps 1d and restact#213 are not.
 
 Driven by restact#292 (strict binding does not protect an ancestor nobody has created yet),
 restact#213 (may an entity owner shadow an inherited verb?) and stackumi/stackumi#631 (the same
@@ -107,7 +107,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     delegation.is_none()`. It is computed once, at the data-plane write and deploy/auto-create
     edges.
   - **The request signal.** The reference host also requires an explicit request signal on the
-    operator's request. Without it, an operator's create is refused like anyone else's, and the
+    operator's request: the header `X-Restact-Operator-Exempt: ancestor-claim`, together with a
+    `RESTACT_ADMIN_REOWN` subject. A delegated or sub-scoped token, the bridge, and any verb,
+    accessor or hook write are never exempt, signal or not. Without it, an operator's create is refused like anyone else's, and the
     operator-log line says the REOWN subject was refused because the signal was absent. The signal
     is a reference-host mechanism: not a draft requirement (the draft's exemption is a MAY, and a
     host that exempts in fewer cases stays conformant) and not registered. It is named so that no
@@ -204,11 +206,11 @@ The defender is the owner of an existing object, plus every visitor who acts on 
       `409 ancestor-claim`. The same cell also runs through accessor dispatch.
 
 - **D3 — The probe.** One `Store` method:
-  `probe_foreign_descendant(prefix, owner, bound) -> Result<Probe, StoreError>`, where
-  `Probe = None | Foreign { path, owner } | BoundReached`. `Err` refuses as a store error. `Foreign`
+  `probe_foreign_descendant(prefix, owner, bound) -> io::Result<Probe>`, where
+  `Probe = None | Foreign { path, owner } | BoundReached`. `Err` (an `io::Error`) refuses as a store error. `Foreign`
   and `BoundReached` both refuse, in the one caller-visible form of D4, and the operator log names
   the cause: the foreign path and its owner, or K and the prefix. Ownerless counts as foreign by
-  type. Mem and Fs implement it as a paged `query(X/)` walk with early exit. PostgreSQL overrides
+  type. Every store overrides it (the trait has no default walk, so a new store fails closed); Mem and Fs implement it as a paged `query(X/)` walk with early exit. PostgreSQL overrides
   it with the bounded statement below, whose results map one to one: no row is `None`, an
   `is_foreign` row is `Foreign`, and the `n = $4` row is `BoundReached`. The override also returns
   the foreign row's path and owner for the log line. Fs reads the write path's fresh index, and the
@@ -239,7 +241,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     ```
 
     The two added columns are carried through the subqueries and change nothing else; the
-    plan-shape test pins the statement the store actually issues. `$1 = X + "/"` and
+    plan-shape test pins the statement the store actually issues, and checks the bounded index walk
+    against a literal-parameter plan as well as a generic one. `$1 = X + "/"` and
     `$2 = X + "0"` (`0` follows `/`), both computed in Rust. `$3` is P's subject; when the probe's
     `owner` argument is `None`, the comparison is a literal `true`. `$4 = K`.
 
@@ -266,6 +269,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     distinguishes the two outcomes; the operator log names the cause. The write span carries the
     visited count. CI asserts only deterministic quantities on each backend: the plan shape, and
     rows visited ≤ K on a seeded prefix of K+1 of the writer's own rows. It asserts no latency.
+    The two `#[ignore]` benches (`probe_bench_ten_thousand_own_rows`, `pg_a_ancestry_bench_*`) time
+    one probe over a prefix of exactly K = 10,000 own rows, so the walk runs to the bound. Measured
+    2026-10-26: Mem 97 ms, Fs 342 ms, PostgreSQL 41 ms. K stays 10,000 and is not an env var.
     The bound's form is not mixed with a distinct refusal for some bounds (Q7), so the covering
     index on `((attrs->>'$owner'), object_path text_pattern_ops)` is not needed.
   - **Cost.** Creating a leaf, the common case, costs one empty seek. Otherwise the walk visits P's
@@ -337,6 +343,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     `ancestor-creation-guard` to `RESTACT_CONFORMANCE_REQUIRE_FEATURES`, so the check cannot
     silently skip. The in-process leg keeps the baseline posture. There is no third conformance
     leg.
+  - **Worker switch.** A process-isolation worker refuses to start without `RESTACT_ANCESTRY_GUARD`.
   - **Boot posture line.** One line beside `object binding:` (`lib.rs:1339`), in one of these forms:
     - `ancestor-creation guard: on (strict binding, policy inheritance on); operator exemption: [sub:ops-1] (RESTACT_ADMIN_REOWN)`
     - `…; operator exemption: none (RESTACT_ADMIN_REOWN unset)`
@@ -614,9 +621,8 @@ that remains is H4b.
 
 ## Proposed draft and registry text
 
-Chris approved this text on 2026-10-17 (C3 to C5). It is not applied yet: the restact-specs PR and
-the x-restact `featureToken` enum merge with or after step 1b-ii, because `provisional` means "in
-service". Phase-2 text is held out (D10).
+Chris approved this text on 2026-10-17 (C3 to C5). The restact-specs PR carries it; the x-restact
+`featureToken` enum already lists the token. Phase-2 text is held out (D10).
 
 **§Object Binding**, a new paragraph after "Under a coupled mode, because the object owns its verbs…":
 
@@ -933,8 +939,8 @@ this ADR links it (stackumi/stackumi#681).
     - any name under the anchor outside the eight that are probed.
   - Whether to close them is stackumi's call.
 
-**The step-0 canary.** The would-refuse lines that the log-only prototype logs on stackumi's
-`e2e-m21-agent` leg and `smoke-m15-agents.sh` are recorded here before the guard merges.
+**The stackumi canary.** Stackumi's `m21-born-with-agent` e2e sends a chat before anchor promotion
+and expects it held, not refused 409. That check lives in stackumi, not here.
 
 ### Independent implementations and tools
 
@@ -948,31 +954,23 @@ Each step is its own brief: test-engineer writes the failing tests first, an imp
 pass, and code-reviewer reviews the diff. Each step runs both executor backends, and every step
 that touches storage runs Mem, Fs and PostgreSQL.
 
-0. **Measure** (test-engineer, host-engineer). Run the guard-active suites and the
-   coupled/inheritance `http_tests` against a log-only guard prototype, to find which fixtures
-   create ancestors after their children, and decide the conformance leg (D5). The prototype also
-   runs stackumi's `e2e-m21-agent` leg (`client/e2e/m21-born-with-agent.spec.ts`) and
-   `scripts/smoke-m15-agents.sh`; its would-refuse lines go into the Downstream section before the
-   guard merges.
-1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders × {in-process, isolation,
-   after restart, including PG} with the left-to-right winner, CORE/RES-05, and the parity cell
-   with a hook. Corrects ADR-0029, the `registry.rs` comments and restact-mcp's `kind_for_route`.
-2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem/Fs default
-   and the PG override, and the bench that sets K. No behaviour change. Tests: Mem and Fs probe
-   tests, D3's `pg_a_ancestry_*` collation, ownerless and plan-shape tests, and rows visited ≤ K on
-   a seeded prefix of K+1 own rows.
+0. **Measure** (test-engineer, host-engineer). A log-only guard prototype run over the guard-active
+   suites, the coupled/inheritance `http_tests`, stackumi's `e2e-m21-agent` leg and
+   `scripts/smoke-m15-agents.sh` finds which fixtures create ancestors after their children and
+   decides the conformance leg (D5).
+1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders on both backends, after a
+   restart and on PG, with the left-to-right winner; CORE/RES-05; a hook parity cell.
+2. **Step 1b-i, the probe** (`store.rs`, `pg/`). `probe_foreign_descendant` with the Mem and Fs
+   overrides and the PG override, and the bench that sets K. No behaviour change.
 3. **Step 1b-ii, the guard** (`wasm_exec/data.rs`, `wasm_exec.rs`, `management.rs`, `lib.rs`,
    `discovery.rs`, `openapi_doc.rs`, `http_util.rs`, `process_exec.rs`). The switch, the admission
    function, the guard at every site, the call-time pre-check and the 409, the token and its
    conformance check, the exemption and its request signal (after restact#285), the auto-create
    rollback (closes restact#371), the definition walk, the orphan rule, the boot posture line and
-   the operator-log lines. Tests: unit tests per creating site and for the auto-create pre-deploy
-   ordering; `object-binding-test.sh` on both backends with the #292 probe for get, update, set
-   and delete accessors, a hook and a declaration on a claimed ancestor, ownerless legacy
-   descendants, `%`/`_` path names, D1's exemption cells, D2's switch, creation-predicate and
-   verb-tier cells, D3's definition cells and D4's log-line test; `policy-inheritance` and
-   `governed-creation` cells for an anchor squat; a discovery token test; the conformance check;
-   and `m7-data-tools.sh`'s assertion.
+   the operator-log lines. Tests: unit tests per creating site; `object-binding-test.sh` on both
+   backends (accessors, hooks, declarations on a claimed ancestor, ownerless descendants, `%`/`_`
+   names, D1 to D4 cells); `policy-inheritance` and `governed-creation` anchor-squat cells; a
+   discovery token test; the conformance check; and `m7-data-tools.sh`'s assertion.
 4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
    (`Registry::verbs_anchored_at(X)`) and the plain reown's selection of deployments anchored at
    its path. Tests: the F2 sequence. Closes restact#373.

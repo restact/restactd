@@ -180,7 +180,7 @@ The route is on only when all of these hold:
 Anything else leaves the route off and prints a boot `warning:` line. That includes `public`,
 `role:`, `group:`, `scope:`, `claim:`, `owner`, `prop:`, an unparseable token, or no authentication
 on the host. An open host has one identity, so there is nothing to recover. The boot line follows
-the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reown, ADR-0111)` or
+the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reown, ADR-0111; X-Restact-Operator-Exempt for direct creates)` or
 `admin reown: off (…)`.
 
 **Gate order.** This mirrors `POST /admin/reset`:
