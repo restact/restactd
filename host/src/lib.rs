@@ -613,6 +613,9 @@ impl RouteExecutor {
         self.inner.object_get_blob(path, principal)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
+    /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
+    /// is stored as `application/octet-stream`.
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -3859,7 +3862,12 @@ fn event_to_sse_no_id(
     ev: crate::events::Event,
 ) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
     if !crate::events::event_name_is_valid(&ev.name) {
-        tracing::warn!(topic = %ev.topic, seq = ev.seq, "skipping an SSE event with an unframeable name");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: skipping an SSE event with an unframeable name (topic {}, seq {})",
+            crate::egress::escape_field(&ev.topic),
+            ev.seq
+        );
         return None;
     }
     let data = if ev.data.is_empty() {

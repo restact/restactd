@@ -410,6 +410,21 @@ fn adr0100_d6_guest_log_escapes_newline_no_forged_notice_line() {
     );
 }
 
+// restact#674: a bidi override in a guest message is escaped, not written raw.
+#[test]
+fn guest_log_escapes_bidi_and_format_characters_in_the_message() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[]);
+    assert_eq!(host.deploy_js("escfmt:t1", "action", LOG_PASSTHROUGH, &[], None), 201);
+    assert_eq!(host.post_route("escfmt:t1", "a\u{202e}b\u{00ad}c \u{1f600}", None), 200);
+    host.settle();
+    let stderr = host.stderr_text();
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest escfmt:t1 log")).collect();
+    assert_eq!(lines.len(), 1, "one guest-log line expected:\n{stderr}");
+    assert!(!lines[0].contains('\u{202e}') && !lines[0].contains('\u{00ad}'), "raw Cf char in: {}", lines[0]);
+    assert!(lines[0].contains("a\\u{202e}b\\xadc \u{1f600}"), "escaped form missing in: {}", lines[0]);
+}
+
 // ── D6.2 — the byte cap is measured on the escaped form and drops whole ────
 
 #[test]

@@ -540,7 +540,7 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 `MCP`, status fixed `200`), with the site list kept in `docs/configuration.md`.
 
 1. **Escape.** `path` and `subject` go through `escape_field`: every ASCII control byte (tab included), the
-   space and the backslash become `\xNN`, and NEL/LS/PS count as line breaks. One event is exactly one
+   space and the backslash become `\xNN`, as do C1 controls, LS/PS and Unicode format characters (Cf). One event is exactly one
    line and **one field exactly one token**: a parser may split on the single ASCII space and read each
    field at its first occurrence. Non-ASCII whitespace (U+00A0, U+3000) passes through, so a
    Unicode-aware tokenizer can still be shadowed; split on 0x20 only.
