@@ -31,7 +31,7 @@ pub(super) fn run() -> Result<Done, Failure> {
         let Some(dir) = crate::env_opt("RESTACT_DATA_DIR") else {
             return Err(fail(2, "RESTACT_DATA_DIR is not set: an in-memory host has no store to audit"));
         };
-        super::checkpoint::check_offline_root(Path::new(&dir), "auditing")?;
+        super::checkpoint::check_offline_root(Path::new(&dir), "auditing", "the audit")?;
     }
     // ADR-0118 D2's switch, from this process's own environment through the server's own parsing.
     let (auth_configured, guard) = crate::audit_guard_env().map_err(|e| fail(2, format!("the server would refuse this environment: {e}")))?;

@@ -118,7 +118,7 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         return open_pg();
     }
     let dir = data_dir("reown", false)?;
-    check_offline_root(&dir, "running reown")?;
+    check_offline_root(&dir, "running reown", "reown")?;
     // A dry run only reads, so it takes no lock and runs beside a live server (D3).
     let lock = if dry_run {
         None

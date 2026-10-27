@@ -80,8 +80,8 @@ pub(super) fn is_store_root(dir: &Path) -> bool {
 /// (ADR-0124 D1's order): the restore marker (exit 1), a store root this binary reads (exit 2),
 /// and the `blobs/` and `state/` directories a server creates on its first open (exit 2), because
 /// opening the store would create them. `doing` completes "before ..." in the restore message:
-/// "auditing" for the audit, "running reown" for reown.
-pub(super) fn check_offline_root(dir: &Path, doing: &str) -> Result<(), Failure> {
+/// "auditing" for the audit, "running reown" for reown. `who` names the command in "creates nothing".
+pub(super) fn check_offline_root(dir: &Path, doing: &str, who: &str) -> Result<(), Failure> {
     let name = shown(dir);
     if restore_marker_present(dir) {
         return Err(fail(
@@ -96,10 +96,9 @@ pub(super) fn check_offline_root(dir: &Path, doing: &str) -> Result<(), Failure>
     if stamp.as_ref().and_then(|v| v.get("format")).and_then(|f| f.as_str()) != Some(STORE_FORMAT) {
         return Err(fail(2, format!("RESTACT_DATA_DIR {name} holds a {FORMAT_FILE} that does not name {STORE_FORMAT}, the format this binary reads")));
     }
-    let creates = if doing == "auditing" { "the audit" } else { "reown" };
     for sub in ["blobs", "state"] {
         if !dir.join(sub).is_dir() {
-            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {creates} creates nothing")));
+            return Err(fail(2, format!("RESTACT_DATA_DIR {name} has no {sub}/ directory, so it is not a complete store; {who} creates nothing")));
         }
     }
     Ok(())
