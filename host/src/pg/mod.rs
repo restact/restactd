@@ -263,12 +263,18 @@ pub struct PgBackends {
 
 /// Connect the PostgreSQL backend (running migrations once) and build all the backends
 /// over the shared connection backend. Also starts the background prune loop.
+#[cfg(test)]
 pub fn connect(url: &str) -> io::Result<PgBackends> {
+    connect_with_object_cap(url, None)
+}
+
+/// [`connect`], with the per-owner object cap the store enforces (`None`: no cap).
+pub fn connect_with_object_cap(url: &str, object_cap: Option<u64>) -> io::Result<PgBackends> {
     let resync = resync_interval()?;
     let backend = PgBackend::connect(url)?;
     spawn_prune_loop(&backend);
     Ok(PgBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())),
         shared: Arc::new(PgSharedState::new(backend.clone())),
         quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
@@ -294,10 +300,10 @@ pub struct PgWorkerBackends {
 /// cluster-wide against the parent's data-plane writes through the same advisory locks
 /// — strictly better than the FsStore worker's per-process locks. Skips migrations
 /// (the parent applied them) and starts no prune loop / LISTEN loop.
-pub fn connect_worker(url: &str) -> io::Result<PgWorkerBackends> {
+pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorkerBackends> {
     let backend = PgBackend::connect_worker(url)?;
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), object_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
     })
 }
@@ -321,7 +327,7 @@ pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
     let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
     check_schema(&backend, url)?;
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
     })
 }
@@ -348,7 +354,7 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
     }
     Ok(PgWorkerBackends {
-        store: Arc::new(PgStore::from_backend(backend.clone())),
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
         coordinator: Arc::new(PgCoordinator::new(backend)),
     })
 }
@@ -658,13 +664,38 @@ pub(crate) mod tests {
     // `connect_options` reads a process-global env var; serialize the tests that mutate it.
     pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Restores `RESTACT_PG_ALLOW_PLAINTEXT` to what it was when the test began, so a test that
+    /// edits it does not strip the opt-out a database-backed test in the same run relies on.
+    struct PlaintextEnvRestore(Option<std::ffi::OsString>);
+    impl PlaintextEnvRestore {
+        fn capture() -> Self {
+            Self(std::env::var_os("RESTACT_PG_ALLOW_PLAINTEXT"))
+        }
+    }
+    impl Drop for PlaintextEnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v),
+                None => std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT"),
+            }
+        }
+    }
+
+    /// Connect a test backend under `ENV_LOCK`, so the connect never reads
+    /// `RESTACT_PG_ALLOW_PLAINTEXT` while a `connect_options` test is editing it.
+    pub(crate) fn connect_serialized(url: &str) -> io::Result<super::PgBackends> {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::connect(url)
+    }
+
     /// SEC-H1 regression guard: without the opt-out, the downgradeable TLS modes are
     /// REFUSED (the actual security control — the integration test only ever exercises the
     /// opt-out/permit path). Pure + DB-free, so it runs in the default `--features postgres`
     /// test run with no Postgres.
     #[test]
     fn connect_options_refuses_plaintext_without_optout() {
-        let _g = ENV_LOCK.lock().expect("env lock");
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
         for mode in ["disable", "allow", "prefer"] {
             let url = format!("postgres://u:p@h/db?sslmode={mode}");
@@ -690,7 +721,8 @@ pub(crate) mod tests {
 
     #[test]
     fn connect_options_default_require_then_optout_prefer() {
-        let _g = ENV_LOCK.lock().expect("env lock");
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
         let o = connect_options("postgres://u:p@h/db").expect("require default");
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Require));
@@ -706,7 +738,8 @@ pub(crate) mod tests {
     /// refuse like unset; any other value refuses with an error naming the variable.
     #[test]
     fn plaintext_optout_is_parsed_not_just_present() {
-        let _g = ENV_LOCK.lock().expect("env lock");
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = PlaintextEnvRestore::capture();
         let url = "postgres://u:p@h/db?sslmode=disable";
         for v in ["1", "true", "on", "yes", " TRUE ", "On", "YES"] {
             std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);

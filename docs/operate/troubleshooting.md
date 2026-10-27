@@ -170,6 +170,14 @@ With the ancestor-creation guard on, nobody may create an object above something
 
 A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
 
+### `500 verb-unlinkable` when invoking a verb
+
+```json
+{"detail":"the stored verb 'docs/1:summarize' no longer links against this host (import rest-act:plugin/retired@0.1.0); redeploy it against this host or delete it","restact_code":"verb-unlinkable",…}
+```
+
+The stored component imports an interface this host no longer provides, or provides with a different signature, usually after a host upgrade. The verb never ran. The host also writes one line per verb to stderr, `verb-unlinkable: route=<route> import=<import>`: at startup when the stored import names show a removed interface, and on the first call when only linking shows a changed signature. The verb stays in discovery. Redeploy it built against this host, or delete it.
+
 ### `405` when invoking a verb
 
 ```json

@@ -28,6 +28,26 @@ impl ExecCtx {
         origin: CreateOrigin,
         site: &str,
     ) -> std::result::Result<(), InvokeError> {
+        self.admit_creation_pending(path, principal, creates, origin, site, 0)
+    }
+
+    /// [`Self::admit_creation`] for a site that buffers its writes: `pending` is how many other
+    /// objects this invocation has already staged for creation under the same principal, which the
+    /// owner's count has not seen yet.
+    pub(crate) fn admit_creation_pending(
+        &self,
+        path: &str,
+        principal: &Principal,
+        creates: bool,
+        origin: CreateOrigin,
+        site: &str,
+        pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        if creates {
+            // The count comes first: it is a cheap read, and a creation over the cap is refused
+            // whatever lies below the path.
+            self.check_object_count(path, principal, pending)?;
+        }
         if !creates || !self.ancestry_guard.is_on() {
             return Ok(());
         }
@@ -73,7 +93,29 @@ impl ExecCtx {
         }
     }
 
-    /// Definitions first (they sit in memory), then the stored objects with what is left of the
+    /// The advisory per-owner object-count check: refuse a creation that would carry the row's
+    /// owner (the principal's label, which is what the creating write stamps as `$owner`) past the
+    /// store's cap, counting `pending` creations staged but not yet written. Free when no cap is
+    /// set. The store's own check at the write is the authoritative one; this one lets the caller
+    /// be refused before the ancestor probe, and a guest see the refusal at the call.
+    pub(crate) fn check_object_count(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(cap) = self.store.object_cap() else { return Ok(()) };
+        let held = self
+            .store
+            .owner_object_count(principal.label())
+            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        if held.saturating_add(pending) >= cap {
+            return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+        }
+        Ok(())
+    }
+
+    /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the
     /// bound. Under the operator exemption only an orphan definition counts; the object walk
     /// still runs so the exemption is logged only when it mattered.
     fn find_foreign_below(
@@ -86,7 +128,7 @@ impl ExecCtx {
         let mut visited = 0usize;
         let mut exempted = false;
         if self.ancestry_guard == AncestryGuard::ObjectsAndDefinitions {
-            let mut defs = self.registry.definitions_at_or_below(path);
+            let mut defs = self.definitions_at_or_below(path)?;
             defs.sort();
             for (route, anchor, def_owner) in defs {
                 if visited >= FOREIGN_DESCENDANT_BOUND {
@@ -112,6 +154,27 @@ impl ExecCtx {
             Ok(Probe::BoundReached) => Ok(hit(Finding::Bound)),
             Err(e) => Err(super::data::store_fault(path, "read", &e)),
         }
+    }
+
+    /// Every uploaded definition anchored at `path` or below, as `(route, anchor, owner)`, read
+    /// from the store so a definition this node has not loaded yet counts.
+    fn definitions_at_or_below(
+        &self,
+        path: &str,
+    ) -> std::result::Result<Vec<(String, String, String)>, InvokeError> {
+        let want = crate::registry::split_segments(path).join("/");
+        let below = format!("{want}/");
+        let recs = self
+            .store
+            .deployments_anchored_under(path)
+            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        Ok(recs
+            .into_iter()
+            .filter_map(|r| {
+                let anchor = crate::registry::concrete_ancestor(&r.route)?;
+                (anchor == want || anchor.starts_with(&below)).then_some((r.route, anchor, r.owner))
+            })
+            .collect())
     }
 
     /// An orphan definition: its anchor object is absent (including the object being created) or

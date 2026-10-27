@@ -104,8 +104,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     script, native verb, embedder route or hook. An operator write that accessor dispatch turns
     into a verb call is therefore not exempt.
   - **The predicate.** `operator_exempt = reown_sub_match && sub_scope.is_none() &&
-    delegation.is_none()`. It is computed once, at the data-plane write and deploy/auto-create
-    edges.
+    delegation.is_none()`. It is computed once, at the data-plane write and deploy/auto-create edges.
   - **The request signal.** The reference host also requires an explicit request signal on the
     operator's request: the header `X-Restact-Operator-Exempt: ancestor-claim`, together with a
     `RESTACT_ADMIN_REOWN` subject. A delegated or sub-scoped token, the bridge, and any verb,
@@ -121,16 +120,15 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     thread-local, and it is never derived in the exec, store or worker path.
   - **Bootstrap** passes `false` and follows ADR-0085 D3's degrade path. `ensure_backing_object`
     prints a boot `warning:` instead of discarding the result.
-  - **An accessor-bound path.** Because accessor dispatch makes the operator's write a verb write,
-    the workaround is to create the intermediate object before binding the accessor, or to seed
-    with `RESTACT_ACCESSOR_DISPATCH=off`.
+  - **An accessor-bound path.** Accessor dispatch makes the operator's write a verb write, so
+    create the intermediate object before binding the accessor, or seed with
+    `RESTACT_ACCESSOR_DISPATCH=off`.
   - **Orphan definitions.** The operator exemption does not cover an *orphan* definition, one whose
     anchor object is absent or owned by someone other than the definition's owner. A definition
     whose anchor exists and is owned by its owner is covered as its anchor object is.
-  - **Logged.** Each exempted create is written to the operator log with its path and subject,
-    escaped per ADR-0100 ruling 9: `ancestor-claim: exempt create of 'X' by sub:ops-1`.
-  - **Ordering.** The exemption ships after restact#285's fix (the root-scope operator gate refuses
-    delegated tokens).
+  - **Logged.** Each exempted create goes to the operator log with its path and subject, escaped per
+    ADR-0100 ruling 9: `ancestor-claim: exempt create of 'X' by sub:ops-1`.
+  - **Ordering.** The exemption ships after restact#285's fix (the root-scope operator gate refuses delegated tokens).
   - **Tests.** In `scripts/object-binding-test.sh`, on both backends: an operator's direct create
     fires an `onCreate` hook whose own creating write is refused; a delegated, a sub-scoped and an
     accessor-dispatched operator write are each refused; an operator's bearer invokes an action
@@ -158,8 +156,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   - **The switch.** The server computes `ancestry_guard = auth_configured && (binding coupled ||
     inheritance on)` once, stores it on `AppState`, and passes it to every isolation worker
     explicitly, as `RESTACT_DELEGATION` is passed. A worker never derives either half. With no
-    authentication configured, every writer is the same principal, so the rule is vacuous and the
-    guard is skipped.
+    authentication configured, every writer is the same principal, so the rule is vacuous and the guard is skipped.
     - The worker is spawned without `RESTACT_JWT_SECRET` (`process_exec.rs:297`). If it re-derived
       ADR-0113's default, it would resolve `implicit` and switch the guard off. The flag is passed
       like `RESTACT_DELEGATION` (`:302`).
@@ -226,9 +223,9 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     binding included.
   - **Definitions, coupled modes only.** Under a coupled mode, the probe also counts as foreign
     every non-native definition anchored at X or below X whose owner (`dv.policy.owner`) is not P.
-    It walks the in-memory registry beside the store probe and excludes `is_native` entries. It
-    runs only while the guard is active, and it counts toward K. Test cells: a foreign orphan below
-    X refuses creation; under `implicit` plus inheritance, a foreign pattern does not refuse it.
+    It lists them from the store beside the store probe (see the 2026-10-27 amendment) and
+    excludes `is_native` entries. It runs only while the guard is active, and it counts toward K.
+    Test cells: a foreign orphan below X refuses creation; under `implicit` plus inheritance, a foreign pattern does not refuse it.
   - **One anchor function.** Every consumer of "anchor" uses `registry::concrete_ancestor`
     (`registry.rs:547`): the binding gate, the coupled-`DELETE` cascade (D6), this probe, the reown
     selection (D6) and audit item 3. There is no second anchor definition. (A
@@ -364,10 +361,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   anchor is `registry::concrete_ancestor(route)`, the function the coupled deploy gate already uses
   (`management.rs:350`).
   - **Deleting the anchor (amends ADR-0030).** A coupled `DELETE /v1/X` also removes every
-    definition anchored at X, under ADR-0030's fail-closed precheck, as
-    `Registry::verbs_anchored_at(X)` (step 1c, restact#373, implemented). It once removed only the
-    verbs bound exactly to X, so `X/{id}:…` patterns outlived X. There are no deployments to keep
-    compatible, so the cascade is the plain rule, not gated on a token.
+    definition anchored at X, store-listed, under ADR-0030's fail-closed precheck (step 1c,
+    restact#373, implemented). The cascade is the plain rule, not gated on a token.
   - **Creating above a definition.** The probe counts foreign definitions (D3).
   - **The exemption.** It does not cover an orphan definition (D1).
   - **Auto-create.** A failed materialization rolls the deploy back (D2).
@@ -520,8 +515,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
     `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
-  - **When serving,** the host prints one boot line, counted off the serving path after the listener is bound, from the registry alone and only when
-    N > 0: `warning: N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
+  - **When serving,** the host prints one boot line, counted off the serving path after the listener is bound, from the registry alone and only when N > 0: `warning: N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
   - **Remediation** uses existing tools: `POST /admin/reown` on A (ADR-0111 pauses hooks and
     withdraws runs-as-owner), deleting the reaching verbs, or accepting the pair. An orphan
     definition is reowned with `subtree: true`, or with a plain reown of its anchor path, which
@@ -973,8 +967,8 @@ that touches storage runs Mem, Fs and PostgreSQL.
    names, D1 to D4 cells); `policy-inheritance` and `governed-creation` anchor-squat cells; a
    discovery token test; the conformance check; and `m7-data-tools.sh`'s assertion.
 4. **Step 1c, the anchored definitions** (D6): the coupled-`DELETE` cascade
-   (`Registry::verbs_anchored_at(X)`) and the plain reown's selection of deployments anchored at
-   its path. Tests: the F2 sequence. Closes restact#373.
+   (store-listed definitions anchored at X) and the plain reown's selection of deployments anchored
+   at its path. Tests: the F2 sequence. Closes restact#373.
 5. **Step 1d, the audit** (D11): the `restactd audit ancestry` command (ADR-0124), exit codes, the
    three items, the serving boot line. Tests: exit 3 on a seeded claim, exit 0 on a clean store.
 6. **Docs and the standard** (docs-keeper). The configuration, runbook, `host/CLAUDE.md` text and
@@ -983,10 +977,17 @@ that touches storage runs Mem, Fs and PostgreSQL.
 
 Phase 2 (sealing) belongs to D10's own ADR.
 
-**Follow-up issues:** the stackumi issue (stackumi/stackumi#681, before the phase-1 PR
-merges; Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin
-(#390; S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
+**Follow-up issues:** the stackumi issue (stackumi/stackumi#681, before the phase-1 PR merges;
+Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
+S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
 `object-binding` advertisement is #388.
+
+## Amendment (2026-10-27, restact#549, restact#592): definitions come from the store
+
+The D6 cascade and the D3 probe list definitions from the store (`Store::deployments_where`,
+`Store::deployments_anchored_under`, refined by `registry::anchored_at`) and hook registrants from
+`Store::lifecycle_hook_owners`, so a definition another node deployed counts before this node has
+loaded it. A store read error refuses the operation.
 
 ## References
 

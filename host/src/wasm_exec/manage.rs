@@ -560,6 +560,37 @@ impl WasmtimeExecutor {
         v
     }
 
+    /// The answer for a stored verb already known not to link, so a process-isolating parent can
+    /// reply without spawning a worker. `None` when the route is unknown, is a script verb, is
+    /// not of the `required` kind (the worker reports that mismatch), or links as far as known.
+    pub(crate) fn known_unlinkable(&self, route: &str, required: Option<VerbKind>) -> Option<InvokeError> {
+        let (object_path, verb) = split_route(route);
+        let (dv, _, pattern) = self.ctx.registry.resolve_def_route(object_path, verb)?;
+        // A `runs_as=owner` verb is left to the worker, which applies the delegation checks first.
+        if dv.source_sha256.is_some() || dv.runs_as_owner || required.is_some_and(|k| k != dv.kind) {
+            return None;
+        }
+        let import = self.ctx.unlinkable.lock_safe().get(&dv.sha256)?.clone();
+        Some(unlinkable_error(&pattern, &import))
+    }
+
+    /// What this (worker) executor's own link step refused during the request, as
+    /// `(route pattern, component hash, import)`; what a worker reports to its parent.
+    pub(crate) fn take_unlinkable_reports(&self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut *self.ctx.unlinkable_reports.lock_safe())
+    }
+
+    /// Record what a worker reported: a stored component its own link step refused. The hash must
+    /// be the one this executor resolves the pattern to, so a worker can only mark the
+    /// component a deployed verb really has. Logged once, here (a worker never logs it).
+    pub(crate) fn note_worker_unlinkable(&self, route: &str, sha: &str, import: &str) {
+        let (object_path, verb) = split_route(route);
+        let Some((dv, _, pattern)) = self.ctx.registry.resolve_def_route(object_path, verb) else { return };
+        if dv.source_sha256.is_none() && dv.sha256 == sha {
+            self.ctx.remember_unlinkable(sha, &pattern, import);
+        }
+    }
+
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
@@ -591,12 +622,40 @@ impl WasmtimeExecutor {
     /// What each deployed lifecycle hook's registrant may still spend, for a process-isolation
     /// worker to gate hooks on. `None` (no registry scan, no store read) when no cap is set.
     pub fn hook_allowances(&self) -> Option<Vec<crate::quota::HookAllowance>> {
-        self.ctx.quotas.hook_allowances(|| self.ctx.registry.hook_owners())
+        self.ctx.quotas.hook_allowances(|| self.hook_owners())
     }
 
-    /// Every registrant of a deployed lifecycle hook.
+    /// Every registrant of a deployed lifecycle hook: the store's (the hooks a worker loads, so
+    /// a hook a peer node stored counts before this node's registry has it) together with this
+    /// node's registry, which can hold a hook not yet stored. A store fault is logged and the
+    /// registry alone answers. That is safe: the worker refuses a hook whose registrant is
+    /// missing from the allowance map it was sent, so a hook the fallback leaves out does not
+    /// run unmetered. The warning is logged at most once a minute, so an outage is not one line
+    /// per invocation.
     pub fn hook_owners(&self) -> std::collections::HashSet<String> {
-        self.ctx.registry.hook_owners()
+        static LAST_WARNED_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut owners = self.ctx.registry.hook_owners();
+        match self.ctx.store.lifecycle_hook_owners() {
+            Ok(stored) => owners.extend(stored),
+            Err(e) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let last = LAST_WARNED_SECS.load(std::sync::atomic::Ordering::Relaxed);
+                if (last == 0 || now.saturating_sub(last) >= 60)
+                    && LAST_WARNED_SECS
+                        .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: lifecycle hook registrants could not be read from the store: {e}"
+                    );
+                }
+            }
+        }
+        owners
     }
 
     /// Hook usage recorded by a worker's ledger, drained (see `Quotas::for_worker`).

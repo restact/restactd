@@ -28,7 +28,7 @@ PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light
 (`lint-test`, `suites`, `plugins-e2e`, `postgres`, `otel`) start at `gh pr ready` unless every
 changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`,
 `plugins-e2e` and the `mcp-black-box` step run only when the changed paths need them
-(`scripts/ci/classify-jobs.sh`), and pushes to main and manual runs run everything. A host change
+(`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run
 in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touched,
 `make postgres-test`. Rust bumps also need the postgres and openbao clippy legs.

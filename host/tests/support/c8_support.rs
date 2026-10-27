@@ -517,6 +517,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
     let mut cmd = super::c7a_host::base_command(data, super::c7a_host::free_port());
     cmd.env_remove("TRACEPARENT")
         .env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .env("RESTACT_JS_RUNNER_WASM", &runner)
         .stdin(std::process::Stdio::piped())
