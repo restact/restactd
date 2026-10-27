@@ -314,3 +314,16 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
         assert_eq!(owner(store.as_ref(), "ws/a/y"), "bob", "dry={dry}");
     }
 }
+
+/// The owner write is the cap-exempt owner move (ADR-0129): it carries the count to an owner already
+/// at the cap, which a plain `put_attrs` would refuse.
+#[test]
+fn move_object_owner_moves_the_count_past_the_cap() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::with_object_cap(Some(1)));
+    let co = InProcessCoordinator::new(store.clone());
+    put_obj(store.as_ref(), "a", Some("bob"));
+    put_obj(store.as_ref(), "b", Some("alice"));
+    assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op"), Ok(true));
+    assert_eq!(store.owner_object_count("alice").expect("count"), 2);
+    assert_eq!(store.owner_object_count("bob").expect("count"), 0);
+}

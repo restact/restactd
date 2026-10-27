@@ -1467,8 +1467,9 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
 // =================================================================================================
 
 /// The command moves the counts with the owner: right after it (before any boot, which would
-/// recount from the rows) `object-counts.json` reads alice 4, bob 1, so a plain `put_attrs` fails
-/// here. The command's store has no cap, so the cap is exercised on the next boot only: with
+/// recount from the rows) `object-counts.json` reads alice 4, bob 1. The command's store has no
+/// cap, so the cap-exempt write itself is pinned by `reown_tests`; here the cap is exercised on the
+/// next boot only: with
 /// `RESTACT_QUOTA_OBJECTS=3` alice is refused a creation and bob is not, though bob held 5.
 #[test]
 fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
