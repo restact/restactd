@@ -297,7 +297,8 @@ pub(crate) fn audit(
     }
     let mut stored: Option<HashMap<String, DeploymentRecord>> = None;
     // Definitions as the guard lists them: from the stored records, not the registry, which skips
-    // a record whose blob is missing or unreadable, a retired record and an alias loser.
+    // a record whose blob is missing or unreadable and a retired record. An alias loser is listed
+    // here until a server boot removes it, so a store no current build has booted can over-report.
     let defs: Vec<(String, String, String)> = if guard.is_on() {
         store
             .deployments()?
