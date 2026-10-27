@@ -158,7 +158,7 @@ one-time local setup cost, not a per-push one.
 
 - `RESTACT_MCP_LISTEN` — unset (default): serve MCP over stdio, exactly as M0–M3. Set to a
   `host:port` (e.g. `127.0.0.1:8080`) to instead serve MCP's Streamable HTTP transport at
-  `http://<host:port>/mcp`. An invalid socket address is a startup error (exit 2, like every configuration error of the bridge, including a local `RESTACT_MCP_OPENAPI` file that cannot be read or parsed). Binding a
+  `http://<host:port>/mcp`. An invalid socket address is a startup error (exit 2, like every configuration error of the bridge). Binding a
   non-loopback address makes any configured `RESTACT_MCP_BEARER`/`RESTACT_MCP_BEARER_<NAME>` the
   default identity for anyone who can reach the port — see DESIGN.md's M4 security note — so
   it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (any value). With the
@@ -244,9 +244,11 @@ one-time local setup cost, not a per-push one.
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
   doc gets that operation's `requestBody`/200-response schema as its `inputSchema`/`outputSchema`,
   instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
-  truth for what verbs exist (discovery still decides that). A file path that doesn't exist or
-  doesn't parse is a **startup error**; a URL that fails to fetch only warns and the bridge runs
-  unenriched (from this source — see below). Loaded once at startup — editing the doc needs a
+  truth for what verbs exist (discovery still decides that). A local file that can't be read or
+  doesn't parse is a **startup error** (exit 2); a URL that fails to fetch only warns and the bridge
+  runs unenriched (from this source — see below). A value whose scheme is `http` or `https`, in any
+  case, is a URL; log lines print it without userinfo, query or fragment, and text taken from the
+  document or from discovery is cleaned of control characters before it is printed. Loaded once at startup — editing the doc needs a
   bridge restart to take effect. Single-host only; ignored (in favor of the per-host form below)
   once `RESTACT_MCP_HOSTS` is set. **This is now an explicit override, not the only way to get
   enrichment** (ADR-0054, see M6 above): when unset, the bridge instead tries the host's own

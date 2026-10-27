@@ -41,6 +41,7 @@ use serde_json::{Map, Value};
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::HostClient;
+use restact::output::sanitize_line;
 
 /// The two schemas (if any) an OpenAPI document contributes for one REST:ACT route.
 /// Either half may be `None` on its own — e.g. a function with a documented output but
@@ -159,9 +160,11 @@ impl SchemaIndex {
                     };
                     if declared_kind.is_some_and(|k| k != method_kind) {
                         eprintln!(
-                            "restact-mcp: openapi path '{path}' x-restact-verb declares \
-                             kind '{declared}' but is nested under '{method}' — skipping \
-                             derived schemas for this operation"
+                            "restact-mcp: openapi path '{}' x-restact-verb declares \
+                             kind '{}' but is nested under '{method}' — skipping \
+                             derived schemas for this operation",
+                            sanitize_line(path),
+                            sanitize_line(declared)
                         );
                         continue;
                     }
@@ -213,16 +216,18 @@ fn extract_input(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "restact-mcp: openapi path '{path}': requestBody schema has an unresolvable \
-             $ref — skipping derived input schema for this operation"
+            "restact-mcp: openapi path '{}': requestBody schema has an unresolvable \
+             $ref — skipping derived input schema for this operation",
+            sanitize_line(path)
         );
         None
     })?;
     if !resolved_schema_is_object(&resolved) {
         eprintln!(
-            "restact-mcp: openapi path '{path}': requestBody schema is not a JSON object \
+            "restact-mcp: openapi path '{}': requestBody schema is not a JSON object \
              schema — MCP tool arguments must be an object, skipping derived input \
-             schema for this operation"
+             schema for this operation",
+            sanitize_line(path)
         );
         return None;
     }
@@ -277,8 +282,9 @@ fn extract_output(doc: &Value, op: &Value, path: &str) -> Option<Arc<JsonObject>
     )?;
     let resolved = resolve_refs(doc, schema).or_else(|| {
         eprintln!(
-            "restact-mcp: openapi path '{path}': 200 response schema has an unresolvable \
-             $ref — skipping derived output schema for this operation"
+            "restact-mcp: openapi path '{}': 200 response schema has an unresolvable \
+             $ref — skipping derived output schema for this operation",
+            sanitize_line(path)
         );
         None
     })?;
@@ -434,7 +440,7 @@ fn redact_url(url: &str) -> String {
             u.set_fragment(None);
             format!("'{u}'")
         }
-        _ => "(a value that is not a valid URL)".to_string(),
+        _ => "not a valid URL".to_string(),
     }
 }
 
@@ -451,9 +457,9 @@ fn redact_url(url: &str) -> String {
 /// not a runs-as-caller REST:ACT call — sending the operator's bearer to whatever URL
 /// happens to be configured here would leak it to a third party this module has no
 /// runs-as-caller relationship with.
-pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        match fetch_and_parse(value).await {
+pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc>> {
+    if is_http_url(value) {
+        match fetch_and_parse(value.trim()).await {
             Ok((doc, raw, format)) => Ok(Some(LoadedDoc {
                 schemas: SchemaIndex::build(&doc),
                 raw,
@@ -461,24 +467,46 @@ pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
             })),
             Err(err) => {
                 eprintln!(
-                    "restact-mcp: fetching/parsing OpenAPI document {} failed: {err} — \
-                     continuing without derived schemas for this host",
-                    redact_url(value)
+                    "restact-mcp: fetching/parsing OpenAPI document {} (from {env_var}) \
+                     failed: {} — continuing without derived schemas for this host",
+                    redact_url(value.trim()),
+                    sanitize_line(&err.to_string())
                 );
                 Ok(None)
             }
         }
     } else {
+        let shown = path_for_message(value);
         let text = std::fs::read_to_string(value)
-            .map_err(|err| LocalFileError(format!("reading OpenAPI file '{value}': {err}")))?;
+            .map_err(|err| LocalFileError(format!("reading OpenAPI file '{shown}': {err}")))?;
         let doc = parse_document(&text)
-            .map_err(|err| LocalFileError(format!("parsing OpenAPI file '{value}': {err}")))?;
+            .map_err(|err| LocalFileError(format!("parsing OpenAPI file '{shown}': {err}")))?;
         let format = sniff_format(&text);
         Ok(Some(LoadedDoc {
             schemas: SchemaIndex::build(&doc),
             raw: text,
             format,
         }))
+    }
+}
+
+/// Whether `value` names a URL to fetch: after trimming, its scheme is `http` or `https`, in any
+/// case, as the URL parser reads it (`HTTPS://x`, ` http://x` and `https:/x` all are). Anything else,
+/// including a Windows path such as `C:\x`, is a file path.
+fn is_http_url(value: &str) -> bool {
+    let value = value.trim();
+    let Some((scheme, _)) = value.split_once(':') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// A file path as it may appear in a message. A value that parses as an absolute URL with a host
+/// (for example `ftp://user:pw@host/x`) is shown through [`redact_url`]; a real path as it is.
+fn path_for_message(value: &str) -> String {
+    match reqwest::Url::parse(value.trim()) {
+        Ok(u) if u.host_str().is_some() => redact_url(value.trim()).trim_matches('\'').to_string(),
+        _ => value.to_string(),
     }
 }
 
@@ -580,8 +608,9 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
         Err(err) => {
             eprintln!(
                 "restact-mcp: fetching discovery-advertised OpenAPI document {} failed: \
-                 {err} — falling back to conventional probing",
-                redact_url(&url)
+                 {} — falling back to conventional probing",
+                redact_url(&url),
+                sanitize_line(&err.to_string())
             );
             None
         }
@@ -635,10 +664,11 @@ pub async fn resolve_from_discovery(
 pub async fn resolve(
     host_name: &str,
     env_value: Option<&str>,
+    env_var: &str,
     host: &HostClient,
 ) -> anyhow::Result<Option<LoadedDoc>> {
     if let Some(value) = env_value {
-        let doc = load(value).await?;
+        let doc = load(value, env_var).await?;
         eprintln!(
             "restact-mcp: host '{host_name}' OpenAPI document source: env override{}",
             if doc.is_some() { "" } else { " (degraded, no document)" }
@@ -1001,7 +1031,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/m5.openapi.yaml"
         );
-        let doc = load(path).await.unwrap().unwrap();
+        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert!(doc
             .schemas
             .lookup("docs/{id}:wordCount", VerbKind::Function)
@@ -1014,7 +1044,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/m5.openapi.json"
         );
-        let doc = load(path).await.unwrap().unwrap();
+        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert!(doc
             .schemas
             .lookup("docs/{id}:summarize", VerbKind::Action)
@@ -1029,7 +1059,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/m5.openapi.yaml"
         );
-        let doc = load(path).await.unwrap().unwrap();
+        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert_eq!(doc.format, DocFormat::Yaml);
         assert_eq!(doc.raw, YAML_FIXTURE);
         assert!(doc.raw.contains("x-restact-verb"));
@@ -1041,7 +1071,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/m5.openapi.json"
         );
-        let doc = load(path).await.unwrap().unwrap();
+        let doc = load(path, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert_eq!(doc.format, DocFormat::Json);
         assert_eq!(doc.raw, JSON_FIXTURE);
     }
@@ -1057,7 +1087,7 @@ mod tests {
             JSON_FIXTURE.as_bytes(),
         )
         .await;
-        let doc = load(&url).await.unwrap().unwrap();
+        let doc = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert_eq!(doc.format, DocFormat::Json);
         assert_eq!(doc.raw, JSON_FIXTURE);
     }
@@ -1068,7 +1098,7 @@ mod tests {
         // there is no successfully-loaded document to retain raw text or a format for.
         let (url, _handle) =
             restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
-        assert!(load(&url).await.unwrap().is_none());
+        assert!(load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1086,12 +1116,12 @@ mod tests {
         let (url, _handle) =
             restact::testing::mock_once(200, "content-type: application/yaml\r\n", oversized)
                 .await;
-        assert!(load(&url).await.unwrap().is_none());
+        assert!(load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn load_from_a_missing_file_path_is_a_startup_error() {
-        let err = load("/no/such/file.openapi.yaml").await.unwrap_err();
+        let err = load("/no/such/file.openapi.yaml", "RESTACT_MCP_OPENAPI").await.unwrap_err();
         assert!(err.to_string().contains("no/such/file.openapi.yaml"));
     }
 
@@ -1103,7 +1133,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&path, "paths: [this is not: valid").unwrap();
-        let err = load(path.to_str().unwrap()).await.unwrap_err();
+        let err = load(path.to_str().unwrap(), "RESTACT_MCP_OPENAPI").await.unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(err.to_string().contains("parsing OpenAPI file"));
     }
@@ -1116,7 +1146,7 @@ mod tests {
             JSON_FIXTURE.as_bytes(),
         )
         .await;
-        let doc = load(&url).await.unwrap().unwrap();
+        let doc = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap().unwrap();
         assert!(doc
             .schemas
             .lookup("docs/{id}:wordCount", VerbKind::Function)
@@ -1127,7 +1157,7 @@ mod tests {
     async fn load_from_a_url_that_fails_warns_and_returns_none_not_an_error() {
         let (url, _handle) =
             restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
-        let result = load(&url).await.unwrap();
+        let result = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap();
         assert!(result.is_none());
     }
 
@@ -1139,7 +1169,7 @@ mod tests {
             b"not json and not yaml: [",
         )
         .await;
-        let result = load(&url).await.unwrap();
+        let result = load(&url, "RESTACT_MCP_OPENAPI").await.unwrap();
         assert!(result.is_none());
     }
 
@@ -1275,7 +1305,7 @@ mod tests {
         // returning the env-loaded document (env decides the WHOLE chain when set;
         // see the module doc / `resolve`'s own doc comment).
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let doc = resolve("test-host", Some(path), &host)
+        let doc = resolve("test-host", Some(path), "RESTACT_MCP_OPENAPI", &host)
             .await
             .unwrap()
             .unwrap();
@@ -1288,7 +1318,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_env_bad_file_is_a_startup_error() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let err = resolve("test-host", Some("/no/such/file.yaml"), &host)
+        let err = resolve("test-host", Some("/no/such/file.yaml"), "RESTACT_MCP_OPENAPI", &host)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no/such/file.yaml"));
@@ -1299,7 +1329,7 @@ mod tests {
         let (env_url, _handle) =
             restact::testing::mock_once(500, "content-type: text/plain\r\n", b"boom").await;
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let result = resolve("test-host", Some(&env_url), &host).await.unwrap();
+        let result = resolve("test-host", Some(&env_url), "RESTACT_MCP_OPENAPI", &host).await.unwrap();
         assert!(result.is_none());
     }
 
@@ -1309,7 +1339,7 @@ mod tests {
         // itself can't be reached — this must not be a startup error (the bridge
         // still starts; `bridge.rs`'s lazy re-resolution retries once the host is up).
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let result = resolve("test-host", None, &host).await.unwrap();
+        let result = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
         assert!(result.is_none());
     }
 
@@ -1329,7 +1359,7 @@ mod tests {
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
-        let doc = resolve("test-host", None, &host).await.unwrap().unwrap();
+        let doc = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap().unwrap();
         assert_eq!(doc.raw, r#"{"paths": {}}"#);
         let captured = handle.await.unwrap();
         assert_eq!(captured[0].path, "/.well-known/restact");
@@ -1352,7 +1382,7 @@ mod tests {
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
-        let doc = resolve("test-host", None, &host).await.unwrap();
+        let doc = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
         assert!(doc.is_some());
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].path, "/openapi.json");
@@ -1371,7 +1401,7 @@ mod tests {
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
-        let result = resolve("test-host", None, &host).await.unwrap();
+        let result = resolve("test-host", None, "RESTACT_MCP_OPENAPI", &host).await.unwrap();
         assert!(result.is_none());
     }
 

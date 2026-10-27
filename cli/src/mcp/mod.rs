@@ -144,8 +144,18 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     // `restact-mcp:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
-        let doc =
-            openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
+        let env_var = if config.multi_host {
+            format!("RESTACT_MCP_OPENAPI_{}", host_config.name.to_ascii_uppercase())
+        } else {
+            "RESTACT_MCP_OPENAPI".to_string()
+        };
+        let doc = openapi::resolve(
+            &host_config.name,
+            host_config.openapi.as_deref(),
+            &env_var,
+            client,
+        )
+        .await?;
         docs.push(doc);
     }
     // Parallel to `hosts`/`docs`: whether each host had an env override configured at

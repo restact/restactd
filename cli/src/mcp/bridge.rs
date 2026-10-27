@@ -652,7 +652,7 @@ impl BridgeServer {
                         "restact-mcp: resource-template discovery failed for host '{}': {} \
                          — omitting its template",
                         self.host_names[idx],
-                        tools::host_err_text(&err)
+                        restact::output::sanitize_line(&tools::host_err_text(&err))
                     );
                     continue;
                 }
@@ -1278,7 +1278,10 @@ impl ServerHandler for BridgeServer {
                 // without undoing anything on the host. Log to stderr and still return
                 // the success result.
                 if let Err(err) = self.refresh_catalog(bearer).await {
-                    eprintln!("restact-mcp: catalog refresh after '{name}' failed: {err}");
+                    eprintln!(
+                        "restact-mcp: catalog refresh after '{name}' failed: {}",
+                        restact::output::sanitize_line(&err.to_string())
+                    );
                 }
                 if let Err(err) = context.peer.notify_tool_list_changed().await {
                     eprintln!(
