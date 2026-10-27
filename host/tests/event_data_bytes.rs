@@ -214,3 +214,66 @@ fn gap_on_resume(isolation: bool) {
     assert!(v["missed"].as_u64().unwrap() > 0, "{v}");
 }
 both_backends!(resume_behind_the_ring_gets_a_gap_frame, gap_on_resume);
+
+const LOOP: &str = r#"function invoke(i){ var a = JSON.parse(i); var d = "{\"p\":\"" + "x".repeat(a.n) + "\"}"; for (var k = 0; k < a.k; k++) { publish(a.t, "e" + k, d); } return "ok"; }"#;
+
+fn setup_loop(host: &HostProc) {
+    let r = http()
+        .post(&format!("{}/v1/modules", host.base))
+        .header("Content-Type", "text/javascript")
+        .query("verb", "evt645:loop")
+        .query("kind", "action")
+        .query("lang", "text/javascript")
+        .query("wall_ms", "30000")
+        .query("fuel", "100000000000")
+        .query("mem_mb", "256")
+        .send(LOOP);
+    assert_eq!(c7a_host::status_of(r), 201);
+}
+
+fn run_loop(host: &HostProc, topic: &str, k: u32, n: usize) -> (u16, String) {
+    let body = serde_json::json!({ "t": topic, "k": k, "n": n }).to_string();
+    match http().post(&format!("{}/v1/evt645:loop", host.base)).send(body) {
+        Ok(mut r) => {
+            let code = r.status().as_u16();
+            let v: Value = serde_json::from_str(&r.body_mut().read_to_string().unwrap_or_default()).unwrap_or_default();
+            (code, v["restact_code"].as_str().unwrap_or("").to_string())
+        }
+        Err(e) => panic!("request failed: {e}"),
+    }
+}
+
+/// One invocation may publish at most the ring budget in total, on both backends: a publish that would
+/// cross it is refused and not stored.
+fn invocation_total(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
+    setup(&host);
+    setup_loop(&host);
+    assert_eq!(run_loop(&host, TOPIC, 3, 60 * 1024), (200, String::new()), "within the total (isolation={isolation})");
+    let (code, rc) = run_loop(&host, TOPIC, 3000, 60 * 1024);
+    assert_eq!((code, rc.as_str()), (413, "object-too-large"), "isolation={isolation}");
+    let names = replay_names(&host);
+    assert!(names.len() <= 4, "the topic retains at most its ring budget: {} events (isolation={isolation})", names.len());
+}
+both_backends!(an_invocations_published_total_is_bounded, invocation_total);
+
+fn long_topic(isolation: bool) {
+    let Some(host) = start(isolation, &[]) else { return };
+    setup(&host);
+    setup_loop(&host);
+    let ok = format!("evt645/{}", "t".repeat(1024 - "evt645/".len()));
+    assert_eq!(run_loop(&host, &ok, 1, 8), (200, String::new()), "a 1024-byte topic is accepted (isolation={isolation})");
+    let over = format!("{ok}t");
+    assert_eq!(run_loop(&host, &over, 1, 8), (422, "invalid-input".to_string()), "isolation={isolation}");
+}
+both_backends!(a_topic_over_1024_bytes_is_refused, long_topic);
+
+#[test]
+fn zero_or_garbage_total_bound_refuses_boot() {
+    for bad in ["0", "abc", "-1", "1.5", ""] {
+        let (stderr, status) = c7a_host::spawn_expect_exit(&[("RESTACT_EVENT_TOTAL_MAX_BYTES", bad)], Duration::from_secs(20));
+        let status = status.unwrap_or_else(|| panic!("{bad:?} must refuse boot; stderr:\n{stderr}"));
+        assert!(!status.success());
+        assert!(stderr.contains("RESTACT_EVENT_TOTAL_MAX_BYTES"), "{bad:?}: {stderr}");
+    }
+}

@@ -126,6 +126,8 @@ pub struct Event {
 }
 
 struct Topic {
+    /// Shared with the global eviction queue so an entry costs a pointer, not a copy of the name.
+    name: std::sync::Arc<str>,
     tx: broadcast::Sender<Event>,
     ring: VecDeque<Event>,
     /// Bytes the ring holds (see [`event_bytes`]), kept running so eviction never re-measures.
@@ -145,8 +147,9 @@ struct Topic {
 }
 
 impl Topic {
-    fn new(chan_cap: usize) -> Self {
+    fn new(name: &str, chan_cap: usize) -> Self {
         Topic {
+            name: std::sync::Arc::from(name),
             tx: broadcast::channel(chan_cap).0,
             ring: VecDeque::new(),
             ring_bytes: 0,
@@ -156,20 +159,32 @@ impl Topic {
         }
     }
 
-    /// Append to the ring, evicting the oldest events past the count cap or the byte budget. The
-    /// newest event always stays, so one event larger than the budget is still retained alone.
-    fn push(&mut self, ev: Event, count_cap: usize, byte_cap: usize) {
+    /// Append to the ring, evicting the oldest events past the count cap or the byte budget; returns
+    /// the (bytes, events) evicted. The newest event always stays here, so one event larger than the
+    /// budget is still retained alone (the global budget may still take it).
+    fn push(&mut self, ev: Event, count_cap: usize, byte_cap: usize) -> (usize, usize) {
         self.ring_bytes += event_bytes(&ev);
         self.ring.push_back(ev);
+        let (mut bytes, mut n) = (0, 0);
         while self.ring.len() > count_cap || (self.ring_bytes > byte_cap && self.ring.len() > 1) {
-            let Some(old) = self.ring.pop_front() else { break };
-            self.ring_bytes -= event_bytes(&old);
-            if self.evicted.len() >= EVICTED_TRACKED {
-                self.evicted.pop_front();
-                self.evicted_untracked += 1;
-            }
-            self.evicted.push_back(old.seq);
+            let Some(b) = self.evict_front() else { break };
+            bytes += b;
+            n += 1;
         }
+        (bytes, n)
+    }
+
+    /// Drop the oldest retained event, remembering its seq for gap counting; returns its bytes.
+    fn evict_front(&mut self) -> Option<usize> {
+        let old = self.ring.pop_front()?;
+        let b = event_bytes(&old);
+        self.ring_bytes -= b;
+        if self.evicted.len() >= EVICTED_TRACKED {
+            self.evicted.pop_front();
+            self.evicted_untracked += 1;
+        }
+        self.evicted.push_back(old.seq);
+        Some(b)
     }
 
     /// How many events a subscriber resuming after `after` missed to eviction. Zero for a fresh
@@ -216,10 +231,11 @@ fn event_bound_from_env(var: &str, default: usize) -> Result<usize, String> {
     }
 }
 
-/// Boot check: both event byte bounds are unset or positive integers.
+/// Boot check: the three event byte bounds are unset or positive integers.
 pub fn check_event_bounds_env() -> Result<(), String> {
     event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES)?;
     event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES)?;
+    event_bound_from_env(TOTAL_MAX_VAR, DEFAULT_EVENT_TOTAL_MAX_BYTES)?;
     Ok(())
 }
 
@@ -228,6 +244,17 @@ pub fn check_event_bounds_env() -> Result<(), String> {
 pub fn max_event_data_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES).unwrap_or(DEFAULT_EVENT_MAX_DATA_BYTES))
+}
+
+/// Refuse a payload of `payload_len` bytes whose stamped form must pass the per-event cap: the stamp
+/// alone adds `"$publisher":<value>` to whatever the verb sent.
+pub fn check_event_data_floor(payload_len: usize, publisher: &serde_json::Value) -> Result<(), String> {
+    let stamp = "\"$publisher\":".len() + publisher.to_string().len();
+    let cap = max_event_data_bytes();
+    if payload_len.saturating_add(stamp) > cap {
+        return Err(format!("event data is {payload_len} bytes before the host stamps it; limit is {cap} stamped"));
+    }
+    Ok(())
 }
 
 /// Refuse stored event data (stamp included) over the per-event cap.
@@ -239,15 +266,140 @@ pub fn check_event_data_len(data: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What an event costs against a byte budget: its data and name, measured without serialising.
+/// A fixed charge per retained event, for the ring slot and its queue entry.
+const EVENT_OVERHEAD: usize = 64;
+
+/// What an event costs against a byte budget: its data, name, topic and delete snapshot plus a fixed
+/// charge, measured without serialising. All of it is immutable once stored, so running totals stay exact.
 fn event_bytes(ev: &Event) -> usize {
-    ev.data.len() + ev.name.len()
+    let snapshot = ev
+        .delete_pre_attrs
+        .as_ref()
+        .map(|m| m.iter().map(|(k, v)| k.len() + v.len() + EVENT_OVERHEAD).sum::<usize>())
+        .unwrap_or(0);
+    EVENT_OVERHEAD + ev.data.len() + ev.name.len() + ev.topic.len() + snapshot
+}
+
+/// The longest topic a verb may publish to.
+pub const MAX_TOPIC_BYTES: usize = 1024;
+
+/// The default byte budget across every topic's ring.
+pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+const TOTAL_MAX_VAR: &str = "RESTACT_EVENT_TOTAL_MAX_BYTES";
+
+/// `RESTACT_EVENT_RING_MAX_BYTES`, read once: the per-topic ring budget, the durable log's budget and the
+/// total one invocation may publish.
+pub fn ring_max_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES).unwrap_or(DEFAULT_EVENT_RING_MAX_BYTES))
+}
+
+thread_local! {
+    /// Bytes the invocation running on this thread has published so far.
+    static INVOCATION_EVENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the start of an invocation tree on this thread: its published-bytes total starts at zero, and
+/// the enclosing invocation's total (a lifecycle hook runs as its own tree) is restored on drop.
+pub struct InvocationEventScope(usize);
+
+impl InvocationEventScope {
+    pub fn enter() -> Self {
+        Self(INVOCATION_EVENT_BYTES.with(|c| c.replace(0)))
+    }
+}
+
+impl Drop for InvocationEventScope {
+    fn drop(&mut self) {
+        INVOCATION_EVENT_BYTES.with(|c| c.set(self.0));
+    }
+}
+
+/// Count one publish against the running invocation's total, refusing it when that would pass the ring
+/// budget. A refused publish adds nothing.
+pub fn charge_invocation_event(topic: &str, name: &str, data: &str) -> Result<(), String> {
+    let cost = topic.len() + name.len() + data.len();
+    let cap = ring_max_bytes();
+    INVOCATION_EVENT_BYTES.with(|c| {
+        let total = c.get().saturating_add(cost);
+        if total > cap {
+            return Err(format!("this invocation has published {total} bytes of events; limit is {cap}"));
+        }
+        c.set(total);
+        Ok(())
+    })
 }
 
 /// The reserved store key holding the durable event log (opt-in). In the `@`
 /// namespace, so it is not a client-addressable object and is filtered from
 /// listings (ADR-0028).
 const DURABLE_KEY: &str = "@events/log";
+
+/// The sizes a push is bounded by.
+#[derive(Clone, Copy)]
+struct Limits {
+    chan_cap: usize,
+    ring_cap: usize,
+    ring_max_bytes: usize,
+    total_max_bytes: usize,
+}
+
+/// Every topic's ring plus the global byte ledger. `fifo` lists retained events in arrival order so the
+/// globally oldest can be evicted in O(1); entries a per-topic eviction already removed are skipped when
+/// they reach the front, and compacted away when they outnumber the live ones.
+struct Rings {
+    map: HashMap<String, Topic>,
+    fifo: VecDeque<(std::sync::Arc<str>, u64, usize)>,
+    bytes: usize,
+    live: usize,
+}
+
+impl Rings {
+    fn new() -> Self {
+        Rings { map: HashMap::new(), fifo: VecDeque::new(), bytes: 0, live: 0 }
+    }
+
+    fn topic(&mut self, name: &str, chan_cap: usize) -> &mut Topic {
+        self.map.entry(name.to_string()).or_insert_with(|| Topic::new(name, chan_cap))
+    }
+
+    /// Retain `ev` on its topic and hold the whole set within the global budget.
+    fn push(&mut self, ev: &Event, lim: Limits) {
+        let b = event_bytes(ev);
+        let t = self.topic(&ev.topic, lim.chan_cap);
+        let name = t.name.clone();
+        let (evicted_bytes, evicted) = t.push(ev.clone(), lim.ring_cap, lim.ring_max_bytes);
+        self.bytes = self.bytes + b - evicted_bytes;
+        self.live = self.live + 1 - evicted;
+        self.fifo.push_back((name, ev.seq, b));
+        self.enforce_total(lim.total_max_bytes);
+        if self.fifo.len() > 2 * self.live + 1024 {
+            let map = &self.map;
+            self.fifo.retain(|(name, seq, _)| {
+                map.get(&**name).and_then(|t| t.ring.front()).map(|f| *seq >= f.seq).unwrap_or(false)
+            });
+        }
+    }
+
+    /// Evict the globally oldest events until the total is back under budget. A topic emptied this way
+    /// leaves the map unless a subscriber holds its channel.
+    fn enforce_total(&mut self, total_max: usize) {
+        while self.bytes > total_max {
+            let Some((name, seq, _)) = self.fifo.pop_front() else { break };
+            let Some(t) = self.map.get_mut(&*name) else { continue };
+            if t.ring.front().map(|e| e.seq) != Some(seq) {
+                continue;
+            }
+            if let Some(b) = t.evict_front() {
+                self.bytes -= b;
+                self.live -= 1;
+            }
+            if t.ring.is_empty() && t.tx.receiver_count() == 0 && t.subtree_tx.receiver_count() == 0 {
+                self.map.remove(&*name);
+            }
+        }
+    }
+}
 
 /// Cross-node event transport (ADR-0050): persist + broadcast cluster-wide. `None`
 /// in-process (today's local-only bus). The PostgreSQL impl INSERTs into `event_log`
@@ -257,8 +409,10 @@ const DURABLE_KEY: &str = "@events/log";
 pub trait EventTransport: Send + Sync {
     /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq.
     fn publish(&self, topic: &str, name: &str, data: &str) -> u64;
-    /// Persisted events on `topic` with `seq > after` (cross-node replay history).
-    fn replay(&self, topic: &str, after: u64) -> Vec<Event>;
+    /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
+    /// `max_events` of them within `max_bytes`, oldest first, and how many events after the cursor were
+    /// cut to stay in those bounds (zero without a cursor).
+    fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64);
 }
 
 /// Per-topic ring buffer + broadcast fan-out. Cheap to share via `Arc`.
@@ -268,11 +422,13 @@ pub struct EventBus {
     /// backend. When present, the cluster seq + fan-out flow through it + the LISTEN
     /// loop; when absent the bus is local-only (the `seq` counter + immediate fan-out).
     transport: std::sync::OnceLock<std::sync::Arc<dyn EventTransport>>,
-    topics: Mutex<HashMap<String, Topic>>,
+    topics: Mutex<Rings>,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
     /// Byte budget of one topic's ring.
     ring_max_bytes: usize,
+    /// Byte budget across every topic's ring.
+    total_max_bytes: usize,
     /// Broadcast channel capacity per topic (lagging subscribers drop oldest).
     chan_cap: usize,
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
@@ -303,17 +459,34 @@ impl Default for EventBus {
 
 impl EventBus {
     pub fn new() -> Self {
+        Self::with_budgets(
+            ring_max_bytes(),
+            event_bound_from_env(TOTAL_MAX_VAR, DEFAULT_EVENT_TOTAL_MAX_BYTES).unwrap_or(DEFAULT_EVENT_TOTAL_MAX_BYTES),
+        )
+    }
+
+    /// A bus with explicit per-topic and across-topic byte budgets.
+    pub fn with_budgets(ring_max_bytes: usize, total_max_bytes: usize) -> Self {
         Self {
             seq: AtomicU64::new(0),
             transport: std::sync::OnceLock::new(),
-            topics: Mutex::new(HashMap::new()),
+            topics: Mutex::new(Rings::new()),
             ring_cap: 256,
-            ring_max_bytes: event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES)
-                .unwrap_or(DEFAULT_EVENT_RING_MAX_BYTES),
+            ring_max_bytes,
+            total_max_bytes,
             chan_cap: 256,
             capture: Mutex::new(None),
             durable: None,
             tap: broadcast::channel(256).0,
+        }
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            chan_cap: self.chan_cap,
+            ring_cap: self.ring_cap,
+            ring_max_bytes: self.ring_max_bytes,
+            total_max_bytes: self.total_max_bytes,
         }
     }
 
@@ -333,10 +506,10 @@ impl EventBus {
         bus.seq = AtomicU64::new(max_seq);
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
-            let mut topics = bus.topics.lock_safe();
+            let lim = bus.limits();
+            let mut rings = bus.topics.lock_safe();
             for ev in &recent.0 {
-                let t = topics.entry(ev.topic.clone()).or_insert_with(|| Topic::new(bus.chan_cap));
-                t.push(ev.clone(), cap, max_bytes);
+                rings.push(ev, lim);
             }
         }
         bus.durable = Some(DurableLog {
@@ -360,9 +533,8 @@ impl EventBus {
     }
 
     fn with_topic<R>(&self, topic: &str, f: impl FnOnce(&mut Topic) -> R) -> R {
-        let mut topics = self.topics.lock_safe();
-        let t = topics.entry(topic.to_string()).or_insert_with(|| Topic::new(self.chan_cap));
-        f(t)
+        let mut rings = self.topics.lock_safe();
+        f(rings.topic(topic, self.chan_cap))
     }
 
     /// Set the cross-node transport (ADR-0050), once, at startup. A no-op if already set.
@@ -461,11 +633,13 @@ impl EventBus {
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
     fn fan_out(&self, ev: Event) {
-        let (ring_cap, ring_max_bytes) = (self.ring_cap, self.ring_max_bytes);
-        self.with_topic(&ev.topic, |t| {
-            t.push(ev.clone(), ring_cap, ring_max_bytes);
-            let _ = t.tx.send(ev.clone());
-        });
+        {
+            let mut rings = self.topics.lock_safe();
+            rings.push(&ev, self.limits());
+            if let Some(t) = rings.map.get(&ev.topic) {
+                let _ = t.tx.send(ev.clone());
+            }
+        }
         // ADR-0100 D5, §6-5: one point per publish, classified object vs.
         // anchor (`@host/...`) topic. The subscriber GAUGE is NOT sampled
         // here (review B4): recording this topic's own receiver count on
@@ -491,9 +665,9 @@ impl EventBus {
         // subtree) — a write under a path nobody has ever touched costs one HashMap
         // miss per ancestor and nothing else.
         {
-            let topics = self.topics.lock_safe();
+            let rings = self.topics.lock_safe();
             for anc in ancestors_of(&ev.topic) {
-                if let Some(t) = topics.get(&anc) {
+                if let Some(t) = rings.map.get(&anc) {
                     if t.subtree_tx.receiver_count() > 0 {
                         let _ = t.subtree_tx.send(ev.clone());
                     }
@@ -540,9 +714,27 @@ impl EventBus {
             (replay, t.tx.subscribe(), t.missed_after(after))
         });
         match self.transport.get() {
-            Some(t) => (t.replay(topic, after), rx, 0),
+            Some(t) => {
+                let (replay, missed) = t.replay(topic, after, self.ring_cap, self.ring_max_bytes);
+                (replay, rx, missed)
+            }
             None => (ring_replay, rx, ring_missed),
         }
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.topics.lock_safe().bytes
+    }
+
+    #[cfg(test)]
+    fn topic_count(&self) -> usize {
+        self.topics.lock_safe().map.len()
+    }
+
+    #[cfg(test)]
+    fn fifo_len(&self) -> usize {
+        self.topics.lock_safe().fifo.len()
     }
 
     /// The operator clean-reset (ADR-0047): drop every topic — replay rings gone,
@@ -556,7 +748,7 @@ impl EventBus {
     /// client holding an old `Last-Event-ID` (the same reason `with_store`
     /// resumes it past the persisted max).
     pub fn reset(&self) {
-        self.topics.lock_safe().clear();
+        *self.topics.lock_safe() = Rings::new();
         if let Some(d) = &self.durable {
             *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);
@@ -920,6 +1112,13 @@ mod tests {
         for _ in 0..100 {
             last = bus.publish("evb/d", "big", &payload(60 * 1024, 'c')).seq;
         }
+        // The persisted `@events/log` itself is bounded (JSON overhead included), not only the
+        // ring a reopen rebuilds from it.
+        let persisted = store.get_attrs(DURABLE_KEY).unwrap().get("log").map(|l| l.len()).unwrap_or(0);
+        assert!(
+            persisted <= RING_BUDGET + RING_BUDGET / 8,
+            "the persisted log is {persisted} bytes; budget is {RING_BUDGET}"
+        );
         let bus2 = EventBus::with_store(store);
         let (replay, _rx) = bus2.subscribe("evb/d", 0);
         let held: usize = replay.iter().map(|e| e.data.len()).sum();
@@ -948,5 +1147,96 @@ mod tests {
         assert_eq!(bus.subscribe_with_gap("evb/g", 0).2, 0, "no cursor, no gap");
         // A cursor exactly at the last evicted event missed nothing either.
         assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
+    }
+
+    // ---- restact#645 review round 2: the budget counts the topic and the delete snapshot ----
+
+    fn counted(e: &Event) -> usize {
+        e.data.len()
+            + e.name.len()
+            + e.topic.len()
+            + e.delete_pre_attrs.as_ref().map(|m| m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()).unwrap_or(0)
+    }
+
+    #[test]
+    fn the_ring_budget_counts_the_topic_string() {
+        let bus = EventBus::new();
+        let topic = format!("evb/{}", "t".repeat(100 * 1024));
+        for _ in 0..256 {
+            bus.publish(&topic, "e", "{}");
+        }
+        let (replay, _rx) = bus.subscribe(&topic, 0);
+        let held: usize = replay.iter().map(counted).sum();
+        assert!(held <= RING_BUDGET, "the ring holds {held} counted bytes; budget is {RING_BUDGET}");
+        assert!(!replay.is_empty(), "the newest event is kept");
+    }
+
+    #[test]
+    fn the_ring_budget_counts_the_delete_snapshot() {
+        let bus = EventBus::new();
+        let snap: std::collections::BTreeMap<String, String> =
+            [("k".to_string(), "v".repeat(512 * 1024))].into_iter().collect();
+        for _ in 0..256 {
+            bus.publish_delete("evb/del", "onDelete", "{}", std::sync::Arc::new(snap.clone()));
+        }
+        let (replay, _rx) = bus.subscribe("evb/del", 0);
+        let held: usize = replay.iter().map(counted).sum();
+        assert!(held <= RING_BUDGET, "the ring holds {held} counted bytes; budget is {RING_BUDGET}");
+    }
+
+    // ---- the global budget across every topic ----
+
+    #[test]
+    fn the_global_budget_bounds_all_topics_and_drops_emptied_topics() {
+        let bus = EventBus::with_budgets(RING_BUDGET, 1024 * 1024);
+        for i in 0..50 {
+            bus.publish(&format!("evb/many/{i}"), "big", &payload(60 * 1024, 'm'));
+        }
+        assert!(bus.retained_bytes() <= 1024 * 1024, "{} bytes retained across topics", bus.retained_bytes());
+        assert!(bus.topic_count() < 50, "emptied topics left the map ({} remain)", bus.topic_count());
+        let (old, _rx) = bus.subscribe("evb/many/0", 0);
+        assert!(old.is_empty(), "the globally oldest event is the one evicted");
+        let (new, _rx) = bus.subscribe("evb/many/49", 0);
+        assert_eq!(new.len(), 1, "the newest topic keeps its event");
+    }
+
+    #[test]
+    fn a_topic_with_a_live_subscriber_stays_when_global_eviction_empties_it() {
+        let bus = EventBus::with_budgets(RING_BUDGET, 256 * 1024);
+        let (_replay, mut rx) = bus.subscribe("evb/live", 0);
+        bus.publish("evb/live", "big", &payload(60 * 1024, 'l'));
+        for i in 0..20 {
+            bus.publish(&format!("evb/other/{i}"), "big", &payload(60 * 1024, 'o'));
+        }
+        assert!(bus.retained_bytes() <= 256 * 1024);
+        bus.publish("evb/live", "again", "{}");
+        assert_eq!(rx.try_recv().map(|e| e.name).as_deref(), Ok("big"), "the live stream was not cut");
+    }
+
+    #[test]
+    fn a_resume_after_global_eviction_learns_how_many_events_were_lost() {
+        // Room for about seven 60 KiB events across all topics.
+        let bus = EventBus::with_budgets(RING_BUDGET, 460 * 1024);
+        let mut seqs = Vec::new();
+        for _ in 0..5 {
+            seqs.push(bus.publish("evb/gt", "big", &payload(60 * 1024, 'a')).seq);
+        }
+        // Other topics push the global total over budget, so evb/gt loses its two oldest events.
+        for i in 0..4 {
+            bus.publish(&format!("evb/gx/{i}"), "big", &payload(60 * 1024, 'b'));
+        }
+        let (kept, _rx, missed) = bus.subscribe_with_gap("evb/gt", seqs[0]);
+        assert_eq!(kept.len(), 3, "premise: global eviction took evb/gt's two oldest events");
+        assert_eq!(missed, 1, "the one lost event after the cursor is counted");
+        assert_eq!(bus.subscribe_with_gap("evb/gt", seqs[1]).2, 0);
+    }
+
+    #[test]
+    fn small_events_on_a_hot_topic_do_not_grow_the_eviction_queue_without_bound() {
+        let bus = EventBus::new();
+        for i in 0..20_000 {
+            bus.publish("evb/hot", "n", &format!("{{\"i\":{i}}}"));
+        }
+        assert!(bus.fifo_len() < 4_000, "the global queue holds {} entries for 256 live events", bus.fifo_len());
     }
 }

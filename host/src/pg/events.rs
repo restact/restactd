@@ -295,37 +295,133 @@ impl EventTransport for PgEventTransport {
         })
     }
 
-    fn replay(&self, topic: &str, after: u64) -> Vec<Event> {
+    fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();
         let after_i = after as i64;
-        let r: io::Result<Vec<Event>> = self.backend.block(async move {
+        let limit = max_events as i64;
+        let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
+            // The newest rows first, so the read stops at the count cap whatever the log holds.
             let rows: Vec<EventRow> = sqlx::query_as(
                 "SELECT seq, topic, name, data FROM event_log \
-                 WHERE topic = $1 AND seq > $2 ORDER BY seq",
+                 WHERE topic = $1 AND seq > $2 ORDER BY seq DESC LIMIT $3",
             )
             .bind(&t)
             .bind(after_i)
+            .bind(limit)
             .fetch_all(&pool)
             .await
             .map_err(to_io)?;
-            Ok(rows
-                .into_iter()
-                .map(|(seq, topic, name, data)| Event {
-                    seq: seq as u64,
-                    topic,
-                    name,
-                    data,
-                    ..Default::default()
-                })
-                .collect())
+            let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
+            let mut bytes = 0usize;
+            for (seq, topic, name, data) in rows {
+                bytes = bytes.saturating_add(data.len() + name.len() + topic.len());
+                if bytes > max_bytes && !kept.is_empty() {
+                    break;
+                }
+                kept.push(Event { seq: seq as u64, topic, name, data, ..Default::default() });
+            }
+            kept.reverse();
+            // A resume whose cursor predates the oldest row returned is told how many rows it missed.
+            let mut missed = 0u64;
+            if after > 0 {
+                if let Some(oldest) = kept.first() {
+                    let n: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM event_log WHERE topic = $1 AND seq > $2 AND seq < $3",
+                    )
+                    .bind(&t)
+                    .bind(after_i)
+                    .bind(oldest.seq as i64)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
+                    missed = n.max(0) as u64;
+                }
+            }
+            Ok((kept, missed))
         });
         r.unwrap_or_else(|e| {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "event replay failed: {e}"
             );
-            Vec::new()
+            (Vec::new(), 0)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connect() -> Option<crate::pg::PgBackends> {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP pg event replay: RESTACT_DATABASE_URL unset");
+            return None;
+        };
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        Some(crate::pg::connect(&url).expect("connect postgres"))
+    }
+
+    fn unique_topic(tag: &str) -> String {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("pgev{}x{n}/{tag}", std::process::id())
+    }
+
+    /// restact#645: a subscribe reads at most the newest `max_events` rows within `max_bytes`, oldest first,
+    /// and a resume whose cursor predates them is told how many rows it missed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_event_replay_is_bounded_per_subscribe_and_reports_the_gap() {
+        let Some(pg) = connect() else { return };
+        let t = &pg.event_transport;
+        let topic = unique_topic("bounded");
+        let data = format!(r#"{{"p":"{}"}}"#, "r".repeat(20 * 1024));
+        let seqs: Vec<u64> = (0..300).map(|i| t.publish(&topic, &format!("e{i}"), &data)).collect();
+        assert!(seqs.iter().all(|s| *s > 0));
+
+        // Count cap: 300 rows, the newest 256 within a roomy byte budget.
+        let (rows, missed) = t.replay(&topic, seqs[0], 256, 64 * 1024 * 1024);
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows[0].seq, seqs[300 - 256]);
+        assert_eq!(rows.last().unwrap().seq, seqs[299]);
+        assert!(rows.windows(2).all(|w| w[0].seq < w[1].seq), "oldest first");
+        assert_eq!(missed, (300 - 256 - 1) as u64, "rows after the cursor that were cut");
+
+        // Byte budget: about 100 rows of 20 KiB fit in 2 MiB.
+        let (rows, missed) = t.replay(&topic, seqs[0], 256, 2 * 1024 * 1024);
+        let held: usize = rows.iter().map(|e| e.data.len()).sum();
+        assert!(held <= 2 * 1024 * 1024 && rows.len() < 120 && rows.len() > 50, "{} rows, {held} bytes", rows.len());
+        assert_eq!(rows.last().unwrap().seq, seqs[299]);
+        assert_eq!(missed as usize, 299 - rows.len());
+
+        // No cursor: bounded, no gap. A cursor inside the window: no gap.
+        let (rows, missed) = t.replay(&topic, 0, 256, 2 * 1024 * 1024);
+        assert!(rows.len() < 120);
+        assert_eq!(missed, 0);
+        let (rows, missed) = t.replay(&topic, seqs[290], 256, 2 * 1024 * 1024);
+        assert_eq!((rows.len(), missed), (9, 0));
+    }
+
+    /// The same through the bus: `subscribe_with_gap` reports the transport's figure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_bus_subscribe_surfaces_the_transport_gap() {
+        let Some(pg) = connect() else { return };
+        let bus = EventBus::new();
+        bus.set_transport(pg.event_transport.clone());
+        let topic = unique_topic("bus");
+        let data = format!(r#"{{"p":"{}"}}"#, "b".repeat(60 * 1024));
+        let first = bus.publish(&topic, "e", &data).seq;
+        for _ in 0..99 {
+            bus.publish(&topic, "e", &data);
+        }
+        let (rows, _rx, missed) = bus.subscribe_with_gap(&topic, first);
+        let held: usize = rows.iter().map(|e| e.data.len()).sum();
+        assert!(held <= 4 * 1024 * 1024, "{held}");
+        assert!(missed > 0 && (rows.len() as u64) + missed == 99, "{} rows, missed {missed}", rows.len());
     }
 }
