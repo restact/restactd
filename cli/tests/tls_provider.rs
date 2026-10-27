@@ -71,6 +71,8 @@ fn the_mcp_bridge_on_a_plain_http_host_needs_no_trust_store() {
     assert!(!err.contains("panicked"), "{err}");
 }
 
+// Linux only: macOS's platform verifier ignores SSL_CERT_FILE and SSL_CERT_DIR (ADR-0133 D4).
+#[cfg(target_os = "linux")]
 #[test]
 fn an_https_client_without_roots_names_the_store_and_the_fix() {
     let (code, _o, err) = restact(

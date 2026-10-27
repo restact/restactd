@@ -95,6 +95,18 @@ fn json_hostile_value_is_escaped_and_stays_one_document() {
     let msg = message_of(&out);
     assert!(!out.contains('\u{1b}'), "raw ESC on stdout: {out:?}");
     assert!(msg.contains("Usage: y") || msg.contains("Usage: x"), "user text was cut: {msg:?}");
+    assert!(msg.contains("--timeout"), "the flag must be named: {msg:?}");
+    assert!(msg.contains("invalid value"), "the reason must be kept: {msg:?}");
+}
+
+#[test]
+fn json_value_ending_in_a_usage_line_keeps_flag_and_reason() {
+    let (_c, out, err) = run(&["--json", "--timeout", "p\n\nUsage: q", "discover"]);
+    assert!(err.trim().is_empty(), "{err:?}");
+    let msg = message_of(&out);
+    assert!(msg.contains("Usage: q"), "user text was cut: {msg:?}");
+    assert!(msg.contains("--timeout"), "the flag must be named: {msg:?}");
+    assert!(msg.contains("invalid value"), "the reason must be kept: {msg:?}");
 }
 
 #[test]
@@ -103,4 +115,12 @@ fn json_missing_subcommand_says_what_is_missing() {
     let m = message_of(&out);
     assert!(m.contains("subcommand") || m.contains("ls") || m.contains("use"), "{m}");
     assert!(m.len() > 30, "{m}");
+}
+
+#[test]
+fn json_missing_subcommand_with_extra_args_says_the_same() {
+    let (_c, out, _e) = run(&["--json", "context", "--json"]);
+    let m = message_of(&out);
+    assert!(m.starts_with("`restact context` requires a subcommand: add, use"), "{m}");
+    assert!(!m.contains("help"), "{m}");
 }

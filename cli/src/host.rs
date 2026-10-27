@@ -54,7 +54,8 @@ pub enum RedirectDecision {
 
 /// The policy for one redirect. `previous` is every URL visited so far, the original first;
 /// `next` is the redirect target. More than [`MAX_REDIRECTS`] hops is an error; a hop from
-/// `https` down to `http` stops; anything else follows.
+/// `https` down to `http` stops; a hop from `http` up to `https` is an error, since an `http`
+/// target's client trusts no certificates; anything else follows.
 pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> RedirectDecision {
     if previous.len() > MAX_REDIRECTS {
         RedirectDecision::Error("too many redirects".into())
@@ -63,6 +64,12 @@ pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> Redi
         .is_some_and(|from| !redirect_allowed(from, next))
     {
         RedirectDecision::Stop
+    } else if previous.last().is_some_and(|f| f.scheme() == "http") && next.scheme() == "https" {
+        RedirectDecision::Error(format!(
+            "the host redirects to {}; configure the https URL (an http target trusts no \
+             certificates, ADR-0133)",
+            next.origin().ascii_serialization()
+        ))
     } else {
         RedirectDecision::Follow
     }

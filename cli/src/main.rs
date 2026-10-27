@@ -247,8 +247,31 @@ fn usage_message(e: &clap::Error, msg: &str) -> String {
         }
     }
     let body = msg.strip_prefix("error: ").unwrap_or(msg);
-    let body = body.rfind("\n\nUsage:").map_or(body, |i| &body[..i]);
-    let body = body.rfind("\n\nFor more information").map_or(body, |i| &body[..i]);
+    if e.kind() == ErrorKind::MissingSubcommand {
+        // The same wording when extra flags keep clap from answering with the command's help.
+        let path = body.strip_prefix('\'').and_then(|r| r.split_once('\'')).map(|(p, _)| p);
+        let names: Vec<&str> = body
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("[subcommands: ")?.strip_suffix(']'))
+            .map(|l| l.split(", ").filter(|n| *n != "help").collect())
+            .unwrap_or_default();
+        if let (Some(path), false) = (path, names.is_empty()) {
+            return format!("`{path}` requires a subcommand: {}", names.join(", "));
+        }
+    }
+    // Strip only clap's own trailer: the help hint is one line, and the usage block is the text
+    // clap itself holds for this error, so a value containing either phrase is left whole.
+    let body = match body.rfind("\n\nFor more information") {
+        Some(i) if !body[i + 2..].trim_end().contains('\n') => &body[..i],
+        _ => body,
+    };
+    let body = match e.get(clap::error::ContextKind::Usage) {
+        Some(clap::error::ContextValue::StyledStr(u)) => {
+            let usage = u.to_string();
+            body.strip_suffix(usage.trim_end()).map_or(body, |b| b.trim_end_matches('\n'))
+        }
+        _ => body,
+    };
     let body = body.trim();
     if body.is_empty() { "usage error".to_string() } else { body.to_string() }
 }
