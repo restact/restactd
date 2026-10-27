@@ -207,6 +207,9 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
+#[cfg(test)]
+mod verb_unlinkable_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -3187,8 +3190,10 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 events,
                 outcome: None,
                 hook_usage,
+                unlinkable: exec.take_unlinkable_reports(),
             },
             Err(e) => {
+                let unlinkable = exec.take_unlinkable_reports();
                 let (status, code, detail) = invoke_error_parts(e);
                 process_exec::WireResponse {
                     ok: false,
@@ -3200,6 +3205,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     events,
                     outcome: Some(outcome),
                     hook_usage,
+                    unlinkable,
                 }
             }
         };

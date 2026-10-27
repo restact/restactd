@@ -1519,7 +1519,7 @@ mod tests {
                 })
                 .unwrap_or("<unknown>");
             let (expect_mapper, forbid, require): (&str, &[&str], &[&str]) = match enclosing_fn {
-                "deployments" | "deployment" => {
+                "deployments" | "deployment" | "deployments_anchored_under" => {
                     ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),

@@ -676,13 +676,14 @@ jobs:
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
       # the URL is named; REQUIRE_PG turns a missing database into a failure. The process-isolation
       # tests run here too: their parent uses a data dir, so its worker ignores the URL. They are the
-      # behavioural CI check for restact#255.
+      # behavioural CI check for restact#255. `verb_unlinkable` (restact#626) runs the stored-verb
+      # link failure on the PostgreSQL store; several of its cases deploy JS verbs.
       - name: ADR-0109 U3 provenance + frame actor against PostgreSQL (JS required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests verb_unlinkable
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

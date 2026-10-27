@@ -129,6 +129,9 @@ fn restact_status(code: &str) -> StatusCode {
         | "delegation-bound" => {
             StatusCode::FORBIDDEN
         } // 403
+        // A stored verb that no longer links against this host: a host-side fault the operator
+        // fixes by redeploying or deleting it.
+        "verb-unlinkable" => StatusCode::INTERNAL_SERVER_ERROR,       // 500
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
@@ -345,6 +348,15 @@ mod tests {
         // verb, so restact_verb is empty rather than echoing a non-verb path.
         assert_eq!(colon_verb("index.html"), "");
         assert_eq!(colon_verb("room/1"), "");
+    }
+
+    /// restact#626: a stored verb that no longer links is a host fault the operator has to fix
+    /// (redeploy or remove it), so 500 and not a retryable 503 or the 422 fallback.
+    #[test]
+    fn restact_status_maps_verb_unlinkable_to_500() {
+        assert_eq!(restact_status("verb-unlinkable"), StatusCode::INTERNAL_SERVER_ERROR);
+        let (s, code, _) = invoke_error_parts(InvokeError::Refused { code: "verb-unlinkable".into(), detail: "x".into() });
+        assert_eq!((s, code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "verb-unlinkable"));
     }
 
     #[test]
