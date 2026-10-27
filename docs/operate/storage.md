@@ -299,7 +299,7 @@ Stdout has one line per moved item, verbs first and then objects, and a final `d
 | Exit | Meaning |
 |---|---|
 | 0 | Done, including a dry run and a run that matched nothing. |
-| 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database, or stdout could not be written). Committed items are listed on stdout and the audit line ends `(stopped part-way)`; run it again to finish. If stdout fails only after a complete move, when the `done` line or the `--json` body is written, the exit is still 1 but the audit line says the move completed, and a re-run then reports that nothing matched. |
+| 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database, or stdout could not be written). Committed items are listed on stdout when it can be written and the audit line ends `(stopped part-way)`; run it again to finish. If stdout fails only after a complete move, when the `done` line or the `--json` body is written, the exit is still 1 but the audit line says the move completed, and a re-run then reports that nothing matched. |
 | 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no secrets setting, a half secrets pair, or `--no-secrets` beside a set secrets variable; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
 | 3 | The filesystem cannot lock. |
 | 6 | Busy: a server or another restactd command holds the directory. |

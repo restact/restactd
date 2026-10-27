@@ -50,6 +50,9 @@ pub(super) fn run() -> Result<Done, Failure> {
         // A store this binary does not recognise (a database never migrated) is a usage error,
         // like a directory that is not a store root.
         match e.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::InvalidInput && crate::env_opt("RESTACT_DATABASE_URL").is_some() => {
+                fail(2, format!("RESTACT_DATABASE_URL is refused: {io}"))
+            }
             Some(io) if io.kind() == std::io::ErrorKind::InvalidData && crate::env_opt("RESTACT_DATABASE_URL").is_some() => {
                 fail(2, format!("RESTACT_DATABASE_URL is not a restact database: {io}"))
             }

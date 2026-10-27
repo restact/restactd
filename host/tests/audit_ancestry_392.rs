@@ -1119,6 +1119,17 @@ fn a_stop_does_not_wait_for_the_boot_precedence_count() {
     let d = private_tempdir::private_tempdir();
     store_with_one_js_verb(d.path());
     fan_out_deployments(d.path(), &routes);
+    // The uncancelled count time on this very store: from serving to the `warning:` line.
+    let h = boot(d.path(), &[]);
+    assert!(h.healthy());
+    let t0 = Instant::now();
+    while !h.output().contains("same-level pattern pairs") {
+        assert!(t0.elapsed() < Duration::from_secs(300), "the count never finished");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let count = t0.elapsed().as_secs_f64();
+    h.stop();
+    assert!(count > 1.0, "the store is too small to tell a stop from a finished count ({count:.2}s)");
     let mut h = boot(d.path(), &[]);
     assert!(h.healthy());
     let t = Instant::now();
@@ -1130,8 +1141,8 @@ fn a_stop_does_not_wait_for_the_boot_precedence_count() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let took = t.elapsed().as_secs_f64();
-    eprintln!("stop took {took:.2}s");
-    assert!(took < 8.0, "a stop waited {took:.1}s for the precedence count");
+    eprintln!("stop took {took:.2}s, the count {count:.2}s");
+    assert!(took < count / 2.0, "a stop took {took:.1}s; the whole count takes {count:.1}s");
     assert!(!h.output().contains("same-level pattern pairs"), "a cancelled count prints no line:\n{}", h.output());
 }
 
@@ -1144,4 +1155,56 @@ fn governed_creation_without_inheritance_is_refused_as_the_server_refuses_it() {
     assert_eq!(o.code, 2, "{}", o.dump());
     assert!(o.stderr.contains("RESTACT_GOVERNED_CREATION"), "{}", o.dump());
     assert!(o.stdout.is_empty(), "{}", o.dump());
+}
+
+/// Real bootstrap records reach the verb comparison only as orphans whose anchors exist without an
+/// `$owner` (a store written before owner stamping). Build that store from a stock open one.
+fn stock_with_ownerless_anchors(dir: &Path) {
+    seed_stock(dir, &[]);
+    let guard: Vec<(&str, &str)> = HS.iter().copied().chain([("RESTACT_OBJECT_BINDING", "strict")]).collect();
+    let o = audit_stock(dir, &fixture_docs(), &guard);
+    let anchors: std::collections::BTreeSet<String> = o
+        .stdout
+        .lines()
+        .filter_map(|l| l.split("the anchor object is absent; remedy: POST /admin/reown on ").nth(1))
+        .filter_map(|r| r.split(',').next().map(str::to_string))
+        .collect();
+    assert!(anchors.len() >= 3, "control: the open store has absent anchors: {}", o.dump());
+    let be = bootstrap_env(&fixture_docs());
+    let h = boot(dir, &refs(&be));
+    for a in &anchors {
+        assert_eq!(h.call(None, "PUT", &format!("/v1/{a}"), "application/json", b"{}") / 100, 2, "anchor {a}");
+    }
+    h.stop();
+    for e in std::fs::read_dir(dir.join("state")).unwrap() {
+        let p = e.unwrap().path();
+        let Ok(mut j) = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&p).unwrap()) else { continue };
+        let Some(m) = j.as_object_mut() else { continue };
+        if m.get("$owner").is_some_and(|v| v == "anonymous") && m.keys().all(|k| k.starts_with('$')) {
+            m.remove("$owner");
+            std::fs::write(&p, serde_json::to_vec(&j).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
+    require_js!();
+    let guard: Vec<(&str, &str)> = HS.iter().copied().chain([("RESTACT_OBJECT_BINDING", "strict")]).collect();
+    let d = private_tempdir::private_tempdir();
+    stock_with_ownerless_anchors(d.path());
+    let o = audit_stock(d.path(), &fixture_docs(), &guard);
+    assert_eq!(o.code, 0, "untouched: every bootstrap verb is host-bootstrap\n{}", o.dump());
+    assert!(o.stdout.contains("orphan definition counters/{id}:increment owner anonymous class host-bootstrap"), "{}", o.dump());
+
+    let be = bootstrap_env(&fixture_docs());
+    let h = boot(d.path(), &refs(&be));
+    let src = std::fs::read(manifest().join("../site/examples/counter.js")).unwrap();
+    let q = "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
+    assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
+    h.stop();
+    let o = audit_stock(d.path(), &fixture_docs(), &guard);
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert!(o.stdout.lines().any(|l| l.contains("counters/{id}:increment") && !l.contains("host-bootstrap")), "{}", o.dump());
+    assert!(o.stdout.lines().any(|l| l.contains("hello:greet") && l.contains("class host-bootstrap")), "{}", o.dump());
 }

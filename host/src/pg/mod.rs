@@ -330,14 +330,20 @@ pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
 /// `InvalidData`, a database no restact node ever migrated (no `_sqlx_migrations` table), so the
 /// caller can say "not a restact database" instead of surfacing a missing-relation error.
 pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
-    let backend = PgBackend::connect_worker(url)?;
+    let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
+    // The server's TLS rule and URL parsing first: a refused URL is `InvalidInput` (a usage error).
+    // Unlike `connect_reown` this does not require the schema to be complete, so an audit still
+    // runs against a database an upgrade has not migrated yet.
+    connect_options(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, clean(&e)))?;
+    let backend = PgBackend::connect_worker(url).map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     let pool = backend.pool();
     let migrated: bool = backend.block(async move {
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&pool)
             .await
             .map_err(|e| io::Error::other(e.to_string()))
-    })?;
+    })
+    .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     if !migrated {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
     }
@@ -633,7 +639,7 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{connect_options, parse_resync_interval, run_blocking};
+    use super::{connect_audit, connect_options, parse_resync_interval, run_blocking};
     use sqlx::postgres::PgSslMode;
     use std::io;
     use std::time::Duration;
@@ -671,6 +677,17 @@ pub(crate) mod tests {
 
     /// No `sslmode` defaults to `require` (encrypt, no silent plaintext); `verify-full` is
     /// always allowed; the loopback opt-out permits + defaults to `prefer`.
+    #[test]
+    fn connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+        for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
+            let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{url}: {e}");
+            assert!(!e.to_string().contains("SENTINEL"), "{e}");
+        }
+    }
+
     #[test]
     fn connect_options_default_require_then_optout_prefer() {
         let _g = ENV_LOCK.lock().expect("env lock");

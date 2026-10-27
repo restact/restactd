@@ -288,3 +288,29 @@ fn an_on_item_error_stops_the_run_after_the_committed_item() {
     assert_eq!(n, 2, "no third item was offered");
     assert_eq!(prog.verbs.len() as u64 + prog.objects, 2, "both offered items had committed");
 }
+
+#[test]
+fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
+    for dry in [true, false] {
+        let (store, co) = seeded();
+        let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
+        let env = Env { store: store.as_ref(), coordinator: &co, verbs: &mover, secrets_mount: None, updated_by: "op" };
+        let r = req("bob", "alice", "ws/a", true, dry);
+        let mut prog = Progress::default();
+        let mut objects_offered = 0;
+        let err = run(&env, &r, &mut prog, &mut |i| match i {
+            Item::Object { .. } => {
+                objects_offered += 1;
+                Err("the sink is full".to_string())
+            }
+            Item::Verb { .. } => Ok(()),
+        })
+        .expect_err("stops at the first object");
+        assert_eq!(err, "the sink is full", "dry={dry}");
+        assert_eq!(objects_offered, 1, "dry={dry}: no second object was offered");
+        assert_eq!(prog.objects, 1, "dry={dry}");
+        // The first object (sorted: ws/a) is committed on a real move, never on a dry run; the second never is.
+        assert_eq!(owner(store.as_ref(), "ws/a"), if dry { "bob" } else { "alice" }, "dry={dry}");
+        assert_eq!(owner(store.as_ref(), "ws/a/y"), "bob", "dry={dry}");
+    }
+}

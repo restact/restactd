@@ -111,36 +111,68 @@ impl BootVerb {
     pub(crate) fn matches_record(&self, hash: &str, rec: &store::DeploymentRecord) -> bool {
         use crate::policy::render_subjects;
         use crate::wasm_exec::{declares_compose, declares_data, declares_event, declares_llm};
+        // Exhaustive on purpose: a new record field must be classed compared or excluded here.
+        // Excluded: `imports` (derived from the component or runner, used only to evaluate the
+        // grants), the runner `sha256` of a source verb (shared by every script verb, derived by
+        // the host), the three times and the history ring.
+        let store::DeploymentRecord {
+            route: _,
+            kind,
+            sha256,
+            fuel,
+            memory_bytes,
+            wall_clock_ms,
+            allowed_calls,
+            imports,
+            source_media_type,
+            created_at_unix: _,
+            owner,
+            read,
+            execute,
+            write,
+            granted_compose,
+            granted_data,
+            granted_event,
+            granted_llm,
+            produces,
+            description,
+            source_sha256,
+            data_properties,
+            runs_as_owner,
+            invoker_grant,
+            paused,
+            deployed_by,
+            first_deployed_at_unix: _,
+            code_deployed_at_unix: _,
+            history: _,
+            delegation,
+        } = rec;
         let o = self.options();
         let source = self.media != MEDIA_WASM;
-        let code = if source {
-            rec.source_sha256.as_deref() == Some(hash)
-        } else {
-            rec.sha256 == hash && rec.source_sha256.is_none()
-        };
+        let code = if source { source_sha256.as_deref() == Some(hash) } else { sha256 == hash && source_sha256.is_none() };
         let mut calls: Vec<String> = o.allowed_calls.iter().cloned().collect();
         calls.sort();
-        let llm = declares_llm(&rec.imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
-        code && rec.kind == o.kind.as_str()
-            && (rec.fuel, rec.memory_bytes, rec.wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
-            && rec.allowed_calls == calls
-            && rec.source_media_type == o.source_media_type
-            && rec.owner == o.policy.owner
-            && rec.read == render_subjects(&o.policy.read)
-            && rec.execute == render_subjects(&o.policy.execute)
-            && rec.write == render_subjects(&o.policy.write)
-            && rec.granted_compose == (declares_compose(&rec.imports) && o.grant_compose)
-            && rec.granted_data == (declares_data(&rec.imports) && o.grant_data)
-            && rec.granted_event == (declares_event(&rec.imports) && o.grant_event)
-            && rec.granted_llm == llm
-            && rec.produces == o.produces
-            && rec.description == o.description
-            && rec.runs_as_owner == o.runs_as_owner
-            && rec.invoker_grant == o.invoker_grant
-            && rec.paused == o.paused
-            && rec.deployed_by == o.deployed_by
-            && rec.data_properties.is_empty()
-            && rec.delegation.is_empty()
+        let llm = declares_llm(imports) && o.grant_llm && !(source && o.kind == VerbKind::Function);
+        code && *kind == o.kind.as_str()
+            && (*fuel, *memory_bytes, *wall_clock_ms) == (o.limits.fuel, o.limits.memory_bytes, o.limits.wall_clock_ms)
+            && *allowed_calls == calls
+            && *source_media_type == o.source_media_type
+            && *owner == o.policy.owner
+            && *read == render_subjects(&o.policy.read)
+            && *execute == render_subjects(&o.policy.execute)
+            && *write == render_subjects(&o.policy.write)
+            && *granted_compose == (declares_compose(imports) && o.grant_compose)
+            && *granted_data == (declares_data(imports) && o.grant_data)
+            && *granted_event == (declares_event(imports) && o.grant_event)
+            && *granted_llm == llm
+            && *produces == o.produces
+            && *description == o.description
+            && *runs_as_owner == o.runs_as_owner
+            && *invoker_grant == o.invoker_grant
+            && *paused == o.paused
+            && *deployed_by == o.deployed_by
+            && data_properties.is_empty()
+            && delegation.is_empty()
     }
 
     /// The sha256 a deployment record holds for this file's current content: `sha256` for a
@@ -622,6 +654,30 @@ mod tests {
         let mut r = rec.clone();
         r.fuel += 1;
         assert!(!v.matches_record("h", &r), "limits");
+        let mut r = rec.clone();
+        r.kind = if r.kind == "action" { "function".into() } else { "action".into() };
+        assert!(!v.matches_record("h", &r), "kind");
+        let mut r = rec.clone();
+        r.execute = vec!["alice".into()];
+        assert!(!v.matches_record("h", &r), "execute ACL");
+        let mut r = rec.clone();
+        r.write = vec!["alice".into()];
+        assert!(!v.matches_record("h", &r), "write ACL");
+        for grant in ["granted_compose", "granted_data", "granted_event", "granted_llm"] {
+            // The record stores a grant its imports do not declare.
+            let mut j = serde_json::to_value(&rec).unwrap();
+            j[grant] = serde_json::json!(true);
+            let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+            assert!(!v.matches_record("h", &r), "{grant}");
+        }
+        let mut j = serde_json::to_value(&rec).unwrap();
+        j["data_properties"] = serde_json::json!([{"name": "x"}]);
+        let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+        assert!(!v.matches_record("h", &r), "a declared data property");
+        let mut j = serde_json::to_value(&rec).unwrap();
+        j["delegation"] = serde_json::json!({"stamp": {"grant": "g", "actor": "a", "subject": "s"}});
+        let r: store::DeploymentRecord = serde_json::from_value(j).unwrap();
+        assert!(!v.matches_record("h", &r), "an elevated-code stamp");
         let mut r = rec;
         r.created_at_unix = 7;
         r.first_deployed_at_unix = Some(7);
