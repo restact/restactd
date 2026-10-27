@@ -25900,6 +25900,14 @@ async fn pc576_meta_policy_evaluates_preconditions_after_its_manage_gate() {
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] owner + If-Match \"x\": {body}");
         let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-Match", "abc")], b"").await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] owner + malformed If-Match: {body}");
+        // `If-None-Match` sees no tag on a facet: `*` finds the representation, a tag list never matches.
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] owner + If-None-Match *: {body}");
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-None-Match", "\"x\"")], b"").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] owner + If-None-Match \"x\": {body}");
+        let (s0, _, b0) = fx.hreq("GET", &meta, Some(&fx.bob), &[("If-None-Match", "*")], b"").await;
+        let (sb, _, bb) = fx.hreq("GET", &meta, Some(&fx.bob), &[], b"").await;
+        assert_eq!((s0, &b0), (sb, &bb), "[{n}] stranger + If-None-Match * answers as without the header");
         // The manage gate comes first: a stranger learns nothing from the header.
         let (s0, _, b0) = fx.hreq("GET", &meta, Some(&fx.bob), &[], b"").await;
         for hv in ["\"x\"", "abc"] {
@@ -25985,6 +25993,90 @@ async fn pc659_verb_route_action_with_a_precondition_is_refused_400_and_never_ru
             assert!(body.contains("invalid-input"), "[{n}] {what}: {body}");
             assert!(!fx.ran(&obj).await, "[{n}] {what}: the verb must never have run");
         }
+    }
+}
+
+/// `Prefer: respond-async` does not get an action past the refusal: 400, the verb never runs and
+/// no operation is created.
+#[tokio::test]
+async fn pc659_async_action_with_a_precondition_is_refused_and_creates_no_operation() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vs/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vs/{id}:act"), "action", PC_RAN).await;
+        let (_, _, ops0) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
+        let (s, h, body) = fx
+            .hreq("POST", &format!("{obj}:act"), Some(&fx.alice), &[("Prefer", "respond-async"), ("If-Match", "\"nope\"")], b"x")
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] {body}");
+        assert!(h.get(header::LOCATION).is_none(), "[{n}] no operation resource was offered");
+        assert!(!fx.ran(&obj).await, "[{n}] the verb must never have run");
+        let (_, _, ops1) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
+        assert_eq!(ops0, ops1, "[{n}] no operation was created");
+    }
+}
+
+/// The action refusal applies only to a deployed action: an undeployed verb stays 404 and a POST
+/// to a function stays 405 with its `Allow` header, whatever the precondition headers say.
+#[tokio::test]
+async fn pc659_route_answers_keep_their_status_when_a_precondition_is_present() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vr/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vr/{id}:fn"), "function", PC_STABLE).await;
+        let (s, _, body) = fx.hreq("POST", &format!("{obj}:nothere"), Some(&fx.alice), &[("If-Match", "\"x\"")], b"x").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "[{n}] undeployed verb: {body}");
+        let (s0, h0, _) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[], b"x").await;
+        assert_eq!(s0, StatusCode::METHOD_NOT_ALLOWED, "[{n}] control: POST to a function");
+        let (s, h, body) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[("If-None-Match", "*")], b"x").await;
+        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "[{n}] POST to a function + precondition: {body}");
+        assert_eq!(h.get(header::ALLOW), h0.get(header::ALLOW), "[{n}] Allow header kept");
+        assert!(h.get(header::ALLOW).is_some(), "[{n}] Allow present");
+    }
+}
+
+/// The refusal names the route as `/v1/<route>`.
+#[tokio::test]
+async fn pc659_action_refusal_names_the_v1_route() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vn/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vn/{id}:act"), "action", PC_RAN).await;
+        let route = format!("{obj}:act");
+        let (s, _, body) = fx.hreq("POST", &route, Some(&fx.alice), &[("If-Match", "*")], b"x").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains(&format!("/v1/{route}")), "[{n}] detail names /v1/<route>: {body}");
+    }
+}
+
+/// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first
+/// and strongly; `If-None-Match: *` matches any output.
+#[tokio::test]
+async fn pc659_verb_route_function_304_headers_precedence_and_strong_if_match() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
+        let (s, h, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &tag)], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {body}");
+        assert_eq!(h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-cache"), "[{n}] 304 Cache-Control");
+        assert_eq!(h.get(header::VARY).and_then(|v| v.to_str().ok()), Some("Authorization"), "[{n}] 304 Vary");
+        assert_eq!(h.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(tag.as_str()), "[{n}] 304 ETag");
+        let (s, _, body) = fx
+            .hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\""), ("If-None-Match", &tag)], b"")
+            .await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a failed If-Match wins over a matching If-None-Match: {body}");
+        let weak = format!("W/{tag}");
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &weak)], b"").await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a weak validator never satisfies If-Match: {body}");
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match * on a function: {body}");
     }
 }
 
