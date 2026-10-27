@@ -15,22 +15,22 @@ ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 . "$(dirname "$0")/handoff-lib.sh"
 INDEX="$ROOT/.claude/HANDOFF.md"
 OWN=$(handoff_for_session "$ROOT" "$SID")
-LINE_MAX=300    # characters kept per own-handoff line
-WHOLE_MAX=5800  # an own handoff up to this many bytes is printed whole
-HEAD_MAX=1800   # bytes of the head kept when trimming
-TAIL_MAX=3800   # bytes of the Next section (or file tail) kept when trimming
+LINE_MAX=800    # characters kept per own-handoff line; a longer line is cut and marked
+WHOLE_MAX=5800  # an own handoff up to this many characters is printed whole
+HEAD_MAX=1800   # characters of the head kept when trimming
+TAIL_MAX=4800   # characters of the Next section (or file tail) kept when trimming
 INDEX_LINES=8
 
-# budget MAX: copy whole lines from stdin while the running byte count stays within MAX.
+# budget MAX: copy whole lines from stdin while the running character count stays within MAX.
 budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; }
 
 # print_own FILE REL: the capped own-handoff body.
 print_own() {
   local f=$1 r=$2 tmp total hend anchor start
   tmp=$(mktemp) || return
-  cut -c1-"$LINE_MAX" "$f" > "$tmp"
+  sed -E "s/^(.{$LINE_MAX}).+\$/\\1 […line cut]/" "$f" > "$tmp"
   total=$(wc -l < "$tmp")
-  if [ "$(wc -c < "$tmp")" -le "$WHOLE_MAX" ]; then cat "$tmp"; rm -f "$tmp"; return; fi
+  if [ "$(wc -m < "$tmp")" -le "$WHOLE_MAX" ]; then cat "$tmp"; rm -f "$tmp"; return; fi
   hend=$(budget "$HEAD_MAX" < "$tmp" | wc -l); [ "$hend" -ge 1 ] || hend=1
   head -n "$hend" "$tmp"
   # The real Next section: the FIRST heading or bold label; else the last bare "Next" line.
@@ -40,7 +40,7 @@ print_own() {
     start=$anchor; [ "$start" -gt "$hend" ] || start=$((hend + 1))
     [ "$start" -le $((hend + 1)) ] || echo "[... handoff trimmed: lines $((hend + 1))-$((start - 1)) of $total omitted; the whole file is $r ...]"
     tail -n +"$start" "$tmp" | budget "$TAIL_MAX"
-    [ "$(tail -n +"$start" "$tmp" | wc -c)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
+    [ "$(tail -n +"$start" "$tmp" | wc -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
   else
     echo "[... handoff trimmed: no Next section found; last lines shown, the whole file is $r ...]"
     tac "$tmp" | budget "$TAIL_MAX" | tac

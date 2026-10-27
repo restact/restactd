@@ -123,7 +123,7 @@ P=$(mkproj)
 { printf '# HANDOFF prog\nSession %s. Rewritten just now.\n' "${SID:0:8}"
   for i in $(seq 1 40); do printf 'early history %d: lorem ipsum dolor sit amet consectetur\n' "$i"; done
   printf '## Next\nREAL-NEXT-BODY do this first\n'
-  for i in $(seq 1 60); do printf 'log line %d: lorem ipsum dolor sit amet consectetur adipiscing elit\n' "$i"; done
+  for i in $(seq 1 80); do printf 'log line %d: lorem ipsum dolor sit amet consectetur adipiscing elit\n' "$i"; done
   printf '  Next 58f616be, In progress 47fc9ee4, Done 98236657\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
 run session-start.sh "$P" "$SS"
 has "decoy: the real ## Next body is printed" "$OUT" "REAL-NEXT-BODY"
@@ -146,10 +146,12 @@ has "own == index: Next is kept" "$OUT" "LEGACY-NEXT"
 hasnt "own == index: capped, no second index block" "$OUT" "shared index"
 check "own == index: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 
-# M2: multi-byte text is never split mid-sequence.
+# M2: multi-byte text is never split mid-sequence. "x" + 3-byte dashes, so a byte cut at the
+# line limit lands inside a sequence (a 4-byte repeat unit would hide a byte-based cut).
 P=$(mkproj)
+DASHES=$(printf -- '—%.0s' $(seq 1 500))
 { printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"
-  for i in $(seq 1 300); do printf '%s\n' "— — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — — —"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+  for i in $(seq 1 30); do printf 'x%s\n' "$DASHES"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
 run session-start.sh "$P" "$SS"
 printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "multi-byte handoff: output is valid UTF-8" || bad "multi-byte handoff: output is not valid UTF-8"
 
@@ -188,6 +190,48 @@ check "subagent -> silent" "$OUT" ""
 P=$(mkproj); T=$(mktranscript "$P" 210000)
 run handoff-nudge.sh "$P" "$(pt $NOBODY "$T")"
 has "unowned session with big context is told to write one" "$OUT" "session ${NOBODY:0:8}"
+
+
+# restact#504 (review round 2): the tail budget and the whole-print path under worst-case surroundings.
+worst_proj() { # -> P: 300-char index rows, 300-char commit subjects
+  P=$(mkproj); git -C "$P" init -q
+  for i in 1 2 3 4 5 6; do git -C "$P" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "commit $i $(long 300)"; done
+  { printf '# HANDOFF pointer index\n'; for i in $(seq 1 30); do printf 'row %d %s\n' "$i" "$(long 300)"; done; } > "$P/.claude/HANDOFF.md"
+  touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+}
+worst_proj  # (a) just under the whole-print cap, 300-char lines
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 18); do printf '%s\n' "$(long 299)"; done
+  printf 'Next: WHOLE-PATH-NEXT\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "just under WHOLE_MAX: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "just under WHOLE_MAX: printed whole" "$OUT" "WHOLE-PATH-NEXT"
+worst_proj  # (c) just over the whole-print cap: must be trimmed, not printed whole
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 34); do printf '%s\n' "$(long 299)"; done
+  printf '## Next\nOVER-CAP-NEXT\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "over WHOLE_MAX: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "over WHOLE_MAX: the Next body is kept" "$OUT" "OVER-CAP-NEXT"
+worst_proj  # (b) Next starts past the head and is longer than the tail budget
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 40); do printf '%s\n' "$(long 299)"; done
+  printf '## Next\nTAIL-PATH-NEXT\n'; for i in $(seq 1 60); do printf '%s\n' "$(long 299)"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "long Next past the head: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "long Next past the head: the Next heading's body starts" "$OUT" "TAIL-PATH-NEXT"
+
+# R1: a cut line is marked; a 700-char Next line is not cut, a 1000-char one is marked.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s.\n**Next:** %s END700\n' "${SID:0:8}" "$(long 700)"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "700-char Next line is printed to its end" "$OUT" "END700"
+check "700-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s.\n**Next:** %s END1000\n' "${SID:0:8}" "$(long 1000)"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "1000-char Next line is marked as cut" "$OUT" "[…line cut]"
+hasnt "1000-char Next line: its end is gone, not silently kept" "$OUT" "END1000"
+check "1000-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
