@@ -3623,6 +3623,7 @@ mod tests {
             events: Vec::new(),
             outcome: None,
             hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
         };
         let wire = serde_json::to_vec(&resp).unwrap().len();
         assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
