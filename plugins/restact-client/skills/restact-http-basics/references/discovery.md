@@ -60,6 +60,7 @@ owner-only, `403` for others).
 | `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
 | `object-binding` | a coupled verb↔object mode (`auto-create`/`strict`) is in effect (see `objectBinding`) |
+| `ancestor-creation-guard` | creating an object (or a verb) above another principal's object or verb is refused `409` `ancestor-claim` |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
