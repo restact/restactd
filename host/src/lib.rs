@@ -3785,8 +3785,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 }
 
 /// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+/// An unknown count (`u64::MAX`, a failed replay read) leaves `missed` out: it is optional, and the
+/// value is past what most clients can hold exactly.
 fn gap_data(missed: u64) -> String {
-    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+    let payload = if missed == u64::MAX { serde_json::json!({}) } else { serde_json::json!({ "missed": missed }) };
+    crate::events::with_host_publisher(payload).to_string()
 }
 
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
@@ -4037,6 +4040,8 @@ fn sse_subscribe(
     let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
     let sse_admits = move |ev: &crate::events::Event| -> bool {
         gate_host_topic
+            // The gap the bus signals itself says nothing about any object, so no read gate applies.
+            || (ev.name == "gap" && ev.seq == 0)
             || matches!(
                 crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
                 Ok(()) | Err("no-pre-delete-snapshot")
@@ -4107,8 +4112,8 @@ fn sse_subscribe(
                             // (`ev.topic`), never against the subscribed anchor —
                             // subscribe authority on `topic` does not imply read
                             // authority on everything under it.
-                            let allowed =
-                                crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
+                            let allowed = (ev.name == "gap" && ev.seq == 0)
+                                || crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
                                 event_to_sse_no_id(ev)
                             } else {

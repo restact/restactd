@@ -39,7 +39,7 @@ CREATE FUNCTION restact_event_append(
     p_topic text, p_name text, p_data text, p_created_at bigint,
     p_bytes bigint, p_topic_key bytea, p_max_bytes bigint, p_max_rows bigint
 ) RETURNS bigint
-LANGUAGE plpgsql VOLATILE AS $$
+LANGUAGE plpgsql VOLATILE SET search_path FROM CURRENT AS $$
 DECLARE
     l            event_log_ledger%ROWTYPE;
     r            record;
@@ -56,6 +56,9 @@ DECLARE
     v_seq        bigint;
 BEGIN
     SELECT * INTO l FROM event_log_ledger WHERE id = 1 FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'event_log_ledger has no row';
+    END IF;
     v_floor := l.marks_floor;
 
     IF l.bytes + p_bytes > p_max_bytes OR l.n_rows + 1 > p_max_rows THEN

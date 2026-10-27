@@ -961,7 +961,7 @@ mod tests {
             let mut tap = bus.tap_subscribe();
             let pool = pg.event_transport.backend.pool();
             let mut last_seen = 0i64;
-            let newest = (0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}")).last().unwrap();
+            let newest = *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
             deliver_since(&pool, &bus, &mut last_seen).await;
             assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
             let (gap, _) = drain(&mut rx, newest).await;

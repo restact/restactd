@@ -312,8 +312,8 @@ pub(crate) struct EventLogBounds {
 fn parse_positive(var: &str, raw: &str) -> Result<u64, String> {
     let t = raw.trim();
     match t.parse::<u64>() {
-        Ok(n) if n > 0 && !t.starts_with('+') => Ok(n),
-        _ => Err(format!("{var} must be a positive whole number; got {raw:?}")),
+        Ok(n) if n > 0 && n <= i64::MAX as u64 && !t.starts_with('+') => Ok(n),
+        _ => Err(format!("{var} must be a positive whole number no larger than {}; got {raw:?}", i64::MAX)),
     }
 }
 

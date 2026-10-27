@@ -1187,7 +1187,9 @@ impl Store for PgStore {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(to_io)?;
-            let top: i64 = sqlx::query_scalar("SELECT COALESCE(max(seq), 0) FROM event_log")
+            // The next seq, spent here: above every seq the log ever held, so even a cursor (or a peer's
+            // drain position) at the newest pre-reset event is below it.
+            let top: i64 = sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('event_log', 'seq'))")
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(to_io)?;
