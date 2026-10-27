@@ -31,7 +31,7 @@
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
 #                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
-#                              restact-mcp bridge suites (`make mcp-black-box`, only when `mcp` is true).
+#                              `restact mcp` bridge suites (`make mcp-black-box`, only when `mcp` is true).
 #   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
@@ -488,11 +488,11 @@ jobs:
       # black-box coverage of the egress surface.
       - name: mediated egress (ADR-0094) black-box suite
         run: bash scripts/egress-test.sh
-      # restact-mcp (the MCP bridge, vendored at mcp/): thirteen milestone black-box suites (m0..m10)
+      # `restact mcp` (the MCP bridge, cli/src/mcp/): fourteen milestone black-box suites (m0..m11)
       # driving the bridge as an MCP client over stdio against a real host. Needs the
       # JS runner (already built above) since every suite deploys JavaScript verbs;
       # jq is preinstalled on ubuntu-latest.
-      - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
+      - name: mcp bridge black-box suites (cli/scripts/mcp/m0..m11)
         if: ${{ needs.classify.outputs.mcp != 'false' }}
         run: make mcp-black-box
       - name: cpu throttling probe (end)

@@ -15,8 +15,6 @@ on:
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
       - "host/Cargo.toml"
-      - "mcp/src/**"
-      - "mcp/Cargo.toml"
       - "cli/**"
       - "examples/**"
       - "sdk/**"
@@ -43,8 +41,6 @@ on:
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
       - "host/Cargo.toml"
-      - "mcp/src/**"
-      - "mcp/Cargo.toml"
       - "cli/**"
       - "examples/**"
       - "sdk/**"

@@ -26,14 +26,14 @@ edge colour. The plate, ink-soft and edge-label tokens are required but carried 
 Errors: a missing required source makes `generate` throw an Error whose message contains the path; the CLI
 prints it to stderr and exits 2. Required: `README.md`, `host/Cargo.toml`, `host/src`,
 `docs/graft-concepts` (directory), the wiring file (its message also says `make graft-build`), and
-`mcp/src` when `mcp/Cargo.toml` exists. An optional `docs-site/c4-descriptions.json`
+`cli/src/mcp` when `cli/src/mcp` exists. An optional `docs-site/c4-descriptions.json`
 (`{ "system": text, "host": { module: text }, "mcp": { module: text } }`; `system` replaces the README-derived system description) overrides a module's description. Every module description is one line of at most 120 characters; a longer one is cut at a word with a trailing `…`.
 
 Output: line 1 is a `//` comment containing "generated". No timestamps. Sorted and byte-stable.
 Layout (tests parse this with regexes, so keep it):
 
 - `workspace` / `!identifiers hierarchical` / `model { ... }` / `views { ... }`.
-- Persons `client`, `author` (always), `agent` (iff `mcp/Cargo.toml`). Line form `<id> = person ...`.
+- Persons `client`, `author` (always), `agent` (iff `cli/src/mcp` exists). Line form `<id> = person ...`.
 - `restactd = softwareSystem "restactd" "<desc>"`: desc = first README prose paragraph (skip H1, badge/
   image-only lines), markdown-free, whole sentences up to 160 chars (a first sentence longer than that is cut with an ellipsis). Inside it, line form
   `<id> = container ...`: `host` (tech string `Rust · Wasmtime <wasmtime dep version>`, no crate version), `verbs`, `store` (always); `jsRunner` iff `examples/js-runner`, `pyRunner` iff
@@ -41,8 +41,8 @@ Layout (tests parse this with regexes, so keep it):
 - Externals `<id> = softwareSystem ...`: `idp` iff `host/src/oidc.rs` or `host/src/oidc/`; `postgres` iff
   `host/src/pg/`; `origins` iff `host/src/egress.rs`; `otel` iff `host/src/telemetry/`; `secrets` iff
   `docker-compose.openbao.yml`; `conformance` iff `conformance/Cargo.toml`.
-- `mcp = softwareSystem "restact-mcp"` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
-  the modules of `mcp/src` (same module rule as the host, no groups).
+- `mcp = softwareSystem "restact mcp"` containing `bridge = container`, iff `cli/src/mcp` exists; bridge components are
+  the modules of `cli/src/mcp` (same module rule as the host, no groups).
 - `cli = softwareSystem "restact client core"` containing `core = container`, iff `cli/Cargo.toml`; core components are
   the modules of `cli/src` (same module rule, no groups; `lib` and `testing` are left out).
 - Relationships, after all declarations, fully qualified: `client|author -> restactd.host`,

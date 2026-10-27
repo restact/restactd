@@ -51,7 +51,7 @@ On pathfinder the k3d `dev` cluster's load balancer owns `0.0.0.0:8080`, so a su
 default port fails its preflight (exit 2, naming the process that holds the port). Options, in order:
 
 1. Point the suite at a free port: `RESTACT_TEST_PORT=9181 make <suite>` (every script under
-   `scripts/` and `mcp/scripts/` honours it; `RESTACT_CONFORMANCE_PORT` still wins for
+   `scripts/` and `cli/scripts/mcp/` honours it; `RESTACT_CONFORMANCE_PORT` still wins for
    conformance). Use 9181 or higher: 9180 is the `run-host` skill's port, and a suite reaps a
    restactd it finds on its own port. Some suites also use port+1 (postgres node B, m4's
    second host) or fixed ports (spike-smoke's delegation host on 8087, m4's HTTP bridge on
@@ -62,7 +62,7 @@ default port fails its preflight (exit 2, naming the process that holds the port
    targets, so leaving it up is the default).
 
 Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd
-(or, for m4, a restact-mcp) listening on a port it owns, never a host elsewhere on the machine, and
+(or, for m4, a `restact mcp` bridge) listening on a port it owns, never a host elsewhere on the machine, and
 never anything that is not a restactd (restact#300). Two sessions still must not run suites on
 the same port at the same time.
 

@@ -1,6 +1,6 @@
 # Use restactd from AI agents
 
-An AI agent can call the verbs on a restactd server as MCP tools, deploy new verbs when it needs one that does not exist, and follow skills that teach it the HTTP API. This guide connects an agent three ways: the MCP endpoint built into the server, the standalone `restact-mcp` bridge, and the agent plugins.
+An AI agent can call the verbs on a restactd server as MCP tools, deploy new verbs when it needs one that does not exist, and follow skills that teach it the HTTP API. This guide connects an agent three ways: the MCP endpoint built into the server, the `restact mcp` bridge, and the agent plugins.
 
 ## Prerequisites
 
@@ -13,8 +13,8 @@ An AI agent can call the verbs on a restactd server as MCP tools, deploy new ver
 | Option | What the agent gets | Runs as |
 |---|---|---|
 | Built-in MCP endpoint (`RESTACT_MCP=1`) | Four fixed tools: list and invoke verbs, list and read objects. No writes, no deploy. | Part of the restactd process |
-| `restact-mcp` bridge | One tool per verb on the server, plus tools to deploy, inspect and manage verbs and to read and write object data. | A separate process that is an ordinary HTTP client of the server |
-| Agent plugins | Skills that teach the agent the HTTP API, and the `restact-mcp` bridge registered for you in Claude Code. | A skill set plus the bridge |
+| `restact mcp` bridge | One tool per verb on the server, plus tools to deploy, inspect and manage verbs and to read and write object data. | A separate process that is an ordinary HTTP client of the server |
+| Agent plugins | Skills that teach the agent the HTTP API, and the `restact mcp` bridge registered for you in Claude Code. | A skill set plus the bridge |
 
 In every case the agent acts with the caller's token, so it can do exactly what that user can do and nothing more.
 
@@ -69,9 +69,9 @@ Each call goes through the same authentication, policy and quota path as the equ
 
 For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
 
-## 2. Use the restact-mcp bridge
+## 2. Use the restact mcp bridge
 
-`restact-mcp` is a separate program that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
+`restact mcp` is a subcommand of the `restact` client that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
 
 | MCP surface | Comes from |
 |---|---|
@@ -84,10 +84,10 @@ For a client that supports remote MCP servers over HTTP, point it at `http://loc
 
 The bridge sends `tools/list_changed` after each deploy, so a verb the agent just wrote appears in its tool list. This is the forge loop: the agent finds that no tool answers a question, writes a small function verb, deploys it and calls it once instead of making many calls and carrying the intermediate results.
 
-Build it from source. It is a binary of the same Cargo workspace:
+Build it from source. It is part of the `restact` binary in the same Cargo workspace:
 
 ```sh
-cargo build -p restact-mcp          # produces target/debug/restact-mcp
+cargo build -p restact              # produces target/debug/restact
 ```
 
 By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
@@ -95,7 +95,7 @@ By default it serves MCP over standard input and output and talks to `http://127
 ```sh
 RESTACT_MCP_HOST_URL=http://127.0.0.1:8080 \
 RESTACT_MCP_BEARER="$TOKEN" \
-./target/debug/restact-mcp
+./target/debug/restact mcp
 ```
 
 To register it with Claude Code, add it to a project `.mcp.json`:
@@ -104,7 +104,8 @@ To register it with Claude Code, add it to a project `.mcp.json`:
 {
   "mcpServers": {
     "restact": {
-      "command": "/path/to/restact-mcp",
+      "command": "/path/to/restact",
+      "args": ["mcp"],
       "env": {
         "RESTACT_MCP_HOST_URL": "http://127.0.0.1:8080",
         "RESTACT_MCP_BEARER": "<token>"
@@ -136,7 +137,7 @@ The repository ships two sets of [Agent Skills](https://agentskills.io). A skill
 
 | Plugin | For an agent that is |
 |---|---|
-| `restact-client` | Using a live server. Skills cover HTTP basics, auth tokens, publishing verbs, the data plane, and schedules and events. It also registers the `restact-mcp` bridge as an MCP server in Claude Code. |
+| `restact-client` | Using a live server. Skills cover HTTP basics, auth tokens, publishing verbs, the data plane, and schedules and events. It also registers the `restact mcp` bridge as an MCP server in Claude Code. |
 | `restact-builder` | Building a system on restactd. Skills cover embedding the host, building applications from verbs, the Rust SDK, conformance, and deployment. |
 
 In Claude Code, add the marketplace from a checkout of the repository and install a plugin:
@@ -155,7 +156,7 @@ For Codex CLI and Cursor, which both read `.agents/skills/`, copy the skills fro
 
 `--check` reports which installed skills are out of date, and `--uninstall` removes them.
 
-On Claude Code, `restact-client` starts the bridge through a script that locates a `restact-mcp` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. The first start can take around 30 seconds if the bridge has to be built. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
+On Claude Code, `restact-client` starts the bridge through a script that locates a `restact` binary, so it picks up the same `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_BEARER` variables from the environment Claude Code is launched in. The first start can take around 30 seconds if the bridge has to be built. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
 
 ## Models in verbs
 
