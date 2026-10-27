@@ -142,9 +142,10 @@ pub struct WireResponse {
     pub consumed_fuel: u64,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
-    /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
+    /// ADR-0030). Each is `(topic, name, data, by_verb)`; the parent assigns the seq. `by_verb` is set by
+    /// the worker's own host code for events a verb published, never read from the guest.
     #[serde(default)]
-    pub events: Vec<(String, String, String)>,
+    pub events: Vec<(String, String, String, bool)>,
     /// The worker's OWN `restact.invoke.outcome` classification of
     /// `code`/`detail` above — computed in-process, on the fully-typed
     /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
@@ -590,6 +591,9 @@ impl ProcessExecutor {
                 )
             }
         };
+        // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost: the
+        // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
+        // limit (see `charged_fuel`).
         if out.len() > limit {
             return (
                 Err(host_err(format!("{OVER_LIMIT_DETAIL}{limit} bytes the host accepts"))),
@@ -654,7 +658,7 @@ impl ProcessExecutor {
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
-        for (topic, name, data) in &resp.events {
+        for (topic, name, data, by_verb) in &resp.events {
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
                 tracing::warn!(
@@ -662,6 +666,13 @@ impl ProcessExecutor {
                     "warning: dropping a worker event with an invalid name (topic {})",
                     crate::egress::escape_field(topic)
                 );
+                continue;
+            }
+            // The host's own events (the lifecycle announcements of an object write) are not what the
+            // caps and the total bound: the in-process path never charges them either. The flag is set
+            // by the worker's host code from the call that published, so a guest cannot claim it.
+            if !*by_verb {
+                bus.publish(topic, name, data);
                 continue;
             }
             // Nor on its topic-length check.
@@ -3375,7 +3386,7 @@ mod tests {
         let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
         let reply = serde_json::json!({
             "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [["wk/t", "over", big], ["wk/t", "fine", "{}"]]
+            "events": [["wk/t", "over", big, true], ["wk/t", "fine", "{}", true]]
         })
         .to_string();
         let (pe, _dir) = stub_worker(&reply);
@@ -3396,7 +3407,7 @@ mod tests {
         let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
         let reply = serde_json::json!({
             "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [[long, "over", "{}"], ["wk/short", "fine", "{}"]]
+            "events": [[long, "over", "{}", true], ["wk/short", "fine", "{}", true]]
         })
         .to_string();
         let (pe, _dir) = stub_worker(&reply);
@@ -3405,13 +3416,32 @@ mod tests {
         assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
     }
 
+    /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
+    /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_forwards_lifecycle_events_past_the_verb_caps() {
+        let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
+        let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
+        let mut events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/lc/{i}"), "e", data, true])).collect();
+        events.push(serde_json::json!(["wk/lc/obj", "onChange", "{}", false]));
+        events.push(serde_json::json!([long, "onChange", "{}", false]));
+        events.push(serde_json::json!(["wk/lc/forged", "onChange", "{}", true]));
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, "wk/lc/obj"), vec!["onChange"]);
+        assert_eq!(replay_names(&pe, &long), vec!["onChange"]);
+        assert!(replay_names(&pe, "wk/lc/forged").is_empty(), "an event marked as the verb's is held to the total");
+    }
+
     /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics
     /// the events name (so the per-topic ring cannot be what holds the line).
     #[test]
     #[cfg(unix)]
     fn the_parent_drops_worker_events_past_the_invocation_total() {
         let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
-        let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data])).collect();
+        let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data, true])).collect();
         let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
         let (pe, _dir) = stub_worker(&reply);
         let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
@@ -3426,7 +3456,7 @@ mod tests {
     fn a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing() {
         let reply = serde_json::json!({
             "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [["wk/lim", "e", format!(r#"{{"p":"{}"}}"#, "l".repeat(8 * 1024))]]
+            "events": [["wk/lim", "e", format!(r#"{{"p":"{}"}}"#, "l".repeat(8 * 1024)), true]]
         })
         .to_string();
         let (mut pe, _dir) = stub_worker(&reply);

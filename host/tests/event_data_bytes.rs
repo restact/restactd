@@ -312,3 +312,34 @@ fn hook_shares_the_total(isolation: bool) {
     assert!(hook <= 1, "the hook shares the verb's total, so most of its events are refused: {names:?} (isolation={isolation})");
 }
 both_backends!(a_hook_shares_its_invocations_published_total, hook_shares_the_total);
+
+const FILL_THEN_WRITE: &str = r#"function invoke(i){ var sizes = [4096, 1024, 256, 64, 8, 0]; for (var s = 0; s < sizes.length; s++) { var d = sizes[s] ? "{\"p\":\"" + "x".repeat(sizes[s]) + "\"}" : "{}"; for (;;) { try { publish("evt645/p", "e", d); } catch (e) { break; } } } obj.set("n", "1"); return "ok"; }"#;
+
+/// The host's own lifecycle events are not the verb's to spend: a verb that has used its whole publish
+/// total still has its object write announced, on both backends.
+fn lifecycle_event_survives_a_full_total(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "65536"), ("RESTACT_EVENT_MAX_DATA_BYTES", "32768")]) else { return };
+    setup(&host);
+    deploy(&host, "evt645/t:fill", FILL_THEN_WRITE);
+    let r = http().post(&format!("{}/v1/evt645/t:fill", host.base)).send("{}");
+    assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
+    let names = replay_names(&host);
+    assert!(names.iter().any(|n| n == "onChange"), "the write's onChange is on the stream: {names:?} (isolation={isolation})");
+}
+both_backends!(a_full_publish_total_does_not_swallow_the_lifecycle_event, lifecycle_event_survives_a_full_total);
+
+const WORKER_ERR: &str = r#"function invoke(i){ throw new Error("y".repeat(20000)); }"#;
+
+/// A verb's error detail is cut before it leaves the worker (the real worker path).
+fn long_error_detail_is_cut(isolation: bool) {
+    let Some(host) = start(isolation, &[]) else { return };
+    setup(&host);
+    deploy(&host, "evt645:boom", WORKER_ERR);
+    let mut r = http().post(&format!("{}/v1/evt645:boom", host.base)).send("{}").expect("response");
+    let body = r.body_mut().read_to_string().unwrap_or_default();
+    assert!(r.status().as_u16() >= 400);
+    if isolation {
+        assert!(body.len() < 6000, "the worker cut the detail: {} bytes", body.len());
+    }
+}
+both_backends!(a_workers_error_detail_is_cut_to_a_fixed_size, long_error_detail_is_cut);

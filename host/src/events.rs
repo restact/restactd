@@ -174,11 +174,17 @@ impl Topic {
         }
     }
 
-    /// What the topic itself costs the global budget apart from its events: a fixed amount, its name,
-    /// and each broadcast channel while it exists.
-    fn overhead(&self, chan_cap: usize) -> usize {
+    /// What the topic entry itself costs the global budget apart from its events: a fixed amount and
+    /// its name.
+    fn overhead(&self) -> usize {
+        TOPIC_BASE_BYTES + 2 * self.name.len()
+    }
+
+    /// What the topic's broadcast channels hold while they exist. Counted and reported apart from the
+    /// ring budget: evicting rings frees none of it, so it never triggers eviction.
+    fn channel_cost(&self, chan_cap: usize) -> usize {
         let chans = self.tx.is_some() as usize + self.subtree_tx.is_some() as usize;
-        TOPIC_BASE_BYTES + 2 * self.name.len() + chans * chan_cap * CHANNEL_SLOT_BYTES
+        chans * chan_cap * CHANNEL_SLOT_BYTES
     }
 
     fn has_receivers(&self) -> bool {
@@ -398,8 +404,10 @@ struct Limits {
 struct Rings {
     map: HashMap<String, Topic>,
     fifo: VecDeque<(std::sync::Arc<str>, u64, usize)>,
-    /// Retained events plus each topic's own overhead.
+    /// Retained events plus each topic's own overhead: what the budget bounds.
     bytes: usize,
+    /// Memory held by live broadcast channels, bounded by `RESTACT_MAX_SSE_STREAMS`.
+    chan_bytes: usize,
     live: usize,
     next_arrival: u64,
     /// The highest seq lost with a topic that left the map; a topic created later inherits it as its floor.
@@ -414,6 +422,7 @@ impl Rings {
             map: HashMap::new(),
             fifo: VecDeque::new(),
             bytes: 0,
+            chan_bytes: 0,
             live: 0,
             next_arrival: 0,
             dropped_watermark: 0,
@@ -421,12 +430,12 @@ impl Rings {
         }
     }
 
-    fn topic(&mut self, name: &str, chan_cap: usize) -> &mut Topic {
+    fn topic(&mut self, name: &str) -> &mut Topic {
         match self.map.entry(name.to_string()) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
                 let t = Topic::new(name, self.dropped_watermark);
-                self.bytes += t.overhead(chan_cap);
+                self.bytes += t.overhead();
                 v.insert(t)
             }
         }
@@ -436,17 +445,17 @@ impl Rings {
     /// and sweeping a few idle channeled topics.
     fn with_topic<R>(&mut self, name: &str, lim: Limits, f: impl FnOnce(&mut Topic) -> R) -> R {
         self.sweep_idle(lim);
-        let t = self.topic(name, lim.chan_cap);
-        let before = t.overhead(lim.chan_cap);
+        let t = self.topic(name);
+        let before = t.channel_cost(lim.chan_cap);
         let r = f(t);
-        let after = t.overhead(lim.chan_cap);
+        let after = t.channel_cost(lim.chan_cap);
         let has_chan = t.tx.is_some() || t.subtree_tx.is_some();
         let enqueue = has_chan && !t.queued;
         if enqueue {
             t.queued = true;
         }
         let arc = t.name.clone();
-        self.bytes = self.bytes + after - before;
+        self.chan_bytes = self.chan_bytes + after - before;
         if enqueue {
             self.channeled.push_back(arc);
         }
@@ -463,11 +472,10 @@ impl Rings {
                 self.channeled.push_back(name);
                 continue;
             }
-            let before = t.overhead(lim.chan_cap);
+            self.chan_bytes -= t.channel_cost(lim.chan_cap);
             t.tx = None;
             t.subtree_tx = None;
             t.queued = false;
-            self.bytes -= before - t.overhead(lim.chan_cap);
             if t.ring.is_empty() {
                 self.remove_topic(&name, lim.chan_cap);
             }
@@ -477,7 +485,8 @@ impl Rings {
     /// Take an empty, unwatched topic out of the map, remembering how far back it lost events.
     fn remove_topic(&mut self, name: &str, chan_cap: usize) {
         if let Some(t) = self.map.remove(name) {
-            self.bytes -= t.overhead(chan_cap);
+            self.bytes -= t.overhead();
+            self.chan_bytes -= t.channel_cost(chan_cap);
             self.dropped_watermark = self.dropped_watermark.max(t.evicted_max);
         }
     }
@@ -487,7 +496,7 @@ impl Rings {
         let b = event_bytes(ev);
         let arrival = self.next_arrival;
         self.next_arrival += 1;
-        let t = self.topic(&ev.topic, lim.chan_cap);
+        let t = self.topic(&ev.topic);
         let name = t.name.clone();
         let (evicted_bytes, evicted) = t.push(ev.clone(), arrival, lim.ring_cap, lim.ring_max_bytes);
         self.bytes = self.bytes + b - evicted_bytes;
@@ -555,7 +564,7 @@ pub struct EventBus {
     chan_cap: usize,
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
     /// process-isolation worker path); the parent drains + republishes them.
-    capture: Mutex<Option<Vec<(String, String, String)>>>,
+    capture: Mutex<Option<Vec<CapturedEvent>>>,
     /// Durable global log (opt-in): the bounded recent events + the backing store.
     /// `None` when durability is off (the default).
     durable: Option<DurableLog>,
@@ -564,6 +573,9 @@ pub struct EventBus {
     /// Worker-captured publishes reach it when the parent republishes them.
     tap: broadcast::Sender<Event>,
 }
+
+/// A captured publish: `(topic, name, data, by_verb)`.
+pub type CapturedEvent = (String, String, String, bool);
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
@@ -649,8 +661,9 @@ impl EventBus {
         *self.capture.lock_safe() = Some(Vec::new());
     }
 
-    /// Drain the captured `(topic, name, data)` triples (worker → parent forward).
-    pub fn drain_captured(&self) -> Vec<(String, String, String)> {
+    /// Drain the captured `(topic, name, data, by_verb)` records (worker → parent forward). `by_verb`
+    /// is set only for events a verb published; the host's own lifecycle events carry `false`.
+    pub fn drain_captured(&self) -> Vec<CapturedEvent> {
         self.capture.lock_safe().take().unwrap_or_default()
     }
 
@@ -670,7 +683,13 @@ impl EventBus {
     /// append to the ring, fan out to live subscribers, and (when durable) persist.
     /// Returns the event.
     pub fn publish(&self, topic: &str, name: &str, data: &str) -> Event {
-        self.publish_inner(topic, name, data, None)
+        self.publish_inner(topic, name, data, None, false)
+    }
+
+    /// [`Self::publish`] for an event a verb published (`event.publish`): a worker records it as the
+    /// verb's, which is what the parent holds to the per-invocation total and caps.
+    pub fn publish_by_verb(&self, topic: &str, name: &str, data: &str) -> Event {
+        self.publish_inner(topic, name, data, None, true)
     }
 
     /// Publish an `onDelete` event carrying the object's PRE-DELETE attrs snapshot
@@ -686,7 +705,7 @@ impl EventBus {
         data: &str,
         pre_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     ) -> Event {
-        self.publish_inner(topic, name, data, Some(pre_attrs))
+        self.publish_inner(topic, name, data, Some(pre_attrs), false)
     }
 
     fn publish_inner(
@@ -695,6 +714,7 @@ impl EventBus {
         name: &str,
         data: &str,
         delete_pre_attrs: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+        by_verb: bool,
     ) -> Event {
         // Capture (worker): record the raw triple; the parent assigns the real seq
         // on republish. No fan-out (the worker has no subscribers) and no persist
@@ -705,7 +725,7 @@ impl EventBus {
         // `process_exec.rs`'s `object_delete`), so `publish_delete` is never called
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
-            cap.push((topic.to_string(), name.to_string(), data.to_string()));
+            cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
             return Event {
                 seq: 0,
                 topic: topic.to_string(),
@@ -849,6 +869,11 @@ impl EventBus {
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         self.topics.lock_safe().bytes
+    }
+
+    #[cfg(test)]
+    fn channel_bytes(&self) -> usize {
+        self.topics.lock_safe().chan_bytes
     }
 
     #[cfg(test)]
@@ -1036,7 +1061,13 @@ mod tests {
         assert!(replay.is_empty(), "capture mode must not populate the ring");
         let drained = bus.drain_captured();
         assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], ("rooms/1".into(), "say".into(), "hi".into()));
+        assert_eq!(drained[0], ("rooms/1".into(), "say".into(), "hi".into(), false));
+        bus.start_capture();
+        bus.publish_by_verb("rooms/4", "say", "v");
+        assert!(bus.drain_captured()[0].3, "a verb's publish is recorded as the verb's");
+        bus.start_capture();
+        bus.publish("rooms/4", "say", "v");
+        bus.drain_captured();
         // Draining clears capture mode → subsequent publishes fan out normally.
         bus.publish("rooms/3", "say", "yo");
         assert_eq!(bus.subscribe("rooms/3", 0).0.len(), 1);
@@ -1405,10 +1436,21 @@ mod tests {
             bus.publish(&format!("evb/lazy/{i}"), "e", "{}");
         }
         assert_eq!(bus.channel_count(), 0, "a publish-only topic holds no broadcast channel");
-        let before = bus.retained_bytes();
+        assert_eq!(bus.channel_bytes(), 0);
         let (_r, _rx, _m) = bus.subscribe_with_gap("evb/lazy/0", 0);
         assert_eq!(bus.channel_count(), 1);
-        assert!(bus.retained_bytes() >= before + CHANNEL_SLOT_BYTES * 256, "the channel is charged to the budget");
+        assert!(bus.channel_bytes() >= CHANNEL_SLOT_BYTES * 256, "the channel is counted");
+    }
+
+    #[test]
+    fn channel_memory_never_evicts_rings() {
+        // A budget the channels alone would pass: two subscribers' channels exceed it.
+        let bus = EventBus::with_budgets(RING_BUDGET, 100 * 1024);
+        bus.publish("evb/keep", "e", "{}");
+        let held: Vec<_> = (0..6).map(|i| bus.subscribe_with_gap(&format!("evb/sub/{i}"), 0).1).collect();
+        assert!(bus.channel_bytes() > 100 * 1024);
+        assert_eq!(bus.subscribe_with_gap("evb/keep", 0).0.len(), 1, "a ring survives channel memory");
+        drop(held);
     }
 
     #[test]

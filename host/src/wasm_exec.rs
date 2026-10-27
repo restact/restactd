@@ -2500,7 +2500,7 @@ impl rest_act::plugin::event::Host for HostState {
         if !self.ctx.events_enabled {
             return Ok(());
         }
-        self.ctx.event_bus.publish(&topic, &name, &data);
+        self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
         Ok(())
     }
 }
