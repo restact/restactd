@@ -29,7 +29,7 @@ SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, and the gate tools (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema)
 	./scripts/bootstrap.sh
 
 ##@ Build
@@ -221,13 +221,17 @@ ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work d
 release-yml-version-test: ## Static check that release.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#638)
 	bash scripts/ci/test-release-yml-version.sh
 
+.PHONY: bootstrap-test
+bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
+	bash scripts/ci/test-bootstrap.sh
+
 .PHONY: docker-release-version-test
 docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
 	bash scripts/ci/test-docker-release-version.sh
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)

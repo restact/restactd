@@ -306,7 +306,7 @@ fn auth_env<'a>(runner: Option<&'a Path>, reown: &'a str) -> Vec<(&'static str, 
 #[test]
 fn reown_boot_line_on() {
     let host = HostProc::start(&auth_env(None, "sub:op"));
-    let expected = "admin reown: on for [sub:op] (POST /admin/reown, ADR-0111)";
+    let expected = "admin reown: on for [sub:op] (POST /admin/reown, ADR-0111; X-Restact-Operator-Exempt for direct creates)";
     let stdout = host.stdout_when(|s| has_line(s, expected) || s.contains("admin reown: off"));
     assert!(has_line(&stdout, expected), "expected the boot line {expected:?}; stdout:\n{stdout}");
     // And the route is real: a dry run by the operator is served.

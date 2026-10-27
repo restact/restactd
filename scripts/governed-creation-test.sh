@@ -108,6 +108,13 @@ suite() {
   code "[$m] stranger carol cannot first-write under the tree (404)" 404 -X PUT "${CH[@]}" -H "$JA" -d '{"body":"sneak"}' "$B/v1/ws-gc2/p1"
   code "[$m] admitted editor bob first-writes under the tree (204)" 204 -X PUT "${BH[@]}" -H "$JA" -d '{"body":"legit"}' "$B/v1/ws-gc2/p1"
   code "[$m] carol still 404 on bob-authored child" 404 "${CH[@]}" "$B/v1/ws-gc2/p1"
+
+  say "[$m] a self-anchoring create above another principal's object is refused 409 ancestor-claim"
+  code "[$m] alice creates sq-gc/inner (self-anchoring)" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc/inner"
+  code "[$m] bob PUT sq-gc as a marked anchor above it -> 409" 409 -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
+  body "[$m] ... with the ancestor-claim code" '"restact_code":"ancestor-claim"' -X PUT "${BH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
+  code "[$m] the refused anchor does not exist" 404 "${AH[@]}" "$B/v1/sq-gc"
+  code "[$m] alice may create the anchor above her own object" 204 -X PUT "${AH[@]}" -H "$JA" -d '{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/sq-gc"
 }
 
 # off_leg — the gate OFF (inheritance may be on): the same bare-create request

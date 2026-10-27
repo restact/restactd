@@ -283,19 +283,7 @@ async fn create_registration(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    // ADR-0092 D4: schedule/subscription registration is never permitted for a
-    // sub-token — a leaked sub-token would otherwise let its holder register a
-    // trigger that later fires as the FULL-AUTHORITY minting registrant
-    // (`registrant_principal` reconstructs from just the stored owner subject,
-    // with no scope memory), defeating the credential's attenuation entirely.
-    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
-        return resp;
-    }
-    // ADR-0109 D5: registering standing work is a change, refused to a read-only
-    // grant. Under a write grant it is not refused (PX-5: that is the consumer's).
-    if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
-        return resp;
-    }
+    // An anonymous mutation is a 401 with the body unparsed.
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &Method::POST) {
         return resp;
     }
@@ -315,7 +303,25 @@ async fn create_registration(
             noun,
         );
     }
-    let v: serde_json::Value = match serde_json::from_slice(&body) {
+    // A JSON body that repeats a member name is refused after the disabled-surface answers
+    // and before any authority decision.
+    if let Some(resp) = crate::strict_json::repeat_refusal(&body, noun) {
+        return resp;
+    }
+    // ADR-0092 D4: schedule/subscription registration is never permitted for a
+    // sub-token — a leaked sub-token would otherwise let its holder register a
+    // trigger that later fires as the FULL-AUTHORITY minting registrant
+    // (`registrant_principal` reconstructs from just the stored owner subject,
+    // with no scope memory), defeating the credential's attenuation entirely.
+    if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
+    // ADR-0109 D5: registering standing work is a change, refused to a read-only
+    // grant. Under a write grant it is not refused (PX-5: that is the consumer's).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
+        return resp;
+    }
+    let v: serde_json::Value = match crate::strict_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             return problem(
@@ -1049,7 +1055,7 @@ mod r3_i1_tests {
     /// DELETE arm through `management::store_error_problem`, the same
     /// generic-body-plus-server-log treatment M-1 gave the deploy paths.
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> crate::wasm_exec::DeployOptions {

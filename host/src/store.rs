@@ -946,6 +946,65 @@ fn query_over_index(
     }
 }
 
+/// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
+/// anonymous identity, or anyone but `owner`.
+pub(crate) fn probe_row_is_foreign(stored: Option<&String>, owner: Option<&str>) -> bool {
+    match (owner, stored) {
+        (None, _) | (_, None) => true,
+        (Some(o), Some(s)) => s == "anonymous" || s != o,
+    }
+}
+
+/// An `@`-prefixed key is internal and never addressable, so a probe of one is a caller bug.
+pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
+    if prefix.starts_with('@') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the foreign-descendant probe takes an addressable prefix",
+        ));
+    }
+    Ok(())
+}
+
+/// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
+fn probe_over_index(
+    index: &BTreeSet<String>,
+    prefix: &str,
+    owner: Option<&str>,
+    bound: usize,
+    mut get_attrs: impl FnMut(&str) -> io::Result<BTreeMap<String, String>>,
+) -> io::Result<Probe> {
+    check_probe_prefix(prefix)?;
+    let lo = format!("{prefix}/");
+    let mut visited = 0usize;
+    for path in index.range(lo.clone()..).take_while(|p| p.starts_with(&lo)) {
+        if visited >= bound {
+            break;
+        }
+        let attrs = get_attrs(path)?;
+        let stored = attrs.get("$owner");
+        if probe_row_is_foreign(stored, owner) {
+            return Ok(Probe::Foreign { path: path.clone(), owner: stored.cloned() });
+        }
+        visited += 1;
+    }
+    Ok(if visited >= bound { Probe::BoundReached } else { Probe::None })
+}
+
+/// The result of [`Store::probe_foreign_descendant`].
+#[derive(Debug)]
+pub enum Probe {
+    /// No foreign descendant within the bound.
+    None,
+    /// The first foreign descendant in path order, with its stored owner (`None` = ownerless).
+    Foreign { path: String, owner: Option<String> },
+    /// `bound` descendants were visited and none was foreign.
+    BoundReached,
+}
+
+/// The default `bound` of the foreign-descendant probe.
+pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
+
 /// Durable storage for verb components (content-addressed) and their deployment
 /// records. Implementations must be thread-safe.
 pub trait Store: Send + Sync {
@@ -1090,6 +1149,27 @@ pub trait Store: Send + Sync {
             rows.push(QueryRow { path, attrs });
         }
         Ok(finish_query(rows, q))
+    }
+
+    /// The foreign-descendant probe: is any object strictly below `prefix` (no trailing slash) not
+    /// owned by `owner`? A row with no `$owner`, or owned by the anonymous identity, is foreign
+    /// even when `owner` is the literal `anonymous`; `owner: None` makes every descendant foreign.
+    /// `prefix` itself is not a descendant, and an `@`-prefixed prefix (an internal key, never
+    /// addressable) is refused `InvalidInput`. Visiting `bound` descendants with none foreign
+    /// answers `BoundReached`, so a prefix holding exactly `bound` own rows does too.
+    ///
+    /// Every store must override this: there is no default walk, so a new store cannot inherit
+    /// one silently and the guard fails closed on it.
+    fn probe_foreign_descendant(
+        &self,
+        _prefix: &str,
+        _owner: Option<&str>,
+        _bound: usize,
+    ) -> io::Result<Probe> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this store does not implement the foreign-descendant probe",
+        ))
     }
 
     /// Record (or replace) a schedule/subscription registration (ADR-0045),
@@ -1725,6 +1805,24 @@ impl Store for MemStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index.lock_safe().clone();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<Probe> {
+        check_probe_prefix(prefix)?;
+        let lo = format!("{prefix}/");
+        let window: BTreeSet<String> = self
+            .index
+            .lock_safe()
+            .range(lo.clone()..)
+            .take_while(|p| p.starts_with(&lo))
+            .take(bound)
+            .cloned()
+            .collect();
+        probe_over_index(&window, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         self.blobs.lock_safe().clear();
@@ -2525,6 +2623,27 @@ impl Store for FsStore {
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let index = self.index_for_read();
         query_over_index(&index, q, |p| self.get_attrs(p))
+    }
+    /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
+    /// process on the same directory is seen, and refuses on an unreadable or unparsable index
+    /// instead of reading it as empty.
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<Probe> {
+        check_probe_prefix(prefix)?;
+        let index = {
+            let _cached = self.objects.lock_safe();
+            match fs::read(&self.objects_path) {
+                Ok(data) => serde_json::from_slice::<BTreeSet<String>>(&data)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("objects.json: {e}")))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+                Err(e) => return Err(e),
+            }
+        };
+        probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
     }
     fn wipe_all(&self) -> io::Result<()> {
         // Hold every cache lock across the disk wipe so a concurrent write can't

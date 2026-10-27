@@ -48,9 +48,9 @@
 # cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
 #
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
-# formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
-# every file). clippy is the enforced style/lint gate. Reformatting is a separate
-# deliberate decision, not a CI gate.
+# formatted (rustfmt.toml sets disable_all_formatting; default rustfmt would rewrite
+# ~every function in every file). clippy is the enforced style/lint gate. Reformatting
+# is a separate deliberate decision, not a CI gate.
 
 name: CI
 
@@ -187,6 +187,8 @@ jobs:
         run: make quickjs-watch-selftest
       - name: persistent workdir self-test
         run: make ci-workdir-test
+      - name: bootstrap static check
+        run: make bootstrap-test
       - name: docker release-version static check
         run: make docker-release-version-test
       - name: release.yml release-version static check
@@ -518,8 +520,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install shellcheck and PyYAML
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck python3-yaml
+      - name: Install shellcheck (pinned like mise.toml)
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: shellcheck@0.11.0
+      - name: Install PyYAML
+        run: sudo apt-get update -q && sudo apt-get install -y -q python3-yaml
       - name: plugins-check
         run: make plugins-check
 
@@ -646,7 +652,8 @@ jobs:
         # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
         # `http_tests::hook_` is the 12 hook cases (restact#440): the hook_*_pg ones skip without the
         # URL and fail under REQUIRE_PG.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_
+        # `link_at_deploy` runs the deploy-time link checks on the PostgreSQL store too (restact#625).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_ link_at_deploy
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -664,7 +671,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ schedule_delete ancestry_guard_tests
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

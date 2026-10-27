@@ -390,5 +390,46 @@ say "restact#609: a deleted schedule never fires again (process isolation)"
 start_host RESTACT_ISOLATION=process || exit 1
 RESTACT_RESURRECT_ISO=process resurrect_check "delete-race-isolation" 6
 
+# ---------------------------------------------------------------------------
+# restact#311: a verb publishes only on topics it has authority over, and every delivered event carries who
+# published it. A verb's attempt at a lifecycle name is refused (403) and the subscription target never runs; a
+# verb's other event arrives stamped with the verb's route pattern; a data-plane write arrives stamped as the host.
+publisher_check() {
+  local p="$1" i out
+  local REC='function invoke(i){ obj.set("log", (obj.get("log")||"") + "|" + String(i).replace(/[^A-Za-z0-9:,_{}]/g, "")); return "ok"; }'
+  local OC='function invoke(i){ publish("pubint/t", "onChange", "{}"); return "x"; }'
+  local PING='function invoke(i){ publish("pubint/t", "ping", "{}"); return "x"; }'
+  deploy_js() { code "[$p] deploy $1" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$2" "$B/v1/modules?verb=$1&kind=action&lang=text/javascript&$WALL"; }
+  deploy_js pubr1:rec "$REC"; deploy_js pubr2:rec "$REC"; deploy_js pubint:onchg "$OC"; deploy_js pubint:ping "$PING"
+  code "[$p] create the topic object" 204 -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/pubint/t"
+  local s1 s2
+  s1="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr1:rec","event":"ping"}' "$B/v1/subscriptions")"
+  s2="$(curl -gs -X POST -H "$JA" -d '{"topic":"pubint/t","target":"pubr2:rec","event":"onChange"}' "$B/v1/subscriptions")"
+  case "$s1$s2" in *'"id"'*'"id"'*) ok "[$p] both subscriptions registered";; *) bad "[$p] subscription registration failed: $s1 $s2"; return;; esac
+  local log1 log2
+  log1() { curl -gs "$B/v1/pubr1" | sed -n 's/.*"log":"\([^"]*\)".*/\1/p'; }
+  log2() { curl -gs "$B/v1/pubr2" | sed -n 's/.*"log":"\([^"]*\)".*/\1/p'; }
+  # The forbidden publish: 403, and nothing is delivered to the onChange subscription.
+  code "[$p] a verb publishing onChange is refused" 403 -X POST "$B/v1/pubint:onchg"
+  # Positive control + fence: a ping from a verb is delivered, so the tap has decided everything before it.
+  code "[$p] a verb publishing ping succeeds" 200 -X POST "$B/v1/pubint:ping"
+  local L1=""; for i in $(seq 1 60); do L1="$(log1)"; [ -n "$L1" ] && break; sleep 0.5; done
+  case "$L1" in *"publisher:{kind:verb,verb:pubint:ping}"*) ok "[$p] the delivered ping carries the verb's route pattern";;
+    *) bad "[$p] the delivered ping lacks the verb stamp (log1='$L1'; host log: $(tail -3 "$LOG"))";; esac
+  [ -z "$(log2)" ] && ok "[$p] the refused onChange never invoked its subscription target" \
+    || bad "[$p] the onChange subscription target ran after a refused publish (log2='$(log2)')"
+  # A data-plane write is the host's: its onChange arrives stamped as the host.
+  code "[$p] data-plane PUT (auto-publishes onChange)" 204 -X PUT -H "$JA" -d '{"k":"2"}' "$B/v1/pubint/t"
+  local L2=""; for i in $(seq 1 60); do L2="$(log2)"; [ -n "$L2" ] && break; sleep 0.5; done
+  case "$L2" in *"publisher:{kind:host}"*) ok "[$p] the data-plane onChange carries the host stamp";;
+    *) bad "[$p] the data-plane onChange lacks the host stamp (log2='$L2')";; esac
+}
+say "restact#311: delivered events carry their publisher (in-process)"
+start_host || exit 1
+publisher_check "publisher"
+say "restact#311: delivered events carry their publisher (process isolation)"
+start_host RESTACT_ISOLATION=process || exit 1
+publisher_check "publisher-isolation"
+
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

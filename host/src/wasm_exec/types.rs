@@ -401,6 +401,11 @@ pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[
     "wasi:random/",
 ];
 
+/// The interfaces the host defines under `rest-act:plugin/`, one per interface in the WIT
+/// package. The linker accepts an import whose instance type is empty even when the host defines
+/// nothing under that name, so an unknown interface under the allowed prefix is refused by name.
+pub const HOST_INTERFACES: &[&str] = &["types", "host", "compose", "object", "event", "identity", "llm"];
+
 /// Reject a module that imports any interface outside the allow-list. Returns
 /// the offending interface id on rejection.
 pub fn check_imports(names: &[String]) -> std::result::Result<(), String> {
