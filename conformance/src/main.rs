@@ -900,44 +900,77 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
     // The draft's create-only rule: on an `atomic-conditional` server the existence check and
     // the write of an `If-None-Match: *` PUT are one step, so of N concurrent create-only
-    // writers to one absent resource at most one succeeds and the rest get 412. The path is
-    // fresh per run, so a rerun against the same server still starts from an absent object.
+    // writers to one absent resource at most one succeeds and the rest get 412. Each writer
+    // opens its own connection after the barrier; writers sharing one keep-alive connection
+    // would be sent one after another and never contend. Several rounds at fresh paths make a
+    // lost race likely to show.
     r.run("OPT/ATOMICCOND-03", "§Consistency", Optional("atomic-conditional"), |c| {
         const WRITERS: usize = 8;
+        const ROUNDS: usize = 10;
         let uniq = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = format!("/v1/conf-cas/race-{}-{uniq}", std::process::id());
         let h: &[(&str, &str)] = &[("content-type", "application/json"), ("if-none-match", "*")];
-        let barrier = std::sync::Barrier::new(WRITERS);
-        let codes: Vec<Result<u16, String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..WRITERS)
-                .map(|i| {
-                    let (barrier, path) = (&barrier, &path);
-                    s.spawn(move || {
-                        let body = format!(r#"{{"w":"w{i}"}}"#);
-                        barrier.wait();
-                        c.send("PUT", path, h, Some(body.as_bytes())).map(|r| r.status)
+        let mut busy: Option<String> = None;
+        for round in 0..ROUNDS {
+            let path = format!("/v1/conf-cas/race-{}-{uniq}-{round}", std::process::id());
+            let barrier = std::sync::Barrier::new(WRITERS);
+            let codes: Vec<Result<u16, String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..WRITERS)
+                    .map(|i| {
+                        let (barrier, path) = (&barrier, &path);
+                        s.spawn(move || {
+                            let own = c.fresh();
+                            let body = format!(r#"{{"w":"w{i}"}}"#);
+                            barrier.wait();
+                            own.send("PUT", path, h, Some(body.as_bytes())).map(|r| r.status)
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("writer thread panicked".into()))).collect()
-        });
-        let mut won = 0;
-        let mut refused = 0;
-        for code in &codes {
-            match code {
-                Ok(s) if (200..300).contains(s) => won += 1,
-                Ok(412) => refused += 1,
-                Ok(other) => return Err(format!("a racing create-only PUT answered {other}, want 2xx or 412")),
-                Err(e) => return Err(e.clone()),
+                    .collect();
+                handles.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("writer thread panicked".into()))).collect()
+            });
+            let mut winners = Vec::new();
+            let mut refused = 0;
+            let mut other = Vec::new();
+            for (i, code) in codes.iter().enumerate() {
+                match code {
+                    Ok(s) if (200..300).contains(s) => winners.push(i),
+                    Ok(412) => refused += 1,
+                    Ok(s) => other.push(*s),
+                    Err(e) => return Err(format!("round {round}: {e}")),
+                }
             }
+            // Two successes is the failure this check exists for, whatever else came back.
+            if winners.len() > 1 {
+                return Err(format!(
+                    "round {round}: {WRITERS} racing create-only PUTs gave {} successes (writers {winners:?}), {refused} 412 and {other:?} otherwise; want exactly one success",
+                    winners.len()
+                ));
+            }
+            if other.iter().any(|s| *s == 429 || *s == 503) {
+                busy = Some(format!("the server answered {other:?} under {WRITERS} concurrent writers (round {round})"));
+                continue;
+            }
+            if let Some(s) = other.first() {
+                return Err(format!("round {round}: a racing create-only PUT answered {s}, want 2xx or 412"));
+            }
+            let [winner] = winners[..] else {
+                return Err(format!("round {round}: no create-only PUT succeeded on an absent object ({refused} 412)"));
+            };
+            // The stored value is the winner's, not a loser's overwrite.
+            let got = c.send("GET", &path, &[], None)?;
+            status(&got, 200)?;
+            let want = format!(r#""w":"w{winner}""#);
+            if !got.body.contains(&want) {
+                return Err(format!("round {round}: writer {winner} won but the stored object is {}", got.body));
+            }
+            let _ = c.send("DELETE", &path, &[], None);
         }
-        if won != 1 || refused != WRITERS - 1 {
-            return Err(format!("{WRITERS} racing create-only PUTs gave {won} success and {refused} 412, want exactly 1 and {}", WRITERS - 1));
+        match busy {
+            Some(why) => Err(format!("{UNAVAILABLE}{why}")),
+            None => Ok(()),
         }
-        Ok(())
     });
 
     r.run("OPT/ASYNC-01", "§Async Operations", Optional("async-operations"), |c| {
@@ -2852,7 +2885,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     match operator {
         None => {
             r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
-            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "RESTACT_TOKEN_OPERATOR not set");
         }
         Some(op) => {
             let oh = format!("Bearer {op}");
@@ -5213,6 +5246,13 @@ fn deleg_actor_py_checks(r: &mut Runner, ah: &str, bh: &str, has_py: bool) {
 // ---- reporting ------------------------------------------------------------
 
 fn report_and_exit(records: &[Record]) {
+    let mut seen = std::collections::BTreeSet::new();
+    for rec in records {
+        if !seen.insert(rec.id) {
+            eprintln!("runner bug: check id {} was recorded twice", rec.id);
+            std::process::exit(2);
+        }
+    }
     let (mut pass, mut fail, mut skip, mut warn) = (0, 0, 0, 0);
     println!();
     for rec in records {
@@ -5246,24 +5286,34 @@ fn report_and_exit(records: &[Record]) {
 mod tests {
     use super::openapi_path_key;
 
-    /// The ids at the call sites that RUN a check (`r.run`, `r.run_cond`). A check id names one
-    /// check in the report and in docs, so it may be run from one place only. A `r.skip` or
-    /// `r.fail` for the same id is another arm of the same check (feature, fixture or token
-    /// absent), which is why those are not counted.
-    fn run_site_ids(src: &str) -> Vec<String> {
+    /// The literal ids at the `call` sites in `src`. A first argument that is not a string
+    /// literal panics: the guard could not see its id, so the call must be written with one.
+    fn site_ids(src: &str, call: &str) -> Vec<String> {
         let mut ids = Vec::new();
-        for call in ["r.run(", "r.run_cond("] {
-            let mut rest = src;
-            while let Some(at) = rest.find(call) {
-                rest = &rest[at + call.len()..];
-                let after = rest.trim_start();
-                if let Some(lit) = after.strip_prefix('"') {
-                    if let Some(end) = lit.find('"') {
-                        ids.push(lit[..end].to_string());
-                    }
+        let mut rest = src;
+        while let Some(at) = rest.find(call) {
+            rest = &rest[at + call.len()..];
+            let after = rest.trim_start();
+            let lit = after.strip_prefix('"');
+            let end = lit.and_then(|l| l.find('"'));
+            match (lit, end) {
+                (Some(l), Some(end)) => ids.push(l[..end].to_string()),
+                _ => {
+                    let head: String = after.chars().take(40).collect();
+                    assert!(call == "r.skip(" || call == "r.fail(", "{call} needs a string-literal id, found `{head}`");
                 }
             }
         }
+        ids
+    }
+
+    /// The ids at the call sites that RUN a check (`r.run`, `r.run_cond`). A check id names one
+    /// check in the report and in docs, so it may be run from one place only. A `r.skip` or
+    /// `r.fail` for the same id is another arm of the same check (feature, fixture or token
+    /// absent), which is why those are not counted here.
+    fn run_site_ids(src: &str) -> Vec<String> {
+        let mut ids = site_ids(src, "r.run(");
+        ids.extend(site_ids(src, "r.run_cond("));
         ids
     }
 
@@ -5288,14 +5338,40 @@ mod tests {
         assert!(duplicates(&run_site_ids(ok)).is_empty());
     }
 
+    /// The runner source above the test module, with line endings normalized. The fixtures in
+    /// the tests below are not checks.
+    fn runner_source() -> String {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        match src.split_once("#[cfg(test)]\nmod tests") {
+            Some((head, _)) => head.to_string(),
+            None => panic!("the test module marker moved; update runner_source"),
+        }
+    }
+
     /// restact#582: no two checks share an id.
     #[test]
     fn every_check_id_is_run_from_one_place() {
-        let src = include_str!("main.rs");
-        // Only the runner above this module: the fixtures in these tests are not checks.
-        let ids = run_site_ids(src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src));
+        let ids = run_site_ids(&runner_source());
         assert!(ids.len() > 150, "the scan found only {} run sites; the pattern drifted", ids.len());
         assert_eq!(duplicates(&ids), Vec::<String>::new(), "check ids run from more than one place");
+    }
+
+    /// A skip or fail arm names a check that exists: an id with no run site is a typo or a
+    /// leftover from a removed check.
+    #[test]
+    fn every_skip_or_fail_id_has_a_run_site() {
+        let src = runner_source();
+        let runs: std::collections::BTreeSet<String> = run_site_ids(&src).into_iter().collect();
+        let mut orphans: Vec<String> = site_ids(&src, "r.skip(").into_iter().chain(site_ids(&src, "r.fail(")).filter(|id| !runs.contains(id)).collect();
+        orphans.sort();
+        orphans.dedup();
+        assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
+    }
+
+    #[test]
+    #[should_panic(expected = "needs a string-literal id")]
+    fn a_non_literal_run_id_is_refused() {
+        run_site_ids("r.run(id, \"d\", Must, |c| ok);");
     }
 
     #[test]
