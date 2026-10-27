@@ -1406,6 +1406,11 @@ async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
         std::process::exit(1);
     }
+    // The event byte bounds: a zero or non-numeric value refuses boot.
+    if let Err(e) = events::check_event_bounds_env() {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        std::process::exit(1);
+    }
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -3950,7 +3955,7 @@ fn sse_subscribe(
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
-    let (replay, rx) = state.event_bus.subscribe(topic, after);
+    let (replay, rx, missed) = state.event_bus.subscribe_with_gap(topic, after);
     // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
     // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
     // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
@@ -3964,14 +3969,25 @@ fn sse_subscribe(
                 Ok(()) | Err("no-pre-delete-snapshot")
             )
     };
+    // A resume whose cursor predates the oldest retained event is told how many events the ring
+    // evicted, ahead of the replay.
+    let gap_frame = (missed > 0).then(|| {
+        Ok(axum::response::sse::Event::default()
+            .event("gap")
+            .data(gap_data(missed)))
+    });
     let replay_stream = tokio_stream::iter(
         // Only `onDelete` is re-gated in the replay: the open check above already made
         // the read decision for every other event on this topic, and gating each
         // retained event would multiply store reads by the ring size.
-        replay
+        gap_frame
             .into_iter()
-            .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
-            .filter_map(event_to_sse)
+            .chain(
+                replay
+                    .into_iter()
+                    .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
+                    .filter_map(event_to_sse),
+            )
             .collect::<Vec<_>>(),
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch

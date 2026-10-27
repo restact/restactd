@@ -122,6 +122,7 @@ fn restact_status(code: &str) -> StatusCode {
             StatusCode::FORBIDDEN
         } // 403
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
+        "object-too-large" => StatusCode::PAYLOAD_TOO_LARGE,          // 413
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
         // amendment, 2026-08-08): the level/feature is not admitted, same

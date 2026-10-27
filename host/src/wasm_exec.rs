@@ -2478,6 +2478,8 @@ impl rest_act::plugin::event::Host for HostState {
         }
         let data = crate::events::stamp_publisher(&data, &crate::events::verb_publisher(&self.route_pattern))
             .map_err(|m| ie("invalid-input", m.to_string()))?;
+        // The cap counts the data as stored, `$publisher` included.
+        crate::events::check_event_data_len(&data).map_err(|m| ie("object-too-large", m))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call

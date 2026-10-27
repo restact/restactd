@@ -128,6 +128,13 @@ pub struct Event {
 struct Topic {
     tx: broadcast::Sender<Event>,
     ring: VecDeque<Event>,
+    /// Bytes the ring holds (see [`event_bytes`]), kept running so eviction never re-measures.
+    ring_bytes: usize,
+    /// Seqs of the most recently evicted events (newest last), at most [`EVICTED_TRACKED`], so a
+    /// resuming subscriber can be told how many events it missed.
+    evicted: VecDeque<u64>,
+    /// Evicted events no longer in `evicted`.
+    evicted_untracked: u64,
     /// ADR-0083 half 2: a SEPARATE broadcast channel fed only by descendant
     /// writes/deletes under this topic (the ancestor-walk mechanism), consumed
     /// only by connections that opted into `?scope=subtree`. Kept apart from `tx`
@@ -135,6 +142,106 @@ struct Topic {
     /// completely unaffected by whether anyone, anywhere, opted into subtree
     /// delivery — zero cost while nothing has opted in, per the ADR's own framing.
     subtree_tx: broadcast::Sender<Event>,
+}
+
+impl Topic {
+    fn new(chan_cap: usize) -> Self {
+        Topic {
+            tx: broadcast::channel(chan_cap).0,
+            ring: VecDeque::new(),
+            ring_bytes: 0,
+            evicted: VecDeque::new(),
+            evicted_untracked: 0,
+            subtree_tx: broadcast::channel(chan_cap).0,
+        }
+    }
+
+    /// Append to the ring, evicting the oldest events past the count cap or the byte budget. The
+    /// newest event always stays, so one event larger than the budget is still retained alone.
+    fn push(&mut self, ev: Event, count_cap: usize, byte_cap: usize) {
+        self.ring_bytes += event_bytes(&ev);
+        self.ring.push_back(ev);
+        while self.ring.len() > count_cap || (self.ring_bytes > byte_cap && self.ring.len() > 1) {
+            let Some(old) = self.ring.pop_front() else { break };
+            self.ring_bytes -= event_bytes(&old);
+            if self.evicted.len() >= EVICTED_TRACKED {
+                self.evicted.pop_front();
+                self.evicted_untracked += 1;
+            }
+            self.evicted.push_back(old.seq);
+        }
+    }
+
+    /// How many events a subscriber resuming after `after` missed to eviction. Zero for a fresh
+    /// subscriber (`after == 0`) and when the ring still reaches back to the cursor. When the
+    /// cursor predates the tracked evictions the untracked ones are counted too, so the figure is
+    /// an upper bound there.
+    fn missed_after(&self, after: u64) -> u64 {
+        if after == 0 {
+            return 0;
+        }
+        let tracked = self.evicted.iter().filter(|s| **s > after).count() as u64;
+        match self.evicted.front() {
+            Some(first) if *first > after => tracked + self.evicted_untracked,
+            _ => tracked,
+        }
+    }
+}
+
+/// Evicted seqs remembered per topic for gap counting.
+const EVICTED_TRACKED: usize = 4096;
+
+/// The default cap on one event's data as stored, `$publisher` stamp included.
+pub const DEFAULT_EVENT_MAX_DATA_BYTES: usize = 64 * 1024;
+/// The default byte budget of one topic's replay ring (and of the durable log).
+pub const DEFAULT_EVENT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DATA_VAR: &str = "RESTACT_EVENT_MAX_DATA_BYTES";
+const RING_MAX_VAR: &str = "RESTACT_EVENT_RING_MAX_BYTES";
+
+/// Parse one of the event byte bounds: unset is the default; anything but a positive decimal
+/// integer is an error naming the variable.
+fn parse_event_bound(var: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {
+    let Some(raw) = raw else { return Ok(default) };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 && !raw.trim().starts_with('+') => Ok(n),
+        _ => Err(format!("{var} must be a positive integer number of bytes; got {raw:?}")),
+    }
+}
+
+fn event_bound_from_env(var: &str, default: usize) -> Result<usize, String> {
+    match std::env::var(var) {
+        Ok(v) => parse_event_bound(var, Some(&v), default),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(_) => Err(format!("{var} must be a positive integer number of bytes; the value is not UTF-8")),
+    }
+}
+
+/// Boot check: both event byte bounds are unset or positive integers.
+pub fn check_event_bounds_env() -> Result<(), String> {
+    event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES)?;
+    event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES)?;
+    Ok(())
+}
+
+/// The per-event data cap, `RESTACT_EVENT_MAX_DATA_BYTES`. The boot check refuses a bad value, so
+/// the fallback here only covers a process that skipped it.
+pub fn max_event_data_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES).unwrap_or(DEFAULT_EVENT_MAX_DATA_BYTES))
+}
+
+/// Refuse stored event data (stamp included) over the per-event cap.
+pub fn check_event_data_len(data: &str) -> Result<(), String> {
+    let cap = max_event_data_bytes();
+    if data.len() > cap {
+        return Err(format!("event data is {} bytes; limit is {cap}", data.len()));
+    }
+    Ok(())
+}
+
+/// What an event costs against a byte budget: its data and name, measured without serialising.
+fn event_bytes(ev: &Event) -> usize {
+    ev.data.len() + ev.name.len()
 }
 
 /// The reserved store key holding the durable event log (opt-in). In the `@`
@@ -164,6 +271,8 @@ pub struct EventBus {
     topics: Mutex<HashMap<String, Topic>>,
     /// Recent events retained per topic for replay.
     ring_cap: usize,
+    /// Byte budget of one topic's ring.
+    ring_max_bytes: usize,
     /// Broadcast channel capacity per topic (lagging subscribers drop oldest).
     chan_cap: usize,
     /// When `Some`, publishes are RECORDED here instead of fanned out (the
@@ -180,8 +289,10 @@ pub struct EventBus {
 
 struct DurableLog {
     store: std::sync::Arc<dyn Store>,
-    recent: Mutex<VecDeque<Event>>,
+    /// The retained events and their running byte total.
+    recent: Mutex<(VecDeque<Event>, usize)>,
     cap: usize,
+    max_bytes: usize,
 }
 
 impl Default for EventBus {
@@ -197,6 +308,8 @@ impl EventBus {
             transport: std::sync::OnceLock::new(),
             topics: Mutex::new(HashMap::new()),
             ring_cap: 256,
+            ring_max_bytes: event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES)
+                .unwrap_or(DEFAULT_EVENT_RING_MAX_BYTES),
             chan_cap: 256,
             capture: Mutex::new(None),
             durable: None,
@@ -210,26 +323,27 @@ impl EventBus {
     pub fn with_store(store: std::sync::Arc<dyn Store>) -> Self {
         let mut bus = Self::new();
         let cap = bus.ring_cap;
-        let recent = load_durable(&*store);
+        let max_bytes = bus.ring_max_bytes;
+        let mut recent = (VecDeque::new(), 0usize);
+        for ev in load_durable(&*store) {
+            DurableLog::push_bounded(&mut recent, ev, cap, max_bytes);
+        }
         // Resume the seq counter past the highest persisted id (monotonic cursors).
-        let max_seq = recent.iter().map(|e| e.seq).max().unwrap_or(0);
+        let max_seq = recent.0.iter().map(|e| e.seq).max().unwrap_or(0);
         bus.seq = AtomicU64::new(max_seq);
         // Repopulate per-topic rings so a fresh subscriber replays the backlog.
         {
             let mut topics = bus.topics.lock_safe();
-            for ev in &recent {
-                let t = topics.entry(ev.topic.clone()).or_insert_with(|| Topic {
-                    tx: broadcast::channel(bus.chan_cap).0,
-                    ring: VecDeque::new(),
-                    subtree_tx: broadcast::channel(bus.chan_cap).0,
-                });
-                t.ring.push_back(ev.clone());
+            for ev in &recent.0 {
+                let t = topics.entry(ev.topic.clone()).or_insert_with(|| Topic::new(bus.chan_cap));
+                t.push(ev.clone(), cap, max_bytes);
             }
         }
         bus.durable = Some(DurableLog {
             store,
             recent: Mutex::new(recent),
             cap,
+            max_bytes,
         });
         bus
     }
@@ -247,11 +361,7 @@ impl EventBus {
 
     fn with_topic<R>(&self, topic: &str, f: impl FnOnce(&mut Topic) -> R) -> R {
         let mut topics = self.topics.lock_safe();
-        let t = topics.entry(topic.to_string()).or_insert_with(|| Topic {
-            tx: broadcast::channel(self.chan_cap).0,
-            ring: VecDeque::new(),
-            subtree_tx: broadcast::channel(self.chan_cap).0,
-        });
+        let t = topics.entry(topic.to_string()).or_insert_with(|| Topic::new(self.chan_cap));
         f(t)
     }
 
@@ -351,12 +461,9 @@ impl EventBus {
     /// so any `?scope=subtree` connection anchored at one of them also sees this
     /// write. The shared tail of `publish`/`publish_local`.
     fn fan_out(&self, ev: Event) {
-        let ring_cap = self.ring_cap;
+        let (ring_cap, ring_max_bytes) = (self.ring_cap, self.ring_max_bytes);
         self.with_topic(&ev.topic, |t| {
-            t.ring.push_back(ev.clone());
-            while t.ring.len() > ring_cap {
-                t.ring.pop_front();
-            }
+            t.push(ev.clone(), ring_cap, ring_max_bytes);
             let _ = t.tx.send(ev.clone());
         });
         // ADR-0100 D5, §6-5: one point per publish, classified object vs.
@@ -416,18 +523,26 @@ impl EventBus {
     /// cross-node transport (ADR-0050) the replay comes from the shared `event_log`
     /// (cluster-wide history, so a node that just started still serves the backlog);
     /// the live receiver is the local broadcast, fed by the LISTEN loop.
+    #[cfg(test)]
     pub fn subscribe(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>) {
+        let (replay, rx, _missed) = self.subscribe_with_gap(topic, after);
+        (replay, rx)
+    }
+
+    /// [`Self::subscribe`] plus how many events after the cursor were evicted from the topic's
+    /// ring before the replay begins (zero without a cursor, and on a cross-node transport, whose
+    /// replay comes from the shared log).
+    pub fn subscribe_with_gap(&self, topic: &str, after: u64) -> (Vec<Event>, broadcast::Receiver<Event>, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
-        let (ring_replay, rx) = self.with_topic(topic, |t| {
+        let (ring_replay, rx, ring_missed) = self.with_topic(topic, |t| {
             let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after).cloned().collect();
-            (replay, t.tx.subscribe())
+            (replay, t.tx.subscribe(), t.missed_after(after))
         });
-        let replay = match self.transport.get() {
-            Some(t) => t.replay(topic, after),
-            None => ring_replay,
-        };
-        (replay, rx)
+        match self.transport.get() {
+            Some(t) => (t.replay(topic, after), rx, 0),
+            None => (ring_replay, rx, ring_missed),
+        }
     }
 
     /// The operator clean-reset (ADR-0047): drop every topic — replay rings gone,
@@ -443,23 +558,33 @@ impl EventBus {
     pub fn reset(&self) {
         self.topics.lock_safe().clear();
         if let Some(d) = &self.durable {
-            d.recent.lock_safe().clear();
+            *d.recent.lock_safe() = (VecDeque::new(), 0);
             let _ = d.store.delete_attrs(DURABLE_KEY);
         }
     }
 }
 
 impl DurableLog {
+    /// Append to a (events, bytes) log, dropping the oldest past the count cap or byte budget; the
+    /// newest event always stays.
+    fn push_bounded(log: &mut (VecDeque<Event>, usize), ev: Event, cap: usize, max_bytes: usize) {
+        log.1 += event_bytes(&ev);
+        log.0.push_back(ev);
+        while log.0.len() > cap || (log.1 > max_bytes && log.0.len() > 1) {
+            match log.0.pop_front() {
+                Some(old) => log.1 -= event_bytes(&old),
+                None => break,
+            }
+        }
+    }
+
     /// Append `ev` to the bounded global log and write it back. A persist failure
     /// is logged (stderr; worker-stdout is sacred) and swallowed — durability is
     /// best-effort, never blocking the live publish.
     fn append(&self, ev: &Event) {
-        let mut recent = self.recent.lock_safe();
-        recent.push_back(ev.clone());
-        while recent.len() > self.cap {
-            recent.pop_front();
-        }
-        let json = match serde_json::to_string(&recent.iter().collect::<Vec<_>>()) {
+        let mut guard = self.recent.lock_safe();
+        Self::push_bounded(&mut guard, ev.clone(), self.cap, self.max_bytes);
+        let json = match serde_json::to_string(&guard.0.iter().collect::<Vec<_>>()) {
             Ok(j) => j,
             Err(_) => return,
         };
@@ -800,5 +925,28 @@ mod tests {
         let held: usize = replay.iter().map(|e| e.data.len()).sum();
         assert!(held <= RING_BUDGET, "a reopened host replays {held} bytes; budget is {RING_BUDGET}");
         assert!(!replay.is_empty() && replay.last().unwrap().seq == last, "the newest event survives the reopen");
+    }
+
+    // ---- restact#645: a resume behind the retained range is told how much it missed ----
+
+    #[test]
+    fn a_resume_behind_the_ring_learns_how_many_events_were_evicted() {
+        let bus = EventBus::new();
+        for _ in 0..100 {
+            bus.publish("evb/g", "big", &payload(60 * 1024, 'g'));
+        }
+        let (replay, _rx) = bus.subscribe("evb/g", 0);
+        let oldest = replay[0].seq;
+        assert!(oldest > 2, "premise: the ring evicted past seq 2");
+        // Cursor at seq 1: events 2..oldest were evicted.
+        let (resumed, _rx, missed) = bus.subscribe_with_gap("evb/g", 1);
+        assert_eq!(missed, oldest - 2, "evicted events between the cursor and the oldest retained one");
+        assert_eq!(resumed[0].seq, oldest);
+        // A cursor at the newest retained event, or a fresh subscriber, missed nothing.
+        let newest = replay.last().unwrap().seq;
+        assert_eq!(bus.subscribe_with_gap("evb/g", newest).2, 0);
+        assert_eq!(bus.subscribe_with_gap("evb/g", 0).2, 0, "no cursor, no gap");
+        // A cursor exactly at the last evicted event missed nothing either.
+        assert_eq!(bus.subscribe_with_gap("evb/g", oldest - 1).2, 0);
     }
 }

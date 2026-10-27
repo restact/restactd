@@ -172,3 +172,45 @@ fn valid_event_bounds_boot() {
     );
     assert!(status.is_none(), "valid bounds must boot; stderr:\n{stderr}");
 }
+
+/// A resume whose `Last-Event-ID` predates the oldest retained event starts with a `gap` frame
+/// carrying the host stamp and the number of evicted events; a fresh subscribe gets none.
+fn gap_on_resume(isolation: bool) {
+    let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "262144")]) else { return };
+    setup(&host);
+    for i in 0..12 {
+        assert_eq!(publish(&host, &format!("e{i}"), &blob(60 * 1024)).0, 200, "isolation={isolation}");
+    }
+    let sse = |last: Option<&str>| -> String {
+        let mut req = http().get(&format!("{}/v1/{TOPIC}", host.base)).header("Accept", "text/event-stream");
+        if let Some(l) = last {
+            req = req.header("Last-Event-ID", l);
+        }
+        let mut text = String::new();
+        if let Ok(mut r) = req.config().timeout_global(Some(Duration::from_secs(2))).build().call() {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            let mut rd = r.body_mut().as_reader();
+            while let Ok(n) = rd.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                text.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+        text
+    };
+    let names = |t: &str| -> Vec<String> { t.lines().filter_map(|l| l.strip_prefix("event:")).map(|s| s.trim().to_string()).collect() };
+    let fresh = sse(None);
+    assert!(!names(&fresh).contains(&"gap".to_string()), "a fresh subscriber gets no gap: {:?}", names(&fresh));
+    let first_id: String = fresh.lines().find_map(|l| l.strip_prefix("id:")).unwrap().trim().to_string();
+    assert_ne!(first_id, "1", "premise: the oldest events were evicted");
+    let resumed = sse(Some("1"));
+    let n = names(&resumed);
+    assert_eq!(n.first().map(String::as_str), Some("gap"), "the gap leads the replay: {n:?}");
+    let data = resumed.lines().find_map(|l| l.strip_prefix("data:")).unwrap();
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v["$publisher"]["kind"], "host");
+    assert!(v["missed"].as_u64().unwrap() > 0, "{v}");
+}
+both_backends!(resume_behind_the_ring_gets_a_gap_frame, gap_on_resume);

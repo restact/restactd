@@ -630,6 +630,15 @@ impl ProcessExecutor {
                 );
                 continue;
             }
+            // The worker checked the per-event cap already; the parent does not rely on it.
+            if data.len() > crate::events::max_event_data_bytes() {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event over the event data cap (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
             bus.publish(topic, name, data);
         }
         if resp.ok {
