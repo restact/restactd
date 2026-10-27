@@ -191,6 +191,10 @@ pub(crate) struct BootDoc {
 /// The files and directories the bootstrap reads, each from the environment variable the server
 /// reads, with the same default.
 pub(crate) struct BootPaths {
+    /// `RESTACT_EXAMPLES`: whether the example content (demo verbs, JS and Python example verbs,
+    /// docs objects, renderers) is seeded at all. The one place the switch is read, so the server
+    /// and the ancestry audit cannot disagree. The runner registrations do not depend on it.
+    pub(crate) examples: bool,
     pub(crate) demo_wasm: String,
     pub(crate) js_runner: String,
     pub(crate) py_runner: String,
@@ -204,6 +208,7 @@ impl BootPaths {
     pub(crate) fn from_env() -> Self {
         let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         BootPaths {
+            examples: crate::env_bool("RESTACT_EXAMPLES"),
             demo_wasm: var("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
             js_runner: var("RESTACT_JS_RUNNER_WASM", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
             py_runner: var("RESTACT_PY_RUNNER_WASM", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
@@ -302,6 +307,10 @@ pub(crate) struct Seeds {
     pub(crate) objects: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// Canonical route to the bootstrap verb and the sha256 of its file's content.
     pub(crate) verbs: std::collections::BTreeMap<String, (BootVerb, String)>,
+    /// Objects a bootstrap action verb is bound to by a `{id}` segment directly below them
+    /// (`counters` for `counters/{id}:increment`): a caller's own `counters/<id>` is an instance
+    /// of that binding, not a stray write.
+    pub(crate) instances: std::collections::BTreeSet<String>,
 }
 
 impl BootPaths {
@@ -311,7 +320,10 @@ impl BootPaths {
     /// matches nothing). A file that cannot be read
     /// contributes nothing, so everything it would have seeded stays unmatched.
     pub(crate) fn seeds(&self) -> Seeds {
-        let mut seeds = Seeds { objects: Default::default(), verbs: Default::default() };
+        let mut seeds = Seeds { objects: Default::default(), verbs: Default::default(), instances: Default::default() };
+        if !self.examples {
+            return seeds;
+        }
         let mut verbs = self.demo_verbs();
         verbs.extend(self.js_verbs());
         verbs.extend(self.py_verbs());
@@ -323,6 +335,11 @@ impl BootPaths {
         for v in verbs {
             let Some(hash) = v.code_hash() else { continue };
             if let Some(anchor) = crate::registry::concrete_ancestor(&v.route) {
+                let bound_by_id = v.kind == VerbKind::Action
+                    && v.route.strip_prefix(anchor.as_str()).is_some_and(|r| r.starts_with("/{") && r.matches('/').count() == 1);
+                if bound_by_id {
+                    seeds.instances.insert(anchor.clone());
+                }
                 seeds.objects.entry(anchor).or_default();
             }
             seeds.verbs.insert(crate::registry::canonical_route(&v.route), (v, hash));
@@ -579,6 +596,12 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
     let paths = BootPaths::from_env();
+    // The scripting-tier runners are not example content: they register whenever built.
+    if !paths.examples {
+        bootstrap_js_runner(state, &paths.js_runner);
+        bootstrap_py_runner(state, &paths.py_runner);
+        return;
+    }
     if let Err(e) = bootstrap_demo(state, &paths.demo_wasm) {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,

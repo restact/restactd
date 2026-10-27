@@ -11,7 +11,8 @@
 //! Items 1 and 3 are the ancestor-creation guard's (ADR-0118 D2): they are in scope only when the
 //! audit's own environment turns the guard on, and orphans only under a coupled binding mode (D3).
 //! Item 2 applies in every configuration. State that this host's own startup bootstrap writes,
-//! byte for byte, is listed as `host-bootstrap` and not counted.
+//! byte for byte, is listed as `host-bootstrap` and not counted, and so is an exact bootstrap
+//! ancestor whose only foreign descendants are instances of a bootstrap action's binding (ADR-0132).
 //!
 //! Nothing here writes to the store. Every stored string is escaped with [`escape_field`] before
 //! it is printed; the text this module writes itself is not. Lines go to `out` as they are
@@ -274,6 +275,12 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, Strin
     user == want.len()
 }
 
+/// Is `path` a direct child of `ancestor`, an object a bootstrap action verb is bound to
+/// (`counters/{id}:increment`), so that a caller's own instance of it is bootstrap's claim?
+fn is_bootstrap_instance(seeds: &Seeds, ancestor: &str, path: &str) -> bool {
+    seeds.instances.contains(ancestor) && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
+}
+
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
 /// of its route (`{name}` for `{id}`) is found by the registry's rendering of it.
 fn deployed(store: &dyn Store) -> io::Result<HashMap<String, DeploymentRecord>> {
@@ -330,6 +337,9 @@ pub(crate) fn audit(
                     e.owners.insert(row.owner.clone());
                     if row.bootstrap {
                         e.seeded = true;
+                    } else if is_bootstrap_instance(seeds, ancestor, path) {
+                        // An instance of a bootstrap action's binding (`counters/alice1`): the claim
+                        // of an exact bootstrap ancestor is bootstrap's own (ADR-0132 D2).
                     } else if e.stray.is_none() {
                         e.stray = Some(path.to_string());
                     }
