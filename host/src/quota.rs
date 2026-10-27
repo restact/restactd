@@ -56,6 +56,14 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
     parse_window(std::env::var("RESTACT_QUOTA_WINDOW_SECS").ok())
 }
 
+/// Parse a `RESTACT_QUOTA_OBJECTS` value: unset, empty and `off` mean no cap, a whole number is the
+/// cap (`0` is a cap of zero), and anything else is an error naming the variable.
+// T4 implements: this stub reads every value as "no cap" so the config tests compile and fail.
+#[allow(dead_code)]
+pub(crate) fn parse_object_cap(_raw: Option<&str>) -> Result<Option<u64>, String> {
+    Ok(None)
+}
+
 /// Which quota dimension refused the caller and — when windowed — how long
 /// until it rolls over. Threaded into the 429 (`Retry-After` + the problem
 /// `detail`) so a refused caller learns what to do: wait out the window, free
