@@ -62,7 +62,9 @@ body "SDK get this persists across workers" "hello" -X POST --data-binary 'get g
 body "SDK get-at another object"           "hello" -X POST --data-binary 'getat ops/1 greeting' "$B/v1/ops/2:probe"
 body "SDK self path is the concrete one"   "ops/1"  -X POST --data-binary 'path' "$B/v1/ops/1:probe"
 body "SDK caller identity (anonymous)"     "true"  -X POST --data-binary 'anon' "$B/v1/ops/1:probe"
-body "SDK publish -> ok"                   "ok"    -X POST --data-binary 'publish ops/1 hello {"a":1}' "$B/v1/ops/1:probe"
+code "SDK publish -> 200 (in worker)"      200     -X POST --data-binary 'publish ops/1 pinged {"sdk":1}' "$B/v1/ops/1:probe"
+body "worker publish reached the parent's replay ring (event name)" "event: pinged" -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
+body "worker publish reached the parent's replay ring (payload)"    '{"sdk":1}'     -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
 
 say "Limits + error-code fidelity cross the process boundary"
 code "memory bomb denied (507) via worker" 507 -X POST --data-binary 'grow 100' "$B/v1/demo:run"
