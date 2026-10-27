@@ -328,7 +328,7 @@ fn run_mcp(_cli: &Cli, _env: &Env) -> Result<(), CliError> {
 #[cfg(feature = "mcp")]
 fn run_mcp(cli: &Cli, env: &Env) -> Result<(), CliError> {
     let default = mcp::resolve_default(env, cli.verbose)?;
-    mcp::run(default).map_err(|e| CliError::new(exit::FAILED, format!("{e:#}")))
+    mcp::run(default)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {

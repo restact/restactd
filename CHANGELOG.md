@@ -17,6 +17,7 @@ All notable changes to this project are recorded here. The format follows
 - `restact mcp` runs the MCP bridge from the `restact` binary and takes its host and token from the selected context when no `RESTACT_MCP_*` target variable is set. The separate `restact-mcp` binary is gone, and the plugin bootstrap and release assets use `restact` (`restact-<tag>-<target>.tar.gz`) (#486).
 - `restact deploy`, `call`, `ls verbs|objects`, `get`, `put` and `rm`: deploy a JavaScript, Python or Wasm verb, call a verb with the method taken from discovery, list and read and write objects, and remove objects or verbs. Uploads and listings stay within `--max-bytes`, binary output is not written to a terminal without `-o`, and `rm` asks for confirmation only when stdin and stderr are terminals, so a script must pass `--yes` (#486).
 - `restact history` and `rollback` (a row number or a hash prefix, sent with `If-Match` from the code tag), `restact events tail` (reconnects with `Last-Event-ID`, an idle timeout, Ctrl-C exits 130, `--json` prints one event per line), and `restact admin reset|checkpoint|reown` (#486).
+- `restact mcp` refuses a non-loopback `http://` target in `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS` (exit 2, naming the entry) when it would send that target a token, either a bearer or `RESTACT_MCP_LISTEN`'s forwarded client bearers. `RESTACT_MCP_ALLOW_PLAINTEXT=1` accepts the risk (#640).
 
 ### Changed
 

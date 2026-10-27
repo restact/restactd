@@ -33,13 +33,71 @@ pub use target::resolve_default;
 
 /// Run the bridge to completion. The multi-thread tokio runtime is built here, so no other
 /// `restact` command ever starts it.
-pub fn run(default: Option<ContextDefault>) -> anyhow::Result<()> {
-    let config = config::Config::from_vars_with_default(&|key| std::env::var(key).ok(), default)?;
+pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliError> {
+    use crate::client::CliError;
+    let get = |key: &str| std::env::var(key).ok();
+    let config = config::Config::from_vars_with_default(&get, default)
+        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
+    check_plaintext_targets(&config, &get)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting the async runtime")?;
-    runtime.block_on(serve(config))
+        .context("starting the async runtime")
+        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
+    runtime
+        .block_on(serve(config))
+        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))
+}
+
+/// Parse a boolean switch the way the host parses `RESTACT_PG_ALLOW_PLAINTEXT`
+/// (`host/src/lib.rs` `parse_switch`): `1/true/on/yes` and `0/false/off/no`, anything else an error.
+fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("{key} is not a boolean; use 1/true/on/yes or 0/false/off/no")),
+    }
+}
+
+/// restact#640: a target named by `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS` gets the CLI's
+/// plaintext rule. A non-loopback `http://` target is refused when the bridge would send it a
+/// token (the entry's bearer, or any token under `RESTACT_MCP_LISTEN`, since each client's own
+/// bearer is forwarded), unless `RESTACT_MCP_ALLOW_PLAINTEXT` is true. A context-supplied target
+/// was already checked against its own `allow-plaintext` in `target::resolve_default`.
+fn check_plaintext_targets(
+    config: &config::Config,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), crate::client::CliError> {
+    use crate::client::CliError;
+    const VAR: &str = "RESTACT_MCP_ALLOW_PLAINTEXT";
+    let allow = match get(VAR) {
+        None => false,
+        Some(raw) => parse_switch(VAR, &raw).map_err(CliError::usage)?,
+    };
+    let explicit = get("RESTACT_MCP_HOST_URL").is_some()
+        || get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty());
+    if allow || !explicit {
+        return Ok(());
+    }
+    for host in &config.hosts {
+        let sends_token = host.bearer.is_some() || config.listen.is_some();
+        // An unparsable URL is left for the client build to report.
+        let Ok(url) = reqwest::Url::parse(&host.url) else {
+            continue;
+        };
+        if restact::config::check_plaintext(&host.url, sends_token, false, false).is_err() {
+            let host_name = url.host_str().unwrap_or_default().to_string();
+            let entry = if config.multi_host {
+                format!("host '{}' ", host.name)
+            } else {
+                String::new()
+            };
+            return Err(CliError::usage(format!(
+                "refusing to send a token over plain http:// to {entry}{host_name}; use https://, or set {VAR}=1 to accept the risk"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {

@@ -173,9 +173,18 @@ one-time local setup cost, not a per-push one.
 - `RESTACT_MCP_HOST_URL` — base URL of the single REST:ACT host to bridge (default `http://127.0.0.1:8080`). Ignored when
   `RESTACT_MCP_HOSTS` is set. When this, `RESTACT_MCP_HOSTS` and every `RESTACT_MCP_BEARER*` variable
   are unset, the host URL and bearer come from the selected `restact` context (`--context`, `--url`),
-  and the context's token goes only to that context's own origin.
+  and the context's token goes only to that context's own origin. A non-loopback `http://` URL is
+  refused at startup (exit 2) when the bridge would send it a token: `RESTACT_MCP_BEARER` applies, or
+  `RESTACT_MCP_LISTEN` is set, since each client's own bearer is forwarded. Set
+  `RESTACT_MCP_ALLOW_PLAINTEXT` to accept that.
+- `RESTACT_MCP_ALLOW_PLAINTEXT` — `1`/`true`/`on`/`yes` lets `RESTACT_MCP_HOST_URL` and
+  `RESTACT_MCP_HOSTS` name a non-loopback `http://` host that receives a token; `0`/`false`/`off`/`no`
+  keeps the rule (the default). Any other value exits 2. It is parsed like the host's
+  `RESTACT_PG_ALLOW_PLAINTEXT`.
 - `RESTACT_MCP_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
-  **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each name must match
+  **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each entry gets the plaintext rule above on its
+  own: a non-loopback `http://` entry with a token (its `RESTACT_MCP_BEARER_<NAME>`, else the global
+  bearer, or any entry under `RESTACT_MCP_LISTEN`) is refused by name. Each name must match
   `^[a-zA-Z0-9_-]{1,32}$`; duplicate names and empty names/URLs are startup errors. **Any** named
   entry — even a single one — switches the whole bridge into multi-host mode: every bridged tool
   name becomes `<name>--<encoded-route>` (e.g. `alpha--demo__greet`), and `resources/list` entries
