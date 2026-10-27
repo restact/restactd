@@ -73,6 +73,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     secrets = component "secrets" "The seam for external secrets backends, and the mediation in front of them." "Rust module" "Component"
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
                     shared_state = component "shared_state" "The SharedState seam: idempotency single-flight + async operations behind a trait." "Rust module" "Component"
+                    strict_json = component "strict_json" "Strict parsing of JSON request bodies: a body that repeats a member name in any object, at any depth, is refused." "Rust module" "Component"
                     sub_tokens = component "sub_tokens" "Path-scoped sub-tokens: minting and the deny-only enforcement gate." "Rust module" "Component"
                     sync = component "sync" "Poison-free lock helpers." "Rust module" "Component"
                     telemetry = component "telemetry" "The tracing foundation and the OTLP exporter." "Rust module" "Component"
@@ -465,18 +466,19 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.data_plane
             include restactd.host.datadir_lock
             include restactd.host.delegation
+            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
             exclude r_budget_store
             exclude r_checkpoint_store
+            exclude r_events_store
             exclude r_wasm_exec_ancestry_guard
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
-            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.keyfile
@@ -486,6 +488,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.oidc
             include restactd.host.origin_guard
             include restactd.host.page_token
+            include restactd.host.preconditions
+            include restactd.host.provenance
             include restactd.host.wasm_exec
             exclude r_mcp_facet_wasm_exec
             exclude r_wasm_exec_page_token
@@ -493,14 +497,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostSupport3" {
             include restactd.host.management
-            include restactd.host.preconditions
             include restactd.host.process_exec
-            include restactd.host.provenance
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets
             include restactd.host.secrets_openbao
             include restactd.host.shared_state
+            include restactd.host.strict_json
             include restactd.host.sub_tokens
             include restactd.host.sync
             include restactd.host.telemetry
