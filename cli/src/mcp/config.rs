@@ -38,8 +38,24 @@ pub struct HostConfig {
     pub openapi: Option<String>,
 }
 
+/// The variable that names the bridge's target explicitly, if one does: a non-blank
+/// `RESTACT_MCP_HOSTS` first, else `RESTACT_MCP_HOST_URL`. Without either the target comes from the
+/// selected context.
+pub fn explicit_target_var(get: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    if get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty()) {
+        Some("RESTACT_MCP_HOSTS")
+    } else if get("RESTACT_MCP_HOST_URL").is_some() {
+        Some("RESTACT_MCP_HOST_URL")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// True when `RESTACT_MCP_HOSTS` or `RESTACT_MCP_HOST_URL` named the target, so `hosts` came
+    /// from the environment and not from the selected context (see [`explicit_target_var`]).
+    pub explicit_target: bool,
     pub hosts: Vec<HostConfig>,
     pub bearer: Option<String>,
     pub allow_deploy: bool,
@@ -124,8 +140,7 @@ impl Config {
         default: Option<ContextDefault>,
     ) -> anyhow::Result<Config> {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
-        let explicit_target = get("RESTACT_MCP_HOST_URL").is_some()
-            || get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty());
+        let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
         let bearer = get("RESTACT_MCP_BEARER")
             .or_else(|| default.as_ref().and_then(|d| d.bearer.clone()));
@@ -242,6 +257,7 @@ impl Config {
         };
 
         Ok(Config {
+            explicit_target,
             hosts,
             bearer,
             allow_deploy,

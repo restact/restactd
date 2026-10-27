@@ -59,11 +59,17 @@ fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-/// restact#640: a target named by `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS` gets the CLI's
-/// plaintext rule. A non-loopback `http://` target is refused when the bridge would send it a
-/// token (the entry's bearer, or any token under `RESTACT_MCP_LISTEN`, since each client's own
-/// bearer is forwarded), unless `RESTACT_MCP_ALLOW_PLAINTEXT` is true. A context-supplied target
-/// was already checked against its own `allow-plaintext` in `target::resolve_default`.
+/// Every explicit target URL (`RESTACT_MCP_HOST_URL`, each `RESTACT_MCP_HOSTS` entry) must pass the
+/// CLI's own server-URL rule, whether or not a token is involved: an unparsable URL such as
+/// `http://` would otherwise reach the HTTP client as raw text and send a bearer to a host
+/// the operator never named. The message names the variable or the entry and the reason, never the
+/// value, which may carry userinfo.
+///
+/// restact#640: the plaintext rule then runs on the parsed URL. A non-loopback `http://` target is
+/// refused when the bridge would send it a token (the entry's bearer, or any token under
+/// `RESTACT_MCP_LISTEN`, since each client's own bearer is forwarded), unless
+/// `RESTACT_MCP_ALLOW_PLAINTEXT` is true. A context-supplied target was already checked against its
+/// own `allow-plaintext` in `target::resolve_default`.
 fn check_plaintext_targets(
     config: &config::Config,
     get: &dyn Fn(&str) -> Option<String>,
@@ -74,26 +80,23 @@ fn check_plaintext_targets(
         None => false,
         Some(raw) => parse_switch(VAR, &raw).map_err(CliError::usage)?,
     };
-    let explicit = get("RESTACT_MCP_HOST_URL").is_some()
-        || get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty());
-    if allow || !explicit {
+    if !config.explicit_target {
         return Ok(());
     }
     for host in &config.hosts {
-        let sends_token = host.bearer.is_some() || config.listen.is_some();
-        // An unparsable URL is left for the client build to report.
-        let Ok(url) = reqwest::Url::parse(&host.url) else {
-            continue;
+        let who = if config.multi_host {
+            format!("RESTACT_MCP_HOSTS entry '{}'", host.name)
+        } else {
+            "RESTACT_MCP_HOST_URL".to_string()
         };
-        if restact::config::check_plaintext(&host.url, sends_token, false, false).is_err() {
-            let host_name = url.host_str().unwrap_or_default().to_string();
-            let entry = if config.multi_host {
-                format!("host '{}' ", host.name)
-            } else {
-                String::new()
-            };
+        let url = restact::config::parse_server_url(&host.url)
+            .map_err(|e| CliError::usage(format!("{who}: {e:#}")))?;
+        let sends_token = host.bearer.is_some() || config.listen.is_some();
+        if !allow && restact::config::check_plaintext(url.as_str(), sends_token, false, false).is_err()
+        {
+            let host_name = url.host_str().unwrap_or_default();
             return Err(CliError::usage(format!(
-                "refusing to send a token over plain http:// to {entry}{host_name}; use https://, or set {VAR}=1 to accept the risk"
+                "refusing to send a token over plain http:// to {who} (host {host_name}); use https://, or set {VAR}=1 to accept the risk"
             )));
         }
     }

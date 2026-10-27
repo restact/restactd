@@ -201,8 +201,8 @@ impl RouteKind {
             return None;
         };
         Some(format!(
-            "discovery lists '{route}' twice with different kinds ('{}' as {}, '{}' as {}), so \
-             the method cannot be chosen from it; nothing was sent. Pass --get or --post",
+            "discovery gives '{route}' two different kinds ('{}' as {}, '{}' as {}), so the method \
+             cannot be chosen from it; nothing was sent. Pass --get or --post",
             first.0,
             kind_word(first.1),
             second.0,
