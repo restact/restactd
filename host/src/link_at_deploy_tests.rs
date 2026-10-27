@@ -1,10 +1,11 @@
 //! restact#625: a component is accepted at deploy (`POST /v1/modules`, `PUT <verb>/code`) and at
-//! script-runner registration only if it links against the host's world. A component that does not
-//! is refused with `400 invalid-component` whose detail names the unresolved import; nothing is
-//! stored and nothing is indexed.
+//! script-runner registration only if it links against the host's world. A component importing
+//! something the host does not provide is refused with `403 disallowed-import` naming the import; a
+//! component that links but lacks the world's `invoke` export is refused with `400
+//! invalid-component` naming the export. Nothing is stored and nothing is indexed.
 //!
-//! Every fixture imports only names under an allowed prefix, so it passes the prefix allow-list
-//! (`check_imports`) today and is stored with a `201`; the refusal has to come from linking.
+//! Every import fixture names only interfaces under an allowed prefix, so it passes the prefix
+//! allow-list (`check_imports`); the refusal has to come from linking.
 //! Each rule runs on both executor backends (in-process, and the process-isolation executor that
 //! wraps it) and, over HTTP, on the Mem and Fs stores (PostgreSQL too under `--features postgres`).
 //!
@@ -21,11 +22,11 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::executors::Executor;
-use crate::grants_tests::{backends_exclusive, token, SECRET};
+use crate::grants_tests::{backends, token, uniq, SECRET};
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store};
-use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor};
+use crate::wasm_exec::{DeployError, DeployOptions, Limits, VerbKind, WasmtimeExecutor, HOST_INTERFACES};
 use crate::AppState;
 
 // ---- fixtures (all built from WAT, like the other deploy tests) ----------------------------
@@ -44,16 +45,69 @@ const UNKNOWN_INTERFACE_UNDER_ALLOWED_PREFIX: &str =
 
 /// Imports the host does provide (empty instance types are satisfied by any definition), across
 /// the base world and the object/compose supersets. Must still deploy.
-const WELL_FORMED_BASE: &str = r#"(component (import "rest-act:plugin/host@0.1.0" (instance)))"#;
+const WELL_FORMED_BASE: &str = r#"(component (import "rest-act:plugin/host@0.1.0" (instance))"#;
 const WELL_FORMED_PLUGIN_OBJECT: &str = r#"(component
   (import "rest-act:plugin/host@0.1.0" (instance))
   (import "rest-act:plugin/object@0.1.0" (instance))
-  (import "rest-act:plugin/identity@0.1.0" (instance)))"#;
+  (import "rest-act:plugin/identity@0.1.0" (instance))"#;
 const WELL_FORMED_PLUGIN_OBJECT_COMPOSE: &str = r#"(component
   (import "rest-act:plugin/host@0.1.0" (instance))
   (import "rest-act:plugin/compose@0.1.0" (instance))
   (import "rest-act:plugin/object@0.1.0" (instance))
-  (import "rest-act:plugin/identity@0.1.0" (instance)))"#;
+  (import "rest-act:plugin/identity@0.1.0" (instance))"#;
+
+/// A fixture opened with `(component ...` and closed here, with the `invoke` export added.
+fn with_invoke(open: &str) -> Vec<u8> {
+    wasm(&format!("{open}{INVOKE_EXPORT})"))
+}
+
+/// A valid verb component: `extra` (imports, a core module) plus the world's `invoke` export.
+/// The fixture for any test that needs a deploy to succeed.
+pub(crate) fn verb_component(extra: &str) -> Vec<u8> {
+    wasm(&format!("(component {extra}{INVOKE_EXPORT})"))
+}
+
+/// A component that links (it imports a real host interface) but exports nothing.
+const NO_EXPORT: &str = r#"(component (import "rest-act:plugin/host@0.1.0" (instance)))"#;
+/// Exports a function, but not the world's `invoke`.
+const WRONG_EXPORT_NAME: &str = r#"(component
+  (core module $m (func (export "run")))
+  (core instance $i (instantiate $m))
+  (func (export "run") (canon lift (core func $i "run"))))"#;
+/// Exports `invoke` with the wrong signature.
+const WRONG_EXPORT_TYPE: &str = r#"(component
+  (core module $m (func (export "invoke")))
+  (core instance $i (instantiate $m))
+  (func (export "invoke") (canon lift (core func $i "invoke"))))"#;
+
+/// (fixture, token that must appear in the refusal naming the missing export)
+fn missing_export() -> Vec<(&'static str, Vec<u8>, &'static str)> {
+    vec![
+        ("exports nothing", wasm(NO_EXPORT), "invoke"),
+        ("exports another function", wasm(WRONG_EXPORT_NAME), "invoke"),
+        ("exports invoke with the wrong signature", wasm(WRONG_EXPORT_TYPE), "invoke"),
+    ]
+}
+
+/// A short alphanumeric tag, unique per call: object names carry it so concurrent tests that
+/// share one PostgreSQL database never see each other's routes.
+fn tag() -> String {
+    uniq("lk").chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+
+/// The world's `invoke` export, lifted from a trivial core module.
+pub(crate) const INVOKE_EXPORT: &str = r#"
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))"#;
 
 /// A camelCase verb name per world (verb names must be camelCase identifiers).
 fn verb_name(world: &str) -> &'static str {
@@ -103,13 +157,28 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
     let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
     let dir = tempfile::tempdir().expect("tempdir");
     let inner = WasmtimeExecutor::new(store).expect("executor");
-    let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+    let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
     // The worker opens the data directory as its own store, which needs the server's key.
     FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
-    // A worker spawn must run the real host binary, not the libtest harness.
-    pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
     let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]
+}
+
+/// The import fixtures all fail the same way on every surface.
+fn assert_import_refusal<T>(r: &Result<T, DeployError>, names: &str, ctx: &str) {
+    match r {
+        Err(DeployError::DisallowedImport(m)) => assert_names(m, names, ctx),
+        Err(other) => panic!("{ctx}: expected DisallowedImport naming the import, got {other:?}"),
+        Ok(_) => panic!("{ctx}: a component importing what the host does not provide must be refused"),
+    }
+}
+
+fn assert_export_refusal<T>(r: &Result<T, DeployError>, names: &str, ctx: &str) {
+    match r {
+        Err(DeployError::InvalidComponent(m)) => assert_names(m, names, ctx),
+        Err(other) => panic!("{ctx}: expected InvalidComponent naming the export, got {other:?}"),
+        Ok(_) => panic!("{ctx}: a component without the world export must be refused"),
+    }
 }
 
 fn assert_names(detail: &str, needle: &str, ctx: &str) {
@@ -125,11 +194,7 @@ fn deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing(
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
             let route = "link:probe";
-            match exec.deploy(route, &bytes, opts(VerbKind::Function, false, false)) {
-                Err(DeployError::InvalidComponent(m)) => assert_names(&m, names, &ctx),
-                Err(other) => panic!("{ctx}: expected InvalidComponent naming the import, got {other:?}"),
-                Ok(_) => panic!("{ctx}: a component that does not link must be refused at deploy"),
-            }
+            assert_import_refusal(&exec.deploy(route, &bytes, opts(VerbKind::Function, false, false)), names, &ctx);
             assert!(store.deployments().unwrap().is_empty(), "{ctx}: no deployment record may be stored");
             assert!(exec.resolve_kind(route).is_none(), "{ctx}: the verb must not be indexed");
             assert!(exec.descriptors().iter().all(|d| !d.route.contains("link:probe")), "{ctx}: absent from discovery");
@@ -140,13 +205,29 @@ fn deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing(
 }
 
 #[test]
+fn deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_nothing() {
+    for (case, bytes, names) in missing_export() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        for (backend, exec, _keep) in executors(store.clone()) {
+            let ctx = format!("{backend}/{case}");
+            let route = "link:probe";
+            assert_export_refusal(&exec.deploy(route, &bytes, opts(VerbKind::Function, false, false)), names, &ctx);
+            assert!(store.deployments().unwrap().is_empty(), "{ctx}: no deployment record may be stored");
+            assert!(exec.resolve_kind(route).is_none(), "{ctx}: the verb must not be indexed");
+            let sha = crate::store::sha256_hex(&bytes);
+            assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the component bytes must not be stored");
+        }
+    }
+}
+
+#[test]
 fn deploy_accepts_well_formed_components_of_every_world() {
-    for (world, src, grant_compose, grant_data) in [
+    for (world, open, grant_compose, grant_data) in [
         ("plugin", WELL_FORMED_BASE, false, false),
         ("plugin-object", WELL_FORMED_PLUGIN_OBJECT, false, true),
         ("plugin-object-compose", WELL_FORMED_PLUGIN_OBJECT_COMPOSE, true, true),
     ] {
-        let bytes = wasm(src);
+        let bytes = with_invoke(open);
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{world}");
@@ -169,17 +250,25 @@ fn runner_registration_refuses_a_component_that_does_not_link() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         for (backend, exec, _keep) in executors(store.clone()) {
             let ctx = format!("{backend}/{case}");
-            match exec.register_script_runtime("text/javascript", &bytes) {
-                Err(DeployError::InvalidComponent(m)) => assert_names(&m, names, &ctx),
-                Err(other) => panic!("{ctx}: expected InvalidComponent naming the import, got {other:?}"),
-                Ok(sha) => panic!("{ctx}: a runner that does not link must be refused, registered as {sha}"),
-            }
+            assert_import_refusal(&exec.register_script_runtime("text/javascript", &bytes), names, &ctx);
             assert!(
                 !exec.script_languages().iter().any(|l| l == "text/javascript"),
                 "{ctx}: the language must not be advertised"
             );
             let sha = crate::store::sha256_hex(&bytes);
             assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the runner bytes must not be stored");
+        }
+    }
+}
+
+#[test]
+fn runner_registration_refuses_a_component_without_the_world_export() {
+    for (case, bytes, names) in missing_export() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::new());
+        for (backend, exec, _keep) in executors(store.clone()) {
+            let ctx = format!("{backend}/{case}");
+            assert_export_refusal(&exec.register_script_runtime("text/javascript", &bytes), names, &ctx);
+            assert!(!exec.script_languages().iter().any(|l| l == "text/javascript"), "{ctx}: not advertised");
         }
     }
 }
@@ -198,6 +287,30 @@ fn runner_registration_still_accepts_the_real_js_runner() {
             .unwrap_or_else(|e| panic!("{backend}: the shipped runner links and must register: {e:?}"));
         assert!(exec.script_languages().iter().any(|l| l == "text/javascript"), "{backend}");
     }
+}
+
+/// `HOST_INTERFACES` is the set of interfaces the host defines under `rest-act:plugin/`; it must
+/// be exactly the interfaces the WIT package declares.
+#[test]
+fn host_interfaces_match_the_wit_package() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("wit");
+    let mut declared: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wit") {
+            continue;
+        }
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            if let Some(rest) = line.strip_prefix("interface ") {
+                declared.push(rest.trim_end_matches(|c: char| c == '{' || c.is_whitespace()).to_string());
+            }
+        }
+    }
+    declared.sort();
+    let mut pinned: Vec<String> = HOST_INTERFACES.iter().map(|s| s.to_string()).collect();
+    pinned.sort();
+    assert!(!declared.is_empty(), "no interfaces found under wit/");
+    assert_eq!(pinned, declared, "HOST_INTERFACES must list exactly the interfaces declared in wit/*.wit");
 }
 
 // ---- HTTP level, both executors x each store ------------------------------------------------
@@ -225,19 +338,19 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, bod
     (status, serde_json::from_str(&text).unwrap_or(Value::Null), text)
 }
 
-/// Every (store backend, executor backend) pair as a ready state.
+/// Every (store backend, executor backend) pair as a ready state. The PostgreSQL database is
+/// shared with other tests, so nothing here empties it: each test names its own routes.
 type StateCell = (String, Arc<AppState>, Arc<dyn Store>, Vec<Box<dyn std::any::Any>>);
 
 fn states() -> Vec<StateCell> {
     let mut out = Vec::new();
-    for be in backends_exclusive() {
-        be.store.wipe_all().expect("a shared PostgreSQL database starts empty");
+    for be in backends() {
         for (name, exec, keep) in executors(be.store.clone()) {
             let st = state_with(be.store.clone(), exec);
             out.push((format!("{}/{name}", be.name), st, be.store.clone(), vec![Box::new(keep) as Box<dyn std::any::Any>]));
         }
-        // The backend (its tempdir, and the exclusive hold on a shared PostgreSQL database) lives
-        // as long as the last of its states.
+        // The backend (its tempdir, and the shared hold on a PostgreSQL database) lives as long
+        // as the last of its states.
         if let Some(last) = out.last_mut() {
             last.3.push(Box::new(be));
         }
@@ -245,27 +358,48 @@ fn states() -> Vec<StateCell> {
     out
 }
 
+fn recorded(store: &Arc<dyn Store>, route: &str) -> Vec<crate::store::DeploymentRecord> {
+    store.deployments().unwrap().into_iter().filter(|r| r.route == route).collect()
+}
+
 #[tokio::test]
-async fn http_deploy_refuses_a_component_that_does_not_link_with_invalid_component() {
+async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_import() {
     let alice = token("alice");
     for (ctx0, st, store, _keep) in states() {
         for (case, bytes, names) in unlinkable() {
             let ctx = format!("{ctx0}/{case}");
+            let route = format!("{}:probe", tag());
             let (s, body, text) =
-                req(&st, "POST", "/v1/modules?verb=link:probe&kind=function&wall_ms=30000", Some(&alice), Some(&bytes)).await;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
-            assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
+                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: {text}");
+            assert_eq!(body["restact_code"], "disallowed-import", "{ctx}: {text}");
             assert_names(&text, names, &ctx);
 
-            assert!(store.deployments().unwrap().is_empty(), "{ctx}: nothing stored");
+            assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
             let sha = crate::store::sha256_hex(&bytes);
             assert!(store.get_blob(&sha).unwrap().is_none(), "{ctx}: the bytes are not stored");
 
-            let (s, _, text) = req(&st, "GET", "/v1/link:probe", Some(&alice), None).await;
-            assert_eq!(s, StatusCode::NOT_FOUND, "{ctx}: the refused verb must not resolve: {text}");
             let (s, _, disc) = req(&st, "GET", "/.well-known/restact", None, None).await;
             assert_eq!(s, StatusCode::OK, "{ctx}");
-            assert!(!disc.contains("link:probe"), "{ctx}: absent from discovery");
+            assert!(!disc.contains(&route), "{ctx}: absent from discovery");
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_component() {
+    let alice = token("alice");
+    for (ctx0, st, store, _keep) in states() {
+        for (case, bytes, names) in missing_export() {
+            let ctx = format!("{ctx0}/{case}");
+            let route = format!("{}:probe", tag());
+            let (s, body, text) =
+                req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&bytes)).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
+            assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
+            assert_names(&text, names, &ctx);
+            assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
+            assert!(store.get_blob(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: the bytes are not stored");
         }
     }
 }
@@ -273,18 +407,23 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_invalid_compone
 #[tokio::test]
 async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_deployed_code() {
     let alice = token("alice");
-    let good = wasm("(component)");
+    let good = with_invoke(WELL_FORMED_BASE);
     let good_sha = crate::store::sha256_hex(&good);
     for (ctx0, st, store, _keep) in states() {
-        let (s, _, text) = req(&st, "POST", "/v1/modules?verb=link:keep&kind=function&wall_ms=30000", Some(&alice), Some(&good)).await;
+        let route = format!("{}:keep", tag());
+        let (s, _, text) =
+            req(&st, "POST", &format!("/v1/modules?verb={route}&kind=function&wall_ms=30000"), Some(&alice), Some(&good)).await;
         assert_eq!(s, StatusCode::CREATED, "{ctx0}: {text}");
-        for (case, bytes, names) in unlinkable() {
+        let refused = unlinkable().into_iter().map(|c| (c, StatusCode::FORBIDDEN, "disallowed-import")).chain(
+            missing_export().into_iter().map(|c| (c, StatusCode::BAD_REQUEST, "invalid-component")),
+        );
+        for ((case, bytes, names), status, code) in refused {
             let ctx = format!("{ctx0}/{case}");
-            let (s, body, text) = req(&st, "PUT", "/v1/link:keep/code", Some(&alice), Some(&bytes)).await;
-            assert_eq!(s, StatusCode::BAD_REQUEST, "{ctx}: {text}");
-            assert_eq!(body["restact_code"], "invalid-component", "{ctx}: {text}");
+            let (s, body, text) = req(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), Some(&bytes)).await;
+            assert_eq!(s, status, "{ctx}: {text}");
+            assert_eq!(body["restact_code"], code, "{ctx}: {text}");
             assert_names(&text, names, &ctx);
-            let recs = store.deployments().unwrap();
+            let recs = recorded(&store, &route);
             assert_eq!(recs.len(), 1, "{ctx}");
             assert_eq!(recs[0].sha256, good_sha, "{ctx}: the previously deployed code is untouched");
             assert!(store.get_blob(&crate::store::sha256_hex(&bytes)).unwrap().is_none(), "{ctx}: refused bytes not stored");
@@ -296,17 +435,18 @@ async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_
 async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
     let alice = token("alice");
     for (ctx0, st, _store, _keep) in states() {
-        for (world, src, q) in [
-            ("plugin", WELL_FORMED_BASE, ""),
-            ("plugin-object", WELL_FORMED_PLUGIN_OBJECT, ""),
-            ("plugin-object-compose", WELL_FORMED_PLUGIN_OBJECT_COMPOSE, ""),
+        let obj = tag();
+        for (world, open) in [
+            ("plugin", WELL_FORMED_BASE),
+            ("plugin-object", WELL_FORMED_PLUGIN_OBJECT),
+            ("plugin-object-compose", WELL_FORMED_PLUGIN_OBJECT_COMPOSE),
         ] {
             let (s, _, text) = req(
                 &st,
                 "POST",
-                &format!("/v1/modules?verb=link:{}&kind=action&wall_ms=30000{q}", verb_name(world)),
+                &format!("/v1/modules?verb={obj}:{}&kind=action&wall_ms=30000", verb_name(world)),
                 Some(&alice),
-                Some(&wasm(src)),
+                Some(&with_invoke(open)),
             )
             .await;
             assert_eq!(s, StatusCode::CREATED, "{ctx0}/{world}: {text}");

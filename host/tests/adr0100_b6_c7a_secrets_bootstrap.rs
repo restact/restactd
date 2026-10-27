@@ -2187,9 +2187,22 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
 /// docs-seeding loop, where a `docs/` entry named with the reserved `@`
 /// prefix is refused deterministically -- host text throughout, `{stem}` a
 /// filename from the operator's own `RESTACT_DOCS_DIR` listing.
+/// A valid verb component: the world's `invoke` export on a trivial core module.
+const VERB_COMPONENT: &str = r#"(component
+  (core module $m
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+    (func (export "invoke") (param i32 i32) (result i32) i32.const 0))
+  (core instance $i (instantiate $m))
+  (type $err0 (record (field "code" string) (field "message" string)))
+  (export $err "invocation-error" (type $err0))
+  (type $f (func (param "input" (list u8)) (result (result (list u8) (error $err)))))
+  (func (export "invoke") (type $f)
+    (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#;
+
 #[test]
 fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
-    let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
+    let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");
     let render_dir = private_tempdir::private_tempdir();
     let render_path = render_dir.path().join("render.wasm");
     std::fs::write(&render_path, &component_bytes).expect("write empty component");
@@ -2212,7 +2225,7 @@ fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
 /// JSON twin of the docs-seed refusal pin above.
 #[test]
 fn b6c7a_json_format_docs_seed_reserved_at_namespace_refusal_is_a_warn_event_on_restact_boot() {
-    let component_bytes = wat::parse_str("(component)").expect("parse the empty component");
+    let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");
     let render_dir = private_tempdir::private_tempdir();
     let render_path = render_dir.path().join("render.wasm");
     std::fs::write(&render_path, &component_bytes).expect("write empty component");

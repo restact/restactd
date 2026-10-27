@@ -897,7 +897,7 @@ mod tests {
             deployed_by: None,
             stamp: Default::default(),
         };
-        exec.deploy("mcp:roll", &wat::parse_str("(component)").unwrap(), opts)
+        exec.deploy("mcp:roll", &crate::link_at_deploy_tests::verb_component(""), opts)
             .expect("deploy mcp:roll with a description");
         let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
 

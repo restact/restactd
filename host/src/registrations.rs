@@ -1049,7 +1049,7 @@ mod r3_i1_tests {
     /// DELETE arm through `management::store_error_problem`, the same
     /// generic-body-plus-server-log treatment M-1 gave the deploy paths.
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn opts() -> crate::wasm_exec::DeployOptions {

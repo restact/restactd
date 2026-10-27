@@ -396,28 +396,29 @@ impl WasmtimeExecutor {
         Ok(PreparedDeploy(Prepared::Wasm { pre, imports }))
     }
 
-    /// Link `component` against the host's world. A component that does not link is refused
-    /// (`invalid-component`, naming the unresolved import); on success the pre-instantiation is
-    /// returned so the caller can warm the cache without linking twice.
+    /// Link `component` against the host's world. An import the host does not provide is refused
+    /// (`disallowed-import`, naming it), and so is a component that links but lacks the world's
+    /// `invoke` export (`invalid-component`). On success the pre-instantiation is returned so the
+    /// caller can warm the cache without linking twice.
     fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
         // The linker accepts an import whose instance type is empty even when the host defines
         // nothing under that name, so an unknown host interface is refused here by name.
-        const HOST_INTERFACES: &[&str] =
-            &["types", "host", "compose", "object", "event", "identity", "llm"];
         for i in imports {
             let iface = i.split('@').next().unwrap_or(i);
             if let Some(n) = iface.strip_prefix("rest-act:plugin/") {
                 if !HOST_INTERFACES.contains(&n) {
-                    return Err(DeployError::InvalidComponent(format!("unresolved import `{i}`: the host provides no such interface")));
+                    return Err(DeployError::DisallowedImport(i.clone()));
                 }
             }
         }
-        let ip = self
-            .ctx
-            .linker
-            .instantiate_pre(component)
-            .map_err(|e| DeployError::InvalidComponent(format!("unresolved import: {e:#}")))?;
-        Ok(PluginObjectComposeEventLlmPre::new(ip).ok().map(Arc::new))
+        let ip = self.ctx.linker.instantiate_pre(component).map_err(|e| {
+            // Name the import the linker could not satisfy; fall back to its own message.
+            let text = format!("{e:#}");
+            DeployError::DisallowedImport(imports.iter().find(|i| text.contains(i.split('@').next().unwrap_or(i))).cloned().unwrap_or(text))
+        })?;
+        let pre = PluginObjectComposeEventLlmPre::new(ip)
+            .map_err(|e| DeployError::InvalidComponent(format!("the component does not implement the verb world: {e:#}")))?;
+        Ok(Some(Arc::new(pre)))
     }
 
     fn commit_wasm(
@@ -945,8 +946,7 @@ mod tests {
     /// `component_importing` helper uses at the HTTP layer, exercised here
     /// directly against the executor.
     fn component_importing(interface: &str) -> Vec<u8> {
-        wat::parse_str(format!(r#"(component (import "{interface}" (instance)))"#))
-            .expect("a component with one bare func import must be valid WAT")
+        crate::link_at_deploy_tests::verb_component(&format!(r#"(import "{interface}" (instance))"#))
     }
 
     /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
@@ -1177,7 +1177,7 @@ mod tests {
         let mut o = opts(VerbKind::Action, false);
         o.description = Some("Counts the words.".to_string());
         node_a
-            .deploy("persist:desc", &wat::parse_str("(component)").unwrap(), o)
+            .deploy("persist:desc", &crate::link_at_deploy_tests::verb_component(""), o)
             .expect("deploy with description");
         drop(node_a);
 
@@ -1281,7 +1281,7 @@ mod tests {
         // SAME bytes through `deploy`) never trips the D8 gate instead.
         exec.set_egress_config(configured_egress());
         let llm_wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        let plain = wat::parse_str("(component)").expect("empty component");
+        let plain = crate::link_at_deploy_tests::verb_component("");
         let sha_llm = exec
             .deploy("rb:probe", &llm_wasm, opts(VerbKind::Action, true))
             .map(|i| i.sha256)

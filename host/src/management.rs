@@ -2492,7 +2492,7 @@ mod store_error_tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     fn tiny_component() -> Vec<u8> {
-        wat::parse_str("(component)").expect("empty component is valid WAT")
+        crate::link_at_deploy_tests::verb_component("")
     }
 
     fn deploy_opts() -> crate::wasm_exec::DeployOptions {
