@@ -2007,6 +2007,18 @@ async fn serve(
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
     let addr = bind_setting;
+    // A host name that resolves to several addresses would bind only the first one that works and
+    // skip the rest silently (restact#555), so it is refused; an IP literal resolves to one address.
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr).await?.collect();
+    if resolved.len() > 1 {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: RESTACT_BIND={addr} resolves to {} addresses ({}); use an IP literal such as 127.0.0.1:PORT or [::1]:PORT",
+            resolved.len(),
+            resolved.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+        );
+        std::process::exit(1);
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
     // `localhost:8080`), before the boot line and before serving.
@@ -2022,9 +2034,9 @@ async fn serve(
     // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but that
     // holds ONLY for an IP literal (hardening fix round 1, m-3,
     // 2026-09-28): `RESTACT_BIND=localhost:8080` still prints
-    // `http://[::1]:8080` (the OS resolves the hostname before this line
-    // ever sees it — this line prints what was BOUND, not what was
-    // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
+    // `http://[::1]:8080` (a name that resolves to a single address is
+    // bound as that address — this line prints what was BOUND, not what
+    // was configured; a name with several addresses is refused above), and `RESTACT_BIND=<host>:0` asks the OS to choose a
     // port, so printing the literal `:0` back would be a port no caller
     // could ever dial. An embedder that polls `/healthz` and discovery for
     // readiness, and binds only IP literals, is unaffected either way.
