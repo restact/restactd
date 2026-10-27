@@ -192,6 +192,13 @@ impl PgStore {
     pub(crate) fn from_backend(backend: Arc<PgBackend>) -> Self {
         Self { backend }
     }
+
+    /// `from_backend`, with a per-owner object cap fixed for the store's life (`None`: no cap).
+    // T2 implements (the cap is ignored)
+    #[allow(dead_code)]
+    pub(crate) fn from_backend_with_object_cap(backend: Arc<PgBackend>, _cap: Option<u64>) -> Self {
+        Self { backend }
+    }
 }
 
 impl Store for PgStore {
@@ -2007,5 +2014,136 @@ mod tests {
             let cond = scan["Index Cond"].as_str().unwrap_or("");
             assert!(cond.contains("~>=~") && cond.contains("~<~"), "({mode}) cond {cond:?}");
         }
+    }
+
+    // ---- restact#391: the per-owner object-count quota on PostgreSQL ----
+    //
+    // The scenarios are shared with the Mem and Fs tests (`store::objcount_scenarios`). The CI
+    // database is shared and tests run in parallel, so every scenario namespaces its paths and
+    // owners by a unique tag. There is no PostgreSQL `wipe_all` scenario here: a reset truncates
+    // every table and would race the other tests; the admin-reset cell covers it end to end.
+
+    use crate::store::objcount_scenarios as oc;
+    use std::sync::Arc;
+
+    fn oc_url(what: &str) -> Option<String> {
+        let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+        if url.is_none() {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!("SKIP {what}: RESTACT_DATABASE_URL unset");
+        }
+        url
+    }
+
+    fn oc_store(url: &str, cap: Option<u64>) -> Arc<dyn crate::store::Store> {
+        let backend = {
+            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+            super::PgBackend::connect(url).expect("connect postgres")
+        };
+        Arc::new(super::PgStore::from_backend_with_object_cap(backend, cap))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s1_counts() {
+        let Some(url) = oc_url("pg_oc_s1_counts") else { return };
+        oc::s1_counts(&|cap| oc_store(&url, cap), &ancestry_tag("oc1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s2_uncounted_rows() {
+        let Some(url) = oc_url("pg_oc_s2_uncounted_rows") else { return };
+        oc::s2_uncounted_rows(&|cap| oc_store(&url, cap), &ancestry_tag("oc2"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s3_cap() {
+        let Some(url) = oc_url("pg_oc_s3_cap") else { return };
+        oc::s3_cap(&|cap| oc_store(&url, cap), &ancestry_tag("oc3"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s4_batch() {
+        let Some(url) = oc_url("pg_oc_s4_batch") else { return };
+        oc::s4_batch(&|cap| oc_store(&url, cap), &ancestry_tag("oc4"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s5_owner_move() {
+        let Some(url) = oc_url("pg_oc_s5_owner_move") else { return };
+        oc::s5_owner_move(&|cap| oc_store(&url, cap), &ancestry_tag("oc5"));
+    }
+
+    /// Two store instances (two nodes) over one database, the last slot of an owner who already
+    /// holds `cap - 1` rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s6_race_last_slot_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s6_race_last_slot_two_nodes") else { return };
+        oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 5, 4, &ancestry_tag("oc6a"));
+    }
+
+    /// The insert branch of the counts row: a brand-new owner, cap 1, two nodes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s6_race_new_owner_cap_one_two_nodes() {
+        let Some(url) = oc_url("pg_oc_s6_race_new_owner_cap_one_two_nodes") else { return };
+        oc::s6_race(&|cap| (oc_store(&url, cap), oc_store(&url, cap)), 1, 0, &ancestry_tag("oc6b"));
+    }
+
+    /// S9: the migration that creates `object_counts` seeds it from the rows already present
+    /// (owned rows only), and the table refuses a negative count. The migration is found by what
+    /// it creates, not by its number, and run in a scratch schema over seeded rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_oc_s9_migration_seeds_counts_from_existing_rows() {
+        use sqlx::{Connection, Executor, Row};
+        let Some(url) = oc_url("pg_oc_s9_migration_seeds_counts_from_existing_rows") else { return };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/migrations");
+        let migration = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .find(|sql| sql.contains("object_counts"))
+            .expect("a migration under src/pg/migrations creates and seeds object_counts");
+        let schema = format!("oc9_{}", ancestry_tag("s"));
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
+            .await
+            .unwrap();
+        let outcome = async {
+            conn.execute(sqlx::raw_sql(
+                "CREATE TABLE object_attrs (object_path text PRIMARY KEY, attrs jsonb NOT NULL);
+                 INSERT INTO object_attrs VALUES
+                   ('a', '{\"$owner\":\"alice\",\"k\":\"v\"}'),
+                   ('b', '{\"$owner\":\"alice\"}'),
+                   ('c', '{\"$owner\":\"bob\"}'),
+                   ('d', '{\"k\":\"v\"}'),
+                   ('@shared/x', '{\"k\":\"v\"}');",
+            ))
+            .await
+            .map_err(|e| format!("seeding the rows: {e}"))?;
+            conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))).await.map_err(|e| format!("the migration: {e}"))?;
+            let rows = sqlx::query("SELECT owner, n FROM object_counts ORDER BY owner")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(|e| format!("reading object_counts: {e}"))?;
+            let got: Vec<(String, i64)> =
+                rows.iter().map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1))).collect();
+            let negative = sqlx::query("INSERT INTO object_counts (owner, n) VALUES ('neg', -1)")
+                .execute(&mut conn)
+                .await;
+            Ok::<_, String>((got, negative.is_err()))
+        }
+        .await;
+        let _ = conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))).await;
+        let (got, negative_refused) = outcome.expect("migration run");
+        assert_eq!(
+            got,
+            vec![("alice".to_string(), 2), ("bob".to_string(), 1)],
+            "the seed counts owned rows per owner and nothing else"
+        );
+        assert!(negative_refused, "object_counts refuses a negative count");
     }
 }
