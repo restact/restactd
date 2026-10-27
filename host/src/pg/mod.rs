@@ -302,6 +302,64 @@ pub fn connect_worker(url: &str) -> io::Result<PgWorkerBackends> {
     })
 }
 
+/// Why `restactd reown` could not use the database (ADR-0131 D4, D8): a URL the server's rules
+/// refuse (exit 2), a schema this build does not match (exit 2), or a connection or query failure
+/// (exit 1). Every text has the URL's credentials removed.
+pub enum ReownConnectError {
+    Config(String),
+    Schema(String),
+    Io(String),
+}
+
+/// Connect as one more node for `restactd reown` (ADR-0131 D4): the worker connection (no
+/// migrations, small lazy pools, no prune loop and no listener), after the schema check. The
+/// command never migrates.
+pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
+    let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
+    // The server's TLS rule and URL parsing, before anything connects.
+    connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
+    let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
+    check_schema(&backend)?;
+    Ok(PgWorkerBackends {
+        store: Arc::new(PgStore::from_backend(backend.clone())),
+        coordinator: Arc::new(PgCoordinator::new(backend)),
+    })
+}
+
+/// ADR-0131 D4: every applied migration is one this build knows, successful and with a matching
+/// checksum, and every built-in migration is applied.
+fn check_schema(backend: &PgBackend) -> Result<(), ReownConnectError> {
+    let pool = backend.pool();
+    let applied: Vec<(i64, bool, Vec<u8>)> = backend
+        .block(async move {
+            let present: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+            if present.is_none() {
+                return Ok(Vec::new());
+            }
+            sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)
+        })
+        .map_err(|e| ReownConnectError::Io(e.to_string()))?;
+    let built: std::collections::BTreeMap<i64, &[u8]> =
+        MIGRATOR.iter().map(|m| (m.version, m.checksum.as_ref())).collect();
+    let known = applied.iter().all(|(v, ok, sum)| *ok && built.get(v).is_some_and(|c| *c == sum.as_slice()));
+    let complete = built.keys().all(|v| applied.iter().any(|(a, _, _)| a == v));
+    if known && complete {
+        return Ok(());
+    }
+    let at = |it: Option<i64>| it.map_or("none".to_string(), |v| v.to_string());
+    Err(ReownConnectError::Schema(format!(
+        "this restactd build does not match the database schema (database at {}, build at {}); run reown from the build the servers run",
+        at(applied.iter().map(|(v, _, _)| *v).max()),
+        at(built.keys().next_back().copied())
+    )))
+}
+
 /// A fixed advisory-lock key so EXACTLY ONE node prunes per tick (review 4B-M3).
 const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 

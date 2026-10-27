@@ -11,6 +11,7 @@ mod audit;
 mod checkpoint;
 mod duration;
 mod healthcheck;
+mod reown;
 mod restore;
 mod token;
 
@@ -89,6 +90,43 @@ enum Cmd {
         /// Print {"restored": PATH, "previous": PATH}
         #[arg(long)]
         json: bool,
+    },
+    /// Move the verbs and objects one subject owns, under a path, to another subject
+    ///
+    /// The offline door to POST /admin/reown (ADR-0111), through the same engine, needing no
+    /// server and no bearer. On a filesystem store a real move holds the data directory (exit 6
+    /// while a server or another command holds it); a dry run reads without the lock. On
+    /// PostgreSQL it runs beside live servers as one more node and notifies them. It reads
+    /// RESTACT_DATA_DIR or RESTACT_DATABASE_URL and the secrets settings, never an authentication
+    /// setting; with RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT unset it refuses unless
+    /// --no-secrets says the server runs without a mount. Stdout has one line per item and a done
+    /// line. Exit codes: 0 done (including a dry run and a run that matched nothing); 1 could not
+    /// complete; 2 usage or configuration; 3 the filesystem cannot lock; 6 busy.
+    Reown {
+        /// The subject that owns what moves
+        #[arg(long, value_name = "SUBJECT")]
+        from: String,
+        /// The subject that owns it afterwards
+        #[arg(long, value_name = "SUBJECT")]
+        to: String,
+        /// The object path to move, and the verbs anchored at it
+        #[arg(long, value_name = "PATH")]
+        path: String,
+        /// Include everything under the path
+        #[arg(long)]
+        subtree: bool,
+        /// Report what would move and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask first (required off a terminal)
+        #[arg(long)]
+        yes: bool,
+        /// Print the HTTP 200 body on one line instead of item lines
+        #[arg(long)]
+        json: bool,
+        /// Declare that the server runs without a secrets mount
+        #[arg(long)]
+        no_secrets: bool,
     },
     /// Audits
     Audit {
@@ -257,7 +295,7 @@ fn run_token_mint(args: token::MintArgs, json: bool) -> std::process::ExitCode {
 
 /// Parse argv, then serve with the stock extension set. Help and version print on stdout and
 /// exit 0; a usage error prints on stderr and exits 2. Nothing is read or started before the
-/// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore` and `audit` subcommands run to completion without starting
+/// parse succeeds. The `healthcheck`, `token`, `checkpoint`, `restore`, `reown` and `audit` subcommands run to completion without starting
 /// a server, opening a store or initialising telemetry. clap stops at the first help or version flag, so `--version extra` prints the
 /// version and exits 0 rather than reporting `extra` as a usage error.
 pub fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -268,6 +306,9 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(run_checkpoint(checkpoint::Args { out, token_stdin, timeout }, json))
         }
         Ok(Cli { command: Some(Cmd::Restore { from, json }), .. }) => Ok(run_restore(restore::Args { from }, json)),
+        Ok(Cli { command: Some(Cmd::Reown { from, to, path, subtree, dry_run, yes, json, no_secrets }), .. }) => {
+            Ok(reown::run(reown::Args { from, to, path, subtree, dry_run, yes, json, no_secrets }))
+        }
         Ok(Cli { command: Some(Cmd::Audit { command: AuditCmd::Ancestry }), .. }) => Ok(run_audit_ancestry()),
         Ok(Cli { command: Some(Cmd::Token { command: TokenCmd::Mint { sub, roles, groups, scopes, claims, ttl, json } }), .. }) => {
             Ok(run_token_mint(token::MintArgs { sub, roles, groups, scopes, claims, ttl }, json))

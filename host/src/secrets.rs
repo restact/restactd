@@ -714,6 +714,25 @@ pub(crate) fn secrets_mount_pattern_from_env() -> Option<String> {
     }
 }
 
+/// ADR-0131 D5: the mount pattern `restactd reown` skips, from the server's own decision
+/// function and without opening a backend. `Ok(None)` when both variables are unset; `Err` is the
+/// reason a server would refuse to start with the pair.
+pub(crate) fn mount_pattern_for_command(url: Option<&str>, mount: Option<&str>) -> Result<Option<String>, String> {
+    match decide(url, mount, cfg!(feature = "openbao")) {
+        Selection::Off => Ok(None),
+        Selection::File(_) | Selection::OpenBao(_) => Ok(mount.map(str::to_string)),
+        Selection::FatalPartialConfig => {
+            Err("RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together; set both, or neither".into())
+        }
+        Selection::FatalOpenBaoNotCompiled => Err(
+            "RESTACT_SECRETS_URL names an http(s) OpenBao backend, but this binary was built without the `openbao` feature".into(),
+        ),
+        Selection::FatalUnknownScheme(_) => {
+            Err("RESTACT_SECRETS_URL must start with file:, http:// or https://".into())
+        }
+    }
+}
+
 /// ADR-0087 D4: does concrete object path `path` match mount PATTERN `pattern`
 /// (the founding route-pattern grammar this host uses everywhere else: a
 /// `{...}`-wrapped segment matches any single non-empty segment, every other
