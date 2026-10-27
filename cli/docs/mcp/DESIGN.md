@@ -1337,8 +1337,8 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   can sit under the same route, and two equally specific wildcard templates can match one concrete
   route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns
   `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses the `invoke_verb`
-  call with an `invalid_params` that names both entries and sends nothing, rather than guess a
-  method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
+  call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
+  than guess a method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
 
 ## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
 

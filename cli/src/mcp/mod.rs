@@ -36,8 +36,14 @@ pub use target::resolve_default;
 pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliError> {
     use crate::client::CliError;
     let get = |key: &str| std::env::var(key).ok();
-    let config = config::Config::from_vars_with_default(&get, default)
-        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
+    let config = config::Config::from_vars_with_default(&get, default).map_err(|e| {
+        let code = if e.is::<config::UsageError>() {
+            restact::exit::USAGE
+        } else {
+            restact::exit::FAILED
+        };
+        CliError::new(code, format!("{e:#}"))
+    })?;
     check_plaintext_targets(&config, &get)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

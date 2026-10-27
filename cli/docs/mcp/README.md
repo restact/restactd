@@ -176,7 +176,9 @@ one-time local setup cost, not a per-push one.
   and the context's token goes only to that context's own origin. A non-loopback `http://` URL is
   refused at startup (exit 2) when the bridge would send it a token: `RESTACT_MCP_BEARER` applies, or
   `RESTACT_MCP_LISTEN` is set, since each client's own bearer is forwarded. Set
-  `RESTACT_MCP_ALLOW_PLAINTEXT` to accept that.
+  `RESTACT_MCP_ALLOW_PLAINTEXT` to accept that. Whether or not a token is involved, every explicit
+  value must be an `http` or `https` URL with a host and no credentials, query or fragment; anything
+  else exits 2, and `RESTACT_MCP_ALLOW_PLAINTEXT` does not excuse it.
 - `RESTACT_MCP_ALLOW_PLAINTEXT` — `1`/`true`/`on`/`yes` lets `RESTACT_MCP_HOST_URL` and
   `RESTACT_MCP_HOSTS` name a non-loopback `http://` host that receives a token; `0`/`false`/`off`/`no`
   keeps the rule (the default). Any other value exits 2. It is parsed like the host's
@@ -184,8 +186,10 @@ one-time local setup cost, not a per-push one.
 - `RESTACT_MCP_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
   **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each entry gets the plaintext rule above on its
   own: a non-loopback `http://` entry with a token (its `RESTACT_MCP_BEARER_<NAME>`, else the global
-  bearer, or any entry under `RESTACT_MCP_LISTEN`) is refused by name. Each name must match
-  `^[a-zA-Z0-9_-]{1,32}$`; duplicate names and empty names/URLs are startup errors. **Any** named
+  bearer, or any entry under `RESTACT_MCP_LISTEN`) is refused by name. Each entry's URL must also meet
+  the URL rule above, token or not. Each name must match
+  `^[a-zA-Z0-9_-]{1,32}$`; duplicate names, empty names/URLs and entries not in `name=url` form are
+  startup errors (exit 2) that name the entry by position and never quote its text. **Any** named
   entry — even a single one — switches the whole bridge into multi-host mode: every bridged tool
   name becomes `<name>--<encoded-route>` (e.g. `alpha--demo__greet`), and `resources/list` entries
   get a `<name>:` prefix on their `name` field (URIs stay the object's real absolute per-host URL,

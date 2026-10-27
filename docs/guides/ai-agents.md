@@ -122,7 +122,7 @@ The common settings:
 | `RESTACT_MCP_HOST_URL` | The server to bridge. Default `http://127.0.0.1:8080`. |
 | `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
 | `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. |
-| `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server, and a server URL it cannot parse fails the same way. `1` accepts plain http. |
+| `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server, `1` accepts plain http. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
 | `RESTACT_MCP_ALLOW_DEPLOY` | Set `false` to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
 | `RESTACT_MCP_ALLOW_DATA_WRITES` | Set `false` to hide `put_object` and `delete_object`. |
 | `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. `1` adds tools to set verb policy and to create schedules and subscriptions. |
