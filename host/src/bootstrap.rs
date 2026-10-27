@@ -472,10 +472,13 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
         ensure_backing_object(state, &v.route);
         match state.exec.deploy_source(&v.route, &bytes, v.options()) {
             Ok(_) => done.push(v.route.clone()),
-            Err(e) => tracing::warn!(
-                target: crate::telemetry::facade::TARGET_GUEST_BOOT,
-                "warning: could not bootstrap JS example '{}': {e}", v.route
-            ),
+            Err(e) => {
+                let route = &v.route;
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_BOOT,
+                    "warning: could not bootstrap JS example '{route}': {e}"
+                )
+            }
         }
     }
     if !done.is_empty() {
@@ -496,10 +499,13 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
         ensure_backing_object(state, &v.route);
         match state.exec.deploy_source(&v.route, &bytes, v.options()) {
             Ok(_) => done.push(v.route.clone()),
-            Err(e) => tracing::warn!(
-                target: crate::telemetry::facade::TARGET_GUEST_BOOT,
-                "warning: could not bootstrap Python example '{}': {e}", v.route
-            ),
+            Err(e) => {
+                let route = &v.route;
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_BOOT,
+                    "warning: could not bootstrap Python example '{route}': {e}"
+                )
+            }
         }
     }
     if !done.is_empty() {
@@ -539,9 +545,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
         match state.exec.deploy(&v.route, &wasm, v.options()) {
             Ok(_) => true,
             Err(e) => {
+                let route = &v.route;
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: could not deploy {}: {e}", v.route
+                    "warning: could not deploy {route}: {e}"
                 );
                 false
             }
@@ -559,10 +566,13 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
     for doc in paths.docs() {
         match state.exec.object_put(&format!("docs/{}", doc.stem), &anon, doc.attrs, None) {
             Ok(_) => loaded.push(doc.stem),
-            Err(e) => tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: could not seed docs/{}: {e:?}", doc.stem
-            ),
+            Err(e) => {
+                let stem = &doc.stem;
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: could not seed docs/{stem}: {e:?}"
+                )
+            }
         }
     }
     if !loaded.is_empty() {
@@ -580,9 +590,10 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 pub(crate) fn bootstrap_all(state: &AppState) {
     let paths = BootPaths::from_env();
     if let Err(e) = bootstrap_demo(state, &paths.demo_wasm) {
+        let demo_path = &paths.demo_wasm;
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: could not bootstrap demo from {}: {e}", paths.demo_wasm
+            "warning: could not bootstrap demo from {demo_path}: {e}"
         );
     }
     // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
