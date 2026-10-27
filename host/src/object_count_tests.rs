@@ -585,6 +585,7 @@ impl Store for Spy {
         self.inner.put_attrs_batch(w)
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
     fn put_attrs_owner_move(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
     fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }

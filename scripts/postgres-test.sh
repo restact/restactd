@@ -1148,51 +1148,51 @@ else
 fi
 
 # ============================================================================
-# Phase Q: the per-owner object-count cap holds across nodes (restact#391). Both nodes run with
+# Phase R: the per-owner object-count cap holds across nodes (restact#391). Both nodes run with
 # RESTACT_QUOTA_OBJECTS=3 over one database, so the count is the cluster's, not a node's, and of two
 # creations racing for the last slot, one on each node, exactly one wins. The database is shared with
 # CI's service container and never truncated here, so every principal and path carries this run's tag.
-say "Phase Q: object-count cap across nodes (RESTACT_QUOTA_OBJECTS=3; restact#391)"
-QTAG="q$$x$(date +%s)"
-QJ='Content-Type: application/json'
-qput() { # qput <node> <subject> <path> -> status
-  code_of -X PUT -H "Authorization: Bearer $(mint "$2")" -H "$QJ" -d '{"k":"v"}' "$1/v1/$3"
+say "Phase R: object-count cap across nodes (RESTACT_QUOTA_OBJECTS=3; restact#391)"
+RTAG="r$$x$(date +%s)"
+RJ='Content-Type: application/json'
+rput() { # rput <node> <subject> <path> -> status
+  code_of -X PUT -H "Authorization: Bearer $(mint "$2")" -H "$RJ" -d '{"k":"v"}' "$1/v1/$3"
 }
 start_two RESTACT_QUOTA_OBJECTS=3 || exit 2
-QU="oc$QTAG"
+RU0="oc$RTAG"
 for n in 1 2; do
-  c=$(qput "$A" "$QU" "$QTAG/a$n"); [ "$c" = 204 ] && ok "Q: node A creates object $n (HTTP $c)" || bad "Q: node A creation $n: HTTP $c"
+  c=$(rput "$A" "$RU0" "$RTAG/a$n"); [ "$c" = 204 ] && ok "R: node A creates object $n (HTTP $c)" || bad "R: node A creation $n: HTTP $c"
 done
-c=$(qput "$B" "$QU" "$QTAG/b3"); [ "$c" = 204 ] && ok "Q: node B creates the third object (HTTP $c)" || bad "Q: node B creation: HTTP $c"
+c=$(rput "$B" "$RU0" "$RTAG/b3"); [ "$c" = 204 ] && ok "R: node B creates the third object (HTTP $c)" || bad "R: node B creation: HTTP $c"
 for node in "$A" "$B"; do
-  r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$QU")" -H "$QJ" -d '{"k":"v"}' "$node/v1/$QTAG/over" | tr -d '\r')
-  case "$r" in HTTP/*" 429"*) ok "Q: the fourth creation on $node is 429";; *) bad "Q: the fourth creation on $node: $(printf '%s' "$r" | head -1)";; esac
-  case "$r" in *'"restact_code":"quota"'*) ok "Q: ... with code quota";; *) bad "Q: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
-  printf '%s' "$r" | grep -qi '^retry-after:' && bad "Q: ... a Retry-After on $node" || ok "Q: ... no Retry-After"
+  r=$(curl -s -i -m 10 -X PUT -H "Authorization: Bearer $(mint "$RU0")" -H "$RJ" -d '{"k":"v"}' "$node/v1/$RTAG/over" | tr -d '\r')
+  case "$r" in HTTP/*" 429"*) ok "R: the fourth creation on $node is 429";; *) bad "R: the fourth creation on $node: $(printf '%s' "$r" | head -1)";; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "R: ... with code quota";; *) bad "R: ... without the quota code: $(printf '%s' "$r" | tail -1)";; esac
+  printf '%s' "$r" | grep -qi '^retry-after:' && bad "R: ... a Retry-After on $node" || ok "R: ... no Retry-After"
 done
-c=$(code_of -H "Authorization: Bearer $(mint "$QU")" "$A/v1/$QTAG/over"); [ "$c" = 404 ] && ok "Q: the refused creation stored nothing" || bad "Q: the refused creation left an object (HTTP $c)"
-c=$(qput "$B" "$QU" "$QTAG/a1"); [ "$c" = 204 ] && ok "Q: an update at the cap is allowed (HTTP $c)" || bad "Q: update at the cap: HTTP $c"
-c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$QU")" "$B/v1/$QTAG/a1")
-[ "$c" = 204 ] && ok "Q: a delete on node B (HTTP $c)" || bad "Q: delete on B: HTTP $c"
-c=$(qput "$A" "$QU" "$QTAG/again"); [ "$c" = 204 ] && ok "Q: the freed slot is usable from node A (HTTP $c)" || bad "Q: creation after the delete: HTTP $c"
+c=$(code_of -H "Authorization: Bearer $(mint "$RU0")" "$A/v1/$RTAG/over"); [ "$c" = 404 ] && ok "R: the refused creation stored nothing" || bad "R: the refused creation left an object (HTTP $c)"
+c=$(rput "$B" "$RU0" "$RTAG/a1"); [ "$c" = 204 ] && ok "R: an update at the cap is allowed (HTTP $c)" || bad "R: update at the cap: HTTP $c"
+c=$(code_of -X DELETE -H "Authorization: Bearer $(mint "$RU0")" "$B/v1/$RTAG/a1")
+[ "$c" = 204 ] && ok "R: a delete on node B (HTTP $c)" || bad "R: delete on B: HTTP $c"
+c=$(rput "$A" "$RU0" "$RTAG/again"); [ "$c" = 204 ] && ok "R: the freed slot is usable from node A (HTTP $c)" || bad "R: creation after the delete: HTTP $c"
 
 # The race: a fresh owner at cap - 1, one creation sent to each node at once. Repeated, because a
 # lucky ordering would pass once.
 RACE_OK=0; RACE_BAD=0
 for r in 1 2 3 4 5 6; do
-  RU="ocr$r$QTAG"
-  qput "$A" "$RU" "$QTAG/r$r/p1" >/dev/null; qput "$B" "$RU" "$QTAG/r$r/p2" >/dev/null
+  RU="ocr$r$RTAG"
+  rput "$A" "$RU" "$RTAG/r$r/p1" >/dev/null; rput "$B" "$RU" "$RTAG/r$r/p2" >/dev/null
   fa="$(mktemp)"; fb="$(mktemp)"
-  qput "$A" "$RU" "$QTAG/r$r/x" >"$fa" &
+  rput "$A" "$RU" "$RTAG/r$r/x" >"$fa" &
   pa=$!
-  qput "$B" "$RU" "$QTAG/r$r/y" >"$fb" &
+  rput "$B" "$RU" "$RTAG/r$r/y" >"$fb" &
   pb=$!
   wait "$pa" "$pb"
   ca=$(cat "$fa"); cb=$(cat "$fb"); rm -f "$fa" "$fb"
   if { [ "$ca" = 204 ] && [ "$cb" = 429 ]; } || { [ "$ca" = 429 ] && [ "$cb" = 204 ]; }; then RACE_OK=$((RACE_OK+1)); else RACE_BAD=$((RACE_BAD+1)); echo "    race $r: A=$ca B=$cb"; fi
 done
-[ "$RACE_BAD" = 0 ] && ok "Q: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
-  || bad "Q: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
+[ "$RACE_BAD" = 0 ] && ok "R: of two racing creations for the last slot exactly one wins, in all $RACE_OK rounds" \
+  || bad "R: $RACE_BAD of 6 rounds did not end with exactly one winner and one 429"
 stop_hosts
 
 # ============================================================================

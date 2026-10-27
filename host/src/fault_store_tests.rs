@@ -196,6 +196,7 @@ impl Store for FaultStore {
         self.inner.put_attrs_batch(w)
     }
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
     fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
     fn put_attrs_owner_move(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
     fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }

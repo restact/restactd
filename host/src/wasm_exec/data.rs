@@ -3256,7 +3256,9 @@ impl ExecCtx {
                 incoming.get("$policy").map(String::as_str),
             ) {
                 Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
-                None => Ok(()),
+                // The creation rules end with the owner's count: at the cap, this write would be
+                // refused at an empty path, so a hidden object answers the same.
+                None => self.check_object_count(object_path, principal, 0),
             }
         })();
         match decided {
@@ -3681,6 +3683,10 @@ pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T,
 /// fixed `503` message (a store error can name internal hosts); the error goes to the
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
+    // The store's count check is the authoritative one: its typed refusal is the owner's cap, not a fault.
+    if crate::store::object_quota_refusal(e).is_some() {
+        return InvokeError::Quota(crate::quota::QuotaHit::objects());
+    }
     emit_fault_record((
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
         e.to_string(),

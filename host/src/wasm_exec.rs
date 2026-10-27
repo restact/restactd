@@ -1215,6 +1215,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if let Err(e) = put_result {
                     // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
+                    if crate::store::object_quota_refusal(&e).is_some() {
+                        // The store's count check is the authoritative one: a creation that
+                        // landed since the call-time check discards the invocation, like an
+                        // ancestor-claim at commit.
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' (object count cap reached)",
+                            object_path_esc
+                        );
+                        claim = Some(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+                        return Ok(());
+                    }
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: object-data persist failed for '{}': {e}",
@@ -1248,6 +1260,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The operator log line of a commit the object-count cap discarded.
+fn log_object_cap_discard(what: &str) {
+    let what = crate::egress::escape_field(what);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "warning: object count cap discarded the invocation's writes: {what} would carry an owner past RESTACT_QUOTA_OBJECTS"
+    );
 }
 
 /// The operator log line of a commit the ancestor-creation guard discarded.
@@ -1424,6 +1445,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_ancestry_discard(&p.key);
                         return Err(e);
                     }
+                    if matches!(&e, InvokeError::Quota(_)) {
+                        log_object_cap_discard(&format!("creating {}", p.key));
+                        return Err(e);
+                    }
                     // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
                     // B-2(b)): `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
@@ -1508,6 +1533,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
             // lifecycle hooks below must NOT fire for a write that isn't there.
+            // The store's count check is the authoritative one: a creation past the cap discards the
+            // whole set, and the invocation answers as the ancestor-claim refusal does.
+            if crate::store::object_quota_refusal(&e).is_some() {
+                log_object_cap_discard("the invocation's creations");
+                return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+            }
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
@@ -1528,6 +1559,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     }
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
+        Err(e @ InvokeError::Quota(_)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -1867,6 +1899,14 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        // Creations this invocation has already staged under this principal: the owner's count
+        // has not seen them, so the call-time count check adds them.
+        let pending_creates = d
+            .foreign
+            .iter()
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .count() as u64
+            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -1954,12 +1994,13 @@ impl HostState {
                     if buf.ancestry_admitted {
                         return Ok(());
                     }
-                    ctx.admit_creation(
+                    ctx.admit_creation_pending(
                         &path,
                         &self.principal,
                         buf.pending_create,
                         crate::ancestry_guard::CreateOrigin::VerbFrame,
                         "verb set-at",
+                        pending_creates,
                     )?;
                     buf.ancestry_admitted = true;
                     Ok(())
@@ -2136,12 +2177,15 @@ impl rest_act::plugin::object::Host for HostState {
                     let verdict = match &d.ancestry_checked {
                         Some(v) => v.clone(),
                         None => {
-                            let v = match self.ctx.admit_creation(
+                            // Foreign creations already staged count against the owner too.
+                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+                            let v = match self.ctx.admit_creation_pending(
                                 &d.object_path,
                                 &self.principal,
                                 true,
                                 crate::ancestry_guard::CreateOrigin::VerbFrame,
                                 "verb set",
+                                staged,
                             ) {
                                 Ok(()) => None,
                                 Err(InvokeError::Refused { detail, .. }) => Some(detail),

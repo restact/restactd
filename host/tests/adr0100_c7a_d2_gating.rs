@@ -191,6 +191,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
     let stub = OtlpStub::start();
     let mut cmd = base_command(data.path(), free_port());
     cmd.env("RESTACT_WORKER", "1")
+        .env("RESTACT_QUOTA_OBJECTS", "off")
         .env("RESTACT_ANCESTRY_GUARD", "off")
         .env("RESTACT_JS_RUNNER_WASM", &runner_s)
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", stub.base_url())

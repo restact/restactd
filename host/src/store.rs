@@ -1033,7 +1033,6 @@ impl std::fmt::Display for ObjectQuotaRefusal {
 impl std::error::Error for ObjectQuotaRefusal {}
 
 /// The typed refusal inside `e`, if `e` is one.
-#[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
 pub fn object_quota_refusal(e: &io::Error) -> Option<&ObjectQuotaRefusal> {
     e.get_ref().and_then(|inner| inner.downcast_ref::<ObjectQuotaRefusal>())
 }
@@ -1248,16 +1247,19 @@ pub trait Store: Send + Sync {
     /// internal `@shared/<def>` key when the cascade prunes one.
     fn delete_attrs(&self, object_path: &str) -> io::Result<()>;
 
+    /// The per-owner object cap this store enforces (`None`: no cap), fixed when it was opened. The
+    /// host reads it to refuse a creation early and to hand a worker the same value. No trait
+    /// default: every store and wrapper decides.
+    fn object_cap(&self) -> Option<u64>;
     /// The advisory object count charged to `owner`: rows whose attrs carry `$owner == owner`.
     /// No trait default: every store and wrapper decides.
-    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
     fn owner_object_count(&self, owner: &str) -> io::Result<u64>;
     /// Reown only: write `attrs`, moving the count from the old `$owner` to the new one, never
     /// refused by the cap.
-    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
     fn put_attrs_owner_move(&self, object_path: &str, attrs: &BTreeMap<String, String>) -> io::Result<()>;
-    /// Rebuild the counts from the rows (Fs; a no-op on Mem and PG).
-    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
+    /// Rebuild the counts from the rows. Fs reads every state file; PostgreSQL rebuilds the table
+    /// from its rows under an exclusive lock; Mem has nothing to repair and does nothing. The
+    /// server calls it once at boot, under the data-directory lock, before serving.
     fn recount_owner_objects(&self) -> io::Result<()>;
 
     /// All object-state keys the store holds — every concrete object path ever
@@ -1818,12 +1820,12 @@ pub struct MemStore {
 }
 
 impl MemStore {
+    #[cfg_attr(not(test), allow(dead_code))] // the server opens with the cap; plain constructors are for tests
     pub fn new() -> Self {
         Self::default()
     }
 
     /// A store that refuses a creation past `cap` objects per owner (`None`: no cap).
-    #[allow(dead_code)] // the host wiring that calls it follows (restact#391); drop this then
     pub fn with_object_cap(cap: Option<u64>) -> Self {
         Self { object_cap: cap, ..Self::default() }
     }
@@ -2038,6 +2040,9 @@ impl Store for MemStore {
         }
         self.index.lock_safe().remove(object_path);
         Ok(())
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.object_cap
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
         Ok(self.counts.lock_safe().get_count(owner))
@@ -2311,6 +2316,7 @@ fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(
 impl FsStore {
     /// Open (creating if needed) a store rooted at `root`, loading any existing
     /// manifest.
+    #[cfg_attr(not(test), allow(dead_code))] // the server opens with the cap; plain constructors are for tests
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         Self::open_with_object_cap(root, None)
     }
@@ -3054,6 +3060,9 @@ impl Store for FsStore {
         self.install_index(generation, idx.clone());
         *cached = idx;
         Ok(())
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.object_cap
     }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
         match self.read_counts() {
@@ -6413,6 +6422,23 @@ mod objcount_tests {
     fn objcount_s10_delete_race_fs_two_handles() {
         let tmp = tempfile::tempdir().unwrap();
         sc::s10_delete_race(&fs_pair(tmp.path()), "oc10");
+    }
+
+    /// The Fs batch fast path (no count moves) must not skip the object index for a key the index
+    /// cache has not seen: an unowned, brand-new key written through a batch is listed afterwards.
+    #[test]
+    fn objcount_batch_of_a_new_unowned_key_is_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        let unowned = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        s.put_attrs_batch(&[("oc13/new".to_string(), unowned.clone())]).unwrap();
+        assert!(s.list_objects().unwrap().contains(&"oc13/new".to_string()), "the new key is listed after the batch");
+        // A reopen reads the index from disk: it was written, not only cached.
+        let again = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        assert!(again.list_objects().unwrap().contains(&"oc13/new".to_string()), "and it survives a reopen");
+        // Control: a key already indexed takes the fast path and stays listed once.
+        s.put_attrs_batch(&[("oc13/new".to_string(), unowned)]).unwrap();
+        assert_eq!(s.list_objects().unwrap().iter().filter(|p| *p == "oc13/new").count(), 1);
     }
 
     /// A failed index write after the state file landed leaves the row stored, so its owner stays

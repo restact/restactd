@@ -190,13 +190,8 @@ fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
 
 impl PgStore {
     /// Build over an already-connected backend, so the store + coordinator share one
-    /// runtime + pool (the `pg::connect` path).
-    pub(crate) fn from_backend(backend: Arc<PgBackend>) -> Self {
-        Self { backend, object_cap: None }
-    }
-
-    /// `from_backend`, with a per-owner object cap fixed for the store's life (`None`: no cap).
-    #[allow(dead_code)]
+    /// runtime + pool (the `pg::connect` path), with a per-owner object cap fixed for the
+    /// store's life (`None`: no cap).
     pub(crate) fn from_backend_with_object_cap(backend: Arc<PgBackend>, object_cap: Option<u64>) -> Self {
         Self { backend, object_cap }
     }
@@ -573,6 +568,9 @@ impl Store for PgStore {
         })
     }
 
+    fn object_cap(&self) -> Option<u64> {
+        self.object_cap
+    }
     fn owner_object_count(&self, owner: &str) -> io::Result<u64> {
         let pool = self.backend.pool();
         let owner = owner.to_string();
@@ -592,6 +590,9 @@ impl Store for PgStore {
         let pool = self.backend.pool();
         self.backend.block(async move {
             let mut tx = pool.begin().await.map_err(to_io)?;
+            // Lock order matches the reset's TRUNCATE (object_attrs, then object_counts): taking the
+            // rows' table first means the two cannot each hold one and wait for the other (40P01).
+            sqlx::query("LOCK TABLE object_attrs IN ACCESS SHARE MODE").execute(&mut *tx).await.map_err(to_io)?;
             // Writers take the table's row locks in owner order; the exclusive lock keeps a
             // concurrent write from landing between the delete and the reinsert.
             sqlx::query("LOCK TABLE object_counts IN EXCLUSIVE MODE").execute(&mut *tx).await.map_err(to_io)?;

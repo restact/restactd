@@ -307,6 +307,9 @@ impl ProcessExecutor {
             // The ancestor-creation guard (restact#292): the same explicit hand-over, because the
             // worker has neither the signing secret nor the resolved binding mode to derive it.
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
+            // The object cap (restact#391): the same explicit hand-over of the resolved value
+            // (`off` or a number), because the worker's own environment is not read for it.
+            .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single

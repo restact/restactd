@@ -58,10 +58,44 @@ pub(crate) fn window_secs_from_env() -> Result<Option<u64>, String> {
 
 /// Parse a `RESTACT_QUOTA_OBJECTS` value: unset, empty and `off` mean no cap, a whole number is the
 /// cap (`0` is a cap of zero), and anything else is an error naming the variable.
-// T4 implements: this stub reads every value as "no cap" so the config tests compile and fail.
-#[allow(dead_code)]
-pub(crate) fn parse_object_cap(_raw: Option<&str>) -> Result<Option<u64>, String> {
-    Ok(None)
+pub(crate) fn parse_object_cap(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let v = raw.trim();
+    if v.is_empty() || v == "off" {
+        return Ok(None);
+    }
+    // Digits only: `+3`, `-1`, `1e4`, `10k` and `3.0` are all refused, not read as something near.
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = v.parse::<u64>() {
+            return Ok(Some(n));
+        }
+    }
+    Err(format!(
+        "RESTACT_QUOTA_OBJECTS='{}' is not a whole number of objects, `off` or empty; refusing to start",
+        crate::egress::escape_field(raw)
+    ))
+}
+
+/// The ONE reader of `RESTACT_QUOTA_OBJECTS` for the server: the boot refusal for an unusable value.
+pub(crate) fn object_cap_from_env() -> Result<Option<u64>, String> {
+    parse_object_cap(std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
+}
+
+/// The value a process-isolation worker receives from its parent: `off` or a number, always set.
+/// A worker without it is a broken spawn and refuses to start.
+pub(crate) fn object_cap_for_worker(raw: Option<&str>) -> Result<Option<u64>, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Err(
+            "RESTACT_QUOTA_OBJECTS is not set; a worker takes the object cap from its parent and refuses to start without it"
+                .to_string(),
+        ),
+        Some(v) => parse_object_cap(Some(v)),
+    }
+}
+
+/// The text a parent hands a worker for a resolved cap.
+pub(crate) fn object_cap_as_env(cap: Option<u64>) -> String {
+    cap.map_or_else(|| "off".to_string(), |n| n.to_string())
 }
 
 /// Which quota dimension refused the caller and — when windowed — how long
@@ -70,7 +104,7 @@ pub(crate) fn parse_object_cap(_raw: Option<&str>) -> Result<Option<u64>, String
 /// stored bytes, or contact the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaHit {
-    /// `"fuel"`, `"calls"`, `"storage"`, or one of ADR-0094 D6's three egress
+    /// `"fuel"`, `"calls"`, `"storage"`, `"objects"`, or one of ADR-0094 D6's three egress
     /// dimensions (`"egress_calls"`, `"egress_bytes"`, `"egress_wall_ms"`).
     pub dimension: &'static str,
     /// Seconds until the tenant's window rolls over; `None` when waiting won't
@@ -83,12 +117,20 @@ impl QuotaHit {
         Self { dimension: "storage", retry_after_secs: None }
     }
 
+    /// The per-owner object-count cap refused a creation. Waiting does not help.
+    pub(crate) fn objects() -> Self {
+        Self { dimension: "objects", retry_after_secs: None }
+    }
+
     /// The problem-details `detail` line (shared by the HTTP mapping, the
     /// worker wire mapping, and `InvokeError`'s `Display`).
     pub fn detail(&self) -> String {
         match (self.dimension, self.retry_after_secs) {
             ("storage", _) => "per-tenant storage quota exhausted; stored bytes do not \
                                expire with time — delete objects or blobs to free budget"
+                .into(),
+            ("objects", _) => "per-tenant objects quota exhausted; the object count does not \
+                               expire with time — delete objects to free budget"
                 .into(),
             (d, Some(n)) => format!("per-tenant {d} quota exhausted; window resets in ~{n}s"),
             (d, None) => format!("per-tenant {d} quota exhausted"),
@@ -157,6 +199,9 @@ pub struct Quotas {
     max_egress_wall_ms: Option<u64>,
     /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0057 (storage is never windowed).
     max_storage: Option<u64>,
+    /// Per-owner stored-object cap (`RESTACT_QUOTA_OBJECTS`). Held here only to echo in the posture
+    /// line: the count and the cap live in the store, which is what enforces it.
+    max_objects: Option<u64>,
     /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
     /// `None` (unset/`0`) → lifetime cumulative, the original behavior. Applies only
     /// to the in-process tally; a cross-node `backend` judges expiry itself (by the
@@ -205,6 +250,7 @@ impl Quotas {
             max_egress_bytes: parse("RESTACT_QUOTA_EGRESS_BYTES"),
             max_egress_wall_ms: parse("RESTACT_QUOTA_EGRESS_WALL_MS"),
             max_storage: parse("RESTACT_QUOTA_STORAGE_BYTES"),
+            max_objects: object_cap_from_env().ok().flatten(),
             window: window_secs_from_env().ok().flatten().map(Duration::from_secs),
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -322,14 +368,15 @@ impl Quotas {
                 "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
             );
         }
-        if self.enabled() || self.max_storage.is_some() {
+        if self.enabled() || self.max_storage.is_some() || self.max_objects.is_some() {
             let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
             tracing::info!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "quota: fuel={} calls={} storage_bytes={} window={}",
+                "quota: fuel={} calls={} storage_bytes={} objects={} window={}",
                 show(self.max_fuel),
                 show(self.max_calls),
                 show(self.max_storage),
+                show(self.max_objects),
                 self.window.map_or("lifetime".to_string(), |w| format!("{}s", w.as_secs())),
             );
         }
@@ -362,6 +409,7 @@ impl Quotas {
             max_egress_bytes: None,
             max_egress_wall_ms: None,
             max_storage: None,
+            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -569,6 +617,7 @@ mod tests {
             max_fuel,
             max_calls,
             max_storage: None,
+            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
@@ -670,6 +719,7 @@ mod tests {
             max_egress_bytes: None,
             max_egress_wall_ms: None,
             max_storage,
+            max_objects: None,
             window: None,
             usage: Mutex::new(HashMap::new()),
             backend: None,
