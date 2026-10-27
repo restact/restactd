@@ -16,8 +16,30 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 ./scripts/bootstrap.sh
 ```
 
-This installs (idempotently): the Rust toolchain and wasm target, the WebAssembly component tooling
-(`wasm-tools`, `cargo-component`, `wac`, `wkg`).
+This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
+component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
+git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
+(the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
+installed the script runs `mise install` for them; without mise it lists what is missing and where to
+get it. The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
+script installs with `pip` when they are absent.
+
+### Formatting
+
+The repository has no auto-formatting. The Rust code is not rustfmt-formatted, and `rustfmt.toml`
+sets `disable_all_formatting = true` so `cargo fmt` and an editor's format-on-save change nothing.
+A change matches the style of the code around it. `.editorconfig` records the indentation in use
+(four spaces for Rust, Python and WIT, two for shell, JavaScript, YAML and JSON, tabs in the
+Makefile). Clippy with `-D warnings` is the enforced style gate.
+
+### How long `make ci` takes
+
+On the project's CI runner (six dedicated CPUs, a persistent build directory) the jobs that make up
+`make ci` take about 10 minutes with a warm cache: roughly 1.5 for the static guards, 5 for clippy
+and the unit tests, 1 for cargo-deny and the secrets scan, and under 1 for the plugin lint. With a
+cold build cache the clippy and unit-test job takes 12 to 14 minutes, so expect 17 to 20 minutes.
+These are CI's job durations, not a local measurement; a laptop with fewer cores takes longer on the
+first build. `make suites`, the black-box suites, add about 35 minutes on top.
 
 ### Gotchas (read these first)
 

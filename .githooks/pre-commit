@@ -4,7 +4,7 @@
 # core.hooksPath here; by hand: git config core.hooksPath .githooks
 #
 # A finding that is a real secret: unstage it and rotate it — never allowlist it.
-# A false positive (this repo is full of deliberately fake test secrets and JWTs): ask Chris,
+# A false positive (this repo is full of deliberately fake test secrets and JWTs): ask a maintainer,
 # then `gitleaks:allow` in a comment on that line, or its fingerprint (printed below) on its
 # own line in .gitleaksignore. Never `git commit --no-verify` past it.
 set -eu

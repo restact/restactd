@@ -20,7 +20,13 @@ make build-all             # host, example verbs, and both scripting-tier runner
 make run                   # serves http://127.0.0.1:8080
 ```
 
+`./scripts/bootstrap.sh` also installs or checks the tools `make ci` and your first commit need (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema). Without it, the first `git commit` fails in the secret-scan hook.
+
 Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml` and the workspace `rust-version`. `make check-toolchain-pin` fails if the three disagree.
+
+## Formatting
+
+The repository has no auto-formatting, and `rustfmt.toml` turns `cargo fmt` into a no-op. Match the style of the code around your change; `.editorconfig` records the indentation. Clippy with warnings as errors is the style gate.
 
 ## Branch and pull request
 
@@ -37,7 +43,7 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs: clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 10 minutes on CI's runner with a warm cache, 17 to 20 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
 
 ## Rules that protect compatibility
 
@@ -53,7 +59,7 @@ A pre-commit hook runs [gitleaks](https://github.com/gitleaks/gitleaks) over sta
 
 ## Design decisions
 
-Non-obvious design decisions are recorded as numbered Architecture Decision Records in the `spec/decisions/` directory, with an index in its README. If your change makes a decision that is not obvious from the code, add or extend a record in the same pull request. `make adr-check` validates the format.
+Non-obvious design decisions are recorded as numbered Architecture Decision Records in the `spec/decisions/` directory, with an index in its README. A maintainer writes the record when a change needs one, so you do not need to draft an ADR with your pull request; the reviewer will say if one is needed. `make adr-check` validates the format of the records in the tree.
 
 ## Documentation
 
