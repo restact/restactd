@@ -1,19 +1,18 @@
 # REST:ACT reference implementation — Cargo workspace.
 #
 # The workspace contains the native host + the black-box conformance runner, plus
-# `cli` (the `restact` client core, a library the bridge builds on) and
-# `mcp` (the restact-mcp bridge — a pure HTTP client of a REST:ACT host, vendored
-# in-repo so it can evolve alongside the host and ship in the Claude Code plugin;
-# see mcp/CLAUDE.md). Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2`
+# `cli` (the `restact` command line and client core; its `mcp` module is the `restact mcp`
+# bridge — a pure HTTP client of a REST:ACT host that ships in the Claude Code plugin; see
+# cli/CLAUDE.md). Guest-side crates (`sdk/`, `examples/`) target `wasm32-wasip2`
 # and are built with `cargo-component`, so they are intentionally EXCLUDED from this
 # workspace (different target, different build tool).
 [workspace]
 resolver = "2"
-members = ["host", "host/cwasm", "conformance", "cli", "mcp"]
+members = ["host", "host/cwasm", "conformance", "cli"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]
-# The one lockstep version of restactd, restact-cwasm, restact-conformance, restact-mcp and restact. Change it
+# The one lockstep version of restactd, restact-cwasm, restact-conformance and restact. Change it
 # with scripts/release/bump-version.sh (docs/project/releasing.md), never by hand.
 version = "0.0.0"
 edition = "2021"

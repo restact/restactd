@@ -446,7 +446,7 @@ upload with `?lang=text/javascript` returns `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`) points at a generated OpenAPI 3.1 description of the server's live surface — every
 discovered verb route as a path, `x-restact` carried through. `GET /openapi.json` serves it
-unconditionally; a client (or the MCP bridge, `mcp/`) can use it to enrich tool/request
+unconditionally; a client (or the MCP bridge, `cli/src/mcp/`) can use it to enrich tool/request
 schemas instead of guessing from the discovery document alone.
 
 An operator MAY additionally set `RESTACT_OPENAPI_SPEC=<path>` to an OpenAPI 3.1 **base document**: the host then MERGES it with the same generated parts on every request instead of serving

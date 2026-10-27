@@ -8,7 +8,7 @@
 # Anything else — an unknown path, an empty list, a blank line — is `heavy=true`: a mistake here
 # must cost minutes, never a silently skipped gate.
 #
-# Skip-list. Evidence, from an rg sweep of host/, conformance/, mcp/, scripts/, plugins/tools,
+# Skip-list. Evidence, from an rg sweep of host/, conformance/, cli/, scripts/, plugins/tools,
 # sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
 #   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds docs/ with
 #                       a NON-recursive read_dir, and no test or script names docs/design, images,
@@ -21,7 +21,7 @@
 #                       `.claude-plugin/` is a different directory and stays heavy.
 #   docs-site/**        skippable (2026-10-18). The public docs site (Astro, pnpm, its own workflow
 #                       .github/workflows/docs-site.yml) is outside the Cargo workspace; an rg sweep of
-#                       host/, conformance/, mcp/, scripts/, plugins/, sdk/, examples/, site/ and
+#                       host/, conformance/, cli/, scripts/, plugins/, sdk/, examples/, site/ and
 #                       .github/ finds no heavy job that names docs-site/ (the Makefile's own `##@ Docs
 #                       site` block and the docs-site workflow are its only readers). A bare `docs-site`
 #                       path and `docs-sitex/` stay heavy.
@@ -34,7 +34,7 @@
 #   spec/decisions/README.md   skippable, same reason.
 # Deliberately HEAVY, because a heavy job reads them:
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
-#   mcp/**/*.md         mcp/src/guide.rs include_str!s its guide
+#   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
 set -eu
 

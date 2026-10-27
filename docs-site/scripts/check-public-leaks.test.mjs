@@ -93,14 +93,16 @@ const MSGS = [
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
 
-test('allow: the three quoted server messages pass on the troubleshooting page only', () => {
+test('allow: the three quoted server messages pass on the troubleshooting page and llms-full.txt only', () => {
   for (const q of MSGS) {
     assert.deepEqual(scanFile(TROUBLE, `<span>${q}</span>`), [], q);
     assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
   assert.equal(SHIPPED_ALLOW.length, 3);
-  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^operate/troubleshooting/index\\.html$'));
+  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$'));
+  for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
+  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
 });
 
 test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {

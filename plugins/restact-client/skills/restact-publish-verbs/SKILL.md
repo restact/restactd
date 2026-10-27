@@ -6,7 +6,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 # Publishing verbs to a REST:ACT server
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
-> `restact` MCP server (the restact-mcp bridge, launched via `.mcp.json`) with
+> `restact` MCP server (the `restact mcp` bridge, launched via `.mcp.json`) with
 > built-in `deploy_verb` / `delete_verb` tools (`mcp__restact__deploy_verb` /
 > `mcp__restact__delete_verb`) that wrap the code-management PUT/DELETE below
 > and fire `notifications/tools/list_changed` so a newly deployed verb shows
