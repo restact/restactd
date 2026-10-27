@@ -28,6 +28,26 @@ impl ExecCtx {
         origin: CreateOrigin,
         site: &str,
     ) -> std::result::Result<(), InvokeError> {
+        self.admit_creation_pending(path, principal, creates, origin, site, 0)
+    }
+
+    /// [`Self::admit_creation`] for a site that buffers its writes: `pending` is how many other
+    /// objects this invocation has already staged for creation under the same principal, which the
+    /// owner's count has not seen yet.
+    pub(crate) fn admit_creation_pending(
+        &self,
+        path: &str,
+        principal: &Principal,
+        creates: bool,
+        origin: CreateOrigin,
+        site: &str,
+        pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        if creates {
+            // The count comes first: it is a cheap read, and a creation over the cap is refused
+            // whatever lies below the path.
+            self.check_object_count(path, principal, pending)?;
+        }
         if !creates || !self.ancestry_guard.is_on() {
             return Ok(());
         }
@@ -71,6 +91,28 @@ impl ExecCtx {
                 Err(InvokeError::Refused { code: CLAIM_CODE.into(), detail: claim_detail(path) })
             }
         }
+    }
+
+    /// The advisory per-owner object-count check: refuse a creation that would carry the row's
+    /// owner (the principal's label, which is what the creating write stamps as `$owner`) past the
+    /// store's cap, counting `pending` creations staged but not yet written. Free when no cap is
+    /// set. The store's own check at the write is the authoritative one; this one lets the caller
+    /// be refused before the ancestor probe, and a guest see the refusal at the call.
+    pub(crate) fn check_object_count(
+        &self,
+        path: &str,
+        principal: &Principal,
+        pending: u64,
+    ) -> std::result::Result<(), InvokeError> {
+        let Some(cap) = self.store.object_cap() else { return Ok(()) };
+        let held = self
+            .store
+            .owner_object_count(principal.label())
+            .map_err(|e| super::data::store_fault(path, "read", &e))?;
+        if held.saturating_add(pending) >= cap {
+            return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+        }
+        Ok(())
     }
 
     /// Definitions first (one store listing by route prefix), then the stored objects with what is left of the

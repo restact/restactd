@@ -1006,9 +1006,9 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
 /// execution or a nested invocation, so this cannot deadlock. Consistency is
 /// last-writer-wins per key (the host advertises only `conditional`; ADR-0013).
 ///
-/// Returns `Err` only when the ancestor-creation guard refused the commit's creation of an
-/// object (the race backstop for the call-time check): the invocation's writes are then
-/// discarded and the caller receives that refusal. Every other commit-time drop stays silent.
+/// Returns `Err` only when the ancestor-creation guard or the owner's object-count cap refused
+/// the commit's creation of an object (the race backstop for the call-time checks): the
+/// invocation's writes are then discarded and the caller receives that refusal. Every other commit-time drop stays silent.
 fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::result::Result<(), InvokeError> {
     // Atomic-invocation (ADR-0046): the whole write set commits together.
     if ctx.atomic_invocation {
@@ -1326,6 +1326,18 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 if let Err(e) = put_result {
                     // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
+                    if crate::store::object_quota_refusal(&e).is_some() {
+                        // The store's count check is the authoritative one: a creation that
+                        // landed since the call-time check discards the invocation, like an
+                        // ancestor-claim at commit.
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' (object count cap reached)",
+                            object_path_esc
+                        );
+                        claim = Some(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+                        return Ok(());
+                    }
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: object-data persist failed for '{}': {e}",
@@ -1359,6 +1371,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
         on_object_write(ctx, &d.object_path, created, principal.subject.as_deref());
     }
     claim.map_or(Ok(()), Err)
+}
+
+/// The operator log line of a commit the object-count cap discarded.
+fn log_object_cap_discard(what: &str) {
+    let what = crate::egress::escape_field(what);
+    tracing::warn!(
+        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+        "warning: object count cap discarded the invocation's writes: {what} would carry an owner past RESTACT_QUOTA_OBJECTS"
+    );
 }
 
 /// The operator log line of a commit the ancestor-creation guard discarded.
@@ -1535,6 +1556,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_ancestry_discard(&p.key);
                         return Err(e);
                     }
+                    if matches!(&e, InvokeError::Quota(_)) {
+                        log_object_cap_discard(&format!("creating {}", p.key));
+                        return Err(e);
+                    }
                     // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
                     // B-2(b)): `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
@@ -1619,6 +1644,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
             // lifecycle hooks below must NOT fire for a write that isn't there.
+            // The store's count check is the authoritative one: a creation past the cap discards the
+            // whole set, and the invocation answers as the ancestor-claim refusal does.
+            if crate::store::object_quota_refusal(&e).is_some() {
+                log_object_cap_discard("the invocation's creations");
+                return Err(InvokeError::Quota(crate::quota::QuotaHit::objects()));
+            }
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_WASM,
                 "warning: atomic-invocation persist failed: {e}"
@@ -1639,6 +1670,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     }
     match committed {
         Err(e @ InvokeError::Refused { .. }) if matches!(&e, InvokeError::Refused { code, .. } if code == crate::ancestry_guard::CLAIM_CODE) => Err(e),
+        Err(e @ InvokeError::Quota(_)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -1978,6 +2010,14 @@ impl HostState {
             Some(d) => d,
             None => return Err(ie("forbidden", "object-data state unavailable".into())),
         };
+        // Creations this invocation has already staged under this principal: the owner's count
+        // has not seen them, so the call-time count check adds them.
+        let pending_creates = d
+            .foreign
+            .iter()
+            .filter(|(k, b)| k.as_str() != path && b.pending_create && !b.wrote.is_empty())
+            .count() as u64
+            + u64::from(d.pending_create && !d.wrote_instance.is_empty());
         if !d.foreign.contains_key(&path) {
             if d.foreign.len() >= MAX_FOREIGN_PATHS {
                 return Err(ie(
@@ -2036,7 +2076,7 @@ impl HostState {
                     )
                     // The same shaping the direct write applies: a non-reader is
                     // answered as the same write is at a free path.
-                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, e))
+                    .map_err(|e| ctx.hide_unreadable_buffered(&path, &effective, &self.principal, &buf.attrs, &incoming, pending_creates, e))
                 })
                 // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
                 // secrets-mount object; refused here, at the call (the commit-time
@@ -2065,12 +2105,13 @@ impl HostState {
                     if buf.ancestry_admitted {
                         return Ok(());
                     }
-                    ctx.admit_creation(
+                    ctx.admit_creation_pending(
                         &path,
                         &self.principal,
                         buf.pending_create,
                         crate::ancestry_guard::CreateOrigin::VerbFrame,
                         "verb set-at",
+                        pending_creates,
                     )?;
                     buf.ancestry_admitted = true;
                     Ok(())
@@ -2247,12 +2288,15 @@ impl rest_act::plugin::object::Host for HostState {
                     let verdict = match &d.ancestry_checked {
                         Some(v) => v.clone(),
                         None => {
-                            let v = match self.ctx.admit_creation(
+                            // Foreign creations already staged count against the owner too.
+                            let staged = d.foreign.values().filter(|b| b.pending_create && !b.wrote.is_empty()).count() as u64;
+                            let v = match self.ctx.admit_creation_pending(
                                 &d.object_path,
                                 &self.principal,
                                 true,
                                 crate::ancestry_guard::CreateOrigin::VerbFrame,
                                 "verb set",
+                                staged,
                             ) {
                                 Ok(()) => None,
                                 Err(InvokeError::Refused { detail, .. }) => Some(detail),
@@ -2346,8 +2390,11 @@ impl rest_act::plugin::object::Host for HostState {
         // commits synchronously, gated exactly as a data-plane PUT by that caller
         // (cross-object write-policy intersection; ADR-0033) — a verb is never a
         // confused deputy.
+        // The bound object's buffered create is not in the owner's count yet; the call-time
+        // count check adds it.
+        let pending = self.data.as_ref().map_or(0, |d| u64::from(d.pending_create && !d.wrote_instance.is_empty()));
         self.ctx
-            .object_set_at(&path, &name, value, &self.principal)
+            .object_set_at(&path, &name, value, &self.principal, pending)
             .map_err(object_write_error_to_ie)
     }
 
@@ -3590,8 +3637,14 @@ fn invoke_native(
         // lifecycle reaction fires under registrant authority inside `persist_object_data`.
         if result.is_ok() {
             if let Some(d) = nctx.committed_data() {
-                if let Err(InvokeError::Refused { code, detail }) = persist_object_data_checked(ctx, d, principal) {
-                    result = Err(ie(&code, detail));
+                // Every commit refusal reaches the caller, as the wasm path's does: the ancestor
+                // guard's and the object-count cap's (`Quota` keeps its code and its detail).
+                if let Err(e) = persist_object_data_checked(ctx, d, principal) {
+                    result = Err(match e {
+                        InvokeError::Refused { code, detail } => ie(&code, detail),
+                        InvokeError::Quota(h) => ie("quota", h.detail()),
+                        other => ie("trap", other.to_string()),
+                    });
                 }
             }
         }

@@ -257,6 +257,101 @@ for m in timeout_matrix undeploy_matrix cap_in_invocation_matrix; do
   grep -q 'per-request worker process' "$LOG" && ok "[${m%_matrix}-iso] worker isolation enabled" || bad "[${m%_matrix}-iso] isolation not enabled (see $LOG)"
 done
 
+# --- Object-count cap (restact#391) ---------------------------------------------------
+# RESTACT_QUOTA_OBJECTS=3 caps the objects one owner holds. The creation that would pass it is
+# 429 quota (code quota, a detail naming objects, no Retry-After) and stores nothing; an update, and
+# a creation after a delete, are not refused; a verb sees the code at the call (in the worker under
+# process isolation too); the count survives a restart and is rebuilt when the counts file is
+# missing or wrong; a bad value stops the host; unset means no cap.
+OBJ_DATA=
+obj_start() { # obj_start <label> <cap-or-empty> [KEY=VAL env...]: boots over $OBJ_DATA
+  local p="$1" cap="$2"; shift 2
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  local envs=(RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit)
+  [ -n "$cap" ] && envs+=(RESTACT_QUOTA_OBJECTS="$cap")
+  env "${envs[@]}" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "[$p] host failed to start (see $LOG)"; return 1; }
+}
+refused() { # refused <desc> <curl-args...>: 429, code quota, objects in the detail, no Retry-After
+  local d="$1"; shift
+  local r; r="$(curl -gsi "$@" | tr -d '\r')"
+  case "$r" in HTTP/*" 429"*) ok "$d (HTTP 429)" ;; *) bad "$d - wanted 429, got: $(printf '%s' "$r" | head -1)"; return ;; esac
+  case "$r" in *'"restact_code":"quota"'*) ok "$d: code quota" ;; *) bad "$d: no quota code in: $(printf '%s' "$r" | tail -1)" ;; esac
+  case "$r" in *objects*) ok "$d: the detail names objects" ;; *) bad "$d: detail does not name objects" ;; esac
+  printf '%s' "$r" | grep -qi '^retry-after:' && bad "$d: must carry no Retry-After" || ok "$d: no Retry-After"
+}
+
+objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
+  local p="$1"; shift
+  local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" J='Content-Type: application/json'
+  OBJ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-objects.XXXXXX")"
+  obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  grep -q 'per-request worker process' "$LOG" && [ "${1:-}" = "RESTACT_ISOLATION=process" ] && ok "[$p] worker isolation enabled"
+
+  for i in 1 2 3; do code "[$p] alice creates objs/a$i" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a$i"; done
+  refused "[$p] alice's fourth creation" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
+  code "[$p] the refused creation stored nothing" 404 -H "$A" "$B/v1/objs/a4"
+  code "[$p] an update at the cap -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"w"}' "$B/v1/objs/a1"
+  code "[$p] bob has his own count: his creation -> 204" 204 -X PUT -H "$Bo" -H "$J" -d '{"k":"v"}' "$B/v1/objs/b1"
+
+  # A verb creating past the cap: the guest sees the code at the call.
+  local MK='function invoke(i){ obj.setAt("objs/vmade-" + caller.subject(),"k","v"); return "ok"; }'
+  local TRY='function invoke(i){ try { obj.setAt("objs/vtried-" + caller.subject(),"k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }'
+  code "[$p] alice deploys objmk:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$MK" "$B/v1/modules?verb=objmk:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  code "[$p] alice deploys objtry:go" 201 -X POST -H "$A" -H "$JSH" --data-binary "$TRY" "$B/v1/modules?verb=objtry:go&kind=action&exec=public&object=allow&lang=text/javascript&$WALL"
+  refused "[$p] alice's verb creating at her cap, uncaught" -X POST -H "$A" --data-binary x "$B/v1/objmk:go"
+  body "[$p] a verb that catches sees the code quota" 'caught:quota' -X POST -H "$A" --data-binary x "$B/v1/objtry:go"
+  code "[$p] nothing the refused verbs wrote is stored" 404 -H "$A" "$B/v1/objs/vmade-alice"
+  code "[$p] ... nor the catching verb's object" 404 -H "$A" "$B/v1/objs/vtried-alice"
+  code "[$p] control: bob runs the same verb below his cap -> 200" 200 -X POST -H "$Bo" --data-binary x "$B/v1/objmk:go"
+  code "[$p] control: bob's verb creation is stored" 200 -H "$Bo" "$B/v1/objs/vmade-bob"
+
+  code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"
+  code "[$p] a creation after the delete -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
+
+  # Restart on the same data directory: still at the cap.
+  obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  refused "[$p] after a restart alice is still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  # The counts file is rebuilt at boot when it is missing or wrong.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  [ -f "$OBJ_DATA/object-counts.json" ] && ok "[$p] control: the host keeps a counts file" || bad "[$p] no object-counts.json in the data directory"
+  rm -f "$OBJ_DATA/object-counts.json"
+  obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  refused "[$p] with the counts file deleted, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  printf '{"alice":0,"bob":0}' > "$OBJ_DATA/object-counts.json"
+  obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  refused "[$p] with wrong counts on disk, still at the cap" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+
+  # The counts are kept with no cap; a cap set at the next start binds at once.
+  obj_start "$p" "" "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  code "[$p] with the variable unset, alice's fourth object -> 204" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a5"
+  code "[$p] ... and a fifth" 204 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a6"
+  obj_start "$p" 5 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+  refused "[$p] cap set to the count the unset run reached: the next creation is refused" -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a7"
+
+  # A bad value stops the host before it serves.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  RESTACT_DATA_DIR="$OBJ_DATA" RESTACT_QUOTA_OBJECTS=abc ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  local waited=0
+  while kill -0 "$HOST" 2>/dev/null && [ "$waited" -lt 100 ]; do sleep 0.1; waited=$((waited+1)); done
+  if kill -0 "$HOST" 2>/dev/null; then bad "[$p] RESTACT_QUOTA_OBJECTS=abc must stop the host"; else ok "[$p] RESTACT_QUOTA_OBJECTS=abc stops the host"; fi
+  grep -q 'RESTACT_QUOTA_OBJECTS' "$LOG" && ok "[$p] and names the variable" || bad "[$p] the refusal does not name RESTACT_QUOTA_OBJECTS"
+  # Reap it either way: a host that wrongly kept serving would hold the port for the next leg.
+  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+  HOST=
+  rm -rf "$OBJ_DATA"
+}
+
+say "Object-count cap: in-process backend"
+objects_matrix "objects-inproc"
+say "Object-count cap: process isolation"
+objects_matrix "objects-iso" RESTACT_ISOLATION=process
+grep -q 'per-request worker process' "$LOG" || true
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
