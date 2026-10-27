@@ -68,6 +68,9 @@ tokens `401`).
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
+| `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `object-too-large`. Zero or non-numeric refuses boot. |
+| `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` | Per-topic replay-ring (and global durable-log) byte budget, oldest first; also the most one invocation, hooks it fires included, may publish in total (`413`). A resume behind it (or behind a dropped topic or pruned PostgreSQL rows) gets a `gap` event with `missed` on every backend. |
+| `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` | Byte budget across all topics' rings; the globally oldest events go first. Each topic entry also costs a fixed amount; subscriber channel memory is bounded by `RESTACT_MAX_SSE_STREAMS`, not by this. Zero or non-numeric refuses boot. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
