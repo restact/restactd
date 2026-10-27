@@ -115,5 +115,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it) |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |
 | Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

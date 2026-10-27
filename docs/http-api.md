@@ -627,7 +627,7 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 `POST` is `401` (the anonymous-mutation rule) and a non-matching principal `403`.
 
 ```sh
-POST /admin/reset              # → 200 {"reset":true}
+POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs
 ```
 
 Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
@@ -705,7 +705,10 @@ reset: unconfigured → `404` + no `admin-checkpoint` token; anonymous under aut
 non-matching → `403`). `RESTACT_CHECKPOINT_INTERVAL_SECS=<n>` additionally runs an interval loop
 (floored at 30 s) — that alone also advertises the token. Retention:
 `RESTACT_CHECKPOINT_KEEP` newest snapshots (default 8). Snapshots survive `POST /admin/reset`.
+A checkpoint and a reset never overlap: one that finds the other running (or another checkpoint) is
+refused `409` and never queued, and an interval tick that finds the lock held is skipped. The
+checkpoint request is exempt from `RESTACT_REQUEST_TIMEOUT_MS`.
 
 ```sh
-POST /admin/checkpoint         # → 200 {"checkpoint":true,"snapshot":"checkpoint-…","durationMs":…}
+POST /admin/checkpoint         # → 200 {"checkpoint":true,"snapshot":"checkpoint-…","durationMs":…}; 409 `conflict` while a reset or another checkpoint runs
 ```

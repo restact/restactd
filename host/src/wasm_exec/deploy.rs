@@ -545,11 +545,6 @@ impl WasmtimeExecutor {
         Ok(DeployInfo { sha256, imports, validate_fuel: 0 })
     }
 
-    /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
-    /// source is stored as-is (content-addressed) and bound to the shared
-    /// interpreter runtime registered for its media type — there is NO per-upload
-    /// compilation. At invoke time the host frames the source ahead of the
-    /// request input and runs it through that runner.
     /// Run the shared runner component (by content hash) with a framed payload
     /// under default limits, no object data and no granted capabilities — used to
     /// compile-only-validate a source upload (ADR-0024). Validate mode never runs
@@ -600,6 +595,11 @@ impl WasmtimeExecutor {
         (r, consumed)
     }
 
+    /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
+    /// source is stored as-is (content-addressed) and bound to the shared
+    /// interpreter runtime registered for its media type — there is NO per-upload
+    /// compilation. At invoke time the host frames the source ahead of the
+    /// request input and runs it through that runner.
     pub fn deploy_source(
         &self,
         route: &str,
