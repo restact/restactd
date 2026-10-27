@@ -412,7 +412,7 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python
 	./plugins/tools/lint-skills.sh
 
 .PHONY: plugins-e2e
-plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
+plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
 ##@ Docs

@@ -50,15 +50,23 @@ it carries no request/response schemas. Once you have it:
 Only fall back to hand-probing (`OPTIONS`, a speculative `GET`) for whatever
 neither document answers.
 
+> **The `restact` CLI.** The commands below use `restact`, the REST:ACT command
+> line. Point it at a server with `--url <base-url>` or `RESTACT_URL`, and give
+> it a token in `RESTACT_TOKEN` (never on the command line). If `restact` is not
+> on `PATH`, install it with `cargo install --git
+> https://github.com/stackumi/restactd restact`; the plugin's MCP bootstrap
+> caches the same binary under `~/.cache/restact/restact/`.
+
 ## Workflow
 
-1. **Discover**: `scripts/discover.sh <base-url>` — prints version, consistency,
-   objectBinding, features, accepted source languages, and deployed verbs.
+1. **Discover**: `restact discover --url <base-url>` — prints version, consistency,
+   objectBinding, features, accepted source languages, and deployed verbs
+   (`--raw` prints the discovery document itself).
    Structure and every feature token: `references/discovery.md`.
 2. **Authenticate if needed**: anonymous reads usually work; once a server has
    auth configured, anonymous *mutations* are `401`. Use the
-   `restact-auth-tokens` skill (script at
-   `../restact-auth-tokens/scripts/mint-hs256-token.sh`).
+   `restact-auth-tokens` skill (`restactd token mint` mints one when you
+   hold the server's secret).
 3. **Act**: invoke verbs (below), manage object data (`restact-data-plane`
    skill), publish verbs (`restact-publish-verbs` skill), automate
    (`restact-schedules-events` skill).
@@ -68,16 +76,18 @@ neither document answers.
 
 ## Invoking verbs
 
-Prefer the wrapper — it handles the sharp edges (brace encoding, method-by-kind,
-input placement, problem+json decoding):
+Prefer `restact call` — it handles the sharp edges (brace encoding, the method
+taken from discovery, input placement, problem+json decoding). A function is a
+`GET`, an action a `POST`; `--get` / `--post` override that:
 
 ```sh
-scripts/invoke.sh <base-url> docs:wordCount --input 'some text'          # function (GET)
-scripts/invoke.sh <base-url> demo:run --post --input 'echo hi'          # action (POST)
-scripts/invoke.sh <base-url> notes:publish --post --idempotency-key k1  # retry-safe
+restact call docs:wordCount --query input='some text'      # function (GET)
+restact call demo:run --input 'echo hi'                    # action (POST)
+restact call notes:publish --idempotency-key k1            # retry-safe
+restact call docs:render --accept text/html -o out.html    # pick the Accept type, save the body
 ```
 
-Raw curl equivalents (when you need something the wrapper doesn't cover):
+Raw curl equivalents (when you need something `restact call` doesn't cover):
 
 ```sh
 curl -gsS -X GET  --data-binary 'input' "$BASE/v1/docs:wordCount"    # body input
