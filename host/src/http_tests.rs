@@ -17351,6 +17351,71 @@ async fn delivery_tracks_revocation_and_regrant() {
     assert_eq!(rg_n(&st, "bobw", &bob).await, 2);
 }
 
+/// A coordinator that records every `claim_subscription_fire` call and otherwise defers to the in-process
+/// one.
+struct ClaimRecorder {
+    inner: crate::coordinator::InProcessCoordinator,
+    claims: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl crate::coordinator::Coordinator for ClaimRecorder {
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn with_locks(
+        &self,
+        keys: &[&str],
+        body: &mut dyn FnMut() -> Result<(), crate::wasm_exec::InvokeError>,
+    ) -> Result<(), crate::wasm_exec::InvokeError> {
+        self.inner.with_locks(keys, body)
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+        self.inner.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.claims.lock().unwrap().push((id.to_string(), seq));
+        self.inner.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
+}
+
+/// A delivery the read gate skips still takes the subscription's claim, with that subscription's id and the
+/// event's seq: the claim is what makes the skip final on a cluster (a peer that evaluates the event later
+/// cannot deliver it). No invocation happens.
+/// Kills: the skip path's claim removed.
+#[tokio::test]
+async fn subscription_skip_takes_the_claim() {
+    let Some(st) = rg_state(false) else { return };
+    let rec = Arc::new(ClaimRecorder { inner: crate::coordinator::InProcessCoordinator::new(Arc::new(MemStore::new())), claims: Default::default() });
+    let st = {
+        let mut s = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        s.coordinator = rec.clone();
+        Arc::new(s)
+    };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", Some("onChange")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string();
+    // Bob can no longer read the topic.
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    assert!(rec.claims.lock().unwrap().is_empty(), "control: nothing has claimed yet");
+    let fired = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 41)).await;
+    assert_eq!(fired, 0, "the read gate skips the delivery");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
+    assert_eq!(
+        *rec.claims.lock().unwrap(),
+        vec![(id, 41)],
+        "the skip took exactly one claim: that subscription, that event"
+    );
+}
+
 /// D3: anchor-policy changes and a descendant's own policy are re-resolved at
 /// each delivery.
 #[tokio::test]

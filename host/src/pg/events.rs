@@ -1041,31 +1041,362 @@ mod tests {
         .await;
     }
 
-    /// The leader prune no longer deletes event_log, and drops `subscription_fires` markers at `trimmed_to`
-    /// exactly (the event is gone), keeping those above it.
-    /// Kills: `<` for `<=`; the old `max(seq) - cap` rule; the prune still trimming event_log.
+    // ---- restact#683: one claim cursor per subscription ---------------------------------------------------
+
+    fn sub_rec(id: &str, topic: &str) -> crate::store::RegistrationRecord {
+        crate::store::RegistrationRecord {
+            id: id.into(),
+            kind: "subscription".into(),
+            owner: "alice".into(),
+            target: "root:act".into(),
+            interval_seconds: None,
+            topic: Some(topic.into()),
+            event: None,
+            created_at_unix: 1_700_000_000,
+            last_fired_unix: 0,
+            grant: None,
+        }
+    }
+
+    fn claim(pg: &crate::pg::PgBackends, id: &str, seq: u64) -> bool {
+        pg.coordinator.claim_subscription_fire(id, seq)
+    }
+
+    async fn reg_rows(c: &mut sqlx::PgConnection) -> Vec<(String, String, i64)> {
+        sqlx::query_as("SELECT id, record::text, last_fired_unix FROM registrations ORDER BY id").fetch_all(c).await.expect("rows")
+    }
+
+    /// The subscription's claim cursor, or `None` when it has no row.
+    async fn cursor(c: &mut sqlx::PgConnection, id: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT seq FROM subscription_cursors WHERE sub_id = $1")
+            .bind(id)
+            .fetch_optional(c)
+            .await
+            .expect("subscription_cursors must exist")
+    }
+
+    async fn count_cursors(c: &mut sqlx::PgConnection) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM subscription_cursors").fetch_one(c).await.expect("subscription_cursors must exist")
+    }
+
+    async fn table_exists(c: &mut sqlx::PgConnection, name: &str) -> bool {
+        let r: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text").bind(name).fetch_one(c).await.expect("to_regclass");
+        r.is_some()
+    }
+
+    fn big_bounds() -> EventLogBounds {
+        bounds(1 << 30, 100_000)
+    }
+
+    /// A claim advances the subscription's one cursor: it wins only when the cursor was below the event's seq,
+    /// so a seq at or below the cursor loses, and the state is one row per subscription.
+    /// Kills: `<` for `<=`; the `seq <` predicate dropped (a lower seq wins); per-pair rows (an earlier seq
+    /// still wins, the count is 4); one cursor shared by every subscription; a missing `sub_id` filter.
     #[tokio::test(flavor = "multi_thread")]
-    async fn pg_prune_tick_drops_fire_markers_at_trimmed_to() {
+    async fn pg_subscription_claim_advances_one_cursor() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            pg.store.put_registration(&sub_rec("s683a", "pgev/c1")).expect("put S1");
+            pg.store.put_registration(&sub_rec("s683b", "pgev/c1")).expect("put S2");
+            assert!(claim(&pg, "s683a", 10), "the first claim above the cursor wins");
+            assert!(!claim(&pg, "s683a", 10), "the same event is never claimed twice");
+            assert!(!claim(&pg, "s683a", 5), "an earlier event loses once a later one is decided");
+            assert!(claim(&pg, "s683a", 11), "a later event wins");
+            assert!(claim(&pg, "s683b", 5), "another subscription's cursor is its own");
+            assert_eq!(cursor(&mut c, "s683a").await, Some(11));
+            assert_eq!(cursor(&mut c, "s683b").await, Some(5));
+            assert_eq!(count_cursors(&mut c).await, 2);
+        })
+        .await;
+    }
+
+    /// Sixteen claimers on two nodes race for each seq: exactly one wins every seq, and the cursor ends at the
+    /// highest.
+    /// Kills: a read-then-write claim in two statements; a node-local cache; an error path that returns true.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_subscription_claim_has_one_winner_across_two_nodes() {
+        const ROUNDS: usize = 200;
+        scratch(|url| async move {
+            let (a, b) = (node(&url, big_bounds()), node(&url, big_bounds()));
+            a.store.put_registration(&sub_rec("s683w", "pgev/c2")).expect("put");
+            let coords: Vec<_> = (0..16).map(|i| if i % 2 == 0 { a.coordinator.clone() } else { b.coordinator.clone() }).collect();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let wins: Vec<Vec<bool>> = tokio::task::spawn_blocking(move || {
+                let hs: Vec<_> = coords
+                    .into_iter()
+                    .map(|co| {
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || {
+                            (1..=ROUNDS)
+                                .map(|seq| {
+                                    barrier.wait();
+                                    co.claim_subscription_fire("s683w", seq as u64)
+                                })
+                                .collect::<Vec<bool>>()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("claimer")).collect()
+            })
+            .await
+            .expect("claimers");
+            for seq in 0..ROUNDS {
+                let n = wins.iter().filter(|w| w[seq]).count();
+                assert_eq!(n, 1, "seq {} was won {n} times", seq + 1);
+            }
+            let mut c = conn(&url).await;
+            assert_eq!(cursor(&mut c, "s683w").await, Some(ROUNDS as i64), "the cursor ends at the highest decided seq");
+        })
+        .await;
+    }
+
+    /// A claim for a subscription that has been deleted loses and leaves no row behind; a claim for a schedule's
+    /// id never wins and never touches the schedule.
+    /// Kills: an upsert with no join to `registrations`; no `ON DELETE CASCADE`; the `kind` filter dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_subscription_claim_refuses_after_the_subscription_is_deleted() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            pg.store.put_registration(&sub_rec("s683d", "pgev/c3")).expect("put");
+            assert!(claim(&pg, "s683d", 1));
+            pg.store.delete_registration("s683d").expect("delete");
+            assert_eq!(cursor(&mut c, "s683d").await, None, "the cursor goes with its subscription");
+            assert!(!claim(&pg, "s683d", 2), "a deleted subscription's claim loses");
+            assert_eq!(cursor(&mut c, "s683d").await, None, "and leaves no row");
+            if table_exists(&mut c, "subscription_fires").await {
+                let n: i64 = sqlx::query_scalar("SELECT count(*) FROM subscription_fires WHERE sub_id = 's683d'")
+                    .fetch_one(&mut c)
+                    .await
+                    .expect("fires");
+                assert_eq!(n, 0, "no marker either");
+            }
+
+            let sched = crate::store::RegistrationRecord {
+                id: "sch683".into(),
+                kind: "schedule".into(),
+                owner: "alice".into(),
+                target: "root:act".into(),
+                interval_seconds: Some(60),
+                topic: None,
+                event: None,
+                created_at_unix: 1_700_000_000,
+                last_fired_unix: 1_700_000_000,
+                grant: None,
+            };
+            pg.store.put_registration(&sched).expect("put schedule");
+            let before: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
+                .fetch_one(&mut c)
+                .await
+                .expect("schedule row");
+            assert!(!claim(&pg, "sch683", 1), "a schedule is not a subscription");
+            assert_eq!(cursor(&mut c, "sch683").await, None, "no cursor for a schedule");
+            let after: (String, i64) = sqlx::query_as("SELECT record::text, last_fired_unix FROM registrations WHERE id = 'sch683'")
+                .fetch_one(&mut c)
+                .await
+                .expect("schedule row");
+            assert_eq!(before, after, "the schedule row is unchanged");
+        })
+        .await;
+    }
+
+    /// A new subscription's cursor starts at the log head: an event published before it was registered never
+    /// wins a claim, one published after does.
+    /// Kills: a cursor initialised at 0; at `min(seq)` or `trimmed_to`; no cursor row at registration.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_subscription_cursor_starts_at_the_log_head() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let t = &pg.event_transport;
+            let _a = t.publish("pgev/c4", "a", "{}");
+            let b = t.publish("pgev/c4", "b", "{}");
+            let cc = t.publish("pgev/c4", "c", "{}");
+            pg.store.put_registration(&sub_rec("s683h", "pgev/c4")).expect("put");
+            let mut c = conn(&url).await;
+            assert_eq!(cursor(&mut c, "s683h").await, Some(cc as i64), "the cursor is created with the registration, at the head");
+            assert!(!claim(&pg, "s683h", cc), "the newest event before registration loses");
+            assert!(!claim(&pg, "s683h", b), "an older one loses");
+            let d = t.publish("pgev/c4", "d", "{}");
+            assert!(claim(&pg, "s683h", d), "an event published after the registration wins");
+        })
+        .await;
+    }
+
+    /// Re-putting a subscription (a changed field) keeps its cursor exactly where it was.
+    /// Kills: the cursor reset to 0 on conflict (d wins again); reset to the head (e loses).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_registration_rewrite_keeps_the_cursor() {
+        with_scratch_db(big_bounds(), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let a = t.publish("pgev/c5", "a", "{}");
+            pg.store.put_registration(&sub_rec("s683r", "pgev/c5")).expect("put");
+            let d = t.publish("pgev/c5", "d", "{}");
+            assert!(claim(&pg, "s683r", d));
+            let e = t.publish("pgev/c5", "e", "{}");
+            let mut changed = sub_rec("s683r", "pgev/c5");
+            changed.target = "root:other".into();
+            pg.store.put_registration(&changed).expect("re-put");
+            assert!(!claim(&pg, "s683r", d), "the decided event stays decided after a rewrite");
+            assert!(!claim(&pg, "s683r", a), "an event from before the registration stays refused after a rewrite");
+            assert!(claim(&pg, "s683r", e), "the undecided later event is still claimable after a rewrite");
+        })
+        .await;
+    }
+
+    /// Claims, deliveries and skips alike, never change the stored registration: the cursor is not part of the
+    /// record the registrant can read. (Green today: a guard.)
+    /// Kills: a cursor kept in `record` or `last_fired_unix`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_subscription_claim_leaves_the_registration_unchanged() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            pg.store.put_registration(&sub_rec("s683g", "pgev/c6")).expect("put");
+            let before = reg_rows(&mut c).await;
+            let recs_before = serde_json::to_string(&pg.store.registrations().expect("registrations")).expect("json");
+            for seq in 1..=50u64 {
+                claim(&pg, "s683g", seq);
+            }
+            assert_eq!(reg_rows(&mut c).await, before, "the stored row is byte-identical");
+            assert_eq!(serde_json::to_string(&pg.store.registrations().expect("registrations")).expect("json"), recs_before);
+        })
+        .await;
+    }
+
+    /// The claim state does not grow with events: one row per subscription however many claims, and the old
+    /// per-event table is gone.
+    /// Kills: per-event rows kept beside the cursor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_claims_add_no_rows() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            for i in 0..4 {
+                pg.store.put_registration(&sub_rec(&format!("s683n{i}"), "pgev/c7")).expect("put");
+            }
+            for i in 0..4 {
+                for seq in 1..=500u64 {
+                    claim(&pg, &format!("s683n{i}"), seq);
+                }
+            }
+            assert_eq!(count_cursors(&mut c).await, 4);
+            assert!(!table_exists(&mut c, "subscription_fires").await, "the per-event marker table is gone");
+        })
+        .await;
+    }
+
+    /// The leader prune leaves the cursors alone even when `trimmed_to` is far above them, and logs no failure
+    /// (it no longer names the dropped table). It leaves `event_log` alone too.
+    /// Kills: a leftover DELETE on the dropped table (a logged failure); a prune keyed on `trimmed_to` that
+    /// deletes cursors (retained events would fire again).
+    #[tokio::test(flavor = "current_thread")]
+    async fn pg_prune_tick_leaves_subscription_cursors() {
+        use tracing_subscriber::layer::SubscriberExt as _;
         with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
             let mut c = conn(&url).await;
-            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/p", &format!("e{i}"), "{}")).collect();
-            let tt = ledger(&mut c).await.trimmed_to;
-            assert_eq!(tt as u64, seqs[2], "the fixture trimmed three events");
-            for ev in [tt - 1, tt, tt + 1, seqs[5] as i64] {
-                sqlx::query("INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ('s669', $1, 0)")
-                    .bind(ev)
+            pg.store.put_registration(&sub_rec("s683p", "pgev/c8")).expect("put");
+            assert!(claim(&pg, "s683p", 1));
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/c8", &format!("e{i}"), "{}")).collect();
+            assert!(ledger(&mut c).await.trimmed_to as u64 >= seqs[2], "the fixture trimmed past the cursor");
+            let before = retained_seqs(&mut c).await;
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            {
+                let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+                crate::pg::prune_tick(&mut c, 0).await;
+            }
+            assert_eq!(cursor(&mut c, "s683p").await, Some(1), "the prune leaves the cursor");
+            assert!(!layer.all_text().contains(crate::telemetry::facade::LOG_PG_PRUNE), "the prune logged a failure: {}", layer.all_text());
+            assert_eq!(retained_seqs(&mut c).await, before, "the prune leaves event_log alone");
+        })
+        .await;
+    }
+
+    /// An operator reset removes every registration and every cursor; a registration made afterwards starts at
+    /// the head of the (surviving) sequence.
+    /// Kills: the cursor table missing from the TRUNCATE (a foreign-key error); an init that ignores the head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_wipe_resets_subscription_cursors() {
+        with_scratch_db(big_bounds(), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            pg.store.put_registration(&sub_rec("s683x", "pgev/c9")).expect("put");
+            t.publish("pgev/c9", "a", "{}");
+            assert!(claim(&pg, "s683x", 99));
+            pg.store.wipe_all().expect("wipe_all must succeed with the cursor table present");
+            assert!(pg.store.registrations().expect("registrations").is_empty());
+            assert_eq!(count_cursors(&mut c).await, 0, "no cursor outlives the reset");
+            // Publish first so the head is non-trivial: after a wipe the log is empty, and a head of 0 would not tell a cursor at the head from one at 0.
+            let x = t.publish("pgev/c9", "x", "{}");
+            pg.store.put_registration(&sub_rec("s683y", "pgev/c9")).expect("put again");
+            assert_eq!(cursor(&mut c, "s683y").await, Some(x as i64), "a new registration starts at the head");
+            assert!(!claim(&pg, "s683y", x), "the event before it loses");
+            let y = t.publish("pgev/c9", "y", "{}");
+            assert!(claim(&pg, "s683y", y), "the next one wins");
+        })
+        .await;
+    }
+
+    /// Migration 0011 replaces the per-event markers with cursors and starts every existing subscription at the
+    /// log head, never at 0 or at its highest marker; a schedule gets none.
+    /// Kills: an init of 0 or `max(ev_seq)`; a cursor for a schedule; the marker table left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_migration_0011_starts_existing_subscriptions_at_the_log_head() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            crate::pg::MIGRATOR.run_to(10, &mut c).await.expect("migrate through 0010");
+            for (id, kind) in [("s683m", "subscription"), ("sch683m", "schedule")] {
+                sqlx::query("INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) VALUES ($1, $2::jsonb, $3, NULL, 0)")
+                    .bind(id)
+                    .bind(format!(r#"{{"id":"{id}","kind":"{kind}","owner":"alice","target":"root:act","topic":"t"}}"#))
+                    .bind(kind)
                     .execute(&mut c)
                     .await
-                    .expect("marker");
+                    .expect("seed registration");
             }
-            let before = retained_seqs(&mut c).await;
-            crate::pg::prune_tick(&mut c, 0).await;
-            let left: Vec<i64> = sqlx::query_scalar("SELECT ev_seq FROM subscription_fires WHERE sub_id = 's669' ORDER BY ev_seq")
-                .fetch_all(&mut c)
+            sqlx::query("INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ('s683m', 2, 0)").execute(&mut c).await.expect("marker");
+            let mut head = 0i64;
+            for i in 0..5 {
+                let topic = "pgev/c10";
+                head = sqlx::query_scalar(
+                    "SELECT restact_event_append($1, $2, '{}', 0, $3, sha256(convert_to($1, 'UTF8')), 1073741824, 100000)",
+                )
+                .bind(topic)
+                .bind(format!("e{i}"))
+                .bind(charge(topic, &format!("e{i}"), "{}"))
+                .fetch_one(&mut c)
                 .await
-                .expect("markers");
-            assert_eq!(left, vec![tt + 1, seqs[5] as i64], "markers at or below trimmed_to go, the rest stay");
-            assert_eq!(retained_seqs(&mut c).await, before, "the prune leaves event_log alone");
+                .expect("append");
+            }
+            assert!(head > 2, "fixture: the head is above the marker");
+            crate::pg::MIGRATOR.run(&mut c).await.expect("migrate to the latest");
+            assert!(!table_exists(&mut c, "subscription_fires").await, "the marker table is dropped");
+            assert_eq!(cursor(&mut c, "s683m").await, Some(head), "an existing subscription starts at the log head");
+            assert_eq!(cursor(&mut c, "sch683m").await, None, "a schedule gets no cursor");
+            assert_eq!(count_cursors(&mut c).await, 1);
+        })
+        .await;
+    }
+
+    /// A node's local bus sees only events committed after the node connected; its tap yields nothing older,
+    /// while cross-node replay still serves the whole log.
+    /// Kills: the listener starting at 0; at head-1 (e2 appears); at head+1 (e3 is missed); the head read when
+    /// the listener spawns instead of when the node connected (e3 is lost); a change that also moves replay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_listener_starts_at_the_log_head() {
+        scratch(|url| async move {
+            let a = node(&url, big_bounds());
+            let topic = "pgev/c11";
+            let e1 = a.event_transport.publish(topic, "e1", "{}");
+            let e2 = a.event_transport.publish(topic, "e2", "{}");
+            let b = node(&url, big_bounds());
+            let bus = Arc::new(EventBus::new());
+            bus.set_transport(b.event_transport.clone());
+            let mut tap = bus.tap_subscribe();
+            let e3 = a.event_transport.publish(topic, "e3", "{}");
+            b.event_transport.spawn_listener(bus.clone());
+            let e4 = a.event_transport.publish(topic, "e4", "{}");
+            let (gap, seen) = drain(&mut tap, e4).await;
+            assert!(!gap, "no gap was signalled");
+            assert_eq!(seen, vec![e3, e4], "the tap yields what committed after the node connected, and nothing older");
+            let (rows, _rx, missed) = bus.subscribe_with_gap(topic, 0);
+            assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e1, e2, e3, e4], "replay still comes from event_log");
+            assert_eq!(missed, 0);
         })
         .await;
     }
