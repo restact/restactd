@@ -745,8 +745,11 @@ impl Store for PgStore {
             .map_err(to_io)?;
             if kind == "subscription" {
                 sqlx::query(
-                    "INSERT INTO subscription_cursors (sub_id, seq) \
-                     SELECT $1, COALESCE(max(seq), 0) FROM event_log ON CONFLICT (sub_id) DO NOTHING",
+                    concat!(
+                        "INSERT INTO subscription_cursors (sub_id, seq) SELECT $1, ",
+                        log_head_sql!(),
+                        " ON CONFLICT (sub_id) DO NOTHING"
+                    ),
                 )
                 .bind(&id)
                 .execute(&mut *tx)

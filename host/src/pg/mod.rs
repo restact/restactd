@@ -22,6 +22,14 @@
 //! thread — because it never calls `block_on` on the current thread, which would
 //! panic inside an async context.
 
+/// The SQL expression for the event log's head: the newest retained seq, or the ledger's `trimmed_to` when that
+/// is higher (an empty log after a reset or a full trim). Every place that starts at the head uses this one text.
+macro_rules! log_head_sql {
+    () => {
+        "GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), (SELECT trimmed_to FROM event_log_ledger))"
+    };
+}
+
 mod coordinator;
 mod events;
 mod shared;
@@ -289,7 +297,7 @@ fn connect_inner(url: &str, object_cap: Option<u64>, bounds: EventLogBounds) -> 
     let head = {
         let pool = backend.pool();
         backend.block(async move {
-            sqlx::query_scalar::<_, i64>("SELECT COALESCE(max(seq), 0) FROM event_log")
+            sqlx::query_scalar::<_, i64>(concat!("SELECT ", log_head_sql!()))
                 .fetch_one(&pool)
                 .await
                 .map_err(to_io)

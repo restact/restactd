@@ -160,7 +160,42 @@ impl Coordinator for PgCoordinator {
         let r: io::Result<bool> = self.backend.block(async move {
             // Advance the subscription's cursor: the node whose statement moves it past `seq` wins, so one
             // node decides each (subscription, event) and an event at or below the cursor is never decided
-            // again. The insert arm only runs when a live subscription has no cursor row.
+            // again.
+            //
+            // Lock order against the reset's TRUNCATE, which locks `registrations` and then
+            // `subscription_cursors`. The hot path (the UPDATE and the presence check) touches
+            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first and cannot form a
+            // cycle. The insert arm, which runs only when a live subscription has no cursor row, reads
+            // `registrations` FIRST in its own transaction and writes the cursor after, the same order as
+            // TRUNCATE, so it cannot form one either.
+            let won: Option<String> = sqlx::query_scalar(
+                "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = $1 AND seq < $2 RETURNING sub_id",
+            )
+            .bind(&sub)
+            .bind(seq)
+            .fetch_optional(&pool)
+            .await
+            .map_err(to_io)?;
+            if won.is_some() {
+                return Ok(true);
+            }
+            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
+                .bind(&sub)
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+            if present {
+                return Ok(false); // the cursor is already at or past `seq`
+            }
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let live: Option<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
+                .bind(&sub)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            if live.is_none() {
+                return Ok(false);
+            }
             let won: Option<String> = sqlx::query_scalar(
                 "INSERT INTO subscription_cursors (sub_id, seq) \
                  SELECT r.id, $2 FROM registrations r WHERE r.id = $1 AND r.kind = 'subscription' \
@@ -169,9 +204,10 @@ impl Coordinator for PgCoordinator {
             )
             .bind(&sub)
             .bind(seq)
-            .fetch_optional(&pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             Ok(won.is_some())
         });
         r.unwrap_or_else(|e| {

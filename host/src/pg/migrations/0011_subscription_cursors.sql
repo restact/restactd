@@ -8,4 +8,5 @@ CREATE TABLE subscription_cursors (
 ) WITH (fillfactor = 50);
 -- An existing subscription starts at the log head, as a new registration does.
 INSERT INTO subscription_cursors (sub_id, seq)
-SELECT id, (SELECT COALESCE(max(seq), 0) FROM event_log) FROM registrations WHERE kind = 'subscription';
+SELECT id, GREATEST(COALESCE((SELECT max(seq) FROM event_log), 0), (SELECT trimmed_to FROM event_log_ledger))
+FROM registrations WHERE kind = 'subscription';
