@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard (restactd#589, CLI design 3.8): the host and the `restact` client crate read disjoint
+"""Guard (restactd#589, ADR-0128 D2): the host and the `restact` client crate read disjoint
 RESTACT_* environment names, and the host reads nothing in the bridge's RESTACT_MCP_* namespace
 (the exact name RESTACT_MCP, ADR-0093, is the one allowed host name).
 

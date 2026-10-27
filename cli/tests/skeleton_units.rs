@@ -1,6 +1,6 @@
 //! restact#486 (T6): unit tests for the CLI skeleton's pure logic: config parsing, target and
 //! token precedence, the plaintext and credentials-file refusals, exit-code mapping and output
-//! sanitizing. Design: oss-readiness cli.md sections 3.2 to 3.5, 3.7.
+//! sanitizing. Design: ADR-0128 D3 to D5, docs/cli.md.
 //!
 //! These tests do not compile until the implementer exposes the skeleton's modules from the
 //! library, `#[doc(hidden)] pub mod config; pub mod exit; pub mod output;` in `cli/src/lib.rs`,

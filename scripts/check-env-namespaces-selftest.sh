@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test of check-env-namespaces.py (restactd#589, CLI design 3.8): a clean tree passes; each defect
+# Self-test of check-env-namespaces.py (restactd#589, ADR-0128 D2): a clean tree passes; each defect
 # fires and names the offending variable.
 #
 # Interface the gate must keep: `python3 scripts/check-env-namespaces.py [REPO_ROOT]` reads the

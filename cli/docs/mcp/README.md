@@ -221,13 +221,15 @@ one-time local setup cost, not a per-push one.
 
 **Other**
 
-- `RESTACT_MCP_ALLOW_DEPLOY` — set `false`/`0` to hide `deploy_verb`/`delete_verb` and serve a
+The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`) take `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`, in any case. Any other value stops the bridge at startup with exit 2, naming the variable. Unset (or, for these four, empty) keeps the default.
+
+- `RESTACT_MCP_ALLOW_DEPLOY` — set `0`/`false`/`off`/`no` to hide `deploy_verb`/`delete_verb` and serve a
   read/invoke-only bridge.
-- `RESTACT_MCP_ALLOW_DATA_WRITES` — set `false`/`0` to hide `put_object`/`delete_object` (the two
+- `RESTACT_MCP_ALLOW_DATA_WRITES` — set `0`/`false`/`off`/`no` to hide `put_object`/`delete_object` (the two
   data-plane WRITE built-in tools; M7) — `list_objects`/`get_object` (reads) are never gated by
   this. Independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator can disable one without the other.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` — **default closed** (M9, DESIGN.md
-  D22): `1`/`true` opens them. Verb admin lists `set_verb_policy`/`set_verb_props` and adds
+  D22): `1`/`true`/`on`/`yes` opens them. Verb admin lists `set_verb_policy`/`set_verb_props` and adds
   `runs_as`/`invoker`/`exec` to `deploy_verb`'s schema; registrations lists `create_schedule`/
   `create_subscription`/`delete_registration` (when the host advertises the feature). A gated
   call is refused with `invalid_params` even if the tool was never listed.

@@ -1,5 +1,5 @@
 //! The `restact` config and credentials files, target and token resolution, and the local
-//! checks that run before any request leaves the machine (design: oss-readiness cli.md 3.2, 3.3).
+//! checks that run before any request leaves the machine (ADR-0128 D3).
 //!
 //! Two files live in one directory. `config.toml` holds the contexts (name, URL, whether
 //! plaintext HTTP is allowed). `credentials.toml` holds one token per context and must be

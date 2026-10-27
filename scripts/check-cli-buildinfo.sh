@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guard: cli/build/buildinfo.rs is a byte-identical copy of host/build/buildinfo.rs (the
 # --version grammar, commit capture and the dev/release rule live in one text, copied so each
-# package ships its own build script). Design: oss-readiness cli.md 8, T6 (restact#486).
+# package ships its own build script). Design: ADR-0128 D1 (restact#486).
 # Run via `make check-cli-buildinfo`. Exits non-zero on drift or when the copy is missing.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -38,7 +38,7 @@ sent, what a script can rely on from the exit status, and where a user keeps nam
 The package is `restact`, at `cli/`, and a workspace member. It holds:
 
 - a library, the client core: `HostClient`, the discovery types, the protocol half of problem parsing and
-  route building, and `kind_for_route`. It has no MCP dependency, and its request-capturing mock host is
+  route building, and `resolve_route_kind`. It has no MCP dependency, and its request-capturing mock host is
   behind the `testing` feature.
 - the `restact` binary, whose commands are listed in [`docs/cli.md`](../../docs/cli.md);
 - the bridge, in `cli/src/mcp/` behind the cargo feature `mcp` (on by default), run as `restact mcp`.
@@ -67,7 +67,7 @@ The client variables are tabulated in `docs/cli.md`, not in `docs/configuration.
 reference. `make check-env-namespaces` (in `STATIC_GATES`, with a self-test) enforces the rule: it collects the
 `RESTACT_*` names that appear as whole string literals in `host/src` and in `cli/`, and fails on any name
 both read and on any `RESTACT_MCP_*` name the host reads, except the exact name `RESTACT_MCP`
-(ADR-0093). A name in a comment or inside a longer string is prose and does not count.
+(ADR-0093). A name in a line comment (a line starting `//`) or inside a longer string is prose and does not count.
 
 ### D3. Tokens
 
@@ -222,5 +222,5 @@ percent-encoded once.
 ## References
 
 restact#486, restact#376, restact#589, restact#640. The plaintext rule for `RESTACT_MCP_HOST_URL` and
-`RESTACT_MCP_HOSTS` (D3) is implemented in `cli/src/mcp/config.rs`. ADR-0093, ADR-0122, ADR-0124, ADR-0125. [`docs/cli.md`](../../docs/cli.md),
+`RESTACT_MCP_HOSTS` (D3) is implemented in `check_plaintext_targets` (`cli/src/mcp/mod.rs`; a context-supplied target is checked in `cli/src/mcp/target.rs`). ADR-0093, ADR-0122, ADR-0124, ADR-0125. [`docs/cli.md`](../../docs/cli.md),
 [`cli/docs/mcp/README.md`](../../cli/docs/mcp/README.md), [`cli/CLAUDE.md`](../../cli/CLAUDE.md).

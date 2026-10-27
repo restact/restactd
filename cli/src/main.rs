@@ -1,6 +1,6 @@
 //! `restact`, the REST:ACT command line: context commands, `discover`, the deploy, call, ls, get, put and rm commands,
 //! and history, rollback, events tail and admin;
-//! the grammar is in oss-readiness cli.md 3.1.
+//! the grammar is in docs/cli.md.
 //!
 //! clap never prints or exits by itself here: help, version and usage errors are rendered
 //! explicitly so stdout and stderr stay predictable.
