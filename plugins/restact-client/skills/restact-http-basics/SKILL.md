@@ -73,7 +73,7 @@ input placement, problem+json decoding):
 
 ```sh
 scripts/invoke.sh <base-url> docs:wordCount --input 'some text'          # function (GET)
-scripts/invoke.sh <base-url> demo:run --post --input 'echo hi'          # action (POST)
+scripts/invoke.sh <base-url> demo:run --post --input 'echo hi'          # action (POST); demo:run exists only on a host started with RESTACT_EXAMPLES=1
 scripts/invoke.sh <base-url> notes:publish --post --idempotency-key k1  # retry-safe
 ```
 

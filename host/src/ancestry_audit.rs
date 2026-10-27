@@ -11,7 +11,8 @@
 //! Items 1 and 3 are the ancestor-creation guard's (ADR-0118 D2): they are in scope only when the
 //! audit's own environment turns the guard on, and orphans only under a coupled binding mode (D3).
 //! Item 2 applies in every configuration. State that this host's own startup bootstrap writes,
-//! byte for byte, is listed as `host-bootstrap` and not counted.
+//! byte for byte, is listed as `host-bootstrap` and not counted, and so is an exact bootstrap
+//! ancestor whose only foreign descendants are instances of a bootstrap action's binding (ADR-0132).
 //!
 //! Nothing here writes to the store. Every stored string is escaped with [`escape_field`] before
 //! it is printed; the text this module writes itself is not. Lines go to `out` as they are
@@ -69,6 +70,8 @@ pub(crate) struct Claim {
     /// The first item (the ancestor, else a descendant) that is not what bootstrap writes, named
     /// when some other member of the claim is.
     pub mismatch: Option<String>,
+    /// Foreign descendants that are callers' instances of a bootstrap action's binding.
+    pub instances: usize,
 }
 
 impl Claim {
@@ -126,7 +129,9 @@ impl Claim {
         if self.verbs > 0 {
             l.push_str(&format!(", hosts {} verbs", self.verbs));
         }
-        if self.class == Class::HostBootstrap {
+        if self.class == Class::HostBootstrap && self.instances > 0 {
+            l.push_str(&format!(", {} of the descendants are instances under the bootstrap object {a} (not counted)", self.instances));
+        } else if self.class == Class::HostBootstrap {
             l.push_str(", written by this host's bootstrap (not counted)");
         } else if self.exempt {
             l.push_str(", exempt (operator-owned, not counted)");
@@ -274,6 +279,14 @@ fn is_bootstrap_object(seeds: &Seeds, path: &str, attrs: &BTreeMap<String, Strin
     user == want.len()
 }
 
+/// Is `path` a direct child of `ancestor`, an object a bootstrap action verb is bound to
+/// (`counters/{id}:increment`), so that a caller's own instance of it is bootstrap's claim?
+fn is_bootstrap_instance(seeds: &Seeds, map: &HashMap<String, DeploymentRecord>, ancestor: &str, path: &str) -> bool {
+    // The bound verb must be stored exactly as bootstrap deploys it.
+    seeds.instances.get(ancestor).is_some_and(|routes| !routes.is_empty() && routes.iter().all(|r| is_bootstrap_verb(seeds, map, r)))
+        && path.strip_prefix(ancestor).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty() && !r.contains('/'))
+}
+
 /// Every stored deployment by canonical route, so a record stored under a non-canonical spelling
 /// of its route (`{name}` for `{id}`) is found by the registry's rendering of it.
 fn deployed(store: &dyn Store) -> io::Result<HashMap<String, DeploymentRecord>> {
@@ -330,8 +343,11 @@ pub(crate) fn audit(
             stray: Option<String>,
             /// Some descendant is what bootstrap writes.
             seeded: bool,
+            /// Foreign descendants that are instances of a bootstrap binding.
+            instances: usize,
         }
         let mut acc: BTreeMap<&str, Acc> = BTreeMap::new();
+        let bound = stored_map(&mut stored, store)?;
         for (path, row) in &rows {
             let mut end = 0;
             while let Some(i) = path[end..].find('/') {
@@ -345,6 +361,10 @@ pub(crate) fn audit(
                     e.owners.insert(row.owner.clone());
                     if row.bootstrap {
                         e.seeded = true;
+                    } else if is_bootstrap_instance(seeds, bound, ancestor, path) {
+                        e.instances += 1;
+                        // An instance of a bootstrap action's binding (`counters/alice1`): the claim
+                        // of an exact bootstrap ancestor is bootstrap's own (ADR-0132 D2).
                     } else if e.stray.is_none() {
                         e.stray = Some(path.to_string());
                     }
@@ -371,6 +391,7 @@ pub(crate) fn audit(
                 verbs: defs.iter().filter(|(_, anchor, _)| anchor == ancestor).count(),
                 exempt,
                 mismatch: if some_seeded { stray } else { None },
+                instances: e.instances,
             });
         }
         for c in &claims {
@@ -483,6 +504,7 @@ mod tests {
             verbs: 0,
             exempt,
             mismatch: None,
+            instances: 0,
         };
         assert!(claim(true).line().contains("exempt"));
         assert!(!claim(true).counted());

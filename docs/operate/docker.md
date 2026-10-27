@@ -67,7 +67,7 @@ List the public name your clients use and any in-network service name. `/healthz
 
 ### Configure with environment variables
 
-Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. The built-in website and playground are off by default; `make docker-run` turns them on with `RESTACT_BUILTIN_SITE=1`, which you should leave off in production.
+Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. The built-in website and playground are off by default; `make docker-run` turns them on with `RESTACT_BUILTIN_SITE=1` (plus `RESTACT_EXAMPLES=1` for the example content), which you should leave off in production. The image itself seeds no example content.
 
 `make docker-run` runs the image in the foreground on port `PORT` (default `127.0.0.1:8080`) with the volume `DATA_VOL`; `make docker-stop` removes the container.
 

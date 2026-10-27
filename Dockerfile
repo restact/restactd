@@ -10,6 +10,9 @@
 #              an operator opts in with `-e RESTACT_BUILTIN_SITE=1` (ADR-0106
 #              — the image does NOT set this itself; off is the binary's own
 #              default).
+#              The example content (demo verbs, JS/Python examples, docs
+#              objects, renderers) is off as well: set `-e RESTACT_EXAMPLES=1`
+#              to seed it (ADR-0132). The scripting runners register either way.
 #
 # The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
 # ON by default; `--build-arg WITH_JS=false` / `--build-arg WITH_PY=false`
@@ -136,7 +139,7 @@ COPY --from=builder /out/examples        /app/examples
 # (repo_doc SAFE list: spec, openapi, examples, conformance, wit, docs) — both
 # OFF by default (ADR-0106); an operator turns them on with
 # `-e RESTACT_BUILTIN_SITE=1`. Copied unconditionally: site/examples also
-# feeds the example-verb bootstrap in EVERY mode.
+# feeds the example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
 COPY --from=builder /src/site            /app/site
 COPY --from=builder /src/docs            /app/docs
 COPY --from=builder /src/spec            /app/spec
