@@ -110,7 +110,7 @@ A completion request names the connector path, an optional system prompt, a list
 
 ## Stability
 
-The package is `0.1.0` and is not frozen yet. It freezes at the first public release. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the release the declarations in `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) do not change, so components compiled then keep linking. A breaking change after release means a new package version.
+The package is `0.1.0` and is not frozen yet. It freezes at the first public release. Until then a change to any file under `wit/` needs the maintainer's approval, and a change to an existing declaration lands together with every component built against the package. After the release `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) is not edited at all, so components compiled then keep linking. New functions and interfaces still arrive in `0.1.0`, each behind its own feature token. A breaking change after release means a new package version.
 
 New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an existing interface. Adding an import never breaks an existing component, because the host binds the superset world.
 
