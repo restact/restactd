@@ -185,7 +185,10 @@ impl Coordinator for PgCoordinator {
                 .await
                 .map_err(to_io)?;
             if present {
-                return Ok(false); // the cursor is already at or past `seq`
+                // The cursor exists but the UPDATE didn't move it: either it is at or past `seq`,
+                // or a peer's insert arm created it between the UPDATE and this check. Either
+                // way this node doesn't take `seq`; the peer decides it when it reaches it.
+                return Ok(false);
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
             let live: Option<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
