@@ -1,22 +1,23 @@
 ---
-status: proposed
+status: accepted
 amends: [28, 44, 118]
 summary: >-
-  A principal may own at most RESTACT_QUOTA_OBJECTS stored objects (default 10000, off disables,
-  any other value refuses boot). Each store keeps an exact per-owner count in the lock or
-  transaction of the write it derives from and refuses a creation over the cap with 429 quota. The
-  object's $owner is charged, in runs_as=owner frames too. Not advertised.
+  RESTACT_QUOTA_OBJECTS caps the stored objects a principal owns (unset or off: no cap; a number
+  sets it; anything else refuses boot). Each store keeps an exact per-owner count in the lock or
+  transaction of the write it derives from, and a creation over the cap is refused with 429 quota.
+  The object's $owner is charged, in runs_as=owner frames too. Not advertised.
 ---
 # ADR-0129 — Per-principal object-count quota (restact#391)
 
-Proposed 2026-10-27. Driven by restact#391 and scoped by Chris's ruling of 2026-10-27: an object
-count, one environment variable, checked when an object is created, shipped before the open-source
-release. The byte ledger (restact#183) comes after the release. Not implemented.
+Accepted 2026-10-27 on Chris's rulings of that day. Driven by restact#391. The scope ruling: an
+object count, one environment variable, checked when an object is created, shipped before the
+open-source release; the byte ledger (restact#183) comes after the release. The design rulings:
+the count follows `$owner`, in `runs_as=owner` frames too (D1), and the cap is off by default
+(D6). Not implemented.
 
 Amends [ADR-0044](0044-runs-as-owner.md) §4 ("billing does not switch"): fuel and calls stay the
 real caller's, but an object created in a `runs_as=owner` frame counts against the verb's owner
-(D1). This changes the rule of an accepted ADR and needs Chris's approval before implementation.
-Also amends [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md) (the admission function runs the
+(D1). Chris approved this change to an accepted ADR's rule on 2026-10-27. Also amends [ADR-0118](0118-ancestor-claims-and-verb-shadowing.md) (the admission function runs the
 count check before the ancestry probe, D4) and [ADR-0028](0028-object-collection-listing.md) (the
 filesystem index is rewritten under a cross-process lock, D2).
 
@@ -32,7 +33,8 @@ Nothing bounds how many objects one principal creates. An object's attributes ar
 the store without limit, and so can the anonymous one, on an open host or through a public
 run-as-caller action on an authenticated host. Two ADR-0118 residuals grow with the same number:
 H3 (a planted descendant blocks its ancestor's creation) and H4b (the probe's latency grows with
-the creator's own rows; K = 10,000 rows bounds one probe).
+the creator's own rows; K = 10,000 rows bounds one probe). The cap bounds both once an operator
+sets it.
 
 Objects are created at these sites, each of which already calls `ExecCtx::admit_creation` under the
 object's write lock after its authorization gates:
@@ -73,7 +75,8 @@ the caller can never delete, and would need a second, hidden attribution on ever
 therefore follows `$owner`, the way hooks already charge their registrant
 ([ADR-0039](0039-lifecycle-hooks-and-events.md)). The cost is that callers of a public
 runs-as-owner verb that creates objects can fill its owner's count. The owner chose the flag, the
-execute policy and code that creates per call, and can delete what it created.
+execute policy and code that creates per call, and can delete what it created. Chris approved
+this amendment of ADR-0044 on 2026-10-27.
 
 **Anonymous.** Every anonymous creator shares one count, keyed `anonymous` as the other quotas key
 it. That bounds anonymous growth across the host, H3's anonymous planting included. One anonymous
@@ -173,7 +176,7 @@ A creating site checks, in order: authorization, preconditions, the connector bi
 limit, the count, the ancestry probe, then the store write.
 
 - **The advisory check.** The count check before the store write is a cheap read of the owner's
-  count. It runs inside `admit_creation`, the admission function every creating site already calls,
+  count, made only when a cap is set. It runs inside `admit_creation`, the admission function every creating site already calls,
   ahead of that function's early return when the ancestry guard is off, so no site can run one
   without the other. Because it runs before the probe, a caller at its cap can't drive the probe's
   K-row scan (H4b). The store's conditional write is the authoritative check and catches a race the
@@ -206,24 +209,25 @@ an `invocation-error` with the code `quota`.
 
 `RESTACT_QUOTA_OBJECTS`:
 
-- unset: a cap of 10000;
-- a positive integer: that cap;
-- `off`: no cap (the counts are still kept);
-- anything else, `0` and negative numbers included: the host refuses to start and names the
-  variable.
+- unset, or set to the empty string: no cap;
+- `off`: no cap, stated explicitly;
+- a whole number: that cap (`0` is a cap of zero, so no principal can create an object);
+- anything else, a negative number or a unit suffix included: the host refuses to start and names
+  the variable.
 
-The cap is on by default because there are no deployments to stay compatible with, and callers are
-untrusted from day one, so an unconfigured host must not grow without bound. 10,000 is K, the
-ancestry probe's bound, so one principal's rows never exceed what a probe already budgets for.
-With the 1 MiB attribute cap it also bounds one principal's attribute bytes at about 10 GiB. A host
-whose principals legitimately hold more raises it.
+Off by default, by Chris's ruling of 2026-10-27, like every other quota variable: an operator opts
+in to each quota. The counts are kept either way (D2), so turning the cap on later needs no rebuild
+and takes effect at the next start. A host that serves untrusted callers should set it; the
+documentation suggests 10000 as a starting point. That is K, the ancestry probe's bound, so one
+principal's rows stay within what a probe already budgets for, and with the 1 MiB attribute cap it
+bounds one principal's attribute bytes at about 10 GiB.
 
 The other quota variables read a bad value as unlimited. This one refuses to start instead, so a
-typo can't quietly switch the default cap off; `RESTACT_SOURCE_VALIDATE_WALL_MS`
+typo can't leave a host the operator meant to cap without one; `RESTACT_SOURCE_VALIDATE_WALL_MS`
 ([ADR-0123](0123-source-validation-budget.md)) does the same. The parent resolves the value once
-and hands it to each worker explicitly, the way it hands over the ancestry guard, and a worker
-started without it refuses to start. The boot posture line gains `objects=<n|off>` and therefore
-prints on every boot.
+and hands it to each worker explicitly (`off` or the number), the way it hands over the ancestry
+guard, and a worker started without it refuses to start. The boot posture line gains
+`objects=<n|off>` and prints, as now, only when some quota is set.
 
 ### D7. Discovery
 
@@ -243,7 +247,8 @@ owner's public verb, and the owner recovers by deleting. A caller of a runs-as-o
 one bit, whether the owner's count is full. The check runs after the authorization gates, so an
 unauthorized caller learns nothing from it. It runs before the ancestry probe, so it adds no
 ancestry oracle and caps the probe's amplification. Hidden objects answer as empty paths do (D4).
-The only write that ignores the cap is the operator's reown.
+The only write that ignores the cap is the operator's reown. All of this holds once a cap is set;
+on a host without one, object creation stays unbounded (R8).
 
 ## Alternatives considered
 
@@ -270,9 +275,11 @@ The only write that ignores the cap is the operator's reown.
 - **A new error code or problem type.** A standard change, and `quota` already covers a per-tenant
   quota. Rejected.
 - **Advertise the cap.** A registry and schema change for no client behaviour (D7). Rejected.
-- **Off by default, or a default of 1,000.** Off leaves every unconfigured host unbounded. 1,000 is
-  tight for an ordinary application that keeps a row per item per user, and has no link to K.
-  Rejected.
+- **On by default at 10,000 (K).** It would bound every unconfigured host, the open development
+  host included, with no operator action. Chris ruled for off on 2026-10-27, to match the other
+  quotas, where the operator opts in. The cost is R8.
+- **Suggesting 1,000 as the starting value.** Tight for an ordinary application that keeps a row
+  per item per user, and with no link to K. Rejected.
 - **Filesystem: recount only after an unclean shutdown.** Every crash and kill path would have to
   leave a reliable marker; the recount at every boot needs none. Rejected for now, at the cost of
   one read per object at boot.
@@ -295,9 +302,8 @@ The only write that ignores the cap is the operator's reown.
   None has a default, so every store and test wrapper must implement them, as with
   `probe_foreign_descendant`.
 - A new PostgreSQL migration.
-- Every unconfigured host has a cap of 10,000 per principal, including the shared anonymous count
-  on an open development host.
-- The boot posture line prints on every boot, so the log pins that count it change.
+- An unconfigured host has no cap but still keeps the counts, and pays their cost.
+- The boot posture line gains `objects=`, so the log pins that count it change.
 - The object count is exact on every store, which the storage-bytes quota is not. The two stay
   separate until restact#183.
 
@@ -314,7 +320,7 @@ The only write that ignores the cap is the operator's reown.
   `restact-host-config-deploy` (`SKILL.md`, `references/config-cheatsheet.md`,
   `references/docker-postgres.md`) for the variable and its default. Then `make plugins-sync` and
   `make plugins-check`.
-- **Downstream.** stackumi sets `RESTACT_QUOTA_OBJECTS` for its workload or turns it off.
+- **Downstream.** stackumi sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
 
 ## Testing
 
@@ -343,6 +349,9 @@ an objects leg on both backends, including a restart on the same data directory.
   for example through open sign-up at an identity provider.
 - **R7, mismatched nodes.** Each PostgreSQL node enforces its own configured cap against the shared
   count. Nodes should share one value; nothing checks that they do.
+- **R8, off by default.** A host whose operator never sets the variable has no object bound, and
+  H3 and H4b stay as ADR-0118 left them there. The configuration guide and the production
+  checklist tell operators of hosts with untrusted callers to set it.
 
 ## Implementation plan
 
@@ -353,7 +362,8 @@ an objects leg on both backends, including a restart on the same data directory.
    hand-over, the advisory check in `admit_creation`, the `quota` mapping at every site, the commit
    refusal, the hidden-object answer, reown's owner move, the posture line.
 3. Documentation: `docs/configuration.md` (the quota table, the security notes, the production
-   checklist), the plugin cheat-sheets, the changelog.
+   checklist, each suggesting 10000 for a host with untrusted callers), the plugin cheat-sheets,
+   the changelog.
 
 Each step is reviewed before the next. The secrets-mount ordering in D4 lands with or after
 restact#592.
