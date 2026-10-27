@@ -948,7 +948,6 @@ fn query_over_index(
 
 /// The one rule for "foreign" in the probe: no owner to compare, no stored `$owner`, the
 /// anonymous identity, or anyone but `owner`.
-#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(crate) fn probe_row_is_foreign(stored: Option<&String>, owner: Option<&str>) -> bool {
     match (owner, stored) {
         (None, _) | (_, None) => true,
@@ -957,7 +956,6 @@ pub(crate) fn probe_row_is_foreign(stored: Option<&String>, owner: Option<&str>)
 }
 
 /// An `@`-prefixed key is internal and never addressable, so a probe of one is a caller bug.
-#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
     if prefix.starts_with('@') {
         return Err(io::Error::new(
@@ -969,7 +967,6 @@ pub(crate) fn check_probe_prefix(prefix: &str) -> io::Result<()> {
 }
 
 /// Walk the descendants of `prefix` in `index` (path order), reading at most `bound` rows.
-#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 fn probe_over_index(
     index: &BTreeSet<String>,
     prefix: &str,
@@ -995,7 +992,6 @@ fn probe_over_index(
 }
 
 /// The result of [`Store::probe_foreign_descendant`].
-#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 #[derive(Debug)]
 pub enum Probe {
     /// No foreign descendant within the bound.
@@ -1007,7 +1003,6 @@ pub enum Probe {
 }
 
 /// The default `bound` of the foreign-descendant probe.
-#[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
 pub const FOREIGN_DESCENDANT_BOUND: usize = 10_000;
 
 /// Durable storage for verb components (content-addressed) and their deployment
@@ -1165,7 +1160,6 @@ pub trait Store: Send + Sync {
     ///
     /// Every store must override this: there is no default walk, so a new store cannot inherit
     /// one silently and the guard fails closed on it.
-    #[cfg_attr(not(test), allow(dead_code))] // the ancestry guard calls the probe in the next step
     fn probe_foreign_descendant(
         &self,
         _prefix: &str,

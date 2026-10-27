@@ -304,6 +304,9 @@ impl ProcessExecutor {
             // never re-derives it from the switch alone. The `RESTACT_WORKER`
             // re-exec returns before `serve()`, so it never revokes.
             .env("RESTACT_DELEGATION", if self.inner.delegation_live() { "on" } else { "off" })
+            // The ancestor-creation guard (restact#292): the same explicit hand-over, because the
+            // worker has neither the signing secret nor the resolved binding mode to derive it.
+            .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -719,6 +722,9 @@ impl Executor for ProcessExecutor {
     fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError> {
         self.inner.object_create_held(object_path, principal)
     }
+    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+        self.inner.object_create_held_origin(object_path, principal, origin)
+    }
     fn object_fire_created(&self, object_path: &str, principal: &Principal) {
         self.inner.object_fire_created(object_path, principal)
     }
@@ -895,6 +901,16 @@ impl Executor for ProcessExecutor {
     ) -> Result<bool, InvokeError> {
         self.inner.object_put(object_path, principal, incoming, pre)
     }
+    fn object_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: std::collections::BTreeMap<String, String>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        self.inner.object_put_origin(object_path, principal, incoming, pre, origin)
+    }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the
     // registry + store above) — delegate to `inner` rather than a worker.
@@ -907,6 +923,17 @@ impl Executor for ProcessExecutor {
         pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(object_path, principal, value, other, pre)
+    }
+    fn secret_mount_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: std::collections::BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put_origin(object_path, principal, value, other, pre, origin)
     }
     fn secret_mount_delete(&self, object_path: &str, principal: &Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> {
         self.inner.secret_mount_delete(object_path, principal, pre, cascade)
@@ -938,6 +965,17 @@ impl Executor for ProcessExecutor {
         // Data plane runs in the parent (shared store), so delegate to the in-process
         // executor — the blob lands in the shared content-addressed store.
         self.inner.object_put_blob(object_path, principal, content_type, bytes, pre)
+    }
+    fn object_put_blob_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.inner.object_put_blob_origin(object_path, principal, content_type, bytes, pre, origin)
     }
     fn object_get_blob(
         &self,

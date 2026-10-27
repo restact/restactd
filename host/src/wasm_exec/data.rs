@@ -6,6 +6,7 @@
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
 use super::*;
+use crate::ancestry_guard::CreateOrigin;
 use crate::policy::Subject;
 use zeroize::Zeroizing;
 
@@ -23,6 +24,14 @@ use zeroize::Zeroizing;
 fn observe_read(path: &str) {
     if let Some(r) = crate::request::current() {
         r.record_read(path);
+    }
+}
+
+/// The log label of a write's origin (the `at` field of the operator log line).
+fn origin_site(origin: CreateOrigin) -> &'static str {
+    match origin {
+        CreateOrigin::Request { .. } => "request write",
+        CreateOrigin::VerbFrame => "verb write",
     }
 }
 
@@ -118,7 +127,20 @@ impl WasmtimeExecutor {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.ctx.object_put_blob(path, principal, content_type, bytes, pre)
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    pub fn object_put_blob_origin(
+        &self,
+        path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_put_blob(path, principal, content_type, bytes, pre, origin)
     }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated.
@@ -192,6 +214,18 @@ impl WasmtimeExecutor {
         incoming: BTreeMap<String, String>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_put_origin(object_path, principal, incoming, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
+    pub fn object_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         // Reserved internal keys are not writable through the data plane
         // (review C1: a `PUT /v1/@shared/<def>` would forge component-private
         // shared state, bypassing the declaring property's ACL/`final`).
@@ -209,7 +243,7 @@ impl WasmtimeExecutor {
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
         self.ctx
-            .write_object_props_pre(object_path, principal, incoming, pre.map(WritePrecondition::Http))
+            .write_object_props_as(object_path, principal, incoming, pre.map(WritePrecondition::Http), origin)
     }
 
     /// Create bare object `object_path` for `principal` while the CALLER holds the
@@ -223,13 +257,23 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
+        self.object_create_held_origin(object_path, principal, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::object_create_held`] with the request's operator-exemption status.
+    pub fn object_create_held_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
         let actor = crate::delegation::request_actor();
-        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref())
+        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref(), origin)
     }
 
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
@@ -688,6 +732,19 @@ impl WasmtimeExecutor {
         other: BTreeMap<String, String>,
         pre: &crate::Preconditions,
     ) -> std::result::Result<bool, InvokeError> {
+        self.secret_mount_put_origin(object_path, principal, value, other, pre, CreateOrigin::REQUEST)
+    }
+
+    /// [`Self::secret_mount_put`] with the request's operator-exemption status.
+    pub fn secret_mount_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: Zeroizing<Vec<u8>>,
+        other: BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(object_path) {
             return Err(InvokeError::Forbidden(
                 "object path is empty or uses the reserved '@' namespace".into(),
@@ -825,6 +882,10 @@ filled: delete and recreate the slot as the anchor owner"
                 }
                 check_object_size(&candidate)?;
             }
+
+            // The ancestor-creation guard: after every authorization gate, precondition and size check,
+            // before any backend I/O, so a refused create leaves no backend value.
+            self.ctx.admit_creation(object_path, principal, was_created, origin, "secret mount write")?;
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -1500,6 +1561,7 @@ impl ExecCtx {
         incoming: &BTreeMap<String, String>,
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
+        origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
         let caller = principal.label();
         // Refusals independent of stored state come first, so they answer alike
@@ -1633,6 +1695,8 @@ impl ExecCtx {
                 .or_insert_with(|| caller.to_string());
         }
         check_object_size(&fresh)?;
+        // The ancestor-creation guard: after every authorization and size check, before commit.
+        self.admit_creation(object_path, principal, was_created, origin, origin_site(origin))?;
         // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
         // writes below, so it commits atomically with the write it describes,
         // on every backend; a refusal above returned before this line. The
@@ -1678,6 +1742,19 @@ impl ExecCtx {
         incoming: BTreeMap<String, String>,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
+        self.write_object_props_as(object_path, principal, incoming, precondition, CreateOrigin::VerbFrame)
+    }
+
+    /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
+    /// native-verb write is a `VerbFrame`; only a direct request can carry an exemption.
+    pub(crate) fn write_object_props_as(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: BTreeMap<String, String>,
+        precondition: Option<WritePrecondition>,
+        origin: CreateOrigin,
+    ) -> std::result::Result<bool, InvokeError> {
         // Precondition (enforced by both callers — `object_put` and `object_set_at`):
         // the path is a client-addressable object, never an internal `@shared/<def>`
         // / `$`-reserved key. Asserted here so a future caller can't bypass the C1
@@ -1704,7 +1781,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref())?;
+            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref(), origin)?;
             Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
@@ -1735,6 +1812,7 @@ impl ExecCtx {
         content_type: &str,
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
+        origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
         if !is_addressable_object_path(path) {
             return Err(InvokeError::Forbidden(
@@ -1844,6 +1922,8 @@ impl ExecCtx {
                     detail: e.detail,
                 });
             }
+            // The ancestor-creation guard, before the blob lands.
+            self.admit_creation(path, principal, created, origin, "blob write")?;
             // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
             // PUT onto an existing ownerless object never records its writer.
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
@@ -7630,6 +7710,7 @@ mod tests {
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
             pending_create: true,
+            ancestry_admitted: false,
         };
         let commit = |bound: &str, foreign_path: &str| {
             exec.ctx.registry.insert(bound, "edit", mk());

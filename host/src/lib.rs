@@ -41,6 +41,7 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod ancestry_guard;
 mod app_state;
 mod auth;
 mod bootstrap;
@@ -1448,9 +1449,41 @@ async fn serve(
             std::process::exit(1);
         }
     };
+    let trusted_headers = auth::TrustedHeaders {
+        subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
+        roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
+        scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
+        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
+    };
+    let oidc_cfg = match build_oidc_config() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: OIDC configuration: {e}");
+            std::process::exit(1);
+        }
+    };
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
+    // reown parse) decides the posture default; the resolver returns the mode AND
+    // why, so the boot lines below key on the reason, never on the raw string.
+    let auth_configured = policy::auth_configured(
+        jwt_secret.is_some(),
+        oidc_cfg.is_some(),
+        trusted_headers.subject_header.is_some(),
+    );
+    let (object_binding, binding_reason) =
+        policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
+    // The ancestor-creation guard (restact#292): computed once, here, and handed to the
+    // executor (and, through it, to every isolation worker).
+    let ancestry_guard = ancestry_guard::AncestryGuard::from_config(
+        auth_configured,
+        object_binding.is_coupled(),
+        wasm_exec::policy_inheritance_from_env(),
+    );
     let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
+    wexec.set_ancestry_guard(ancestry_guard);
     wexec.set_source_validate_wall_ms(source_validate_wall_ms);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
@@ -1550,12 +1583,6 @@ async fn serve(
     // ahead of the bearer path. Off unless the subject header name is set; the
     // value is trusted at face value (no signature), so only safe when restact is
     // exclusively reachable through that proxy.
-    let trusted_headers = auth::TrustedHeaders {
-        subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
-        roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
-        scopes_header: env_opt("RESTACT_TRUSTED_SCOPES_HEADER"),
-        groups_header: env_opt("RESTACT_TRUSTED_GROUPS_HEADER"),
-    };
     if let Some(h) = &trusted_headers.subject_header {
         println!(
             "auth: trusted identity header '{h}' enabled (Phase 1, no signature — \
@@ -1568,13 +1595,6 @@ async fn serve(
     // issuer + JWKS URL + audience are all set (audience validation is
     // mandatory). A partial or unusable OIDC config refuses boot (fail closed,
     // restact#415): never a host with OIDC silently off.
-    let oidc_cfg = match build_oidc_config() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: OIDC configuration: {e}");
-            std::process::exit(1);
-        }
-    };
     let oidc = oidc_cfg.map(|cfg| {
         // ADR-0100 ruling 9 (2026-09-24, B-1): this boot banner printed the
         // configured issuer and JWKS URL verbatim on every successful OIDC
@@ -1639,17 +1659,6 @@ async fn serve(
     // existing object is a no-op (`implicit`, the backward-compatible default),
     // creates an empty caller-owned object (`auto-create`), or is refused
     // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
-    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
-    // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
-    // reown parse) decides the posture default; the resolver returns the mode AND
-    // why, so the boot lines below key on the reason, never on the raw string.
-    let auth_configured = policy::auth_configured(
-        jwt_secret.is_some(),
-        oidc.is_some(),
-        trusted_headers.subject_header.is_some(),
-    );
-    let (object_binding, binding_reason) =
-        policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
     match binding_reason {
         policy::BindingReason::Explicit if object_binding == ObjectBinding::Implicit && auth_configured => {
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
@@ -1748,6 +1757,25 @@ async fn serve(
             }
         }
     };
+    // The ancestor-creation guard's posture (restact#292), one line beside the binding and reown ones.
+    if ancestry_guard.is_on() {
+        let exemption = match &reown_policy {
+            Some(subs) => format!("[{}] (RESTACT_ADMIN_REOWN)", policy::render_subjects(subs).join(", ")),
+            None => "none (RESTACT_ADMIN_REOWN unset)".to_string(),
+        };
+        println!(
+            "ancestor-creation guard: on ({} binding, policy inheritance {}); operator exemption: {exemption}",
+            object_binding.as_str(),
+            if wasm_exec::policy_inheritance_from_env() { "on" } else { "off" },
+        );
+    } else if !auth_configured {
+        println!("ancestor-creation guard: off (no authentication configured)");
+    } else {
+        println!(
+            "ancestor-creation guard: off ({} binding, policy inheritance off)",
+            object_binding.as_str()
+        );
+    }
     // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
     // (same matcher vocabulary, fail-closed); snapshots default to
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
@@ -1840,6 +1868,7 @@ async fn serve(
         // Governed creation (ADR-0085): the discovery advert, from the same env
         // source the engine's gate reads, so they can't disagree.
         governed_creation: crate::wasm_exec::governed_creation_from_env(),
+        ancestry_guard: ancestry_guard.is_on(),
         // ADR-0087 D3/D7: the secrets mount pattern, from the SAME env source
         // the engine's `ExecCtx::secrets_mount_pattern` reads (and, transitively,
         // whether the boot-verified backend was actually opened above) — so
@@ -4272,6 +4301,7 @@ async fn handle_v1_inner(
             // (a write itself is cheap; over-acquiring a permit for it is harmless).
             let st = state.clone();
             let delegated = deleg.is_some();
+            let origin = ancestry_guard::operator_origin(&state, &headers, &principal, delegated);
             let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
             // One parser for the data plane's `If-Match` / `If-None-Match`. A
@@ -4287,7 +4317,7 @@ async fn handle_v1_inner(
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
                 delegation::with_request_actor(actor, || {
-                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated)
+                    data_plane_op(&st, &p2, &m2, &principal, body, pre, content_type, delegated, origin)
                 })
             })
             .await

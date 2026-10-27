@@ -267,6 +267,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.governed_creation {
         features.push("governed-creation");
     }
+    // Ancestor-creation guard (restact#292): a write that would create an object is refused
+    // while something at or below it belongs to another principal. Advertised from the SAME
+    // `AppState` field that switches the engine's guard on, never from the object-binding
+    // advert, and never on a host with no authentication.
+    if state.ancestry_guard {
+        features.push("ancestor-creation-guard");
+    }
     // Verb-tier per-property compare-and-swap (ADR-0061): the `object.set-at-if`
     // capability method (and its `obj.setAtIf` script binding) — write iff the
     // property's current committed value equals the expected value, atomic under
