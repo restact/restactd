@@ -580,6 +580,7 @@ impl RestactMcpServer {
             crate::Preconditions::default(),
             None,
             false,
+            crate::ancestry_guard::CreateOrigin::REQUEST,
         );
         response_to_tool_result(resp).await
     }

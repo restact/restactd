@@ -134,6 +134,7 @@ pub(crate) fn mk_state_bound(
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -586,6 +587,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         lifecycle_hooks: false,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -11086,6 +11088,7 @@ fn oidc_state() -> Arc<AppState> {
         lifecycle_hooks: true,
         policy_inheritance: false,
         governed_creation: false,
+        ancestry_guard: false,
         secrets_mount: None,
         events_enabled: true,
         process_isolation: false,
@@ -20422,6 +20425,7 @@ impl crate::store::Store for R5FailPut {
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
@@ -20467,6 +20471,7 @@ impl crate::store::Store for R5FailDel {
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
     fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
     fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }

@@ -128,6 +128,19 @@ pub trait Executor: Send + Sync {
     /// object was newly created.
     fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
 
+    /// [`Self::object_create_held`] for a request whose operator-exemption status the edge
+    /// decided (the ancestor-creation guard). The default ignores the origin, so an
+    /// implementation that does not forward it is never more permissive.
+    fn object_create_held_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        let _ = origin;
+        self.object_create_held(object_path, principal)
+    }
+
     /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
     /// the object's lock is released.
     fn object_fire_created(&self, object_path: &str, principal: &Principal);
@@ -345,6 +358,20 @@ pub trait Executor: Send + Sync {
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
+    /// The default ignores the origin (never more permissive).
+    fn object_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        incoming: std::collections::BTreeMap<String, String>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        let _ = origin;
+        self.object_put(object_path, principal, incoming, pre)
+    }
+
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
     /// readable object's FULL readable map (callers project `read_mask`) in order, plus
@@ -378,6 +405,20 @@ pub trait Executor: Send + Sync {
         bytes: Vec<u8>,
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
+
+    /// [`Self::object_put_blob`] with the request's operator-exemption status.
+    fn object_put_blob_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        content_type: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        let _ = origin;
+        self.object_put_blob(object_path, principal, content_type, bytes, pre)
+    }
 
     /// Read object `path`'s binary representation `(content_type, bytes)`, ACL-gated
     /// against `principal`. `None` if absent, not binary, or read-denied.
@@ -566,6 +607,20 @@ pub trait Executor: Send + Sync {
         other: std::collections::BTreeMap<String, String>,
         pre: &crate::Preconditions,
     ) -> Result<bool, InvokeError>;
+
+    /// [`Self::secret_mount_put`] with the request's operator-exemption status.
+    fn secret_mount_put_origin(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: std::collections::BTreeMap<String, String>,
+        pre: &crate::Preconditions,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        let _ = origin;
+        self.secret_mount_put(object_path, principal, value, other, pre)
+    }
 
     /// ADR-0087 D4/R5: the mediated secrets mount's `DELETE` — purge the
     /// backend before removing the reference.

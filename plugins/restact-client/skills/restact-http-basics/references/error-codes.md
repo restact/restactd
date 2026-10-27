@@ -18,6 +18,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, POST on a plain data object, or PATCH on one without an accessor | switch method (the `Allow` header lists the valid ones); functions=GET, actions=POST |
 | `408` | — | wall-clock limit hit mid-invocation | optimize the verb or raise `?wall_ms=` (server-clamped) |
 | `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
+| `409` | `ancestor-claim` | creating an object that sits above another principal's object or verb definition (the guard is on only when the host advertises `ancestor-creation-guard`) | create it under your own path; the owner (or the host operator) creates the parent |
 | `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
 | `413` | — | module/input/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
