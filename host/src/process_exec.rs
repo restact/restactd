@@ -240,6 +240,8 @@ pub struct ProcessExecutor {
     worker_timeout_ms: u64,
     /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
     stdout_limit: usize,
+    /// The most lifecycle-event bytes one reply may carry.
+    lifecycle_limit: usize,
 }
 
 /// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
@@ -263,7 +265,14 @@ impl ProcessExecutor {
             .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
         let stdout_limit =
             worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
-        Ok(Self { inner, data_dir, exe: std::env::current_exe()?, worker_timeout_ms, stdout_limit })
+        Ok(Self {
+            inner,
+            data_dir,
+            exe: std::env::current_exe()?,
+            worker_timeout_ms,
+            stdout_limit,
+            lifecycle_limit: crate::events::total_max_bytes(),
+        })
     }
 
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
@@ -277,6 +286,11 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_stdout_limit(&mut self, limit: usize) {
         self.stdout_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lifecycle_limit(&mut self, limit: usize) {
+        self.lifecycle_limit = limit;
     }
 
     /// Override the worker kill deadline (test-only), so a timeout can be forced.
@@ -658,6 +672,7 @@ impl ProcessExecutor {
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
         let mut forwarded = 0usize;
+        let mut lifecycle = 0usize;
         for (topic, name, data, by_verb) in &resp.events {
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
@@ -672,7 +687,31 @@ impl ProcessExecutor {
             // caps and the total bound: the in-process path never charges them either. The flag is set
             // by the worker's host code from the call that published, so a guest cannot claim it.
             if !*by_verb {
+                // The only unmarked publishes a worker makes are the object write's `onCreate` and
+                // `onChange`, built by the host: the payload carries the path once, and a reply's
+                // lifecycle events together stay within the across-topic budget.
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len());
+                let ok = matches!(name.as_str(), "onCreate" | "onChange")
+                    && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                    && lifecycle <= self.lifecycle_limit;
+                if !ok {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_EVENTS,
+                        "warning: dropping an unmarked worker event that is not a bounded lifecycle event (topic {})",
+                        crate::egress::escape_field(topic)
+                    );
+                    continue;
+                }
                 bus.publish(topic, name, data);
+                continue;
+            }
+            // A verb cannot publish the server's own names; the worker refuses them, the parent re-checks.
+            if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event with a reserved name (topic {})",
+                    crate::egress::escape_field(topic)
+                );
                 continue;
             }
             // Nor on its topic-length check.
@@ -3433,6 +3472,43 @@ mod tests {
         assert_eq!(replay_names(&pe, "wk/lc/obj"), vec!["onChange"]);
         assert_eq!(replay_names(&pe, &long), vec!["onChange"]);
         assert!(replay_names(&pe, "wk/lc/forged").is_empty(), "an event marked as the verb's is held to the total");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unmarked_worker_events_must_be_bounded_lifecycle_events() {
+        let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+        let events = serde_json::json!([
+            ["wk/u/other", "say", "{}", false],
+            ["wk/u/gap", "gap", "{}", false],
+            ["wk/u/big", "onChange", big, false],
+            ["wk/u/ok", "onChange", "{}", false],
+            ["wk/u/reserved", "onDelete", "{}", true],
+            ["wk/u/reserved2", "gap", "{}", true],
+            ["wk/u/verb", "say", "{}", true]
+        ]);
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        for t in ["wk/u/other", "wk/u/gap", "wk/u/big", "wk/u/reserved", "wk/u/reserved2"] {
+            assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
+        }
+        assert_eq!(replay_names(&pe, "wk/u/ok"), vec!["onChange"]);
+        assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unmarked_worker_events_past_the_lifecycle_total_are_dropped() {
+        // 30 lifecycle events of ~60 KiB: the first ones fit the 64 MiB budget only if it is not exceeded.
+        let data = format!(r#"{{"p":"{}"}}"#, "l".repeat(60 * 1024));
+        let events: Vec<_> = (0..30).map(|i| serde_json::json!([format!("wk/lt/{i}"), "onChange", data, false])).collect();
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (mut pe, _dir) = stub_worker(&reply);
+        pe.set_lifecycle_limit(262144);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let n: usize = (0..30).map(|i| replay_names(&pe, &format!("wk/lt/{i}")).len()).sum();
+        assert!(n > 0 && n < 30, "{n} lifecycle events forwarded");
     }
 
     /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics

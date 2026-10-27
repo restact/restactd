@@ -331,6 +331,11 @@ pub const MAX_TOPIC_BYTES: usize = 1024;
 pub const DEFAULT_EVENT_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 const TOTAL_MAX_VAR: &str = "RESTACT_EVENT_TOTAL_MAX_BYTES";
 
+/// `RESTACT_EVENT_TOTAL_MAX_BYTES`, the budget across every topic's ring.
+pub fn total_max_bytes() -> usize {
+    event_bound_from_env(TOTAL_MAX_VAR, DEFAULT_EVENT_TOTAL_MAX_BYTES).unwrap_or(DEFAULT_EVENT_TOTAL_MAX_BYTES)
+}
+
 /// `RESTACT_EVENT_RING_MAX_BYTES`, read once: the per-topic ring budget, the durable log's budget and the
 /// total one invocation may publish.
 pub fn ring_max_bytes() -> usize {

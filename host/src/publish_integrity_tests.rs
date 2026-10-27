@@ -212,6 +212,19 @@ fn native_publish_refuses_event_data_over_the_byte_cap() {
     assert_eq!(names, vec!["under"], "the refused event reached no ring");
 }
 
+/// restact#645: in a worker's capture mode a verb's publish is recorded as the verb's, which is what the
+/// parent holds to the invocation total and caps; the parent cannot tell it from a lifecycle event otherwise.
+#[test]
+fn a_verbs_publish_is_captured_marked_as_the_verbs() {
+    let exec = exec();
+    register_publisher(&exec, "pubn/{id}:go");
+    exec.event_bus().start_capture();
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/cap", "say", "{}"), "");
+    let captured = exec.event_bus().drain_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].3, "the captured publish carries the by-verb mark");
+}
+
 /// restact#645: a verb-published topic is bounded, so a topic string cannot carry the ring's memory.
 #[test]
 fn native_publish_refuses_a_topic_over_the_length_cap() {
