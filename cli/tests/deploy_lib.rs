@@ -62,7 +62,7 @@ fn uploads(h: &MockHost) -> Vec<restact::testing::CapturedRequest> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn libs_precede_the_source_each_followed_by_a_newline_in_order() {
     let w = Work::new("order");
     let a = w.file("a.js", b"var A = 1;"); // no trailing newline: one is added
@@ -89,7 +89,7 @@ async fn libs_precede_the_source_each_followed_by_a_newline_in_order() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn lib_works_with_update() {
     let w = Work::new("update");
     let a = w.file("a.js", b"var A = 1;");
@@ -115,7 +115,7 @@ async fn lib_works_with_update() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_lib_exits_2_naming_it_and_sends_nothing() {
     let w = Work::new("missing");
     let src = w.file("v.js", b"function invoke() {}");
@@ -146,7 +146,7 @@ async fn a_missing_lib_exits_2_naming_it_and_sends_nothing() {
     assert!(uploads(&h).is_empty(), "nothing may be deployed");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn lib_with_a_wasm_file_exits_2_and_sends_nothing() {
     let w = Work::new("wasm");
     let a = w.file("a.js", b"var A = 1;");

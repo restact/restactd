@@ -85,6 +85,9 @@ pub struct DeployArgs {
     /// Run with the owner's authority
     #[arg(long, value_enum)]
     pub runs_as: Option<RunsAsArg>,
+    /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
+    #[arg(long, value_name = "FILE")]
+    pub lib: Vec<String>,
     /// Replace the code of an existing verb (PUT .../code)
     #[arg(long)]
     pub update: bool,
@@ -300,7 +303,26 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
         ));
     }
-    let body = read_file(&a.file, cx.max_bytes)?;
+    if !a.lib.is_empty() && lang == "application/wasm" {
+        return Err(CliError::usage(
+            "--lib is for script tiers only (.js or .py); a .wasm component has no libraries",
+        ));
+    }
+    // Script tiers have no module system, so the upload is each lib then the source, every lib
+    // followed by one newline.
+    let mut body = Vec::new();
+    for lib in &a.lib {
+        body.extend(read_file(lib, cx.max_bytes)?);
+        body.push(b'\n');
+    }
+    body.extend(read_file(&a.file, cx.max_bytes)?);
+    if body.len() as u64 > cx.max_bytes {
+        return Err(CliError::usage(format!(
+            "the libraries and {} together are larger than --max-bytes ({} bytes)",
+            sanitize_line(&a.file),
+            cx.max_bytes
+        )));
+    }
     // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
