@@ -26,7 +26,7 @@ in the specification repository.
 ### Build from source
 
 restactd runs on Linux, which is where CI builds and tests it. restactd is not built or tested on
-macOS yet; only the `restact-mcp` bridge is built for Apple silicon at release. Windows is not
+macOS yet; only the `restact` client (with `restact mcp`) is built for Apple silicon at release. Windows is not
 supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the

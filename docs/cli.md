@@ -182,6 +182,8 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 `restact mcp` runs the MCP bridge: it serves MCP over stdio, or Streamable HTTP when `RESTACT_MCP_LISTEN` is set, and turns a REST:ACT server's verbs into MCP tools. It takes `--url` and `--context` like every other command. When `RESTACT_MCP_HOST_URL` and `RESTACT_MCP_HOSTS` are unset, the bridge uses the selected context's URL and its stored token. Under `RESTACT_MCP_LISTEN` the context supplies the URL only, because a token there would become the identity of every client that connects without its own. Every other `RESTACT_MCP_*` setting is described in the [bridge README](../cli/docs/mcp/README.md).
 
+The bridge checks its configuration before it serves anything. Every bad value exits 2 with nothing on stdout, and a message that never repeats a credential. Every line it writes to stderr starts with `restact mcp:`.
+
 The MCP server still reports its name as `restact-mcp`, and the `restact-mcp:` resource URIs keep that prefix.
 
 ## Related

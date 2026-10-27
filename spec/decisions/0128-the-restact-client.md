@@ -64,9 +64,10 @@ use `RESTACT_FACET_MCP_*`. `restactd`'s own subcommands read host names only, wh
 `restactd checkpoint` takes its bearer from `--token-stdin` and not from `RESTACT_TOKEN` (ADR-0125).
 
 The client variables are tabulated in `docs/cli.md`, not in `docs/configuration.md`, which stays the host's
-reference. A static gate that collects the names each side reads and fails on any overlap is wanted
-(`make check-env-namespaces`) but is not built; restact#589 tracks it. Until it lands, the rule is
-enforced by review.
+reference. `make check-env-namespaces` (in `STATIC_GATES`, with a self-test) enforces the rule: it collects the
+`RESTACT_*` names that appear as whole string literals in `host/src` and in `cli/`, and fails on any name
+both read and on any `RESTACT_MCP_*` name the host reads, except the exact name `RESTACT_MCP`
+(ADR-0093). A name in a comment or inside a longer string is prose and does not count.
 
 ### D3. Tokens
 
@@ -189,7 +190,6 @@ percent-encoded once.
   - `admin reown` has `--yes`: a real move asks, a dry run does not.
   - `restact mcp` is a command in the table, with the context rules of D1.
   - The config-file trust check (D3) is not in the design.
-  - `make check-env-namespaces` is not built (D2).
   - Every other §3.1 row agrees with `--help`, `--lib` included.
   - The retired plugin scripts did two things the CLI does not: `discover.sh` printed `consistency`,
     `accessorDispatch`, `lifecycleHooks`, each verb's binding and a feature count, and sorted the features
@@ -213,8 +213,7 @@ percent-encoded once.
 
 - The client's defenses against a hostile server (terminal sanitizing, body caps, no redirects) are tested
   against a fixture, not against every terminal emulator's escape handling.
-- Until the namespace gate lands, an overlap between a host name and a client name is caught only by
-  review. Once it does, an indirect read (a name built at runtime) will still escape it.
+- The namespace gate reads string literals, so an indirect read (a name built at runtime) escapes it.
 - A token in `RESTACT_TOKEN` is visible to other processes of the same user through the environment of the
   process, as with any environment secret.
 - A plaintext opt-out (`allow-plaintext`, `RESTACT_MCP_ALLOW_PLAINTEXT`) moves the risk to the operator who
@@ -223,6 +222,5 @@ percent-encoded once.
 ## References
 
 restact#486, restact#376, restact#589, restact#640. The plaintext rule for `RESTACT_MCP_HOST_URL` and
-`RESTACT_MCP_HOSTS` (D3) is carried by the client batch 1 pull request for restact#640; it is not on
-`main` when this record is filed. ADR-0093, ADR-0122, ADR-0124, ADR-0125. [`docs/cli.md`](../../docs/cli.md),
+`RESTACT_MCP_HOSTS` (D3) is implemented in `cli/src/mcp/config.rs`. ADR-0093, ADR-0122, ADR-0124, ADR-0125. [`docs/cli.md`](../../docs/cli.md),
 [`cli/docs/mcp/README.md`](../../cli/docs/mcp/README.md), [`cli/CLAUDE.md`](../../cli/CLAUDE.md).
