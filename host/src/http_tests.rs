@@ -25596,3 +25596,92 @@ async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the
         assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
     }
 }
+
+// =========================================================================
+// restact#669: the gap the bus signals itself reaches every live subscriber and the subscription tap
+// =========================================================================
+
+#[cfg(feature = "postgres")]
+mod gap_669 {
+    use super::*;
+
+    /// A reader who loses read access (or whose topic object is deleted) after subscribing still gets the
+    /// gap the bus signals: it says nothing about any object, and dropping it is silent loss. Alice's
+    /// stream on a topic she can still read is the control that the signal was sent.
+    #[tokio::test]
+    async fn a_signalled_gap_reaches_a_subscriber_whose_read_was_revoked() {
+        let st = auth_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        assert_eq!(
+            put_json_as(&st, "/v1/room/g1", &alice, br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#).await,
+            StatusCode::NO_CONTENT
+        );
+        let mut bob_stream = sse_open_as(&st, "room/g1", &bob).await;
+        let mut alice_stream = sse_open_as(&st, "room/g1", &alice).await;
+        let _ = sse_drain(&mut bob_stream, 300).await;
+        let _ = sse_drain(&mut alice_stream, 300).await;
+        assert_eq!(
+            put_json_as(&st, "/v1/room/g1", &alice, br#"{"$policy":{"read":["owner"]}}"#).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get_as(&st, "/v1/room/g1", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
+        let _ = sse_drain(&mut alice_stream, 300).await;
+        let _ = sse_drain(&mut bob_stream, 300).await;
+        st.event_bus.signal_gap(7);
+        let a = read_until(&mut alice_stream, "event: gap").await;
+        assert!(a.contains("event: gap"), "control: the signal reached the readable stream: {a:?}");
+        let b = sse_drain(&mut bob_stream, 1500).await;
+        assert!(b.contains("event: gap"), "a revoked reader must still be told of a gap: {b:?}");
+        assert!(!b.contains("id:"), "and the frame sets no resume id: {b:?}");
+    }
+
+    /// The same when the topic's object is deleted while the stream is open.
+    #[tokio::test]
+    async fn a_signalled_gap_reaches_a_subscriber_whose_topic_object_was_deleted() {
+        let st = auth_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        for p in ["room/g2", "room/g2ok"] {
+            assert_eq!(put_json_as(&st, &format!("/v1/{p}"), &alice, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT);
+        }
+        let mut gone = sse_open_as(&st, "room/g2", &alice).await;
+        let mut ok = sse_open_as(&st, "room/g2ok", &alice).await;
+        let _ = sse_drain(&mut gone, 300).await;
+        let _ = sse_drain(&mut ok, 300).await;
+        assert_eq!(delete_as(&st, "/v1/room/g2", &alice).await, StatusCode::NO_CONTENT);
+        let _ = sse_drain(&mut gone, 300).await;
+        let _ = sse_drain(&mut ok, 300).await;
+        st.event_bus.signal_gap(4);
+        let c = read_until(&mut ok, "event: gap").await;
+        assert!(c.contains("event: gap"), "control: the signal reached a readable stream: {c:?}");
+        let g = sse_drain(&mut gone, 1500).await;
+        assert!(g.contains("event: gap"), "a stream on a deleted topic object must still be told of a gap: {g:?}");
+    }
+
+    /// The tap's gap reaches the subscription-delivery loop, which cannot match it to any subscription:
+    /// the loop must say so in the log (a warning naming the gap), as it does for a lagged receiver.
+    #[tokio::test]
+    async fn the_subscription_loop_warns_when_the_tap_carries_a_gap() {
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            layer.clone(),
+        ));
+        tracing::callsite::rebuild_interest_cache();
+        let st = fresh_state();
+        crate::registrations::spawn_subscription_loop(st.clone());
+        st.event_bus.signal_gap(5);
+        let want = |layer: &crate::telemetry::test_capture::CaptureLayer| {
+            layer.events().into_iter().any(|e| {
+                e.level == "WARN"
+                    && e.target == crate::telemetry::facade::TARGET_REGISTRATIONS
+                    && e.fields.get("message").is_some_and(|m| m.to_lowercase().contains("gap"))
+            })
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !want(&layer) && std::time::Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(want(&layer), "no warning naming the gap; saw {:?}", layer.events().iter().map(|e| e.fields.clone()).collect::<Vec<_>>());
+    }
+}

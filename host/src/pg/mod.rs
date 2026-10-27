@@ -777,6 +777,21 @@ pub(crate) mod tests {
         assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 128 * 1024).is_err());
     }
 
+    /// restact#669: a bound past i64::MAX is refused naming its variable. The log arithmetic and the SQL
+    /// take bigints, and `as i64` would turn it negative, so every publish would delete every row.
+    /// i64::MAX itself is allowed.
+    #[test]
+    fn event_log_bounds_refuse_a_value_above_i64_max() {
+        let over = (i64::MAX as u64 + 1).to_string();
+        let e = super::parse_event_log_bounds(Some(&over), None, 64 * 1024).expect_err("max bytes above i64::MAX");
+        assert!(e.contains("RESTACT_PG_EVENT_LOG_MAX_BYTES"), "{e}");
+        let e = super::parse_event_log_bounds(None, Some(&over), 64 * 1024).expect_err("cap above i64::MAX");
+        assert!(e.contains("RESTACT_PG_EVENT_LOG_CAP"), "{e}");
+        let max = i64::MAX.to_string();
+        let b = super::parse_event_log_bounds(Some(&max), Some(&max), 64 * 1024).expect("i64::MAX is allowed");
+        assert_eq!((b.max_bytes, b.max_rows), (i64::MAX as u64, i64::MAX as u64));
+    }
+
     /// restact#669: the environment form refuses at boot (an `Err`, so the host does not start).
     #[test]
     fn event_log_bounds_from_env_refuses_a_bad_value() {

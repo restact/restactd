@@ -602,6 +602,10 @@ mod tests {
         (gap, seen)
     }
 
+    async fn seq_state(c: &mut sqlx::PgConnection) -> (i64, bool) {
+        sqlx::query_as("SELECT last_value, is_called FROM event_log_seq_seq").fetch_one(c).await.expect("sequence")
+    }
+
     fn xorshift(state: &mut u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -927,6 +931,8 @@ mod tests {
             assert!(mark_seqs(&mut c).await.is_empty(), "the marks are cleared");
             let (rows, missed) = t.replay("pgev/w", a2, 256, 1 << 20);
             assert!(rows.is_empty() && missed > 0, "a pre-reset cursor learns of the reset as a gap");
+            let (rows, missed) = t.replay("pgev/w", a3, 256, 1 << 20);
+            assert!(rows.is_empty() && missed > 0, "a cursor at the NEWEST pre-reset event is told of the reset too");
             let l = ledger(&mut c).await;
             assert_eq!((l.bytes, l.n_rows, l.n_marks), (0, 0, 0));
             let fresh = t.publish("pgev/w", "fresh", &"f".repeat(50_000));
@@ -938,6 +944,99 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(missed > 0, "still a gap for a cursor from before the reset");
             assert_eq!(t.replay("pgev/w", fresh, 256, 1 << 20).1, 0, "a cursor from after the reset has none");
+        })
+        .await;
+    }
+
+    /// restact#669: a reset is a gap to a peer node as well, even one caught up to the newest event: its
+    /// drain cursor equals the newest pre-reset seq, and the reset must still raise `trimmed_to` above it.
+    /// Kills: `reset_at = max(seq)` (a peer at the newest seq sees `trimmed_to == last_seen`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_wipe_signals_a_gap_to_a_peer_caught_up_to_the_newest_event() {
+        with_scratch_db(bounds(1 << 30, 100), |pg, url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            let topic = "pgev/wp";
+            let (_r, mut rx, _) = bus.subscribe_with_gap(topic, 0);
+            let mut tap = bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            let newest = (0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}")).last().unwrap();
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
+            let (gap, _) = drain(&mut rx, newest).await;
+            assert!(!gap, "nothing has been trimmed yet");
+            // A reset on another node.
+            let other = node(&url, bounds(1 << 30, 100));
+            other.store.wipe_all().expect("wipe");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let (gap, _) = drain(&mut rx, u64::MAX).await;
+            assert!(gap, "a peer caught up to the newest pre-reset event must be told of the reset");
+            let (gap, _) = drain(&mut tap, u64::MAX).await;
+            assert!(gap, "and so is the subscription tap");
+        })
+        .await;
+    }
+
+    /// restact#669: the publish takes the ledger lock BEFORE the INSERT allocates a seq, so seq order is
+    /// commit order. While another session holds the lock, a publish must not have touched the sequence.
+    /// Kills: lock-after-INSERT (the sequence moves while the publish waits); no `FOR UPDATE`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_publish_takes_the_ledger_lock_before_allocating_a_seq_681() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100_000));
+            let mut holder = conn(&url).await;
+            let mut probe = conn(&url).await;
+            let first = pg.event_transport.publish("pgev/lock", "first", "{}");
+            let before = seq_state(&mut probe).await;
+            assert_eq!(before.0, first as i64);
+            let mut tx = holder.begin().await.expect("begin");
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.expect("lock the ledger");
+            let t = pg.event_transport.clone();
+            let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}"));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
+            assert_eq!(seq_state(&mut probe).await, before, "the publish allocated a seq before it held the ledger lock");
+            tx.commit().await.expect("release");
+            let second = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
+            assert!(second > first);
+        })
+        .await;
+    }
+
+    /// restact#669: the function pins its `search_path`.
+    /// Kills: a function without `SET search_path`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_append_function_pins_search_path() {
+        scratch(|url| async move {
+            let _pg = node(&url, bounds(1 << 30, 100));
+            let mut c = conn(&url).await;
+            let cfg: Option<Vec<String>> =
+                sqlx::query_scalar("SELECT proconfig FROM pg_proc WHERE proname = 'restact_event_append'").fetch_one(&mut c).await.expect("pg_proc");
+            assert!(
+                cfg.unwrap_or_default().iter().any(|x| x.starts_with("search_path=")),
+                "restact_event_append must set its own search_path"
+            );
+        })
+        .await;
+    }
+
+    /// restact#669: a missing ledger row is an error, not a silent insert that skips every bound.
+    /// Kills: no `IF NOT FOUND THEN RAISE` after the ledger lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_append_function_refuses_a_missing_ledger_row() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100));
+            let mut c = conn(&url).await;
+            assert!(pg.event_transport.publish("pgev/nl", "ok", "{}") > 0);
+            sqlx::query("DELETE FROM event_log_ledger").execute(&mut c).await.expect("remove the ledger row");
+            let r = sqlx::query(
+                "SELECT restact_event_append('pgev/nl', 'x', '{}', 0, 70, sha256(convert_to('pgev/nl', 'UTF8')), 1073741824, 100)",
+            )
+            .execute(&mut c)
+            .await;
+            assert!(r.is_err(), "a missing ledger row must raise");
+            assert_eq!(log_totals(&mut c).await.1, 1, "and nothing was inserted");
         })
         .await;
     }
