@@ -2,7 +2,7 @@
 //! runs the real `restactd` binary, as a server (the `support/bound_port.rs` way,
 //! `RESTACT_BIND=127.0.0.1:0`, port read off the boot line) or as the one-shot command.
 //!
-//! Cases are numbered as in the design's 4.12 (`.superpowers/sdd/oss-readiness/designs/cli.md`):
+//! Cases are numbered 9 to 16:
 //! 9 offline round trip, 10 live checkpoint, 11 restore against a running host, 12 corrupt
 //! snapshots, 13 usage refusals, 14 interrupted restore, 15 PostgreSQL. Case 16 (store.rs unit
 //! tests) is `src/store_checkpoint_tests.rs`; case 17 (print allowlist) is

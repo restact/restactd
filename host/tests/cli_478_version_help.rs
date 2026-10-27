@@ -1,5 +1,5 @@
 //! restact#478: `restactd --version` / `--help`, the argument contract, and the boot
-//! version line. Black-box against the built binary (design: oss-readiness cli.md 1.8).
+//! version line. Black-box against the built binary (see docs/cli.md).
 //!
 //! Every one-shot spawn sets `RESTACT_BIND=not-an-address` and a data dir that must not be
 //! created: if the binary ever booted it would exit 1 on the bind refusal (never hang), so

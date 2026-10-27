@@ -342,7 +342,7 @@ provide them.
 
 ### `RESTACT_MCP_ALLOW_DEPLOY`: gated at discovery AND at the call layer
 
-Setting `RESTACT_MCP_ALLOW_DEPLOY` to `false`/`0` removes `deploy_verb`/`delete_verb` from
+Setting `RESTACT_MCP_ALLOW_DEPLOY` to a false value (`0`/`false`/`off`/`no`) removes `deploy_verb`/`delete_verb` from
 `tools/list` entirely — an operator running a read/invoke-only bridge in front of an
 otherwise-writable host doesn't want an agent even seeing the forge is possible. But hiding a name
 from discovery is not, by itself, an access control: a client that cached an older `tools/list`,
@@ -1350,8 +1350,8 @@ way until D23 gave them a body.
 
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
-**Decision.** Three new opt-in gates, all **default closed** (only `1`/`true`, case-insensitive,
-opens a flag) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
+**Decision.** Three new opt-in gates, all **default closed** (only a true spelling, `1`/`true`/`on`/`yes` in any case,
+opens a flag; any other value exits 2) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
 default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |

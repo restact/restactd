@@ -78,7 +78,7 @@ config while an agent brute-forces its way to the same information (see SPEC-GAP
 
 Four built-in tools bridge the object data plane directly, so an agent never has to curl it by
 hand: `list_objects`/`get_object` (reads, always present) and `put_object`/`delete_object` (writes,
-gated by `RESTACT_MCP_ALLOW_DATA_WRITES` — `false`/`0` hides them, mirroring `deploy_verb`/
+gated by `RESTACT_MCP_ALLOW_DATA_WRITES` — a false value (`0`/`false`/`off`/`no`) hides them, mirroring `deploy_verb`/
 `delete_verb`'s own `RESTACT_MCP_ALLOW_DEPLOY` gate, and independent of it). Every one of the four
 names the `restact-mcp:spec/openapi` resource in its own description, so a cold-start agent knows to
 read the object landscape's field schemas before guessing at a path (see DESIGN.md's M7 section).
@@ -221,7 +221,7 @@ one-time local setup cost, not a per-push one.
 
 **Other**
 
-The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`) take `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`, in any case. Any other value stops the bridge at startup with exit 2, naming the variable. Unset (or, for these four, empty) keeps the default.
+The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`) take `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`, in any case. Any other value stops the bridge at startup with exit 2, naming the variable. Unset keeps the default; an empty value is an error.
 
 - `RESTACT_MCP_ALLOW_DEPLOY` — set `0`/`false`/`off`/`no` to hide `deploy_verb`/`delete_verb` and serve a
   read/invoke-only bridge.

@@ -181,13 +181,12 @@ impl Config {
         };
 
         // The four ALLOW_* switches parse strictly (`1/true/on/yes`, `0/false/off/no`, any case):
-        // any other value is a configuration error naming the variable. Unset or empty keeps the
-        // default (deploy and data writes allowed; verb admin and registrations closed), as the
-        // numeric settings below treat an empty value as unset.
+        // any other value, an empty one included, is a configuration error naming the variable.
+        // Unset keeps the default (deploy and data writes allowed; verb admin and registrations
+        // closed). An empty value is never read as a default: it would leave a write gate open.
         let switch = |key: &str, default: bool| -> anyhow::Result<bool> {
             match get(key) {
                 None => Ok(default),
-                Some(raw) if raw.is_empty() => Ok(default),
                 Some(raw) => parse_switch(key, &raw).map_err(anyhow::Error::msg),
             }
         };
@@ -917,8 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn m9_flags_stay_closed_for_zero_false_and_empty() {
-        for raw in ["0", "false", "FALSE", ""] {
+    fn m9_flags_stay_closed_for_false_spellings() {
+        for raw in ["0", "false", "FALSE", "off", "no"] {
             let config = Config::from_vars(&vars_owned(vec![
                 ("RESTACT_MCP_ALLOW_VERB_ADMIN".into(), raw.into()),
                 ("RESTACT_MCP_ALLOW_REGISTRATIONS".into(), raw.into()),

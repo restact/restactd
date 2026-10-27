@@ -123,9 +123,9 @@ The common settings:
 | `RESTACT_MCP_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
 | `RESTACT_MCP_BEARER` | The token presented to the server. Without it the agent is anonymous. |
 | `RESTACT_MCP_ALLOW_PLAINTEXT` | The bridge refuses to start when it would send a token to a non-loopback `http://` server. `1` accepts plain http. Whatever the token, a server URL must be http or https with a host and no credentials, query or fragment, or the bridge exits 2. |
-| `RESTACT_MCP_ALLOW_DEPLOY` | Set `false` to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
-| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set `false` to hide `put_object` and `delete_object`. |
-| `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. `1` adds tools to set verb policy and to create schedules and subscriptions. |
+| `RESTACT_MCP_ALLOW_DEPLOY` | Set a false value (`0`, `false`, `off` or `no`) to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
+| `RESTACT_MCP_ALLOW_DATA_WRITES` | Set a false value to hide `put_object` and `delete_object`. |
+| `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` | Off by default. A true value (`1`, `true`, `on` or `yes`) adds tools to set verb policy and to create schedules and subscriptions. |
 | `RESTACT_MCP_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
 
 Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `RESTACT_MCP_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `RESTACT_MCP_ALLOW_NONLOOPBACK`.

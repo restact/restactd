@@ -2,7 +2,7 @@
 //! real `restactd` binary (the `support/bound_port.rs` way, `RESTACT_BIND=127.0.0.1:0`, port read
 //! off the boot line) and watches `<data-dir>/locks/data-dir.lock`.
 //!
-//! Cases are numbered as in the design's 4.12 (`.superpowers/sdd/oss-readiness/designs/cli.md`).
+//! Cases are numbered as in the restact#508 test plan.
 //! Case 4 is written with what exists in this PR (no `restactd restore` yet): a process-isolation
 //! worker outlives a SIGKILLed parent and keeps the directory locked. Case 8 (the injected lock
 //! probe) lives in `data_dir_lock_508_probe.rs`, because it needs a seam the implementer adds.
