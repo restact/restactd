@@ -296,6 +296,20 @@ pub(crate) fn audit(
         writeln!(out, "{}", guard_off_note())?;
     }
     let mut stored: Option<HashMap<String, DeploymentRecord>> = None;
+    // Definitions as the guard lists them: from the stored records, not the registry, which skips
+    // a record whose blob is missing or unreadable, a retired record and an alias loser.
+    let defs: Vec<(String, String, String)> = if guard.is_on() {
+        store
+            .deployments()?
+            .into_iter()
+            .filter_map(|r| {
+                let anchor = crate::registry::concrete_ancestor(&r.route)?;
+                Some((r.route, anchor, r.owner))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Claims: every stored ancestor of every object, judged by the guard's rule.
     if guard.is_on() {
@@ -336,7 +350,6 @@ pub(crate) fn audit(
                 }
             }
         }
-        let defs = registry.all_definitions();
         let mut claims = Vec::new();
         for (ancestor, e) in acc {
             let row = &rows[ancestor];
@@ -363,7 +376,6 @@ pub(crate) fn audit(
             writeln!(out, "{}", c.line())?;
             summary.claims += usize::from(c.counted());
         }
-        drop(defs);
     }
 
     // Precedence changes, with the deploy-order winner read from the stored records. Streamed.
@@ -392,11 +404,11 @@ pub(crate) fn audit(
     if guard == AncestryGuard::ObjectsAndDefinitions {
         let map = stored_map(&mut stored, store)?;
         let mut orphans = Vec::new();
-        for (route, anchor, owner) in registry.all_definitions() {
+        for (route, anchor, owner) in defs {
             let attrs = store.get_attrs(&anchor)?;
             if !anchor_owned_by(&attrs, &owner) {
                 let anchor_owner = (!attrs.is_empty()).then(|| attrs.get("$owner").cloned());
-                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &route);
+                let bootstrap = anchor_owner.is_some() && is_bootstrap_object(seeds, &anchor, &attrs) && is_bootstrap_verb(seeds, map, &crate::registry::canonical_route(&route));
                 orphans.push(Orphan { route, anchor, owner, anchor_owner, bootstrap });
             }
         }

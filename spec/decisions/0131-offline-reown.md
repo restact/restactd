@@ -32,9 +32,9 @@ reown as a later one; ADR-0125 built the data-directory lock and the exit codes 
 The HTTP path is not callable without a server today. `host/src/admin_reown.rs` holds validation,
 selection and the loop (`reown_blocking`) over an `AppState`. The verb change is `Executor::reown`,
 which `WasmtimeExecutor::reown` (`host/src/wasm_exec/manage.rs`) implements together with
-re-indexing the node's registry. The object owner write is one `put_attrs` inside
-`coordinator.with_locks`. ADR-0129 keeps a per-owner object count and moves it in that write through
-`Store::put_attrs_owner_move`, so a second write site would let the count drift.
+re-indexing the node's registry. The object owner write is one `put_attrs_owner_move` inside
+`coordinator.with_locks`, which also moves ADR-0129's per-owner count, so a second write site would
+let the count drift.
 
 The two stores differ in what a running server holds. A filesystem server caches the manifest,
 registrations, grants and the object index in memory and is the store's only writer (ADR-0125 D1).
@@ -308,7 +308,7 @@ are untouched, and ownership is still fixed on both planes (ADR-0111 D1).
 ## Alternatives considered
 
 1. **A second store path in the command** (a copy of the loop). Two selection implementations
-   drift, and restact#391's count would move on one door only. Rejected (D2).
+   drift, and ADR-0129's count would move on one door only. Rejected (D2).
 2. **Build a full executor in the command** and call `Executor::reown` as it is. It needs the
    engine and the page-token key, loads and compiles every verb, writes the module cache, and
    throws the registry away on exit. Rejected.

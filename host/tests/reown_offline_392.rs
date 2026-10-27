@@ -25,8 +25,6 @@
 //! without it (`RESTACT_TEST_REQUIRE_PG=1` makes that a failure). Run:
 //! `cargo test -p restactd --test reown_offline_392 -- --test-threads=1`
 //! (PostgreSQL cells: add `--features postgres`).
-//!
-//! Not written here, by the brief: the "After restact#391" cells (per-owner object count).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
 #[path = "common/private_tempdir.rs"]
@@ -1468,9 +1466,10 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
 // restact#391: the per-owner object count follows the owner (ADR-0129, ADR-0131 D2)
 // =================================================================================================
 
-/// After an offline reown the new owner's count is what the server rebuilds from the rows: with
-/// `RESTACT_QUOTA_OBJECTS=3`, alice (4 objects) is refused a creation and bob (1) is not, though
-/// bob held 5 before; the move itself is never refused by the cap.
+/// The command moves the counts with the owner: right after it (before any boot, which would
+/// recount from the rows) `object-counts.json` reads alice 4, bob 1, so a plain `put_attrs` fails
+/// here. The command's store has no cap, so the cap is exercised on the next boot only: with
+/// `RESTACT_QUOTA_OBJECTS=3` alice is refused a creation and bob is not, though bob held 5.
 #[test]
 fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
     require_js!();
@@ -1489,6 +1488,9 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         let o = go(moved.path(), "bob", "alice", "ws/acme", &["--subtree", "--yes", "--no-secrets", "--json"], CAP);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
+        let counts: BTreeMap<String, u64> =
+            serde_json::from_slice(&std::fs::read(moved.path().join("object-counts.json")).unwrap()).unwrap();
+        assert_eq!((counts.get("alice"), counts.get("bob")), (Some(&4), Some(&1)), "{tag} counts after the move: {counts:?}");
         let h = boot(moved.path(), &auth_env(be, CAP));
         assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice"), 429, "{tag} alice is over the cap after the move");
         assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob") / 100, 2, "{tag} bob's count dropped with the move");

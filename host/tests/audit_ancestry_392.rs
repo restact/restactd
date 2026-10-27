@@ -542,6 +542,36 @@ fn orphan_definitions_exit_three_and_are_counted() {
     }
 }
 
+/// The guard lists definitions from the stored records, so a record the registry load skips (its
+/// blob gone) is still an orphan, and the audit still exits 3.
+#[test]
+fn an_orphan_whose_blob_is_missing_is_still_listed() {
+    require_js!();
+    for (name, backend) in BACKENDS {
+        let d = private_tempdir::private_tempdir();
+        seed_orphans(d.path(), backend);
+        let blobs = d.path().join("blobs");
+        let mut gone = 0;
+        for e in std::fs::read_dir(&blobs).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_file() {
+                std::fs::remove_file(p).unwrap();
+                gone += 1;
+            }
+        }
+        assert!(gone > 0, "[{name}] no blob to delete");
+        let o = audit_with(d.path(), &guard_on(backend));
+        assert_eq!(o.code, 3, "[{name}] {}", o.dump());
+        assert_eq!(
+            o.last(),
+            "ancestry-audit: done (0 claimed ancestors, 0 precedence changes, 2 orphan definitions)",
+            "[{name}] {}",
+            o.dump()
+        );
+        assert!(o.finding("held").is_some(), "[{name}] {}", o.dump());
+    }
+}
+
 // ---- 4. precedence flips ------------------------------------------------------------------------
 
 #[test]

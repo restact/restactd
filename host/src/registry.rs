@@ -509,23 +509,6 @@ impl Registry {
             .map(|e| e.dv.clone())
     }
 
-    /// Every uploaded definition, as `(route, anchor, owner)` with `anchor` the
-    /// [`concrete_ancestor`] of the route (definitions with no anchor are left out) and `owner` the
-    /// definition's policy owner. Native defaults are excluded. The ancestry audit (ADR-0118 D11)
-    /// reads it.
-    pub fn all_definitions(&self) -> Vec<(String, String, String)> {
-        self.inner
-            .read_safe()
-            .iter()
-            .filter(|e| !e.is_native)
-            .filter_map(|e| {
-                let route = render_route(&e.path, &e.verb);
-                let anchor = concrete_ancestor(&route)?;
-                Some((route, anchor, e.dv.policy.owner.clone()))
-            })
-            .collect()
-    }
-
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
     /// whose winner is not fixed by the rule ADR-0118 replaced (ADR-0118 D11 item 2). That rule
     /// ranked by literal count and left a tie to registry order, so a pair is listed when the

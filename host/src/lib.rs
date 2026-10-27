@@ -1328,7 +1328,7 @@ async fn serve(
     // every verb-driven create on the host would refuse. That is not a posture
     // anyone configures on purpose; it looks like protection and behaves like an
     // outage, so it never boots rather than run silently in that shape. This
-    // check runs ONLY here, in the parent's `serve()` — never on the
+    // check runs only in `serve()` and the audit command — never on the
     // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
     // `serve` is ever called), matching `open_backends`'s bad
     // `RESTACT_DATABASE_URL` fatal-exit precedent below, itself parent-only
