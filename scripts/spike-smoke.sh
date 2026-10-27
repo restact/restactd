@@ -111,6 +111,7 @@ fi
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
 ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
 ( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
 ( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
@@ -710,6 +711,21 @@ check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
+
+say "restact-sdk object + event worlds (obj-probe-sdk: plugin-object-event; ADR-0036, restact#233)"
+OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
+check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/v1/modules?verb=ops/{id}:probe&kind=action&$WALL"
+check_body "SDK world is plugin-object-event"  'plugin-object-event' -X GET "$B/v1/ops/{id}:probe/meta"
+check_body "SDK set this -> ok"                'ok'      -X POST --data-binary 'set greeting hello' "$B/v1/ops/1:probe"
+check_body "SDK get this"                      'hello'   -X POST --data-binary 'get greeting' "$B/v1/ops/1:probe"
+check_body "SDK get-at another object"         'hello'   -X POST --data-binary 'getat ops/1 greeting' "$B/v1/ops/2:probe"
+check_body "SDK set-at another object"         'ok'      -X POST --data-binary 'setat ops/2 note n' "$B/v1/ops/1:probe"
+check_body "SDK set-at is visible via get-at"  'n'       -X POST --data-binary 'getat ops/2 note' "$B/v1/ops/1:probe"
+check_body "SDK self path is the concrete one" 'ops/1'   -X POST --data-binary 'path' "$B/v1/ops/1:probe"
+check_body "SDK shape lists the property"      'greeting' -X POST --data-binary 'shape' "$B/v1/ops/1:probe"
+check_body "SDK query lists a sibling"         'ops/2'   -X POST --data-binary 'query ops/' "$B/v1/ops/1:probe"
+check_body "SDK caller is anonymous here"      'true'    -X POST --data-binary 'anon' "$B/v1/ops/1:probe"
+check_body "SDK publish -> ok"                 'ok'      -X POST --data-binary 'publish ops/1 hello {"a":1}' "$B/v1/ops/1:probe"
 
 say "Object policy + inheritance + accessor dispatch (ADR-0031)"
 # --- Object-level read gate via $policy (the one client-writable $-field) ------

@@ -39,6 +39,7 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 for g in demo word-count summarize; do
   ( cd "examples/$g" && cargo component build --release >/dev/null 2>&1 ) || { echo "$g build failed"; exit 2; }
 done
+( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
 
 say "Start host with process isolation (data dir $DATA)"
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
@@ -52,6 +53,16 @@ code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/v1/docs:summarize"
+
+say "restact-sdk object + event worlds run in the worker (obj-probe-sdk)"
+OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
+code "upload ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/v1/modules?verb=ops/{id}:probe&kind=action&$WALL"
+body "SDK set this (in worker)"            "ok"    -X POST --data-binary 'set greeting hello' "$B/v1/ops/1:probe"
+body "SDK get this persists across workers" "hello" -X POST --data-binary 'get greeting' "$B/v1/ops/1:probe"
+body "SDK get-at another object"           "hello" -X POST --data-binary 'getat ops/1 greeting' "$B/v1/ops/2:probe"
+body "SDK self path is the concrete one"   "ops/1"  -X POST --data-binary 'path' "$B/v1/ops/1:probe"
+body "SDK caller identity (anonymous)"     "true"  -X POST --data-binary 'anon' "$B/v1/ops/1:probe"
+body "SDK publish -> ok"                   "ok"    -X POST --data-binary 'publish ops/1 hello {"a":1}' "$B/v1/ops/1:probe"
 
 say "Limits + error-code fidelity cross the process boundary"
 code "memory bomb denied (507) via worker" 507 -X POST --data-binary 'grow 100' "$B/v1/demo:run"
