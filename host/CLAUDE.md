@@ -135,7 +135,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
   it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
   a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
-  `quota.rs` = per-tenant quotas.
+  `quota.rs` = per-tenant quotas, including the per-owner object-count cap (carried by the store as `Store::object_cap`).
   `datadir_lock.rs` = the one-server-per-data-directory `flock` on `<data-dir>/locks/data-dir.lock`
   (ADR-0125 D1): a server holds it for its life, offline commands hold it while they work, and the
   refusal text is read from the locked descriptor. `run` keeps the lock slot alive past the runtime.
