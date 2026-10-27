@@ -130,7 +130,7 @@ impl Claim {
             l.push_str(&format!(", hosts {} verbs", self.verbs));
         }
         if self.class == Class::HostBootstrap && self.instances > 0 {
-            l.push_str(&format!(", {} of them instances under the bootstrap object {a} (not counted)", self.instances));
+            l.push_str(&format!(", {} of the descendants are instances under the bootstrap object {a} (not counted)", self.instances));
         } else if self.class == Class::HostBootstrap {
             l.push_str(", written by this host's bootstrap (not counted)");
         } else if self.exempt {

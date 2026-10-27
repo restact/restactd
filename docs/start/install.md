@@ -36,7 +36,7 @@ Run `cargo run -p restactd` from the repository root. The host looks for the run
 
 ### Optional pieces
 
-Without them the server still starts. With `RESTACT_EXAMPLES=1` it prints a `warning:` line for each example verb it cannot find, and it omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`.
+Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. With `RESTACT_EXAMPLES=1` it also prints a `warning:` line for each example verb it cannot find.
 
 | You want | Run | Notes |
 |---|---|---|
