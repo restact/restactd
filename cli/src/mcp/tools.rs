@@ -344,6 +344,8 @@ fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
 
 /// The stderr line for [`warn_if_path_param_collision`].
 fn path_param_collision_message(route: &str) -> String {
+    // The route comes from discovery: clean it before it reaches the terminal.
+    let route = restact::output::sanitize_line(route);
     format!(
         "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
          '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
@@ -1410,7 +1412,10 @@ fn dedupe_name(
         let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
         if used_names.insert(candidate.clone()) {
             eprintln!(
-                "restact-mcp: tool name collision for route '{route}': '{base_name}' taken, using '{candidate}'"
+                "restact-mcp: tool name collision for route '{}': '{}' taken, using '{}'",
+                restact::output::sanitize_line(route),
+                restact::output::sanitize_line(&base_name),
+                restact::output::sanitize_line(&candidate)
             );
             return candidate;
         }

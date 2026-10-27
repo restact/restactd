@@ -36,6 +36,9 @@ pub struct HostConfig {
     // JSON vs. YAML, schema extraction) all happens in `openapi.rs`; this field is
     // just the resolved string.
     pub openapi: Option<String>,
+    /// The variable `openapi` was read from (`RESTACT_MCP_OPENAPI`, or
+    /// `RESTACT_MCP_OPENAPI_<NAME>` in multi-host mode), for messages that name it.
+    pub openapi_var: String,
 }
 
 /// The variable that names the bridge's target explicitly, if one does: a non-blank
@@ -160,6 +163,7 @@ impl Config {
                         url,
                         bearer: bearer.clone(),
                         openapi: get("RESTACT_MCP_OPENAPI"),
+                        openapi_var: "RESTACT_MCP_OPENAPI".to_string(),
                     }],
                     false,
                 )
@@ -329,6 +333,7 @@ fn parse_hosts(
             url: url.to_string(),
             bearer,
             openapi,
+            openapi_var: openapi_key,
         });
     }
 

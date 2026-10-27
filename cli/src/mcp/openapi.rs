@@ -476,7 +476,7 @@ pub async fn load(value: &str, env_var: &str) -> anyhow::Result<Option<LoadedDoc
             }
         }
     } else {
-        let shown = path_for_message(value);
+        let shown = path_for_message(value, env_var);
         let text = std::fs::read_to_string(value)
             .map_err(|err| LocalFileError(format!("reading OpenAPI file '{shown}': {err}")))?;
         let doc = parse_document(&text)
@@ -501,11 +501,18 @@ fn is_http_url(value: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
-/// A file path as it may appear in a message. A value that parses as an absolute URL with a host
-/// (for example `ftp://user:pw@host/x`) is shown through [`redact_url`]; a real path as it is.
-fn path_for_message(value: &str) -> String {
-    match reqwest::Url::parse(value.trim()) {
-        Ok(u) if u.host_str().is_some() => redact_url(value.trim()).trim_matches('\'').to_string(),
+/// A file path as it may appear in a message. A value that could carry a credential is not shown at
+/// all, only the variable that holds it: one that parses as an absolute URL with a host is shown
+/// through [`redact_url`], and one with an `@` before its first `/`, or a scheme-relative `//`
+/// value, is replaced by the variable's name. A real path is shown as it is.
+fn path_for_message(value: &str, env_var: &str) -> String {
+    let value = value.trim();
+    let before_slash = value.split('/').next().unwrap_or("");
+    if value.starts_with("//") || before_slash.contains('@') {
+        return format!("the value of {env_var}");
+    }
+    match reqwest::Url::parse(value) {
+        Ok(u) if u.host_str().is_some() => redact_url(value).trim_matches('\'').to_string(),
         _ => value.to_string(),
     }
 }
