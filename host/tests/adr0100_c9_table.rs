@@ -108,7 +108,7 @@ fn c9_pin3a_every_d5_label_key_is_admitted_by_amended_d4() {
 }
 
 /// The fixture verb: one guest `publish` (the `events.rs` ring), then ok.
-const PUBLISH_JS: &str = r#"function invoke(i){ publish("c9ws/w1", "onChange", "{}"); return "ok"; }"#;
+const PUBLISH_JS: &str = r#"function invoke(i){ publish("c9ws/w1", "invalidate", "{}"); return "ok"; }"#;
 
 /// Instruments this mix necessarily drives.
 const REQUIRED_PRESENT: &[&str] = &[

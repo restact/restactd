@@ -148,6 +148,9 @@ mod paused_hook_tests;
 /// restact#307 (ADR-0120 D8): the hook read-gate tests.
 #[cfg(test)]
 mod hook_read_gate_tests;
+/// restact#311 (ADR-0120 D1/D3/D4/D5): the in-crate publish-integrity tests.
+#[cfg(test)]
+mod publish_integrity_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]
@@ -3734,6 +3737,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
         .unwrap_or(0)
 }
 
+/// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+fn gap_data(missed: u64) -> String {
+    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+}
+
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
 ///
 /// ADR-0065 (amending ADR-0039/ADR-0059): a frame MUST always carry a `data:` line.
@@ -3981,7 +3989,7 @@ fn sse_subscribe(
             telemetry::facade::record_events_dropped(n);
             Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(n.to_string())))
+                .data(gap_data(n))))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -4020,7 +4028,7 @@ fn sse_subscribe(
                             telemetry::facade::record_events_dropped(n);
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
-                                .data(n.to_string())))
+                                .data(gap_data(n))))
                         }
                     },
                 ),

@@ -662,8 +662,10 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
         serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
     );
     if ctx.events_enabled {
+        // The hook below gets the payload without the stamp.
+        let stamped = crate::events::with_host_publisher(payload.clone());
         ctx.event_bus
-            .publish(object_path, kind, &payload.to_string());
+            .publish(object_path, kind, &stamped.to_string());
     }
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
@@ -694,10 +696,11 @@ fn on_object_delete(
         serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
     );
     if ctx.events_enabled {
+        let stamped = crate::events::with_host_publisher(payload.clone());
         ctx.event_bus.publish_delete(
             object_path,
             "onDelete",
-            &payload.to_string(),
+            &stamped.to_string(),
             pre_delete_attrs.clone(),
         );
     }
@@ -2467,6 +2470,14 @@ impl rest_act::plugin::event::Host for HostState {
                 "event name must be 1-128 bytes with no control characters".to_string(),
             ));
         }
+        if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
+            return Err(ie(
+                "forbidden",
+                "this event name is reserved for the server".to_string(),
+            ));
+        }
+        let data = crate::events::stamp_publisher(&data, &crate::events::verb_publisher(&self.route_pattern))
+            .map_err(|m| ie("invalid-input", m.to_string()))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call

@@ -1038,5 +1038,41 @@ else
 fi
 
 # ============================================================================
+# Phase O: restact#311 — a verb's event is stamped with its route pattern, and the stamp travels in the data
+# through the shared event_log: node B replays it byte for byte, and a restart of both nodes replays it again.
+# A verb's attempt at a lifecycle name is refused. Runs in-process and under process isolation (the worker
+# stamps; the parent republishes the stamped text). Needs the JS runner (RESTACT_REQUIRE_JS=1 makes a missing
+# one a failure).
+say "Phase O: the publisher stamp through the PostgreSQL event_log (restact#311)"
+if [ ! -f examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm ]; then
+  if [ "${RESTACT_REQUIRE_JS:-}" = 1 ]; then bad "JS runner not built but RESTACT_REQUIRE_JS=1"
+  else echo "  (skip) JS runner not built (scripts/build-js-runner.sh)"; fi
+else
+  for mode in "" "RESTACT_ISOLATION=process"; do
+    lbl="${mode:-in-process}"
+    truncate_all
+    start_two $mode || exit 2
+    PUBJS='function invoke(i){ var a = JSON.parse(i); publish("evpg/t", a.n, a.d); return "ok"; }'
+    c=$(code_of -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{"k":"v"}' "$A/v1/evpg/t")
+    [ "$c" = 204 ] && ok "[$lbl] create evpg/t on A" || bad "[$lbl] create evpg/t: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' --data-binary "$PUBJS" \
+      "$A/v1/modules?verb=evpgv:pub&kind=action&lang=text/javascript&exec=public&$WALL")
+    [ "$c" = 201 ] && ok "[$lbl] deploy evpgv:pub" || bad "[$lbl] deploy evpgv:pub: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"stamped","d":"{\"z\":1,\"n\":12345678901234567890}"}' "$A/v1/evpgv:pub")
+    [ "$c" = 200 ] && ok "[$lbl] publish a stamped event" || bad "[$lbl] publish: HTTP $c"
+    c=$(code_of -X POST -H "Authorization: Bearer $ALICE" -d '{"n":"onChange","d":"{}"}' "$A/v1/evpgv:pub")
+    [ "$c" = 403 ] && ok "[$lbl] a verb publishing onChange is refused" || bad "[$lbl] forged onChange: HTTP $c (want 403)"
+    WANTD='data: {"$publisher":{"kind":"verb","verb":"evpgv:pub"},"z":1,"n":12345678901234567890}'
+    replay() { curl -sN -m 4 -H "Authorization: Bearer $ALICE" -H 'Accept: text/event-stream' "$1/v1/evpg/t" 2>/dev/null; }
+    gotb=""; for _ in $(seq 1 20); do gotb=$(replay "$B"); case "$gotb" in *"event: stamped"*) break;; esac; sleep 0.3; done
+    case "$gotb" in *"$WANTD"*) ok "[$lbl] node B replays the stamped bytes from event_log";; *) bad "[$lbl] node B replay lacks the stamp (got: ${gotb:0:400})";; esac
+    case "$gotb" in *"event: onChange"*) bad "[$lbl] a forged onChange is on the stream";; *) ok "[$lbl] the refused onChange never reached event_log";; esac
+    start_two $mode || exit 2
+    gotr=""; for _ in $(seq 1 20); do gotr=$(replay "$A"); case "$gotr" in *"event: stamped"*) break;; esac; sleep 0.3; done
+    case "$gotr" in *"$WANTD"*) ok "[$lbl] the stamped bytes survive a restart of both nodes";; *) bad "[$lbl] restart replay lacks the stamp (got: ${gotr:0:400})";; esac
+  done
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -632,10 +632,13 @@ pub mod rest_act {
             use super::super::super::_rt;
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
             #[allow(unused_unsafe, clippy::all)]
-            /// Publish event `name` carrying opaque `data` (a UTF-8 string, JSON by
-            /// convention) on `topic` (an object path). Returns an error if the verb is
-            /// not granted the capability (`forbidden`) or the topic is not an
-            /// addressable object path (`invalid-input`).
+            /// Publish event `name` carrying `data` on `topic` (an object path). `data` is empty or the text
+            /// of one JSON object with no top-level member whose name starts with `$`; the host adds a
+            /// `$publisher` member naming this verb's deployed route. `name` is 1 to 128 bytes with no
+            /// control characters, and `onCreate`, `onChange`, `onDelete` and `gap` are the server's own
+            /// and refused (`forbidden`). Returns an error if the verb is not granted the capability
+            /// (`forbidden`), the topic is not an addressable object path, the name is not valid, or the
+            /// data breaks the rule above (`invalid-input`).
             pub fn publish(
                 topic: &str,
                 name: &str,
