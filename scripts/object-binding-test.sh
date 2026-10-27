@@ -572,9 +572,12 @@ ancestry_audit() {
   local L="$1"; shift
   command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
   local AH BH before after
+  # The bootstrap's demo and docs verbs hang off objects an implicit host never creates, so the audit
+  # would list them as orphan definitions; these cells keep them out of the store they audit.
+  local NOBOOT='RESTACT_DEMO_WASM=/nonexistent RESTACT_RENDER_WASM=/nonexistent'
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   # a clean store: two principals, no ancestor above a foreign object
-  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" $NOBOOT "$@" || return 0
   code "[$L] clean: alice writes au/a"       204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/au/a"
   code "[$L] clean: bob writes bu/b/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/bu/b/leaf"
   stop_host
@@ -585,7 +588,7 @@ ancestry_audit() {
     *) bad "[$L] clean done line wrong: '$AUDIT_OUT'";;
   esac
   # a seeded claim: bob writes below, then alice writes the ancestor above him
-  start_host implicit RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  start_host implicit RESTACT_JWT_SECRET="$SECRET" $NOBOOT "$@" || return 0
   code "[$L] claim: bob writes cl/x/leaf"    204 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x/leaf"
   code "[$L] claim: alice writes cl/x (guard off)" 204 -H "$AH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cl/x"
   stop_host

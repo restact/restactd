@@ -515,13 +515,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
        deploy-order, route-order and D8 winners. Natives are included.
     3. Orphan definitions: every definition whose anchor object is absent or owned by someone other
        than the definition's owner.
-  - **Counting rules** (restact#392). An operator-exempt ancestor is listed, marked `exempt`, and left out of the
-    claim count and the exit code: an operator-owned ancestor is by design no squat. The class compares the
-    ancestor's stamp with every foreign descendant's: `after` when it is later than all of them, `before` when
-    earlier than all, and `unknown` for a mix, the same second or a missing stamp. A precedence pair is listed when
-    the rule D8 replaced (literal count, a tie left to registry order) does not fix the D8 winner: equal literal
-    counts, or a D8 winner with fewer literals. The route-order winner is the later route in the sorted manifest.
-    The boot line goes to stderr as a `warning:` event.
+  - **Counting rules** (restact#392). An operator-exempt ancestor is listed as `exempt` and left out of the claim count and the exit code, since an operator-owned ancestor is by design no squat. The class compares the ancestor's stamp with every foreign descendant's: `after` when later than all, `before` when earlier than all, else `unknown` (a mix, the same second, a missing stamp). A pair is listed when the replaced rule (literal count, ties left to registry order) does not fix the D8 winner; the route-order winner is the later route in the sorted manifest. The boot line is a stderr `warning:` event.
   - **Line format.** A finding names the ancestor and its owner, its class, the descendant count,
     the number of other owners, what it hosts (bound verbs, hooks, declarations or an anchor) and
     the remediation call. The run ends with
