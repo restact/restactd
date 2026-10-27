@@ -46,9 +46,15 @@ pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliErro
         .build()
         .context("starting the async runtime")
         .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
-    runtime
-        .block_on(serve(config))
-        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))
+    runtime.block_on(serve(config)).map_err(|e| {
+        // A local OpenAPI file that cannot be read is a configuration error like the rest.
+        let code = if e.is::<openapi::LocalFileError>() {
+            restact::exit::USAGE
+        } else {
+            restact::exit::FAILED
+        };
+        CliError::new(code, format!("{e:#}"))
+    })
 }
 
 /// Parse a boolean switch the way the host parses `RESTACT_PG_ALLOW_PLAINTEXT`

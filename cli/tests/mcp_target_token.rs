@@ -1098,25 +1098,23 @@ fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
 
 #[test]
 fn a_credentialed_openapi_url_is_never_printed() {
-    for var in ["RESTACT_MCP_OPENAPI"] {
-        let r = probe(
-            &[(var, "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")],
-            false,
-        );
-        assert!(
-            r.2.contains("fetching/parsing OpenAPI document"),
-            "the fetch failure must be reported: {}",
-            r.2
-        );
-        assert!(
-            r.2.contains("OpenAPI document source"),
-            "the source line must be printed: {}",
-            r.2
-        );
-        assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
-        assert!(!r.1.contains("pw-secret"), "stdout echoed the secret: {}", r.1);
-        assert_ne!(r.0, Some(2), "a URL fetch failure is not a configuration error");
-    }
+    let r = probe(
+        &[("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")],
+        false,
+    );
+    assert!(
+        r.2.contains("fetching/parsing OpenAPI document"),
+        "the fetch failure must be reported: {}",
+        r.2
+    );
+    assert!(
+        r.2.contains("OpenAPI document source"),
+        "the source line must be printed: {}",
+        r.2
+    );
+    assert!(!r.2.contains("pw-secret"), "stderr echoed the secret: {}", r.2);
+    assert!(!r.1.contains("pw-secret"), "stdout echoed the secret: {}", r.1);
+    assert_ne!(r.0, Some(2), "a URL fetch failure is not a configuration error");
 }
 
 #[test]

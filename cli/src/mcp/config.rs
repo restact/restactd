@@ -292,17 +292,13 @@ fn parse_hosts(
         let position = index + 1;
         let entry = entry.trim();
         let Some((name, url)) = entry.split_once('=') else {
-            anyhow::bail!(
-                "RESTACT_MCP_HOSTS entry {position} must be in 'name=url' form"
-            );
+            anyhow::bail!("RESTACT_MCP_HOSTS entry {position} must be in 'name=url' form");
         };
         let name = name.trim();
         let url = url.trim();
 
         if name.is_empty() {
-            anyhow::bail!(
-                "RESTACT_MCP_HOSTS entry {position} has an empty host name"
-            );
+            anyhow::bail!("RESTACT_MCP_HOSTS entry {position} has an empty host name");
         }
         if !is_valid_host_name(name) {
             anyhow::bail!(
@@ -310,9 +306,7 @@ fn parse_hosts(
             );
         }
         if url.is_empty() {
-            anyhow::bail!(
-                "RESTACT_MCP_HOSTS host '{name}' (entry {position}) has an empty url"
-            );
+            anyhow::bail!("RESTACT_MCP_HOSTS host '{name}' (entry {position}) has an empty url");
         }
         // Case-insensitive: names feed `RESTACT_MCP_BEARER_<NAME>` via `to_ascii_uppercase`
         // below, so "alpha" and "Alpha" would silently share one `RESTACT_MCP_BEARER_ALPHA`

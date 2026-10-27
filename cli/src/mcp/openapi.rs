@@ -410,6 +410,34 @@ fn parse_document(text: &str) -> anyhow::Result<Value> {
     }
 }
 
+/// A local `RESTACT_MCP_OPENAPI` file that cannot be read or parsed: a configuration error, so
+/// `mcp::run` exits 2 for it. A URL that fails to fetch is not this (the server failed).
+#[derive(Debug)]
+pub struct LocalFileError(String);
+
+impl std::fmt::Display for LocalFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocalFileError {}
+
+/// `url` for a log line: `scheme://host[:port]/path` with userinfo, query and fragment removed,
+/// since any of them may carry a credential. A value that does not parse as a URL is not shown.
+fn redact_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) if u.host_str().is_some() => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            format!("'{u}'")
+        }
+        _ => "(a value that is not a valid URL)".to_string(),
+    }
+}
+
 /// Load and index an OpenAPI document named by `value` (a `HostConfig.openapi` value —
 /// see config.rs): an `http://`/`https://` URL is fetched once (no bearer — see below)
 /// and any failure (network, non-2xx, unparseable) is a WARN-AND-CONTINUE (`Ok(None)`):
@@ -433,17 +461,18 @@ pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
             })),
             Err(err) => {
                 eprintln!(
-                    "restact-mcp: fetching/parsing OpenAPI document '{value}' failed: {err} — \
-                     continuing without derived schemas for this host"
+                    "restact-mcp: fetching/parsing OpenAPI document {} failed: {err} — \
+                     continuing without derived schemas for this host",
+                    redact_url(value)
                 );
                 Ok(None)
             }
         }
     } else {
         let text = std::fs::read_to_string(value)
-            .map_err(|err| anyhow::anyhow!("reading OpenAPI file '{value}': {err}"))?;
+            .map_err(|err| LocalFileError(format!("reading OpenAPI file '{value}': {err}")))?;
         let doc = parse_document(&text)
-            .map_err(|err| anyhow::anyhow!("parsing OpenAPI file '{value}': {err}"))?;
+            .map_err(|err| LocalFileError(format!("parsing OpenAPI file '{value}': {err}")))?;
         let format = sniff_format(&text);
         Ok(Some(LoadedDoc {
             schemas: SchemaIndex::build(&doc),
@@ -470,7 +499,8 @@ const MAX_OPENAPI_DOC_BYTES: usize = 10 * 1024 * 1024;
 /// memory before it's handed to the YAML/JSON parser.
 async fn fetch_and_parse(url: &str) -> anyhow::Result<(Value, String, DocFormat)> {
     let client = restact::host::http_client_for(Some(url), restact::host::REQUEST_TIMEOUT)?;
-    let response = client.get(url).send().await?;
+    // A reqwest error prints the request URL, query and all; the URL may carry a credential.
+    let response = client.get(url).send().await.map_err(reqwest::Error::without_url)?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("HTTP {status}");
@@ -495,7 +525,7 @@ async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> anyh
     let mut stream = response.bytes_stream();
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+        let chunk = chunk.map_err(reqwest::Error::without_url)?;
         buf.extend_from_slice(&chunk);
         if buf.len() > max_bytes {
             anyhow::bail!("response body exceeded the {max_bytes}-byte cap");
@@ -540,7 +570,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
     let reference = discovery_doc.service.openapi.as_deref()?;
     let Some(url) = join_against_discovery_url(host_base_url, reference) else {
         eprintln!(
-            "restact-mcp: discovery-advertised OpenAPI reference '{reference}' could not be \
+            "restact-mcp: discovery-advertised OpenAPI reference could not be \
              resolved against the discovery URL — falling back to conventional probing"
         );
         return None;
@@ -549,8 +579,9 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
         Ok(doc) => Some(doc),
         Err(err) => {
             eprintln!(
-                "restact-mcp: fetching discovery-advertised OpenAPI document '{url}' failed: \
-                 {err} — falling back to conventional probing"
+                "restact-mcp: fetching discovery-advertised OpenAPI document {} failed: \
+                 {err} — falling back to conventional probing",
+                redact_url(&url)
             );
             None
         }
