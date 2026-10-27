@@ -50,7 +50,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. A deploy refused after validation began is charged like an accepted one. Lifetime cumulative unless windowed (below). |
+| `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. Every deploy-time validation is charged, success or refusal, for the fuel it consumed (flat floor); a request refused before validation runs is free. Lifetime cumulative unless windowed (below). |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage is never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream is exempt, its request body is not. |

@@ -47,7 +47,10 @@ verdicts on the host's budget, not on the source.
   terminated verb. `unavailable` is already minted under the errors table's extension point.
 - A client that retries a 503 deploy needs no change to the source.
 - Fuel is a ceiling, not a cost: a small source consumes only what it parses. An accepted source
-  deploy debits the larger of the flat deploy cost and the fuel its validation consumed; a refused
-  deploy debits nothing (restact#541).
+  deploy debits the larger of the flat deploy cost and the fuel its validation consumed. A request
+  that ran validation is debited the same way whether it is accepted or refused, and a request
+  refused before validation runs (no credential, over quota, malformed, unsupported language, over
+  the size cap) debits nothing. *Amended 2026-10-27 (restact#541):* this replaces "a refused deploy
+  debits nothing", which left that validation work unmetered.
 - Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
   default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
