@@ -153,9 +153,10 @@ strings, compiled with flags `gi`; results from all patterns, ordered by index. 
 --dir DIST [--denylist FILE]` (FILE = `{ "patterns": [...], "allow": [...] }`, default `embargo.json` beside the
 script; any FILE may carry `allow`): scans `.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1
 printing `<path relative to DIST>: <match>` per hit, exit 2 for a missing dir or a malformed `allow`. `embargo.json`
-is the embargo list (tests pin its behaviour). Every issue or PR reference is a leak, whatever the number: `#N`
-(not after a word character, `&`, `:`, `: `, a quote or `=`, and not followed by a word character or `-`, so HTML
-entities, CSS and SVG attribute colours and heading anchors pass), `restact#N`/`restactd#N`, and `issues/N`/`pull/N` in any URL. Any design-record id (`ADR` or
+is the embargo list (tests pin its behaviour). Every issue or PR reference is a leak, whatever the number: `#N`,
+`<repo>#N` (`restactd#N`, `stackumi#N`, `PR#N`), and `issues/N` or `pull/N` in any URL. Three digit-only forms
+pass because they cannot be told apart from markup: `#N` right after a colour property's `:` or `=` (optionally
+quoted, as in `fill="#000"` or `stroke: #666`), an HTML entity `&#N;`, and a heading anchor `#N-slug`. Any design-record id (`ADR` or
 `ADRs`, an optional separator of up to three characters from space, `#`, any dash or the minus sign, then 1-4 digits) is a leak. "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
 

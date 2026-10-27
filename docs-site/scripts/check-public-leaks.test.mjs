@@ -21,11 +21,11 @@ test('scan: returns match and index, ordered by index', () => {
 
 test('embargo: every issue and PR reference is refused, in every form, word-bounded', () => {
   for (const n of ['1', '42', '195', '419', '2910', '12345']) {
-    for (const t of [`see #${n}.`, `#${n}`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`, `[#${n}](/x)`, `>#${n}<`]) {
+    for (const t of [`see #${n}.`, `#${n}`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`, `[#${n}](/x)`, `>#${n}<`, `"#${n}"`, `Refs: #${n}`, `title="#${n}"`, `PR#${n}`, `<code>"#${n}"</code>`, `stackumi#${n}`, `restact-specs#${n}`]) {
       assert.ok(hits(t).length > 0, t);
     }
   }
-  for (const t of ['&#195;', '&#x2014;', 'color:#213', 'fill:#000', 'color: #333', 'stroke="#666"', "fill='#999'", 'flood-color="#000000"', '#195abc', '#a3b0b8', 'href="#409-object-binding-when-deploying-a-verb"', 'issues/abc', 'pull/x1', 'restactd#x', 'C#', 'issues/']) {
+  for (const t of ['&#195;', '&#x2014;', 'color:#213', 'fill:#000', 'color: #333', 'stroke="#666"', "fill='#999'", 'flood-color="#000000"', 'stop-color="#000"', 'background-color:#111', 'C# 12', '#195abc', '#a3b0b8', 'href="#409-object-binding-when-deploying-a-verb"', 'issues/abc', 'pull/x1', 'restactd#x', 'C#', 'issues/']) {
     assert.deepEqual(hits(t), [], t);
   }
 });
@@ -41,11 +41,11 @@ test('embargo: any spec/decisions/ path is a leak', () => {
 });
 
 test('embargo: cross-repository references and ADR spellings', () => {
-  for (const t of ['restact-specs#13', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
+  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
     'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121', 'the known gaps', 'a known gap']) {
     assert.ok(hits(t).length > 0, t);
   }
-  for (const t of ['restact-specs#130', 'stackumi#6870', 'HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
+  for (const t of ['HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
     assert.deepEqual(hits(t), [], t);
   }
 });
