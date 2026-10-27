@@ -290,8 +290,8 @@ const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 /// so the validate/compile work + durable storage on the upload path is metered
 /// against the per-tenant quota (security-F1 / MOD-D1). This is the FLOOR: an accepted
 /// source deploy debits the larger of this and the fuel its validation actually consumed
-/// (up to 1.44G for a 256 KiB source, ADR-0123). A deploy refused after validation
-/// began debits the floor (restact#541).
+/// (up to 1.44G for a 256 KiB source, ADR-0123). The same charge applies to a request
+/// that ran validation and was then refused (restact#541).
 const DEPLOY_FUEL: u64 = 50_000_000;
 
 /// Spawns ALL of this node's PostgreSQL LISTEN loops once the `EventBus`, `Executor`,

@@ -243,7 +243,7 @@ pub struct PreparedDeploy(Prepared);
 
 enum Prepared {
     Wasm { pre: Option<VerbPre>, imports: Vec<String> },
-    Source { runtime: ScriptRuntime, validate_fuel: u64 },
+    Source { runtime: ScriptRuntime },
 }
 
 /// A code replacement compiled ahead of the lock that serializes it (see
@@ -281,7 +281,7 @@ impl ReplaceKey {
 thread_local! {
     /// The fuel the validation work of the current request spent on this thread, `None` while no
     /// validation has started. Preparation notes it when the work begins (the compile of a
-    /// component, the validation run of a source) and again with the fuel the run consumed, so
+    /// component, the validation run of a source) and again with the fuel the run consumed (the amounts add up, so a re-prepared replacement pays for both validations), so
     /// the management plane can charge a request that ran validation whatever its outcome
     /// (restact#541). One request runs on one thread from [`begin_validation_ledger`] to
     /// [`take_validation_spend`].
@@ -294,7 +294,7 @@ pub(crate) fn begin_validation_ledger() {
 }
 
 fn note_validation_spend(fuel: u64) {
-    VALIDATION_SPEND.with(|c| c.set(Some(c.get().unwrap_or(0).max(fuel))));
+    VALIDATION_SPEND.with(|c| c.set(Some(c.get().unwrap_or(0).saturating_add(fuel))));
 }
 
 /// The fuel validation consumed on this thread since [`begin_validation_ledger`], or `None` when
@@ -379,8 +379,8 @@ impl WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         match prepared {
             PreparedDeploy(Prepared::Wasm { pre, imports }) => self.commit_wasm(route, bytes, pre, imports, opts),
-            PreparedDeploy(Prepared::Source { runtime, validate_fuel }) => {
-                self.commit_source(route, bytes, runtime, validate_fuel, opts)
+            PreparedDeploy(Prepared::Source { runtime }) => {
+                self.commit_source(route, bytes, runtime, opts)
             }
         }
     }
@@ -612,7 +612,7 @@ impl WasmtimeExecutor {
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
         self.ctx.coordinator.notify_registry_change(&store_route);
-        Ok(DeployInfo { sha256, imports, validate_fuel: 0 })
+        Ok(DeployInfo { sha256, imports })
     }
 
     /// Deploy a verb authored in a source LANGUAGE (ADR-0010 / ADR-0024). The
@@ -762,7 +762,7 @@ impl WasmtimeExecutor {
             Err(e) => return Err(DeployError::InvalidSource(format!("source rejected during validation: {e}"))),
         }
 
-        Ok(PreparedDeploy(Prepared::Source { runtime, validate_fuel }))
+        Ok(PreparedDeploy(Prepared::Source { runtime }))
     }
 
     fn commit_source(
@@ -770,7 +770,6 @@ impl WasmtimeExecutor {
         route: &str,
         source: &[u8],
         runtime: ScriptRuntime,
-        validate_fuel: u64,
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         let DeployOptions {
@@ -908,7 +907,7 @@ impl WasmtimeExecutor {
         self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
-        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports, validate_fuel })
+        Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })
     }
 
     /// Withdraw the interpreter tier for `media_type` from NEW deploys and discovery. Verbs
@@ -1336,6 +1335,28 @@ mod tests {
         assert!(matches!(r, Err(DeployError::InvalidSource(_))), "{:?}", r.as_ref().err());
         let spent = take_validation_spend().expect("a source that failed validation ran it");
         assert!(spent > 0, "the ledger must carry the fuel the validation consumed, got {spent}");
+
+        // A large source that fails to parse consumes more fuel than the flat deploy cost, and the
+        // charge follows the fuel, not the floor.
+        begin_validation_ledger();
+        let mut big = String::from("function invoke(i){ return 1; }\n");
+        while big.len() < 245_000 {
+            big.push_str("var aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = [1,2,3,4,5,6,7,8,9];\n");
+        }
+        big.push_str("(((\n");
+        let r = exec.deploy_source("ledger:big", big.as_bytes(), o.clone());
+        assert!(matches!(r, Err(DeployError::InvalidSource(_))), "{:?}", r.as_ref().err());
+        let big_spent = take_validation_spend().expect("ran validation");
+        assert!(big_spent > crate::DEPLOY_FUEL, "a large failing source must exceed the flat cost, got {big_spent}");
+        assert_eq!(crate::management::validation_charge(big_spent), big_spent, "the debit is the consumed fuel when it exceeds the floor");
+        assert_eq!(crate::management::validation_charge(spent), crate::DEPLOY_FUEL, "a small source is charged the floor");
+
+        // Two preparations in one request (a hint that is re-prepared) pay for both.
+        begin_validation_ledger();
+        let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        let twice = take_validation_spend().expect("ran validation");
+        assert_eq!(twice, spent * 2, "validations in one request add up");
 
         begin_validation_ledger();
         let r = exec.deploy("ledger:junk", b"not a component", opts(VerbKind::Action, false));

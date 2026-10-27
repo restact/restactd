@@ -144,6 +144,12 @@ fn verb_limit_ceiling() -> Limits {
     }
 }
 
+/// What a request that ran validation is debited: the flat deploy cost, or the fuel the
+/// validation consumed when that is more (ADR-0123).
+pub(crate) fn validation_charge(spent: u64) -> u64 {
+    DEPLOY_FUEL.max(spent)
+}
+
 /// Charges the validation work a request ran, when it ends, whatever its outcome (restact#541).
 /// Created at the start of the request thread's work; on drop it debits
 /// `DEPLOY_FUEL.max(fuel the validation consumed)` if preparation reached the compile or the
@@ -163,7 +169,7 @@ impl<'a> ValidationDebit<'a> {
 impl Drop for ValidationDebit<'_> {
     fn drop(&mut self) {
         if let Some(spent) = crate::wasm_exec::take_validation_spend() {
-            self.exec.quota_debit(self.tenant, DEPLOY_FUEL.max(spent));
+            self.exec.quota_debit(self.tenant, validation_charge(spent));
         }
     }
 }
@@ -876,7 +882,7 @@ async fn upload_module_inner(
     // does validation/compilation over untrusted bytes and consumes durable storage,
     // so without metering a tenant could deploy unlimited verbs (denial-of-wallet /
     // disk exhaustion). An over-quota tenant is refused before that work, and each
-    // accepted deploy is debited a representative cost (security-F1). With no quota
+    // deploy that ran validation is debited a representative cost (security-F1). With no quota
     // configured this is a no-op (the open default).
     if let Some(hit) = state.exec.quota_exceeded(principal.label()) {
         return invoke_error_to_problem(&p.verb, InvokeError::Quota(hit));
@@ -928,7 +934,13 @@ async fn upload_module_inner(
         // large module must not hold an object lock (or a pooled connection) while it
         // compiles. A refusal waits for the gate below, so an unauthorized caller still
         // sees the authorization answer first.
-        let prepared = exec.prepare_deploy(&verb, &bytes, want_wasm, &opts);
+        // A malformed precondition is refused below with no validation run, so nothing is
+        // prepared (and nothing charged) for it.
+        let prepared = if bad_precondition.is_some() {
+            Err(DeployError::Io("not prepared".to_string()))
+        } else {
+            exec.prepare_deploy(&verb, &bytes, want_wasm, &opts)
+        };
         let run = || with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
@@ -1089,7 +1101,7 @@ async fn upload_module_inner(
         // object can't be squatted unbounded even via valid components (review
         // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
         // itself needs no separate debit — an auto-create IS a deploy, already metered
-        // by the per-deploy debit below (MOD-D1), so charging again here would
+        // by the per-request validation debit (MOD-D1), so charging again here would
         // double-count it against the call quota.
         if auto_obj.is_some() && exec.quota_exceeded(&tenant).is_some() {
             return Err(GateOrDeploy::Gate {
@@ -1409,6 +1421,7 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
+        || (principal.is_anonymous() && state.auth_configured())
         || root_scope_gate(state, principal, delegated, route).is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {

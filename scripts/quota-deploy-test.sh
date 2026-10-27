@@ -116,9 +116,6 @@ matrix() { # matrix <label> [KEY=VAL env...]
   # A refusal decided AFTER validation ran is charged too. Each principal below starts clean, so the
   # 429 lands on attempt 4 (three debits reach the cap), except where an earlier accepted deploy counts.
   local Ev="Authorization: Bearer $(mint eve)" Fr="Authorization: Bearer $(mint frank)" Mal="Authorization: Bearer $(mint mallory)" Gr="Authorization: Bearer $(mint grace)"
-  # A junk If-Match on a POST is a 400 decided after the source was validated.
-  until_429 "[$p] a POST with a junk If-Match is charged" 4 '400' \
-    -X POST -H "$Ev" -H "$JSH" -H 'If-Match: "x"' --data-binary "$GOODJS" "$B/v1/modules?verb=qe:op&kind=action&exec=public&lang=text/javascript&$WALL"
   # A stale If-Match on a code replace is a 412 decided after the replacement was validated.
   code "[$p] frank deploys a verb (control)" 201 \
     -X POST -H "$Fr" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qf:op&kind=action&exec=public&lang=text/javascript&$WALL"
@@ -140,12 +137,52 @@ matrix() { # matrix <label> [KEY=VAL env...]
     -X POST -H "$Gr" -H 'Content-Type: application/json' --data-binary "{\"sha256\":\"$runner\",\"sourceSha256\":\"$v1sha\",\"sourceMediaType\":\"text/javascript\"}" "$B/v1/qg:op/rollback"
   code "[$p] the rollback was debited: grace is at the cap" 429 \
     -X POST -H "$Gr" -H "$JSH" --data-binary "$V1" "$B/v1/modules?verb=qg2:op&kind=action&exec=public&lang=text/javascript&$WALL"
-  # A rollback refused before validation (a triple that is not in the history) is free.
-  local k bad_rb=0
+  # A rollback refused before validation (a triple that is not in the history of an EXISTING verb)
+  # is free: ken deploys once (50M), sends eight such rollbacks, and still has exactly two more deploys.
+  local Ke="Authorization: Bearer $(mint ken)" ZERO='{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' k
+  code "[$p] ken deploys a verb (control)" 201 \
+    -X POST -H "$Ke" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qk:op&kind=action&exec=public&lang=text/javascript&$WALL"
   for k in $(seq 1 8); do
-    [ "$(status -X POST -H "$Da" -H 'Content-Type: application/json' --data-binary '{"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' "$B/v1/qd:op/rollback")" = 429 ] && bad_rb=1
+    c="$(status -X POST -H "$Ke" -H 'Content-Type: application/json' --data-binary "$ZERO" "$B/v1/qk:op/rollback")"
+    [ "$c" = 409 ] || { bad "[$p] a rollback to a triple not in the history should be 409, attempt $k got $c"; break; }
   done
-  [ "$bad_rb" = 0 ] && ok "[$p] rollbacks refused before validation never reach the quota" || bad "[$p] a rollback refused before validation was quota-limited"
+  [ "$k" = 8 ] && [ "$c" = 409 ] && ok "[$p] eight rollbacks to an unknown triple are each 409"
+  code "[$p] ken's quota is untouched by them: second deploy" 201 \
+    -X POST -H "$Ke" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qk2:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] ken's third deploy reaches the cap exactly (three debits in all)" 201 \
+    -X POST -H "$Ke" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qk3:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] ken's next deploy is the 429" 429 \
+    -X POST -H "$Ke" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qk4:op&kind=action&exec=public&lang=text/javascript&$WALL"
+
+  # A policy write re-validates the stored source, so it is debited and refused over quota.
+  local Ha="Authorization: Bearer $(mint hank)" POL='{"execute":"public"}'
+  code "[$p] hank deploys a verb (50M)" 201 \
+    -X POST -H "$Ha" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qh:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] hank's first policy write lands (100M)" 204 -X PUT -H "$Ha" -H 'Content-Type: application/json' --data-binary "$POL" "$B/v1/qh:op/policy"
+  code "[$p] hank's second policy write lands (150M, the cap)" 204 -X PUT -H "$Ha" -H 'Content-Type: application/json' --data-binary "$POL" "$B/v1/qh:op/policy"
+  code "[$p] the policy writes were debited: hank's next deploy is 429" 429 \
+    -X POST -H "$Ha" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qh2:op&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$p] and hank's next policy write is refused over quota" 429 -X PUT -H "$Ha" -H 'Content-Type: application/json' --data-binary "$POL" "$B/v1/qh:op/policy"
+
+  # The charge is the fuel consumed when that exceeds the flat cost: one large source that fails to
+  # parse consumes about 90M here (more than the 50M floor, less than the 150M cap), so two refusals
+  # reach the cap and the 429 is on attempt 3; a flat 50M charge would need three, giving 4.
+  local Iv="Authorization: Bearer $(mint ivan)" BIGF="$QD_DATA/big.js"
+  { echo 'function invoke(i){ return 1; }'; yes 'var aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = [1,2,3,4,5,6,7,8,9];' | head -c 245000; echo '((('; } > "$BIGF"
+  until_429 "[$p] a large failing source is charged its consumed fuel" 3 '422|503' \
+    -X POST -H "$Iv" -H "$JSH" --data-binary "@$BIGF" "$B/v1/modules?verb=qi:op&kind=action&exec=public&lang=text/javascript&$WALL"
+
+  # Free refusals: no credential, and a malformed If-Match, never reach the quota however often sent.
+  local An_bad=0 Ju="Authorization: Bearer $(mint judy)" n2 a1 a2 j1
+  for n2 in $(seq 1 8); do
+    a1="$(status -X POST -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qa:op&kind=action&lang=text/javascript&$WALL")"
+    a2="$(status -X PUT -H "$JSH" --data-binary "$BADJS" "$B/v1/qc:op/code")"
+    j1="$(status -X POST -H "$Ju" -H "$JSH" -H 'If-Match: "x"' --data-binary "$GOODJS" "$B/v1/modules?verb=qj:op&kind=action&exec=public&lang=text/javascript&$WALL")"
+    [ "$a1" = 401 ] && [ "$a2" = 401 ] && [ "$j1" = 400 ] || An_bad=1
+  done
+  [ "$An_bad" = 0 ] && ok "[$p] 8 anonymous deploys, 8 anonymous code replaces (401) and 8 junk If-Match POSTs (400) are all refused as such, never 429" || bad "[$p] a credential-less or malformed-precondition request was not a plain 401/400 (last $a1 $a2 $j1)"
+  code "[$p] judy, whose junk If-Match requests cost nothing, still has her whole quota" 201 \
+    -X POST -H "$Ju" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qj2:op&kind=action&exec=public&lang=text/javascript&$WALL"
 
   # Refusals before any work cost nothing: dave sends many of them and can still deploy.
   local n bad_seen=0
