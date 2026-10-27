@@ -151,7 +151,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence (idempotency, operations, subscription markers) / settled-row age. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence (idempotency, operations) / settled-row age. |
 | `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. Schedules and subscriptions reload on the same interval and on every LISTEN reconnect, and each firing re-reads its registration row, so one deleted on a peer node never fires after the `204`. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` | Most bytes the event_log holds; every insert trims the oldest. Refused at boot below the largest verb event, or if junk, `0` or above `i64::MAX`. Same value on every node. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Hard global most-recent-N event_log row cap for SSE replay, enforced on every insert; same refusals. |
