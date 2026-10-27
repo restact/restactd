@@ -694,7 +694,7 @@ fn binding_of(path: &[Seg]) -> Binding {
 }
 
 /// Split an object-path into non-empty segments. `""` → no segments (root).
-// MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
+// MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn split_segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
 }
@@ -724,7 +724,7 @@ pub fn concrete_ancestor(route: &str) -> Option<String> {
     }
 }
 
-// MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
+// MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn parse_pattern(path: &str) -> Vec<Seg> {
     split_segments(path)
         .into_iter()
@@ -788,7 +788,7 @@ pub(crate) fn canonical_route(route: &str) -> String {
 }
 
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
-// MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
+// MIRRORED by `cli/src/mcp/forge.rs::canonical_route` (a copy: the bridge does not depend on this crate); change both together.
 fn render_path(path: &[Seg]) -> String {
     let segs: Vec<String> = path
         .iter()

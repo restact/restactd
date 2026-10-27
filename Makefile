@@ -20,16 +20,16 @@ CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
 PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
-# The restact-mcp bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
+# The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, and the gate tools (gitleaks, cargo-deny, shellcheck, node, PyYAML, jsonschema)
 	./scripts/bootstrap.sh
 
 ##@ Build
@@ -182,6 +182,13 @@ check-old-name: ## Fail if a retired name (slash-form protocol name, old host cr
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
 	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in tracked content: /'; exit 1; fi
+	@out=$$(git grep -nIP 'restact-mcp(?!:|-blackbox)' -- '*.sh' '*.json' ':!scripts/rebrand' ':!scripts/check-old-name-selftest.sh' ':!spec/decisions'; [ $$? -le 1 ]) || exit 2; \
+	  out=$$(printf '%s\n' "$$out" | grep -v 'serverInfo'; true); out=$$(printf '%s' "$$out" | sed '/^$$/d'); \
+	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/retired restact-mcp binary name (use: restact mcp): /'; exit 1; fi
+
+.PHONY: check-old-name-selftest
+check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not (restact#486)
+	./scripts/check-old-name-selftest.sh
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -210,13 +217,17 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
+.PHONY: bootstrap-test
+bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
+	bash scripts/ci/test-bootstrap.sh
+
 .PHONY: docker-release-version-test
 docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
 	bash scripts/ci/test-docker-release-version.sh
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -394,9 +405,9 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## restact-mcp bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
-	cargo build -p restact-mcp
-	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
+	cargo build -p restact
+	@for s in $(MCP_SUITES); do echo "== cli/scripts/mcp/$$s =="; bash cli/scripts/mcp/$$s.sh || exit 1; done
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync

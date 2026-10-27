@@ -16,8 +16,36 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 ./scripts/bootstrap.sh
 ```
 
-This installs (idempotently): the Rust toolchain and wasm target, the WebAssembly component tooling
-(`wasm-tools`, `cargo-component`, `wac`, `wkg`).
+This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
+component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
+git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
+(the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
+installed the script runs `mise install` for them; without mise it lists what is missing and where to
+get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
+installed it but your shell cannot see it, the script says so and exits non-zero. Add
+`eval "$(mise activate bash)"` to your shell rc (or put mise's shims directory on `PATH`) and open a new shell.
+The Python gates (`openapi-validate`, `plugins-check`) need PyYAML and jsonschema, which the
+script installs with `pip` when they are absent.
+
+### Formatting
+
+The repository has no auto-formatting. The Rust code is not rustfmt-formatted, and `rustfmt.toml`
+sets `disable_all_formatting = true` so `cargo fmt` and an editor's format-on-save change nothing.
+A change matches the style of the code around it. `.editorconfig` records the indentation in use
+(four spaces for Rust, Python and WIT, two for shell, JavaScript, YAML and JSON, tabs in the
+Makefile). Clippy with `-D warnings` is the enforced style gate.
+
+### How long `make ci` takes
+
+On the project's CI runner (six dedicated CPUs) with a warm build directory, the parts of `make ci`
+take roughly: 1.5 minutes for the static guards, 1 to 5 for clippy and the unit tests, 6 to 7 for
+restactd's own suite (`host-tests`, plus about 3 for the runner and example builds it needs), 1 for
+cargo-deny and the secrets scan, and under 1 for the plugin lint. That is about 10 to 18 minutes on
+an unchanged tree, and about 25 after a change to the host crate, which rebuilds the test binaries.
+These are CI's job durations, not a local measurement. No recent CI run started from a cold build
+directory, so the cold figure is an estimate: about 30 minutes, and longer on a laptop with fewer
+cores. `make suites`, the black-box
+suites, add about 35 minutes on top.
 
 ### Gotchas (read these first)
 
@@ -225,7 +253,7 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 | `examples/` | example verbs and the JavaScript and Python runner components |
 | `site/` | the built-in static site and playground |
 | `conformance/` | the black-box conformance suite |
-| `mcp/` | the restact-mcp bridge |
+| `cli/` | the `restact` client, including the `restact mcp` bridge |
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |
 | `openapi/` | the `x-restact` OpenAPI extension schema and examples |
 | `spec/` | maintainer design notes |

@@ -3,7 +3,8 @@
 //! [`host::HostClient`] speaks the data plane and the verb plane of one host, [`discovery`]
 //! models `GET /.well-known/restact`, [`problem`] parses RFC 9457 problem responses with the
 //! REST:ACT extension members, and [`route`] is the one safe route builder every URL goes
-//! through. The crate has no MCP dependency; the MCP bridge (`restact-mcp`) builds on it.
+//! through. The library has no MCP dependency; the MCP bridge (`restact mcp`, in the binary) builds
+//! on it.
 //!
 //! The API is not yet a promise to outside users.
 

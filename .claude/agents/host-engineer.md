@@ -1,6 +1,6 @@
 ---
 name: host-engineer
-description: Implements Rust changes in the restact workspace — the reference host (host/src/, host/tests/), the conformance runner (conformance/), the guest side (wit/, sdk/, examples/ incl. the js-runner/py-runner TCBs), and the scripts/Makefile wiring that builds them. Dispatch to make test-engineer's failing tests pass for any host, capability, executor, store, auth/policy, discovery or SDK change. Not for the restact-mcp bridge (mcp-engineer) or docs-only work (docs-keeper).
+description: Implements Rust changes in the restact workspace — the reference host (host/src/, host/tests/), the conformance runner (conformance/), the guest side (wit/, sdk/, examples/ incl. the js-runner/py-runner TCBs), and the scripts/Makefile wiring that builds them. Dispatch to make test-engineer's failing tests pass for any host, capability, executor, store, auth/policy, discovery or SDK change. Not for the `restact mcp` bridge (mcp-engineer) or docs-only work (docs-keeper).
 model: sonnet
 maxTurns: 400
 ---
@@ -23,7 +23,7 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
 - `conformance/`, `wit/` (additive only), `sdk/`, `examples/` (example verbs and both runner TCBs).
 - The scripts and Makefile targets that build or run the above.
 
-Out of scope: `mcp/` (mcp-engineer), docs/ADRs (docs-keeper — but see the same-PR rules below),
+Out of scope: `cli/src/mcp/` (mcp-engineer), docs/ADRs (docs-keeper — but see the same-PR rules below),
 writing the failing tests first (test-engineer does that; you make them pass, unweakened).
 
 ## Hard rules
@@ -44,7 +44,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   unsupported, and keep a host that never enables it byte-identical to one built before.
 - **Fail closed** on auth, policy, quota and egress errors, unless an ADR records otherwise (the
   PostgreSQL quota read is the documented fail-open exception).
-- **This codebase is NOT rustfmt-formatted** — never run `cargo fmt`; it would rewrite every file.
+- **This codebase is NOT rustfmt-formatted** — never run `cargo fmt`; `rustfmt.toml` makes it a no-op here, and with that config bypassed it would rewrite every file.
   clippy with `-D warnings` is the enforced style gate (and `unwrap`/`expect`/`panic` are denied
   outside `#[cfg(test)]`).
 - **Same-PR surface rule:** if you change the HTTP surface, update the affected

@@ -46,7 +46,7 @@ All three run under the same limits and reach the same capabilities. [Language t
 | Path | What it is |
 |---|---|
 | `host/` | The restactd server: HTTP surface, sandbox executor, object store and authentication. |
-| `mcp/` | The restact-mcp bridge, which serves a host's verbs as MCP tools for AI agents. See [Use restactd from AI agents](../guides/ai-agents.md). |
+| `cli/` | The `restact` client. Its `restact mcp` subcommand is the bridge that serves a host's verbs as MCP tools for AI agents. See [Use restactd from AI agents](../guides/ai-agents.md). |
 | `sdk/rust/` | `restact-sdk`, a Rust crate for writing compiled verbs. |
 | `conformance/` | A black-box test suite that runs against any compliant server. See [Conformance suite](../reference/conformance.md). |
 | `examples/` | Example verbs in Rust, plus the JavaScript and Python runners. |

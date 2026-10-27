@@ -4,7 +4,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
     model {
         client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"
         author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"
-        agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"
+        agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"
         idp = softwareSystem "OIDC provider" "Issues the JWTs the host verifies against its JWKS." "External"
         postgres = softwareSystem "PostgreSQL" "Optional shared object, blob and registry store." "External"
         origins = softwareSystem "External HTTP services" "Origins that verbs reach through mediated egress." "External"
@@ -104,7 +104,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             }
         }
 
-        mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
+        mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {
             bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {
                 admin_tools = component "admin_tools" "Administration tools of the bridge: the flag matrix and the tool declarations that hang off it." "Rust module" "Component"
                 bearer = component "bearer" "The caller's own bearer from a Streamable HTTP request's Authorization header, preferred over the environment's." "Rust module" "Component"
@@ -113,12 +113,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
-                main = component "main" "Entry point: reads the configuration, builds the host clients and the bridge, then serves stdio or Streamable HTTP." "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
                 resources = component "resources" "Maps the object data plane onto the MCP resource model." "Rust module" "Component"
                 route = component "route" "Applies the core's route checks to tool arguments: refusals are MCP invalid_params errors, or tool errors for blobs." "Rust module" "Component"
+                target = component "target" "The bridge's default target: which host and bearer restact mcp uses when the RESTACT_MCP_* target variables name none." "Rust module" "Component"
                 tools = component "tools" "Builds the MCP tool catalog from the discovery documents of one or more hosts." "Rust module" "Component"
                 transport = component "transport" "The Streamable HTTP transport, started when RESTACT_MCP_LISTEN is set." "Rust module" "Component"
                 verb_admin = component "verb_admin" "The verb administration tools." "Rust module" "Component"

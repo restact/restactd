@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Static check (restact#480): scripts/bootstrap.sh installs the tools the first commit and `make ci`
+# need, and the versions it and mise.toml pin match what CI installs. Reads files only; installs nothing.
+# shellcheck disable=SC2015  # `cond && ok || bad` is the reporting idiom; ok never fails
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+fail=0
+ok()  { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+
+B=${RESTACT_TEST_BOOTSTRAP:-scripts/bootstrap.sh}
+CI=${RESTACT_TEST_CI_YML:-.github/workflows/ci.yml}
+M=${RESTACT_TEST_MISE:-mise.toml}
+
+bash -n "$B" && ok "bootstrap.sh parses" || bad "bootstrap.sh does not parse"
+
+# The code of a script: no comment lines, and no line that is only `echo "one quoted hint"`. A line that
+# echoes and then does something else (`echo x; sudo …`) stays.
+code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space:]]*>&2)?[[:space:]]*\$)" "$1"; }
+
+# The gate tools, as the script must install and check them, and as mise.toml must pin them.
+want="cargo-deny gitleaks node shellcheck"
+sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
+
+# `mise install …` line: the real one, not an echo hint.
+installed=$(code "$B" | sed -n 's/^[[:space:]]*mise install[[:space:]]\{1,\}\(.*\)$/\1/p' | head -n 1 | sorted)
+[ "$installed" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh runs mise install for: $installed" \
+  || bad "bootstrap.sh 'mise install' installs '$installed', want '$(echo "$want" | sorted)'"
+# `for t in …; do` check loop.
+checked=$(code "$B" | sed -n 's/^[[:space:]]*for t in \(.*\); do[[:space:]]*$/\1/p' | head -n 1 | sorted)
+[ "$checked" = "$(echo "$want" | sorted)" ] && ok "bootstrap.sh checks: $checked" \
+  || bad "bootstrap.sh checks '$checked' in its tool loop, want '$(echo "$want" | sorted)'"
+for t in $want; do
+  grep -qE "^$t = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
+done
+
+# Python gates: a real pip install line that names both packages.
+pipn=$(code "$B" | grep -c 'pip install')
+pipbad=$(code "$B" | grep 'pip install' | grep -vc -e pyyaml)
+pipbad2=$(code "$B" | grep 'pip install' | grep -vc -e jsonschema)
+{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && [ "$pipbad2" -eq 0 ]; } \
+  && ok "bootstrap.sh pip-installs pyyaml and jsonschema" || bad "bootstrap.sh has no real 'pip install … pyyaml jsonschema' (or one omits a package)"
+
+# The script must not need root. Only lines that start with echo are ignored.
+if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
+
+# Versions: mise.toml must equal the CI pin.
+mise_ver() { sed -n "s/^$1 = \"\\([0-9.]*\\)\".*/\\1/p" "$M" | head -n 1; }
+ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
+ci_deny=$(ci_pin cargo-deny)
+[ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
+  && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"
+ci_sc=$(ci_pin shellcheck)
+[ -n "$ci_sc" ] && [ "$(mise_ver shellcheck)" = "$ci_sc" ] \
+  && ok "shellcheck: mise.toml matches CI ($ci_sc)" || bad "shellcheck: mise.toml '$(mise_ver shellcheck)' vs CI '$ci_sc'"
+ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
+[ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
+  && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"
+
+# cargo-component has one source of truth, the CI step. A format change in ci.yml is reported apart from
+# a bootstrap failure; then bootstrap.sh's own extraction (--print-ci-pins) must return that same value.
+ci_cc_n=$(grep -cE '^ *tool: cargo-component@' "$CI")
+ci_cc=$(ci_pin cargo-component)
+if [ "$ci_cc_n" -ne 1 ] || [ -z "$ci_cc" ]; then
+  bad "ci.yml format: want exactly one 'tool: cargo-component@X.Y.Z' line, found $ci_cc_n (the other 'tool: cargo-component' steps stay unpinned)"
+else
+  ok "ci.yml has one cargo-component pin ($ci_cc)"
+  boot_cc=$(RESTACT_BOOTSTRAP_CI_YML=$(realpath "$CI") bash "$B" --print-ci-pins 2>/dev/null | sed -n 's/^cargo-component=//p')
+  [ "$boot_cc" = "$ci_cc" ] && ok "bootstrap.sh reads the cargo-component pin from ci.yml ($boot_cc)" \
+    || bad "bootstrap.sh reads cargo-component '$boot_cc' from ci.yml, the test reads '$ci_cc'"
+  # shellcheck disable=SC2016 # the literal assignment text is what we look for
+  grep -qF 'CARGO_COMPONENT_VERSION="$(ci_cargo_component_pin)"' "$B" \
+    && ok "bootstrap.sh installs the cargo-component version it reads from ci.yml" \
+    || bad "bootstrap.sh does not set CARGO_COMPONENT_VERSION from ci_cargo_component_pin"
+fi
+
+exit $fail

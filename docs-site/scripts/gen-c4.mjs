@@ -275,10 +275,11 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const hostCargo = read(need(root, 'host/Cargo.toml'));
   const hostSrc = need(root, 'host/src', true);
   need(root, 'docs/graft-concepts', true);
-  const hasMcp = exists(path.join(root, 'mcp/Cargo.toml'));
-  const mcpSrc = hasMcp ? need(root, 'mcp/src', true) : null;
   const hasCli = exists(path.join(root, 'cli/Cargo.toml'));
   const cliSrc = hasCli ? need(root, 'cli/src', true) : null;
+  // The MCP bridge (`restact mcp`) is the `mcp` module of the restact crate: a system of its own in the model.
+  const hasMcp = hasCli && exists(path.join(root, 'cli/src/mcp'));
+  const mcpSrc = hasMcp ? need(root, 'cli/src/mcp', true) : null;
   if (!wiringPath || !exists(wiringPath)) {
     throw new Error(`graft wiring graph missing: ${wiringPath} (run make graft-build)`);
   }
@@ -310,7 +311,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push(`${pad(1)}model {`);
   L.push(`${pad(2)}client = person "API client" "An application or script that calls verbs and reads objects over HTTP." "Person"`);
   L.push(`${pad(2)}author = person "Verb author" "Uploads verbs written in Rust, JavaScript or Python." "Person"`);
-  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact-mcp bridge." "Person"`);
+  if (hasMcp) L.push(`${pad(2)}agent = person "AI agent" "Drives restactd through the restact mcp bridge." "Person"`);
   for (const [id, , name, desc] of ext.filter((e) => e[0] !== 'conformance')) {
     L.push(`${pad(2)}${id} = softwareSystem ${q(name)} ${q(desc)} "External"`);
   }
@@ -344,7 +345,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   let cliHasHost = false;
   if (hasCli) {
     // `lib` is the crate root and `testing` is test support behind a feature: neither is architecture.
-    const mods = modulesOf(cliSrc, overrides.cli).filter((m) => m.name !== 'lib' && m.name !== 'testing');
+    // `mcp` is the bridge, drawn as its own system below.
+    const mods = modulesOf(cliSrc, overrides.cli).filter((m) => m.name !== 'lib' && m.name !== 'testing' && m.name !== 'mcp');
     // Core edges are never Minor: the view has few boxes and each must stay connected.
     cliEdges = importEdges(wiring, 'cli/src/', new Set(mods.map((m) => m.name)), minCalls).map((e) => ({ ...e, minor: false }));
     cliHasHost = mods.some((m) => m.name === 'host');
@@ -356,10 +358,11 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
     L.push(`${pad(2)}}`);
   }
   if (hasMcp) {
-    const mods = modulesOf(mcpSrc, overrides.mcp);
-    bridgeEdges = importEdges(wiring, 'mcp/src/', new Set(mods.map((m) => m.name)), minCalls);
+    // `mod.rs` is the module root (the bridge's startup), like `lib` for the core: not a component.
+    const mods = modulesOf(mcpSrc, overrides.mcp).filter((m) => m.name !== 'mod');
+    bridgeEdges = importEdges(wiring, 'cli/src/mcp/', new Set(mods.map((m) => m.name)), minCalls);
     L.push('');
-    L.push(`${pad(2)}mcp = softwareSystem "restact-mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
+    L.push(`${pad(2)}mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
     L.push(`${pad(3)}bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {`);
     for (const m of mods) L.push(`${pad(4)}${m.name} = component ${q(m.name)} ${q(m.desc)} "Rust module" "Component"`);
     L.push(`${pad(3)}}`);
