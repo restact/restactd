@@ -575,7 +575,10 @@ fn listen_with_a_plaintext_remote_ad_hoc_url_is_refused_with_an_ad_hoc_hint() {
         )
     };
     assert_eq!(code, Some(2), "wanted exit 2; stderr: {err}");
-    assert!(out.is_empty(), "nothing may reach stdout (the MCP wire): {out}");
+    assert!(
+        out.is_empty(),
+        "nothing may reach stdout (the MCP wire): {out}"
+    );
     assert!(
         err.contains("plain http://"),
         "the refusal must be the plaintext one: {err}"
@@ -618,5 +621,297 @@ fn a_context_target_keeps_the_context_hint() {
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "stderr: {err}");
-    assert!(err.contains("allow-plaintext") && err.contains("context"), "{err}");
+    assert!(
+        err.contains("allow-plaintext") && err.contains("context"),
+        "{err}"
+    );
+}
+
+// ---- restact#640 item 3: the plaintext rule for RESTACT_MCP_HOST_URL / RESTACT_MCP_HOSTS ---------
+
+/// Run `restact mcp` with exactly `envs` (plus a loopback LISTEN when `listen`), no config, no
+/// stdin. A refusal exits at once; a bridge that starts is killed at the deadline. Returns
+/// (exit code if it exited on its own, stdout, stderr).
+fn probe(envs: &[(&str, &str)], listen: bool) -> (Option<i32>, String, String) {
+    let work = Work::new(&format!("640-env-{}", free_port()));
+    let mut cmd = base_cmd(&["mcp"], &work.config());
+    if listen {
+        cmd.env("RESTACT_MCP_LISTEN", format!("127.0.0.1:{}", free_port()));
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut code = None;
+    while Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            code = Some(st.code());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if code.is_none() {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        code.flatten(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The plaintext refusal: exit 2, nothing on the MCP wire, names the exposed host and the
+/// opt-out, and never echoes the token.
+fn assert_plaintext_refused(label: &str, r: &(Option<i32>, String, String), host: &str) {
+    assert_eq!(r.0, Some(2), "{label}: wanted exit 2; stderr: {}", r.2);
+    assert!(r.1.is_empty(), "{label}: nothing may reach stdout: {}", r.1);
+    assert!(
+        r.2.contains("plain http"),
+        "{label}: must name plaintext: {}",
+        r.2
+    );
+    assert!(
+        r.2.contains(host),
+        "{label}: must name the host {host}: {}",
+        r.2
+    );
+    assert!(
+        r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"),
+        "{label}: must name the opt-out: {}",
+        r.2
+    );
+    assert!(
+        !r.2.contains(EXPLICIT),
+        "{label}: the token leaked into the message: {}",
+        r.2
+    );
+}
+
+/// The bridge got past target validation: it neither refused (exit 2) nor printed the plaintext
+/// message, and wrote nothing to stdout before any client spoke.
+fn assert_started(label: &str, r: &(Option<i32>, String, String)) {
+    assert_ne!(r.0, Some(2), "{label}: refused; stderr: {}", r.2);
+    assert!(!r.2.contains("plain http"), "{label}: {}", r.2);
+    assert!(
+        !r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"),
+        "{label}: {}",
+        r.2
+    );
+}
+
+#[test]
+fn host_url_with_a_bearer_on_remote_http_is_refused() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOST_URL", OFF_BOX),
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+        ],
+        false,
+    );
+    assert_plaintext_refused("HOST_URL + BEARER", &r, "192.0.2.1");
+}
+
+#[test]
+fn host_url_with_a_bearer_on_remote_http_starts_with_the_opt_out() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOST_URL", OFF_BOX),
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+            ("RESTACT_MCP_ALLOW_PLAINTEXT", "1"),
+        ],
+        false,
+    );
+    assert_started("HOST_URL + BEARER + opt-out", &r);
+}
+
+#[test]
+fn host_url_with_a_bearer_on_loopback_http_or_remote_https_starts() {
+    for (label, url) in [
+        ("loopback http", "http://127.0.0.1:1"),
+        ("remote https", "https://192.0.2.1:9"),
+    ] {
+        let r = probe(
+            &[
+                ("RESTACT_MCP_HOST_URL", url),
+                ("RESTACT_MCP_BEARER", EXPLICIT),
+            ],
+            false,
+        );
+        assert_started(label, &r);
+    }
+}
+
+// No token goes to the target, so there is nothing to protect.
+#[test]
+fn host_url_on_remote_http_without_a_bearer_or_listen_starts() {
+    let r = probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX)], false);
+    assert_started("HOST_URL, no token", &r);
+}
+
+// Under LISTEN every HTTP client's own bearer is forwarded to the target.
+#[test]
+fn host_url_on_remote_http_under_listen_is_refused() {
+    let r = probe(&[("RESTACT_MCP_HOST_URL", OFF_BOX)], true);
+    assert_plaintext_refused("HOST_URL + LISTEN", &r, "192.0.2.1");
+}
+
+#[test]
+fn host_url_on_remote_http_under_listen_starts_with_the_opt_out() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOST_URL", OFF_BOX),
+            ("RESTACT_MCP_ALLOW_PLAINTEXT", "1"),
+        ],
+        true,
+    );
+    assert_started("HOST_URL + LISTEN + opt-out", &r);
+}
+
+#[test]
+fn a_hosts_entry_on_remote_http_with_its_own_bearer_is_refused_and_named() {
+    let r = probe(
+        &[
+            (
+                "RESTACT_MCP_HOSTS",
+                "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9",
+            ),
+            ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT),
+        ],
+        false,
+    );
+    assert_plaintext_refused("HOSTS entry + its bearer", &r, "192.0.2.1");
+    assert!(
+        r.2.contains("betahost"),
+        "the refusal must name the entry: {}",
+        r.2
+    );
+    assert!(
+        !r.2.contains("alphahost"),
+        "the loopback entry is not the offender: {}",
+        r.2
+    );
+}
+
+// The global RESTACT_MCP_BEARER applies to every entry without its own override.
+#[test]
+fn a_hosts_entry_on_remote_http_takes_the_global_bearer_and_is_refused() {
+    let r = probe(
+        &[
+            (
+                "RESTACT_MCP_HOSTS",
+                "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9",
+            ),
+            ("RESTACT_MCP_BEARER", EXPLICIT),
+        ],
+        false,
+    );
+    assert_plaintext_refused("HOSTS entry + global bearer", &r, "192.0.2.1");
+    assert!(r.2.contains("betahost"), "{}", r.2);
+}
+
+// Each entry is checked on its own: the bearer belongs to the loopback entry only.
+#[test]
+fn a_remote_http_hosts_entry_without_a_bearer_and_without_listen_starts() {
+    let r = probe(
+        &[
+            (
+                "RESTACT_MCP_HOSTS",
+                "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9",
+            ),
+            ("RESTACT_MCP_BEARER_ALPHAHOST", EXPLICIT),
+        ],
+        false,
+    );
+    assert_started("HOSTS: bearer on the loopback entry only", &r);
+    let r = probe(
+        &[("RESTACT_MCP_HOSTS", "betahost=http://192.0.2.1:9")],
+        false,
+    );
+    assert_started("HOSTS: no bearer at all", &r);
+}
+
+#[test]
+fn a_remote_http_hosts_entry_under_listen_is_refused_and_named() {
+    let r = probe(
+        &[(
+            "RESTACT_MCP_HOSTS",
+            "alphahost=http://127.0.0.1:1,betahost=http://192.0.2.1:9",
+        )],
+        true,
+    );
+    assert_plaintext_refused("HOSTS + LISTEN", &r, "192.0.2.1");
+    assert!(r.2.contains("betahost"), "{}", r.2);
+}
+
+#[test]
+fn a_hosts_entry_with_a_bearer_on_remote_http_starts_with_the_opt_out() {
+    let r = probe(
+        &[
+            ("RESTACT_MCP_HOSTS", "betahost=http://192.0.2.1:9"),
+            ("RESTACT_MCP_BEARER_BETAHOST", EXPLICIT),
+            ("RESTACT_MCP_ALLOW_PLAINTEXT", "1"),
+        ],
+        false,
+    );
+    assert_started("HOSTS + bearer + opt-out", &r);
+}
+
+// Parsed as the host parses RESTACT_PG_ALLOW_PLAINTEXT: a switch, not "any value".
+#[test]
+fn the_opt_out_is_a_switch_a_garbage_value_is_refused_not_ignored() {
+    for bad in ["maybe", "2", "enabled"] {
+        // Even a target that needs no opt-out: a bad value is a config error, not a no-op.
+        let r = probe(
+            &[
+                ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1"),
+                ("RESTACT_MCP_ALLOW_PLAINTEXT", bad),
+            ],
+            false,
+        );
+        assert_eq!(
+            r.0,
+            Some(2),
+            "value {bad:?}: wanted exit 2; stderr: {}",
+            r.2
+        );
+        assert!(r.1.is_empty(), "value {bad:?}: stdout: {}", r.1);
+        assert!(
+            r.2.contains("RESTACT_MCP_ALLOW_PLAINTEXT"),
+            "value {bad:?}: must name the variable: {}",
+            r.2
+        );
+    }
+}
+
+#[test]
+fn the_opt_out_accepts_the_hosts_truthy_spellings_and_false_keeps_the_rule() {
+    for yes in ["true", "on", "yes"] {
+        let r = probe(
+            &[
+                ("RESTACT_MCP_HOST_URL", OFF_BOX),
+                ("RESTACT_MCP_BEARER", EXPLICIT),
+                ("RESTACT_MCP_ALLOW_PLAINTEXT", yes),
+            ],
+            false,
+        );
+        assert_started(yes, &r);
+    }
+    for no in ["0", "false", "off", "no"] {
+        let r = probe(
+            &[
+                ("RESTACT_MCP_HOST_URL", OFF_BOX),
+                ("RESTACT_MCP_BEARER", EXPLICIT),
+                ("RESTACT_MCP_ALLOW_PLAINTEXT", no),
+            ],
+            false,
+        );
+        assert_plaintext_refused(no, &r, "192.0.2.1");
+    }
 }
