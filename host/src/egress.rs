@@ -7018,6 +7018,32 @@ mod tests {
         );
     }
 
+    /// restact#674: bidi and other format (Unicode Cf) characters render invisibly or reorder
+    /// the text around them in an operator's log viewer, so a field carrying one is escaped like
+    /// a control character: `\xNN` when it fits a byte, `\u{XXXX}` above.
+    #[test]
+    fn escape_field_escapes_bidi_and_format_characters() {
+        for c in [
+            '\u{00ad}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2066}',
+            '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+        ] {
+            let input = format!("a{c}b");
+            let escaped = escape_field(&input);
+            assert!(
+                !escaped.contains(c),
+                "format character U+{:04X} must not pass through raw: {escaped:?}",
+                c as u32
+            );
+            assert!(escaped.starts_with('a') && escaped.ends_with('b'), "{escaped:?}");
+            assert!(escaped.contains('\\'), "U+{:04X} is escaped, not dropped: {escaped:?}", c as u32);
+        }
+        assert_eq!(escape_field("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
+        assert_eq!(escape_field("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
+        // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
+        assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
+    }
+
     #[test]
     fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
         // ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual):
