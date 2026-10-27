@@ -43,7 +43,7 @@ When you change observable behavior, extend the tests in the same change:
 - `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
 - The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
 
-Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 12 to 18 minutes on CI's runner with a warm build directory, about 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs (about 10 to 18 minutes on CI's runner with a warm build directory, and an estimated 30 cold; see [Development setup](../development.md#how-long-make-ci-takes)): clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
 
 ## Rules that protect compatibility
 

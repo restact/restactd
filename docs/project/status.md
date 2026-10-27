@@ -4,7 +4,7 @@ restactd is pre-1.0 software. The WIT contract that compiled verbs depend on fre
 
 ## What freezes at release
 
-- The WIT package `rest-act:plugin@0.1.0`. After the first public release its declarations do not change, and new capabilities are added beside it, so a verb compiled then keeps linking. Before that, a change needs the maintainer's approval. See [WIT interfaces](../reference/wit.md#stability).
+- The WIT package `rest-act:plugin@0.1.0`. After the freeze (the first public release, or earlier if the maintainer declares it) its declarations do not change, and new capabilities are added beside it, so a verb compiled then keeps linking. Before that, a change needs the maintainer's approval. See [WIT interfaces](../reference/wit.md#stability).
 
 See also [Stability and versioning](stability.md), [Limits, and when not to use restactd](limits.md) and the [Glossary](../reference/glossary.md).
 

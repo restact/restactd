@@ -16,8 +16,10 @@ ci_cargo_component_pin() {
   sed -n 's/^ *tool: cargo-component@\([0-9.]*\).*/\1/p' "${RESTACT_BOOTSTRAP_CI_YML:-.github/workflows/ci.yml}" | head -n 1
 }
 if [ "${1:-}" = "--print-ci-pins" ]; then
-  echo "cargo-component=$(ci_cargo_component_pin)"
-  exit 0
+  pin=$(ci_cargo_component_pin)
+  echo "cargo-component=$pin"
+  [ -n "$pin" ]
+  exit
 fi
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
