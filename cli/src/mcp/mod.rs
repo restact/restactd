@@ -57,16 +57,6 @@ pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliErro
     })
 }
 
-/// Parse a boolean switch the way the host parses `RESTACT_PG_ALLOW_PLAINTEXT`
-/// (`host/src/lib.rs` `parse_switch`): `1/true/on/yes` and `0/false/off/no`, anything else an error.
-fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Ok(true),
-        "0" | "false" | "off" | "no" => Ok(false),
-        _ => Err(format!("{key} is not a boolean; use 1/true/on/yes or 0/false/off/no")),
-    }
-}
-
 /// Every explicit target URL (`RESTACT_MCP_HOST_URL`, each `RESTACT_MCP_HOSTS` entry) must pass the
 /// CLI's own server-URL rule, whether or not a token is involved: an unparsable URL such as
 /// `http://` would otherwise reach the HTTP client as raw text and send a bearer to a host
@@ -86,7 +76,7 @@ fn check_plaintext_targets(
     const VAR: &str = "RESTACT_MCP_ALLOW_PLAINTEXT";
     let allow = match get(VAR) {
         None => false,
-        Some(raw) => parse_switch(VAR, &raw).map_err(CliError::usage)?,
+        Some(raw) => config::parse_switch(VAR, &raw).map_err(CliError::usage)?,
     };
     if !config.explicit_target {
         return Ok(());

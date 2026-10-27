@@ -2,6 +2,17 @@
 //! (see cli/CLAUDE.md "Configuration surface"). No server-side config lives here: host knobs
 //! keep their `RESTACT_*` names and live in the host, not in `restact mcp`.
 
+/// Parse a boolean switch the way the host parses `RESTACT_PG_ALLOW_PLAINTEXT`
+/// (`host/src/lib.rs` `parse_switch`): `1/true/on/yes` and `0/false/off/no`, anything else an
+/// error that names the variable and never the value.
+pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("{key} is not a boolean; use 1/true/on/yes or 0/false/off/no")),
+    }
+}
+
 /// The host URL and bearer of the selected `restact` context (or `--url`), used only when
 /// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
 /// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
@@ -64,9 +75,8 @@ pub struct Config {
     pub allow_deploy: bool,
     // M7: gates the two data-plane WRITE built-in tools (`put_object`/`delete_object`)
     // out of the catalog when `false` — `list_objects`/`get_object` (reads) are never
-    // gated by this flag. Parsed exactly like `allow_deploy` (permissive boolean:
-    // "false"/"0" disables, anything else — including unset — leaves the default
-    // (allowed) in place); independent knob, so an operator can disable deploy without
+    // gated by this flag. Parsed exactly like `allow_deploy` (strict boolean, default
+    // allowed); independent knob, so an operator can disable deploy without
     // disabling data writes or vice versa.
     pub allow_data_writes: bool,
     // MCP's `resources/list` request carries no page-size parameter (only an opaque
@@ -85,7 +95,7 @@ pub struct Config {
     // still "multi-host mode" per the M4 brief, even though there's only one host.
     pub multi_host: bool,
     // M9 (DESIGN.md D22): the opt-in flags. Unlike `allow_deploy`/`allow_data_writes`
-    // (default ON), these are default OFF: only `1`/`true` (case-insensitive) open them.
+    // (default ON), these are default OFF: only a true spelling (`1/true/on/yes`) opens them.
     // `allow_verb_admin` gates `set_verb_policy`/`set_verb_props` and `deploy_verb`'s
     // `runs_as`/`invoker`/`exec` arguments; `allow_registrations` gates
     // `create_schedule`/`create_subscription`/`delete_registration`.
@@ -170,26 +180,21 @@ impl Config {
             }
         };
 
-        // Only "false"/"0" (case-insensitive) turn deploy off; anything else — including
-        // unset, "true", "TRUE", or garbage — leaves the default (allowed) in place. This
-        // matches the host's own boolean-env convention (permissive parse, not strict).
-        let allow_deploy = match get("RESTACT_MCP_ALLOW_DEPLOY") {
-            None => true,
-            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
+        // The four ALLOW_* switches parse strictly (`1/true/on/yes`, `0/false/off/no`, any case):
+        // any other value is a configuration error naming the variable. Unset or empty keeps the
+        // default (deploy and data writes allowed; verb admin and registrations closed), as the
+        // numeric settings below treat an empty value as unset.
+        let switch = |key: &str, default: bool| -> anyhow::Result<bool> {
+            match get(key) {
+                None => Ok(default),
+                Some(raw) if raw.is_empty() => Ok(default),
+                Some(raw) => parse_switch(key, &raw).map_err(anyhow::Error::msg),
+            }
         };
-        // M7: same permissive-boolean parse as `allow_deploy` above, on its own
-        // independent env var.
-        let allow_data_writes = match get("RESTACT_MCP_ALLOW_DATA_WRITES") {
-            None => true,
-            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
-        };
-        // M9: default-OFF opt-in flags — only "1"/"true" open them.
-        let opt_in = |key: &str| {
-            get(key)
-                .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        };
-        let allow_verb_admin = opt_in("RESTACT_MCP_ALLOW_VERB_ADMIN");
-        let allow_registrations = opt_in("RESTACT_MCP_ALLOW_REGISTRATIONS");
+        let allow_deploy = switch("RESTACT_MCP_ALLOW_DEPLOY", true)?;
+        let allow_data_writes = switch("RESTACT_MCP_ALLOW_DATA_WRITES", true)?;
+        let allow_verb_admin = switch("RESTACT_MCP_ALLOW_VERB_ADMIN", false)?;
+        let allow_registrations = switch("RESTACT_MCP_ALLOW_REGISTRATIONS", false)?;
         let file_root = get("RESTACT_MCP_FILE_ROOT")
             .filter(|raw| !raw.trim().is_empty())
             .map(std::path::PathBuf::from);
@@ -504,7 +509,7 @@ mod tests {
     #[test]
     fn every_switch_rejects_other_values_naming_the_variable_not_the_value() {
         for key in SWITCHES {
-            for raw in ["maybe", "2", "enabled", "tru"] {
+            for raw in ["maybe", "2", "enabled", "ja"] {
                 let err = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())]))
                     .expect_err("an unrecognised switch value must be a configuration error");
                 let msg = format!("{err:#}");
@@ -888,7 +893,7 @@ mod tests {
     // --- M9: opt-in flags, file root, request timeout (DESIGN.md D22) ------------------
     //
     // Unlike `allow_deploy`/`allow_data_writes` (default ON), every M9 gate is OPT-IN:
-    // unset means closed. Only `1`/`true` (case-insensitive) open a boolean flag.
+    // unset means closed. Only a true spelling opens a boolean flag.
 
     #[test]
     fn m9_flags_are_closed_when_unset() {
