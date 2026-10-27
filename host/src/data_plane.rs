@@ -280,8 +280,22 @@ pub(crate) fn data_plane_op(
         Method::PUT => {
             // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
-            // gated, size-capped). A JSON or absent Content-Type is the property-merge
-            // noun below. Metered against the per-tenant write quota like a JSON PUT.
+            // gated, size-capped). A JSON Content-Type is the property-merge noun below.
+            // A non-empty body with NO Content-Type is refused 415 (#660): a filter that
+            // inspects only requests labelled JSON would otherwise let an unlabelled body
+            // through unread, and the host would apply it as JSON. The check reads headers
+            // only and runs after authentication and the M3 anonymous-mutation gate (both
+            // in `handle_v1`, before this function), ahead of every store access. An empty
+            // body keeps its own 400. Metered against the per-tenant write quota like a
+            // JSON PUT.
+            if !body.is_empty() && content_type.is_none() {
+                return problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "invalid-input",
+                    "a PUT body needs a Content-Type: application/json (or a +json type) to merge properties, or the value's own media type to store a binary value".into(),
+                    object_path,
+                );
+            }
             // Binary iff a non-empty body carries a Content-Type that is NOT in the JSON
             // family. The check matches the structured-suffix convention (RFC 6839) so a
             // federation document like `application/activity+json` / `application/ld+json`

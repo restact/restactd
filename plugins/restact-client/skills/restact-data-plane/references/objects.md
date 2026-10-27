@@ -63,7 +63,7 @@ no `ETag`: `PUT` and `DELETE` accept only `If-None-Match: *` there (`If-Match` i
 
 ## Binary values (features `binary-values` / `object-binary`)
 
-A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes; the object's
+A `PUT` with a **non-JSON** `Content-Type` stores the raw bytes (a non-empty body with no `Content-Type` is `415` `invalid-input`, nothing written); the object's
 representation *is* those bytes:
 
 ```sh
