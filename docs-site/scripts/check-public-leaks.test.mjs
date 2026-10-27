@@ -21,7 +21,7 @@ test('scan: returns match and index, ordered by index', () => {
 
 test('embargo: every issue and PR reference is refused, in every form, word-bounded', () => {
   for (const n of ['1', '42', '195', '419', '2910', '12345']) {
-    for (const t of [`see #${n}.`, `#${n}`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`, `[#${n}](/x)`, `>#${n}<`, `"#${n}"`, `Refs: #${n}`, `title="#${n}"`, `PR#${n}`, `<code>"#${n}"</code>`, `stackumi#${n}`, `restact-specs#${n}`]) {
+    for (const t of [`see #${n}.`, `#${n}`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`, `[#${n}](/x)`, `>#${n}<`, `"#${n}"`, `Refs: #${n}`, `title="#${n}"`, `PR#${n}`, `<code>"#${n}"</code>`, `stackumi#${n}`, `restact-specs#${n}`, `--ref=#${n}`]) {
       assert.ok(hits(t).length > 0, t);
     }
   }

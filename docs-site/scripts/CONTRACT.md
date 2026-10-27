@@ -155,8 +155,9 @@ script; any FILE may carry `allow`): scans `.html .txt .xml .json .svg .md .mmd`
 printing `<path relative to DIST>: <match>` per hit, exit 2 for a missing dir or a malformed `allow`. `embargo.json`
 is the embargo list (tests pin its behaviour). Every issue or PR reference is a leak, whatever the number: `#N`,
 `<repo>#N` (`restactd#N`, `stackumi#N`, `PR#N`), and `issues/N` or `pull/N` in any URL. Three digit-only forms
-pass because they cannot be told apart from markup: `#N` right after a colour property's `:` or `=` (optionally
-quoted, as in `fill="#000"` or `stroke: #666`), an HTML entity `&#N;`, and a heading anchor `#N-slug`. Any design-record id (`ADR` or
+pass because they cannot be told apart from markup: `#N` right after the `:` or `=` of a property whose name ends
+in `color`, `fill`, `stroke` or `background` (optionally quoted, as in `fill="#000"` or `stroke: #666`), an HTML
+entity `&#N;`, and a heading anchor `#N-slug`. Any design-record id (`ADR` or
 `ADRs`, an optional separator of up to three characters from space, `#`, any dash or the minus sign, then 1-4 digits) is a leak. "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
 
