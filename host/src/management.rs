@@ -150,6 +150,22 @@ fn deploy_debit(info: &crate::wasm_exec::DeployInfo) -> u64 {
     DEPLOY_FUEL.max(info.validate_fuel)
 }
 
+/// What a deploy refused after validation began debits: the flat `DEPLOY_FUEL` (the fuel a
+/// refusal consumed is not carried on the error). `None` for refusals that cost no work: a
+/// store failure, a missing runtime, a stale precondition.
+fn deploy_refusal_debit(e: &DeployError) -> Option<u64> {
+    match e {
+        DeployError::InvalidComponent(_)
+        | DeployError::DisallowedImport(_)
+        | DeployError::InvalidSource(_)
+        | DeployError::ValidationTimeout
+        | DeployError::InvalidAccessor(_)
+        | DeployError::InvalidCallGraph(_)
+        | DeployError::FunctionEffectfulImport(_) => Some(DEPLOY_FUEL),
+        DeployError::Io(_) | DeployError::Conflict(_) | DeployError::UnsupportedLanguage(_) => None,
+    }
+}
+
 /// The decision of [`object_binding_gate`]. A pure data value (no side effects,
 /// no `Response`) so it is `Send` + buildable off the async reactor inside a
 /// `spawn_blocking`, and the caller decides *when* a deferred `AutoCreate` happens.
@@ -1167,10 +1183,16 @@ async fn upload_module_inner(
     })
     .await
     .unwrap_or_else(|j| Err(GateOrDeploy::Deploy(DeployError::Io(format!("deploy task failed: {j}")))));
-    if let Ok(info) = &result {
+    match &result {
         // MOD-D1: debit every accepted deploy (wasm or source) — see the pre-check.
-        // A refused deploy (422/503) debits nothing: restact#541.
-        state.exec.quota_debit(principal.label(), deploy_debit(info));
+        Ok(info) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
+        // A deploy refused after validation began is charged like an accepted one (restact#541).
+        Err(GateOrDeploy::Deploy(e)) => {
+            if let Some(n) = deploy_refusal_debit(e) {
+                state.exec.quota_debit(principal.label(), n);
+            }
+        }
+        Err(_) => {}
     }
     match result {
         Ok(info) => {
@@ -1694,9 +1716,15 @@ fn property_op_locked(
             } else {
                 state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone(), hint)
             };
-            // A refused replace debits nothing: restact#541.
-            if let Some(Ok(info)) = &put_result {
-                state.exec.quota_debit(principal.label(), deploy_debit(info));
+            // A refused replace is charged like an accepted one once validation began (restact#541).
+            match &put_result {
+                Some(Ok(info)) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
+                Some(Err(e)) => {
+                    if let Some(n) = deploy_refusal_debit(e) {
+                        state.exec.quota_debit(principal.label(), n);
+                    }
+                }
+                None => {}
             }
             match put_result {
                 Some(Ok(info)) => {
@@ -2015,9 +2043,15 @@ fn property_op_locked(
                 via.clone(),
                 hint,
             );
-            // A refused rollback debits nothing: restact#541.
-            if let Some(Ok(info)) = &rollback_result {
-                state.exec.quota_debit(principal.label(), deploy_debit(info));
+            // A refused rollback is charged like an accepted one once validation began (restact#541).
+            match &rollback_result {
+                Some(Ok(info)) => state.exec.quota_debit(principal.label(), deploy_debit(info)),
+                Some(Err(e)) => {
+                    if let Some(n) = deploy_refusal_debit(e) {
+                        state.exec.quota_debit(principal.label(), n);
+                    }
+                }
+                None => {}
             }
             match rollback_result {
                 Some(Ok(info)) => {
@@ -2659,5 +2693,30 @@ mod root_scope_predicate_tests {
         }
         assert!(!is_operator(Some(&op), &plain, true));
         assert!(is_operator(Some(&op), &plain, false));
+    }
+}
+
+#[cfg(test)]
+mod deploy_refusal_debit_tests {
+    use super::{deploy_refusal_debit, DeployError, DEPLOY_FUEL};
+
+    /// restact#541: a refusal after validation began costs the flat deploy charge; one that
+    /// did no validation work costs nothing.
+    #[test]
+    fn validation_refusals_are_charged_and_workless_ones_are_free() {
+        for e in [
+            DeployError::InvalidComponent("x".into()),
+            DeployError::DisallowedImport("x".into()),
+            DeployError::InvalidSource("x".into()),
+            DeployError::ValidationTimeout,
+            DeployError::InvalidAccessor("x".into()),
+            DeployError::InvalidCallGraph("x".into()),
+            DeployError::FunctionEffectfulImport("x".into()),
+        ] {
+            assert_eq!(deploy_refusal_debit(&e), Some(DEPLOY_FUEL), "{e:?}");
+        }
+        for e in [DeployError::Io("x".into()), DeployError::Conflict("x".into()), DeployError::UnsupportedLanguage("x".into())] {
+            assert_eq!(deploy_refusal_debit(&e), None, "{e:?}");
+        }
     }
 }

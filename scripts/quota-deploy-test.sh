@@ -113,7 +113,7 @@ matrix() { # matrix <label> [KEY=VAL env...]
   local n bad_seen=0
   for n in $(seq 1 12); do
     c1="$(status -X POST -H "$Da" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?kind=action&lang=text/javascript")"      # no verb: malformed
-    c2="$(status -X POST -H "$Da" -H 'Content-Type: application/x-nothing' --data-binary x "$B/v1/modules?verb=qd:op")"      # unsupported media type
+    c2="$(status -X POST -H "$Da" -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qd:op&kind=action&lang=text/x-nothing")"      # unsupported source language (the host reads `lang`, not Content-Type)
     c3="$(status -X POST -H "$JSH" --data-binary "$GOODJS" "$B/v1/modules?verb=qd:op&kind=action&lang=text/javascript")"     # no credential
     [ "$n" = 1 ] && { echo "    pre-work answers: $c1 $c2 $c3"
       printf '%s' "$c1" | grep -Eq '^(400|422)$' || bad "[$p] a deploy with no verb should be a 400, got $c1"
