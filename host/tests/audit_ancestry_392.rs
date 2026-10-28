@@ -71,6 +71,27 @@ macro_rules! require_js {
     };
 }
 
+macro_rules! require_stock {
+    () => {
+        // The stock-host cells assert on the whole example bootstrap (demo verbs, docs, renderers,
+        // Python verbs), which needs every example artifact. CI's otel job builds only the JS runner,
+        // so they skip there and run in full under host-tests (RESTACT_REQUIRE_DEMO / _PY).
+        if example("examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm").is_none() {
+            require_artifact::missing(require_artifact::Artifact::Py, "py_runner.wasm");
+            return;
+        }
+        if ["examples/demo/target/wasm32-wasip1/release/demo.wasm",
+            "examples/render-html/target/wasm32-wasip1/release/render_html.wasm",
+            "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"]
+            .iter()
+            .any(|p| example(p).is_none())
+        {
+            require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm / render_html.wasm / render_pdf.wasm");
+            return;
+        }
+    };
+}
+
 // ---- running the command -----------------------------------------------------------------------
 
 struct Out {
@@ -860,6 +881,7 @@ fn without_auth_admin_reown_exempts_nobody_and_is_refused_as_the_server_refuses_
 #[test]
 fn a_stock_open_host_store_audits_clean_on_both_backends() {
     require_js!();
+    require_stock!();
     for (name, backend) in BACKENDS {
         let d = private_tempdir::private_tempdir();
         // The default bootstrap: demo, render, docs and (with the runner) the JS examples; no auth, no seeding.
@@ -1078,6 +1100,7 @@ const HS: &[(&str, &str)] = &[("RESTACT_JWT_SECRET", SECRET)];
 #[test]
 fn a_stock_hs256_host_audits_clean_and_lists_its_bootstrap_as_host_bootstrap() {
     require_js!();
+    require_stock!();
     for (name, backend) in BACKENDS {
         let d = private_tempdir::private_tempdir();
         let env: Vec<(&str, &str)> = HS.iter().chain(backend.iter()).copied().collect();
@@ -1115,6 +1138,7 @@ fn assert_counted(o: &Out) {
 #[test]
 fn an_extra_anonymous_docs_object_is_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_stock_then_open_write(d.path(), "/v1/docs/extra", br#"{"k":"v"}"#);
     assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
@@ -1123,6 +1147,7 @@ fn an_extra_anonymous_docs_object_is_counted() {
 #[test]
 fn an_edited_bootstrap_doc_is_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_stock_then_open_write(d.path(), "/v1/docs/README", br#"{"document":"tampered","title":"x"}"#);
     assert_counted(&audit_stock(d.path(), &fixture_docs(), HS));
@@ -1131,6 +1156,7 @@ fn an_edited_bootstrap_doc_is_counted() {
 #[test]
 fn an_unreadable_docs_dir_is_the_fail_safe_case() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_stock(d.path(), HS);
     // Control: with the real docs dir the same store audits clean.
@@ -1224,6 +1250,7 @@ fn stock_with_ownerless_anchors(dir: &Path) {
 #[test]
 fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     require_js!();
+    require_stock!();
     let guard: Vec<(&str, &str)> = HS.iter().copied().chain([("RESTACT_OBJECT_BINDING", "strict")]).collect();
     let d = private_tempdir::private_tempdir();
     stock_with_ownerless_anchors(d.path());
@@ -1294,6 +1321,7 @@ fn counters_claim_lines(o: &Out) -> Vec<&str> {
 #[test]
 fn with_examples_off_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim(d.path(), false);
     // Control: with the switch on, the same store is clean (R2), so the exit below is the switch.
@@ -1310,6 +1338,7 @@ fn with_examples_off_an_anonymous_counters_with_a_descendant_is_a_counted_claim(
 #[test]
 fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim(d.path(), false);
     let o = audit_stock(d.path(), &fixture_docs(), HS);
@@ -1331,6 +1360,7 @@ fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted
 #[test]
 fn with_examples_on_a_tampered_counters_claim_is_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim(d.path(), true);
     let o = audit_stock(d.path(), &fixture_docs(), HS);
@@ -1344,6 +1374,7 @@ fn with_examples_on_a_tampered_counters_claim_is_counted() {
 #[test]
 fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim_with(d.path(), &["/v1/counters/alice1/x"], |_| {});
     let o = audit_stock(d.path(), &fixture_docs(), HS);
@@ -1356,6 +1387,7 @@ fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
 #[test]
 fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim_with(d.path(), &[], |h| {
         assert_eq!(h.call(None, "PUT", "/v1/counters", "application/json", br#"{"$policy":{"read":["owner"]}}"#) / 100, 2, "policy");
@@ -1368,6 +1400,7 @@ fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
 #[test]
 fn with_examples_on_a_redeployed_counters_verb_makes_the_claim_counted() {
     require_js!();
+    require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim_with(d.path(), &[], |h| {
         assert_eq!(h.deploy(None, "counters/{id}:increment") / 100, 2, "redeploy with other code");
