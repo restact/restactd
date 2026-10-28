@@ -34,7 +34,7 @@ use crate::store::{MemStore, Store};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
-/// U2's `have_runner()` pattern, copied locally: `None` (skip) when absent, a panic when
+/// The `have_runner()` pattern, copied locally: `None` (skip) when absent, a panic when
 /// `RESTACT_REQUIRE_JS=1`.
 fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
@@ -1197,8 +1197,8 @@ async fn reown_racing_a_redeploy_never_500s() {
 
 // ---- C4 fix round 1 (review-C4.md): I1, I2, m1, m3, m4, m5, m7 ---------------------------
 //
-// Test 25's vacuous "nor for the root" clause was removed in this round (m8, orchestrator
-// RULING 91): `acme/{id}:onChange` can never resolve for the object `acme` itself.
+// Test 25's vacuous "nor for the root" clause was removed in this round (m8):
+// `acme/{id}:onChange` can never resolve for the object `acme` itself.
 
 use axum::body::Bytes;
 use axum::extract::State;

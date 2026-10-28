@@ -6,7 +6,7 @@
 //!   so the host itself appends the signal path to the GENERIC variable
 //!   (`OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces`) and uses a PER-SIGNAL
 //!   variable verbatim (`…_TRACES_ENDPOINT=…/custom` → `/custom`).
-//! - Pin 3 (plan F3, orchestrator ruling §6-2): otlp 0.33's `build_client`
+//! - Pin 3 (ADR-0100 D2): otlp 0.33's `build_client`
 //!   ALWAYS merges `OTEL_EXPORTER_OTLP_{,TRACES_,METRICS_,LOGS_}HEADERS` from
 //!   the environment, so "never read by this host" can only be made true by
 //!   refusing to boot: any of the four set AND an exporter would be built →
@@ -202,7 +202,7 @@ fn c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable() {
         let Some(status) = status else {
             failures.push(format!(
                 "{var}: the host BOOTED (still running after {REFUSAL_WAIT:?}) with {var} and an \
-                 endpoint set — ruling §6-2 requires a boot refusal. stderr:\n{stderr}"
+                 endpoint set — ADR-0100 D2 requires a boot refusal. stderr:\n{stderr}"
             ));
             continue;
         };

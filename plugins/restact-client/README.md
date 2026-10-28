@@ -15,9 +15,26 @@ On Claude Code, installing this plugin also registers a live MCP server named
 `restact mcp` bridge) — so an agent gets real `mcp__restact__*` tools (one per
 discovered verb, plus `deploy_verb`/`delete_verb`) and resources (the object
 data plane) against whatever server you configure, no HTTP scripting
-required. Configure it with environment variables where you launch Claude
-Code: `RESTACT_MCP_HOST_URL` (default `http://127.0.0.1:8080`), `RESTACT_MCP_BEARER`
-(bearer token, if the server has auth on). See
+required. The bridge picks its host in this order:
+
+1. `RESTACT_MCP_HOST_URL` (one host) or `RESTACT_MCP_HOSTS` (several). With either set, no `restact`
+   context or `RESTACT_TOKEN` is read.
+2. Otherwise the host `restact` itself would use: `RESTACT_URL`, then `RESTACT_CONTEXT`, then the current
+   context (`restact context add NAME --url URL --token-stdin --use`, `restact context use NAME`). A
+   context's stored token goes only to that context's URL.
+3. Otherwise `http://127.0.0.1:8080`. No stored token is sent to it, so it is anonymous unless
+   `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` is set.
+
+Whatever the host, a set `RESTACT_MCP_BEARER` is the token (per host under `RESTACT_MCP_HOSTS`:
+`RESTACT_MCP_BEARER_<NAME>`); `RESTACT_TOKEN` applies in steps 2 and 3. Under `RESTACT_MCP_LISTEN` a
+context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds.
+
+Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
+local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and
+its public actions.
+
+The `restact` commands and context file are described in [`docs/cli.md`](../../docs/cli.md), and the
+bridge's other settings in [`cli/docs/mcp/README.md`](../../cli/docs/mcp/README.md). See
 [`../README.md`](../README.md#mcp-bridge-restact-client) for how the bootstrap
 script resolves a `restact` binary.
 

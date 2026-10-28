@@ -74,6 +74,9 @@ object::get_at("docs/intro", "n")  -> Option<String>          // another object,
 object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
 object::shape()                    -> ObjectShape             // { properties, children, verbs }
 object::shape_at("docs/intro")     -> ObjectShape
+object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
+object::set_at_if(p, n, v, Some("old")) -> Result<(), Error> // per-property compare-and-swap; expected None = iff absent; `precondition-failed` on mismatch
+object::query(prefix, Some("ord"), false, None, 200, cursor) -> QueryPage // ACL-filtered, ordered page of objects under a prefix: (prefix, order_by, descending, predicate Option<(name, value)>, limit, cursor Option<&QueryCursor>); the host clamps `limit`; thread page.cursor back in unchanged
 object::get_bytes()                -> Option<(String, Vec<u8>)>   // (content_type, bytes) of this' $blob
 object::get_bytes_at("users/a/avatar") -> Option<(String, Vec<u8>)>
 ```
@@ -88,6 +91,9 @@ caller::scopes()       -> Vec<String>
 caller::groups()       -> Vec<String>
 caller::claim("dept")  -> Option<String>
 ```
+
+`caller::invoker()` / `caller::actor()` are not wrapped; call them raw as
+`restact_sdk::bindings::rest_act::plugin::identity::{invoker, actor}`.
 
 The gated `object` + ambient `identity` bindings are also reachable raw under the `object`
 feature via `restact_sdk::bindings::rest_act::plugin::{object, identity}` — the `object` /

@@ -459,7 +459,7 @@ fn dispatch(
     if principal.sub_scope.is_some() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
-            "a path-scoped sub-token (ADR-0092) may not spend a mediated credential; rule \
+            "a path-scoped sub-token may not spend a mediated credential; rule \
              sub-token"
                 .to_string(),
         ));
@@ -929,7 +929,7 @@ fn validate_llm_record(
             BUDGET_UNCONFIGURED,
             format!(
                 "connector {connector:?} declares no `budget` member; an `llm` connector \
-                 cannot be used with no budget root configured (ADR-0095 D2); rule \
+                 cannot be used with no budget root configured; rule \
                  budget-unconfigured"
             ),
         ));
@@ -940,7 +940,7 @@ fn validate_llm_record(
         return Err(invalid(
             "splice",
             "a typed (`llm`) connector must not carry `splice` — its credential slot is named \
-             by the provider registry row, never an owner-written template (ADR-0095 D2)"
+             by the provider registry row, never an owner-written template"
                 .into(),
         ));
     }
@@ -949,7 +949,7 @@ fn validate_llm_record(
         return Err(invalid(
             "secret-refs",
             format!(
-                "an `llm` connector must declare exactly ONE `secretRefs` entry (D2); found {}",
+                "an `llm` connector must declare exactly ONE `secretRefs` entry; found {}",
                 secret_refs.len()
             ),
         ));
@@ -1025,7 +1025,7 @@ fn validate_llm_record(
         Some(other) => {
             return Err(invalid(
                 "meter-tier",
-                format!("`meterTier` must be \"0\", \"1\", or \"2\" (D5); found {other:?}"),
+                format!("`meterTier` must be \"0\", \"1\", or \"2\"; found {other:?}"),
             ))
         }
     };
@@ -1035,7 +1035,7 @@ fn validate_llm_record(
             return Err(invalid(
                 "estimate-usd-micros-per-call",
                 format!(
-                    "`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier} (D2/D5)"
+                    "`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier}"
                 ),
             ))
         }
@@ -1053,7 +1053,7 @@ fn validate_llm_record(
         None => {
             return Err(invalid(
                 "pricing",
-                "`pricing` is required when `meterTier` is \"2\" (D2/D5)".into(),
+                "`pricing` is required when `meterTier` is \"2\"".into(),
             ))
         }
         Some(raw) => {
@@ -1232,7 +1232,7 @@ fn parse_anthropic_response(
     if resp.truncated {
         return Err(EgressError::new(
             LLM_UPSTREAM_ERROR,
-            "the provider's response was truncated at the response size ceiling (D6) before it \
+            "the provider's response was truncated at the response size ceiling before it \
              could be parsed"
                 .to_string(),
         )

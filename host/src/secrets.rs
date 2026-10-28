@@ -244,7 +244,7 @@ impl SecretsBackend for FileSecretsBackend {
     }
 
     fn label(&self) -> &'static str {
-        "file (ADR-0087 D2)"
+        "file"
     }
 }
 
@@ -274,7 +274,7 @@ fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
 fn set_owner_only_permissions(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions (ADR-0087 D2)",
+        "the secrets file backend requires unix filesystem permissions",
     ))
 }
 
@@ -293,8 +293,8 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "{} has permissions {:o}, looser than 0600 (ADR-0087 D2 refuses \
-                 group/other access to a secrets file)",
+                "{} has permissions {:o}, looser than 0600 (group/other access to a secrets file \
+                 is refused)",
                 path.display(),
                 file_mode & 0o777
             ),
@@ -309,7 +309,7 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
                     "{} (the secrets file's containing directory) is group- or \
                      world-writable (mode {:o}) — a writable directory lets another \
                      local user replace the secrets file even though it is itself \
-                     0600 (ADR-0087 D2)",
+                     0600",
                     dir.display(),
                     dir_mode & 0o777
                 ),
@@ -323,7 +323,7 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
 pub(crate) fn check_secure_permissions(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions (ADR-0087 D2)",
+        "the secrets file backend requires unix filesystem permissions",
     ))
 }
 
@@ -381,7 +381,7 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn write_atomic_secure(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions (ADR-0087 D2)",
+        "the secrets file backend requires unix filesystem permissions",
     ))
 }
 
@@ -473,13 +473,13 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
                 );
                 std::process::exit(1);
             }
-            println!("secrets: file backend at {path} (ADR-0087)");
+            println!("secrets: file backend at {path}");
             Some(Arc::new(backend))
         }
         Selection::FatalPartialConfig => {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
-                "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither"
+                "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"
             );
             std::process::exit(1);
         }
@@ -487,23 +487,23 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
         Selection::FatalOpenBaoNotCompiled => {
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
-                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\"value\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
+                "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\"value\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path."
             );
             std::process::exit(1);
         }
         Selection::FatalUnknownScheme(u) => {
-            // ADR-0100 ruling 9 (2026-09-24, P-4): defence in depth — an
+            // ADR-0100 D10: defence in depth — an
             // operator-chosen `RESTACT_SECRETS_URL` can carry a userinfo even
             // on a scheme this host doesn't recognize.
             //
-            // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+            // ADR-0100 D10: `redact_secrets_url`
             // (not plain `redact_url`) so a query string riding along an
             // unrecognized-scheme URL (e.g. `ftp://host/secret?tok=...`)
             // never reaches this fatal line either.
             let u = crate::telemetry::redact_secrets_url(&u);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
-                "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"
+                "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
             );
             std::process::exit(1);
         }
@@ -521,7 +521,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// looser-than-0600 token file is FATAL (D3's dedicated row), exactly like a
 /// bad/unreachable OpenBao endpoint.
 ///
-/// ADR-0100 hardening rulings A1/A2 (2026-09-25) plus hardening fix round 1's
+/// ADR-0100 D2 plus hardening fix round 1's
 /// I-1 addendum (2026-09-28), checked here BEFORE any parsing/network call
 /// `OpenBaoSecretsBackend::open` would otherwise attempt, and on the RAW
 /// string (never gated on a successful `url::Url::parse` — review m-1):
@@ -573,7 +573,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     if raw_authority[..raw_authority_end].contains('@') {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
-            "fatal: RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead (ADR-0087 D3, ADR-0100 hardening ruling A2)"
+            "fatal: RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead"
         );
         std::process::exit(1);
     }
@@ -594,7 +594,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     if url.contains(['?', '#']) {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
-            "fatal: RESTACT_SECRETS_URL carries a query string or fragment (`?`/`#`), which is refused — an OpenBao KV v2 mount path is a plain URL (ADR-0100 hardening ruling A2, hardening fix round 1 I-1, 2026-09-28)"
+            "fatal: RESTACT_SECRETS_URL carries a query string or fragment (`?`/`#`), which is refused — an OpenBao KV v2 mount path is a plain URL"
         );
         std::process::exit(1);
     }
@@ -604,7 +604,7 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
                 if !crate::host_is_loopback(&host) {
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_SECRETS,
-                        "warning: RESTACT_SECRETS_URL uses plaintext http to a non-loopback host ({host}) — OpenBao traffic (tokens and secret values) crosses the network unencrypted; use https or restrict the endpoint to loopback (ADR-0100 hardening ruling A1)"
+                        "warning: RESTACT_SECRETS_URL uses plaintext http to a non-loopback host ({host}) — OpenBao traffic (tokens and secret values) crosses the network unencrypted; use https or restrict the endpoint to loopback"
                     );
                 }
             }
@@ -613,19 +613,19 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
-            "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env"
+            "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set — the backend credential is a token FILE, never inline env"
         );
         std::process::exit(1);
     });
     let backend =
         crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
             |e| {
-                // ADR-0100 ruling 9 (2026-09-24, P-4): `url` may carry a
+                // ADR-0100 D10: `url` may carry a
                 // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
                 // own error (already redacted at its source) once that fix
                 // lands. Redact this line's own copy of `url` too.
                 //
-                // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+                // ADR-0100 D10: `redact_secrets_url`
                 // so a query string never rides along either.
                 //
                 // CORRECTION (hardening fix round 1, 2026-09-28,
@@ -659,15 +659,15 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
         );
         std::process::exit(1);
     }
-    // ADR-0100 ruling 9 (2026-09-24, P-4/B-1-style stdout fix): shadow with the
+    // ADR-0100 D10: shadow with the
     // redacted form so this boot banner's userinfo never reaches stdout, while
     // keeping the named-capture format string's literal source text (and this
     // site's `STDOUT_RESIDUAL_D3` allowlist fragment) unchanged.
     //
-    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` so a
+    // ADR-0100 D10: `redact_secrets_url` so a
     // query string never reaches this success banner either.
     let url = crate::telemetry::redact_secrets_url(&url);
-    println!("secrets: openbao backend at {url} (ADR-0087)");
+    println!("secrets: openbao backend at {url}");
     Some(Arc::new(backend))
 }
 
@@ -828,8 +828,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// ADR-0087 D8: a metadata-only audit record for a mediated-mount operation —
 /// who, which secret NAME, which operation, outcome, when. **Never a value,
-/// never a value length.** ADR-0100 B.6 cluster 7a (ruling 2026-09-23,
-/// `brief-B6-c7a-impl.md`): `path`/`object_path` is the concrete object path
+/// never a value length.** ADR-0100 D4 (rule 8): `path`/`object_path` is the concrete object path
 /// the caller asked to mount, so this event rides
 /// [`crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS`]
 /// (`restact.guest.audit.secrets`) — `export_filter`'s wholesale

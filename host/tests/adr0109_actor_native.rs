@@ -1,4 +1,4 @@
-//! ADR-0109 D11 (U3 Task 8) -- a NATIVE verb's `NativeCtx::actor()` answers what a guest
+//! ADR-0109 D11 -- a NATIVE verb's `NativeCtx::actor()` answers what a guest
 //! verb's `caller.actor()` answers ("`NativeCtx` gains `actor()`, so native verbs see what
 //! guest verbs see").
 //!

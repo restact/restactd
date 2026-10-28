@@ -910,7 +910,7 @@ fn b6c6_shutdown_signal_notice_byte_identical_on_real_sigterm() {
 /// deterministic, needs no postgres feature, and is fully static text (no
 /// masking needed).
 fn governed_creation_fatal_line() -> &'static str {
-    "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) \u{2014} \
+    "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 \u{2014} \
      without it every create would be judged \"ungoverned\" and, since verbs can never write \
      $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset \
      RESTACT_GOVERNED_CREATION"
@@ -1619,7 +1619,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)",
+        fragment: "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)",
         level: "info",
         target: "TARGET_BOOT",
         args: "",
@@ -1640,7 +1640,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION",
+        fragment: "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 — without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION",
         level: "error",
         target: "TARGET_BOOT",
         args: "",
@@ -1693,7 +1693,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE",
+        fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",

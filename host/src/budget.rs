@@ -221,7 +221,7 @@ pub(crate) struct BudgetRef {
     row_read_matchers: Vec<String>,
 }
 
-/// D2 amendment item 1 + D6's `budget-ungoverned` rule, restated over §8's
+/// ADR-0095 amendment item 1 + D6's `budget-ungoverned` rule, restated over §8's
 /// envelope: `budget_path` is the connector's own `budget` (`None` ⇒
 /// `budget-unconfigured`); `connector_owner` is the connector object's own
 /// stored `$owner`. Every refusal here is one of D8's three "no budget to spend

@@ -28,7 +28,7 @@ use crate::wasm_exec::InvokeError;
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
 
 const HTTP_REQUEST_METHOD: &str = "http.request.method";
-/// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the ONLY non-`otlp`
+/// Widened to `pub(crate)` (ADR-0100 D6): the ONLY non-`otlp`
 /// consumer is `telemetry.rs`'s hand-written log appender, which reads this
 /// SAME constant — never a second `"http.route"` literal — to find the
 /// field name on the `http.server` span whose value it copies onto a log
@@ -99,7 +99,7 @@ pub(crate) const UNRESOLVED_ROUTE: &str = "__unresolved__";
 
 // ── span names ──────────────────────────────────────────────────────────
 
-/// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the log appender
+/// Widened to `pub(crate)` (ADR-0100 D6): the log appender
 /// identifies the request-root span it may write `http.route`/`enduser.id`
 /// onto by comparing a span's NAME against this constant — never a second
 /// `"http.server"` literal.
@@ -908,7 +908,7 @@ pub(crate) fn worker_root_span() -> tracing::Span {
 
 /// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
 /// and result never recorded (D4's never-list: verb inputs/results).
-/// ADR-0100 C.8 (ruling 3, the C.7b carry m-2): declares `enduser.id` so
+/// ADR-0100 D4: declares `enduser.id` so
 /// `record_auth_success`'s call onto this span (MCP authenticates directly
 /// under it, with no dedicated `restact.auth` child) actually lands —
 /// previously the field did not exist here, so the `.record()` was a
@@ -1445,7 +1445,7 @@ pub(crate) const TARGET_ACCESS: &str = "restact.access";
 /// event … never a long-lived span" — a bare, static message, never the
 /// concrete topic).
 ///
-/// **body exported: path-free** (ADR-0100 ruling 9, 2026-09-24 amendment;
+/// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
 /// `host/src/lib.rs:2843`, `tracing::debug!(target: TARGET_SSE, "sse
 /// subscribe")` — a compile-time string literal, no interpolation, DEBUG
@@ -1563,7 +1563,7 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// exists) — every interpolated value on these is host/store-layer error
 /// text, a `&'static str` store label, or a host-computed count, never a
 /// caller/guest byte — and `wasm_exec/native.rs`'s `NativeCtx::block_on`
-/// async-context refusal (fully static text). ADR-0100 ruling 9 (2026-09-24,
+/// async-context refusal (fully static text). ADR-0100 D10 (2026-09-24,
 /// m-1, review-B6-c7b.md): this "never a caller/guest byte" claim was FALSE
 /// for the registry-reconcile store-error warnings until this fix —
 /// `pg/store.rs`'s `deployments()`/`deployment()` passed a `serde_json`
@@ -1652,7 +1652,7 @@ pub(crate) const TARGET_ANCESTRY: &str = "restact.ancestry";
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
 /// Fully static text; never guest- or caller-authored.
 ///
-/// **body exported: path-free** (ADR-0100 ruling 9, 2026-09-24 amendment;
+/// **body exported: path-free** (ADR-0100 D6;
 /// re-audited 2026-09-25 at 3b78013): ONE production site,
 /// `host/src/lib.rs:2164-2167`, `tracing::info!(target: TARGET_LIFECYCLE,
 /// "shutdown signal received; draining in-flight requests")` — a
@@ -1669,7 +1669,7 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// URL, including any userinfo credential in it (`ureq` 2.12's
 /// `Transport` `Display` prints the full URL), and, on a parse failure,
 /// `serde_json`'s quotation of values from the JWKS SERVER's own response
-/// body; `UnsupportedKey(m)` Debug-prints the JWKS-sourced JWK's own
+/// body; `UnsupportedKey(m)` Debug-printed the JWKS-sourced JWK's own
 /// parameters (e.g. an `oct` JWK's `k`). The one CALLER-chosen content
 /// anywhere on this line is `Verify`'s base64 case, which renders one
 /// invalid signature byte as a DECIMAL NUMBER plus its offset (`base64`
@@ -1679,9 +1679,10 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// does not need the `restact.guest.` prefix (rule 8 does not apply) — but,
 /// unlike the rest of this crate's `restact.boot`-family diagnostics, it is
 /// not "host/library text only" either; see review-B6-c6.md m-2's full
-/// per-variant trace, and n-7 (DEFERRED, stage C) for the pre-existing
+/// per-variant trace, and n-7 for the pre-existing
 /// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
-/// exportable.
+/// exportable. ADR-0100 D10 closed that exposure (the JWKS URL is redacted, a
+/// parse error names only its position, and a JWK's key material is never dumped).
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
@@ -1700,7 +1701,7 @@ pub(crate) const TARGET_AUTH: &str = "restact.auth";
 #[cfg(feature = "otel")]
 pub(crate) const TARGET_GRAFT: &str = "restact.graft";
 /// The pre-decision event's fixed `message` (pin 11's ordering half,
-/// ADR-0100 C.8 ruling 5) — emitted before the graft table is ever touched,
+/// ADR-0100 D8) — emitted before the graft table is ever touched,
 /// so a line carrying it always shows the LOCAL trace id.
 #[cfg(feature = "otel")]
 pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
@@ -1722,12 +1723,11 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// "openbao")]`, `secrets_openbao.rs`'s own error text, which can echo an
 /// OpenBao HTTP error body or a `ureq` `Transport` error's connection-target
 /// URL — pre-existing content this conversion changes nothing about, per
-/// rule 1; DEFERRED for stage C review, `adr0100_b6_c7a_secrets_bootstrap.rs`'s
+/// rule 1; see `adr0100_b6_c7a_secrets_bootstrap.rs`'s
 /// credential findings) — never guest-authored, so rule 8 never applies to
 /// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
 pub(crate) const TARGET_SECRETS: &str = "restact.secrets";
-/// ADR-0100 B.6 cluster 7a, rule 8 (ruling 2026-09-23, `brief-B6-c7a-impl.md`,
-/// superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
+/// ADR-0100 D4, rule 8 (superseding this pin file's own original `TARGET_SECRETS_AUDIT` host-target
 /// proposal): `secrets.rs`'s D8 metadata-only audit line (`secrets-audit:`)
 /// rides this `restact.guest.`-prefixed target because its `path`
 /// (`object_path`) is the concrete object path the HTTP caller asked to
@@ -1817,7 +1817,7 @@ pub(crate) const LOG_PG_IDEMPOTENCY: &str = "restact.pg.idempotency";
 pub(crate) const LOG_PG_QUOTA: &str = "restact.pg.quota";
 pub(crate) const LOG_QUERY: &str = "restact.query";
 
-/// ADR-0100 ruling 9 (2026-09-24, P-2 option A, the D6 amendment): the ONLY
+/// ADR-0100 D6: the ONLY
 /// targets whose OTLP log record carries a body. Default-deny — no prefix
 /// matching, no wildcard, no environment variable and no `RESTACT_LOG`
 /// directive can add a target or turn a body on; the log appender

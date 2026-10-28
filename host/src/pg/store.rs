@@ -18,7 +18,7 @@ use crate::store::{
 
 use super::{to_io, PgBackend};
 
-/// ADR-0100 ruling 9 (2026-09-24, m-1/review-B6-c7b.md): `deployments()`/
+/// ADR-0100 D10: `deployments()`/
 /// `deployment()` deserialize a stored `jsonb` row via `serde_json::from_value`.
 /// A `Category::Data` error (`invalid type`/`invalid value`/`missing field`)
 /// Displays the offending scalar VERBATIM -- reachable via row corruption or the
@@ -510,7 +510,7 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             match row {
-                // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                // B-3 (review-B6-c7b-sec.md,
                 // 2026-09-24): a stored object's attrs are CALLER-chosen
                 // content; a `Category::Data` shape mismatch must not echo
                 // it. ROUND 2 R2-m2: routed through `map_stored_row_err`
@@ -700,7 +700,7 @@ impl Store for PgStore {
             let rows: Vec<QueryRow> = raw
                 .into_iter()
                 .map(|(path, v)| {
-                    // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                    // B-3 (review-B6-c7b-sec.md,
                     // 2026-09-24): an arbitrary object's attrs page --
                     // CALLER-chosen content, same mapper as `get_attrs`.
                     // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
@@ -774,7 +774,7 @@ impl Store for PgStore {
                     .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
             for (v, last_fired) in rows {
-                // B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                // B-3/m-5 (review-B6-c7b-sec.md,
                 // 2026-09-24): a registration record holds REGISTRANT-chosen
                 // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
                 // (kind "registration"), never `map_deployment_row_err` --
@@ -1285,7 +1285,7 @@ impl Store for PgStore {
 mod tests {
     use super::{map_deployment_row_err, map_stored_row_err};
 
-    /// ADR-0100 ruling 9 (2026-09-24, m-1/review-B6-c7b.md): a `Category::Data`
+    /// ADR-0100 D10: a `Category::Data`
     /// error never echoes the offending scalar. Exercised directly against the
     /// mapping function -- `serde_json`'s error classification doesn't depend
     /// on a live PostgreSQL connection, so a PG-gated live pin would prove no
@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(text, "invalid registration record (schema mismatch)");
     }
 
-    /// B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9): the mapper is
+    /// B-3/m-5 (review-B6-c7b-sec.md): the mapper is
     /// `Category::Data`-safe for EVERY JSON shape a stored row can go wrong
     /// in, not just a wrong-typed string -- a numeric, bool, null, array or
     /// nested-object value, and a missing field entirely, must all collapse

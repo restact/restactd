@@ -71,10 +71,9 @@ pub struct SubScope {
 pub const SUBTOKEN_AUD: &str = "restact-subtoken";
 
 /// The `aud` value that marks an HS256 bearer as a DELEGATED token (ADR-0109
-/// D4). Until a server advertises `delegated-tokens` (U2), authentication
-/// refuses every token carrying it, whether signed or not by this host: nothing
-/// may be served as the subject on the strength of a token whose enforcement
-/// (the grant's bounds) does not exist yet.
+/// D4). While a server does not advertise `delegated-tokens`, authentication
+/// refuses every token carrying it, whether signed or not by this host: a host
+/// that does not enforce a grant's bounds must not serve the subject on such a token.
 pub const DELEGATED_AUD: &str = "restact-delegated";
 
 impl Principal {

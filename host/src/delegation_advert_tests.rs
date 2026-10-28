@@ -1,13 +1,11 @@
-//! ADR-0109 D9 (edge traces) and D12 (advertising, mounting) - U2 / PR 2, Task 6.
-//! Written FIRST (TDD by dispatch order): each test that is not a labelled
-//! CONTROL fails today, on an assertion, for the reason in its doc comment.
+//! ADR-0109 D9 (edge traces) and D12 (advertising, mounting).
 //!
-//! **The switch Task 6 flips.** Recognition (ADR-0109 D4), mounting (carry d) and
+//! **The delegation switch.** Recognition (ADR-0109 D4), mounting (carry d) and
 //! the `delegated-tokens` advertisement move together: they are all on exactly
 //! when the host can sign (`state.jwt_secret` is set) AND the operator has not
 //! switched delegation off. The operator's switch is `AppState.delegation_enabled`
-//! (a `// T6 stub` field added with these tests; nothing in production reads it
-//! yet; `serve()` is to set it from `grants::boot_delegation_switch_from_env`).
+//! (set at boot from `grants::boot_delegation_switch_from_env`, read by
+//! `grants::delegation_live`).
 //! The stock `crate::build_router` is the router under test for everything that
 //! is about the STOCK host; the traces and telemetry tests drive
 //! `grants::test_router` (recognition on) so they fail for their own reason and
@@ -220,8 +218,7 @@ async fn d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_con
             "[{n}] D12 revocationLatencySeconds: {doc}"
         );
         // `identity-actor` (D11/D12) is advertised alongside `delegated-tokens`,
-        // from the same liveness value (U3 Task 8; U2's "not advertised yet" pin is
-        // flipped by this commit).
+        // from the same liveness value (ADR-0109 D11).
         assert!(
             f.contains(&"identity-actor".to_string()),
             "[{n}] `identity-actor` is advertised with `delegated-tokens`: {f:?}"
@@ -259,7 +256,7 @@ async fn d12_without_signing_nothing_is_advertised() {
             "[{n}] control: {f:?}"
         );
         // D12: `object-provenance` is usable without delegation, so its
-        // advertisement does NOT depend on signing (ruling 48 Q2). Kills: an
+        // advertisement does NOT depend on signing. Kills: an
         // advertisement keyed on `delegation_live`.
         assert!(
             f.contains(&"object-provenance".to_string()),
@@ -332,7 +329,7 @@ async fn d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_b
 /// and from the SAME computed liveness value (switch not off AND can sign). Over all four
 /// (signing, switch) combinations the two tokens appear together or not at all; the
 /// no-secret and off nodes advertise neither. Also pins that `object-provenance` stays
-/// independent of that value (ruling 48 Q2), so the pairing is not "everything or nothing".
+/// independent of that value, so the pairing is not "everything or nothing".
 /// Red today: the on-state does not advertise `identity-actor`.
 /// Kills: an advertisement keyed on its own condition (e.g. always on, or keyed on the
 /// runner / WIT presence), or on signing alone, or on the switch alone.
@@ -641,7 +638,7 @@ async fn stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_to
     }
 }
 
-/// M8 (Task 4 review, binding): recognition is per ROUTER, not per state. Two
+/// Recognition is per ROUTER, not per state. Two
 /// routers built from ONE state keep independent recognition, whichever was built
 /// last. Red today: `delegation_recognised` is a shared atomic, so the last
 /// router built wins for both.
@@ -691,7 +688,7 @@ async fn m8_two_routers_from_one_state_keep_independent_recognition() {
     }
 }
 
-/// N1 (Task 4 re-review): when delegation is off or unrecognised, a delegated
+/// When delegation is off or unrecognised, a delegated
 /// token on an embedder CUSTOM route answers `401` (D12: authentication refuses
 /// every delegated token), not `403 delegation-bound`; the handler never runs.
 /// Red today: the custom-route error arm refuses a delegated-`aud` bearer `403`

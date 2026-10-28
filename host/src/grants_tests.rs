@@ -113,10 +113,9 @@ pub(crate) fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
     Arc::new(st)
 }
 
-/// As [`state_on`], with the operator's `RESTACT_DELEGATION` switch OFF (T6): the
-/// state in which the ordinary router mounts and recognises nothing. Once Task 6
-/// advertises, this is what the `pr1_*` tests below describe (before it, every
-/// state was this state).
+/// As [`state_on`], with the operator's `RESTACT_DELEGATION` switch OFF: the
+/// state in which the ordinary router mounts and recognises nothing. This is what
+/// the `pr1_*` tests below describe.
 pub(crate) fn state_off(store: Arc<dyn Store>) -> Arc<AppState> {
     let st = state_on(store);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -845,7 +844,7 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
 // PR 1 state, through the ORDINARY router (no test constructor)
 // =========================================================================
 
-/// PR 1 state, now "delegation switched off" (Task 6: the stock router mounts
+/// The "delegation switched off" state (the stock router mounts
 /// and recognises exactly when delegation is advertised, so these two tests run
 /// over `state_off`; `delegation_advert_tests` pins the on-state): every new route answers `404` on the
 /// ordinary router for every caller (an authenticated owner, an anonymous one),
@@ -1158,7 +1157,7 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
     }
 }
 
-/// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. Task 2's
+/// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. The
 /// sub-token refusal calls the same function.
 #[test]
 fn e1_the_shared_predicate_needs_live_and_exchanged() {

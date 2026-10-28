@@ -31,7 +31,7 @@ use crate::store::{DeploymentRecord, Store};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
-/// U2's `have_runner()` pattern, copied locally: `None` (skip) when absent, a panic when
+/// The `have_runner()` pattern, copied locally: `None` (skip) when absent, a panic when
 /// `RESTACT_REQUIRE_JS=1`.
 fn have_runner() -> Option<String> {
     let p = std::env::var("RESTACT_JS_RUNNER_WASM")
