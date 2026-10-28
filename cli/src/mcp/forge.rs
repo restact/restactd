@@ -440,7 +440,7 @@ pub(crate) fn canonical_route(route: &str) -> String {
 /// never from scanning its source; ruling Q1).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
-    every connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
+    every connector it names, so keep its execute list narrower than the \
     connector's read grant and never let an agent subject execute it. Pass llm: \"deny\" if it \
     does not need an AI connector.";
 

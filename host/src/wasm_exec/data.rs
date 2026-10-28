@@ -2601,7 +2601,7 @@ impl ExecCtx {
             name,
         ) {
             return Err(Deny::Forbidden(format!(
-                "'{name}' is reserved on the secrets mount at '{object_path}' (ADR-0087)"
+                "'{name}' is reserved on the secrets mount at '{object_path}'"
             )));
         }
         // ADR-0087 (fix round 2, I1): a buffered write never CREATES a secrets-mount
@@ -2611,7 +2611,7 @@ impl ExecCtx {
         // a stamped write) may be written by a bound `set`.
         if self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
-                "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
             )));
         }
         match self.registry.resolve_property(object_path, name) {
@@ -2726,7 +2726,7 @@ impl ExecCtx {
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
             return Err(InvokeError::Forbidden(format!(
-                "'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"
+                "'{name}' is reserved on the secrets mount at '{path}'"
             )));
         }
         let mut incoming = BTreeMap::new();
@@ -2769,7 +2769,7 @@ impl ExecCtx {
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
         {
             return Err(InvokeError::Forbidden(format!(
-                "'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"
+                "'{name}' is reserved on the secrets mount at '{path}'"
             )));
         }
         let mut incoming = BTreeMap::new();
@@ -3253,7 +3253,7 @@ impl ExecCtx {
             )?;
             if buffered_mount_birth && self.is_secret_mount_path(object_path) {
                 return Err(InvokeError::Forbidden(format!(
-                    "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                    "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
                 )));
             }
             if let Some(check) = pre {

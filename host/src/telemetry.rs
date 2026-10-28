@@ -691,7 +691,7 @@ impl std::fmt::Display for TelemetryError {
                 f,
                 "OTEL_TRACES_SAMPLER must be always_on, always_off, traceidratio, or unset \
                  (parentbased_*/jaeger_remote/xray and any other value are refused — this host \
-                 decides sampling locally, ADR-0100 D8)"
+                 decides sampling locally)"
             ),
             TelemetryError::SamplerArg => write!(
                 f,

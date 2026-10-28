@@ -459,7 +459,7 @@ fn dispatch(
     if principal.sub_scope.is_some() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
-            "a path-scoped sub-token (ADR-0092) may not spend a mediated credential; rule \
+            "a path-scoped sub-token may not spend a mediated credential; rule \
              sub-token"
                 .to_string(),
         ));
@@ -929,7 +929,7 @@ fn validate_llm_record(
             BUDGET_UNCONFIGURED,
             format!(
                 "connector {connector:?} declares no `budget` member; an `llm` connector \
-                 cannot be used with no budget root configured (ADR-0095 D2); rule \
+                 cannot be used with no budget root configured; rule \
                  budget-unconfigured"
             ),
         ));
@@ -940,7 +940,7 @@ fn validate_llm_record(
         return Err(invalid(
             "splice",
             "a typed (`llm`) connector must not carry `splice` — its credential slot is named \
-             by the provider registry row, never an owner-written template (ADR-0095 D2)"
+             by the provider registry row, never an owner-written template"
                 .into(),
         ));
     }

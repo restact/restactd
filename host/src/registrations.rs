@@ -706,7 +706,7 @@ async fn fire(
         if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
+                "[{} {}] not fired: its delegation no longer allows it",
                 rec.kind, rec.id
             );
             return None;

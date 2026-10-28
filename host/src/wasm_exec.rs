@@ -638,7 +638,7 @@ pub(crate) fn fire_hook(
             let object_path = crate::egress::escape_field(object_path);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "[hook {object_path}:{hook}] not fired: its delegation (ADR-0109 D6 c) no longer allows it"
+                "[hook {object_path}:{hook}] not fired: its delegation no longer allows it"
             );
             return;
         }
@@ -1995,7 +1995,7 @@ impl HostState {
         ) {
             return Err(ie(
                 "forbidden",
-                format!("'{name}' is reserved on the secrets mount at '{path}' (ADR-0087)"),
+                format!("'{name}' is reserved on the secrets mount at '{path}'"),
             ));
         }
         let ctx = self.ctx.clone();
@@ -2086,7 +2086,7 @@ impl HostState {
                 .and_then(|()| {
                     if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
                         Err(InvokeError::Forbidden(format!(
-                            "'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+                            "'{path}' is on the secrets mount and is born only through the mediated PUT"
                         )))
                     } else {
                         Ok(())
@@ -2439,7 +2439,7 @@ impl rest_act::plugin::object::Host for HostState {
                 "unsupported-consistency",
                 "set-at-if is not admitted under the atomic-invocation level; \
                  a compare-and-swap commits synchronously and cannot join a \
-                 buffered frame — see ADR-0046's amendment (the write-intent \
+                 buffered frame (the write-intent \
                  journal re-admits it)"
                     .to_string(),
             ));
@@ -2694,8 +2694,8 @@ fn llm_refusal(
     if in_worker {
         return Some(ie(
             "typed-call-unavailable-under-isolation",
-            "a typed-connector call (llm.complete) runs only in the server process \
-             (ADR-0095 D7); an isolation worker never resolves a secret value"
+            "a typed-connector call (llm.complete) runs only in the server process; \
+            an isolation worker never resolves a secret value"
                 .to_string(),
         ));
     }
@@ -2745,7 +2745,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
             crate::llm::LLM_CALLS_EXCEEDED,
             format!(
                 "this invocation tree has already made {} llm.complete call(s); the cap is {} \
-                 (ADR-0095 D3) — a tree is not an agent loop",
+                 — a tree is not an agent loop",
                 count_after_increment - 1,
                 crate::llm::MAX_CALLS_PER_TREE
             ),
@@ -3226,7 +3226,7 @@ fn invoke_core(
                 // string, and resolution walks up the path, so interpolating it would let a
                 // verb put arbitrary text (newlines included) under a trusted code.
                 let detail = "a verb in this request was installed under a delegation that no \
-                              longer allows it to run as its owner (ADR-0109 D6 c); its owner \
+                              longer allows it to run as its owner; its owner \
                               re-saving it ends the pause"
                     .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so

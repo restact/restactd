@@ -14528,7 +14528,7 @@ async fn secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb()
     let cmd = format!("setat {MOUNT_PATH} value {SENTINEL}");
     let (_, b1) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
     assert!(
-        b1.contains("forbidden") || b1.contains("ADR-0087"),
+        b1.contains("forbidden"),
         "'value' set-at on a mount path must be rejected: {b1}"
     );
     assert!(!b1.contains(SENTINEL), "{b1}");
@@ -14536,7 +14536,7 @@ async fn secret_mount_verb_tier_set_at_refuses_value_over_a_real_deployed_verb()
     let cmd2 = format!("setat {MOUNT_PATH} version 99");
     let (_, b2) = post_as(&st, "/v1/tool:probe", &alice, cmd2.as_bytes()).await;
     assert!(
-        b2.contains("forbidden") || b2.contains("ADR-0087"),
+        b2.contains("forbidden"),
         "'version' set-at on a mount path must be rejected: {b2}"
     );
 

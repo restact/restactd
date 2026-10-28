@@ -2081,7 +2081,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // object or a verb away, restating the current owner is a no-op, and a `client:`
     // subject is never an owner. Each case uses its own route so it is independent.
     let objpol_read = r.features.contains("object-policy-read");
-    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed", Must, |c| {
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
         // The owner cannot give the object away, even to a named subject.
@@ -2099,7 +2099,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
@@ -2121,7 +2121,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // A present-but-non-string owner is malformed.
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
-    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
@@ -2158,7 +2158,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
     // these SKIP until the implementation lands; they then run on both backends.
     let born = Level::Optional("verb-private-default");
-    r.run("AUTHZ/BORN-PRIVATE", "§Authorization (ADR-0108 D1)", born, |c| {
+    r.run("AUTHZ/BORN-PRIVATE", "§Authorization", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
@@ -2173,7 +2173,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         contains(&d.body, "conf:born")
     });
-    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration (ADR-0108 D2)", born, |c| {
+    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for q in ["exec=bogus", "exec="] {
@@ -2182,7 +2182,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration (ADR-0108 D2)", born, |c| {
+    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
@@ -2191,7 +2191,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // read stays owner-only
         status(&c.send("GET", "/v1/conf:pubexec/meta", &b, None)?, 403)
     });
-    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration (ADR-0108 D3)", born, |c| {
+    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
@@ -2204,7 +2204,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
     // advertised by Task 7c); reported SKIP until then.
-    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration (ADR-0108 D10)", Level::Optional("verb-conditional-requests"), |c| {
+    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration", Level::Optional("verb-conditional-requests"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [
             ("authorization", ah.as_str()),
@@ -2225,7 +2225,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // facet validators come back on GET and on a successful write, a stale
     // `If-Match` is 412 and changes nothing, a fresh one succeeds.
     let vcond = Level::Optional("verb-conditional-requests");
-    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management (ADR-0108 D8-D9)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
@@ -2259,7 +2259,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management (ADR-0108 D9)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -2293,7 +2293,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
     if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
-    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", Level::Optional("lifecycle-hooks"), |c| {
+    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks", Level::Optional("lifecycle-hooks"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
         let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -2332,10 +2332,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
     });
     } else {
-        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", "needs lifecycle-hooks, verb-history and code-management");
+        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks", "needs lifecycle-hooks, verb-history and code-management");
     }
     // D11: authorization is decided before the precondition.
-    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
@@ -2348,7 +2348,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // written), 400 for a malformed path, and 400 in object `$policy` and in a
     // per-property ACL.
     let rdm = Level::Optional("readers-matchers");
-    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
@@ -2373,7 +2373,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
@@ -2402,7 +2402,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
         status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
     };
-    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2435,7 +2435,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
         status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)
     });
-    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2458,7 +2458,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)
     });
-    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation (ADR-0108 D7)", Level::Optional("schedules"), |c| {
+    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2487,7 +2487,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run(
         "AUTHZ/READERS-COMPOSE",
-        "§Execution identity (ADR-0108 D7)",
+        "§Execution identity",
         Level::Optional("source-languages"),
         |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -2516,7 +2516,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     );
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
-    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
+    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery", Level::Should, |c| {
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         contains(&d.body, "verb-reference-deployment")
     });
@@ -2907,7 +2907,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // ADR-0111 (restact#254) variant A end to end: bob's runs_as=owner verb cannot be
         // handed to alice. The runner has only alice and bob tokens, so the "third party"
         // who invokes it afterwards is alice.
-        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", Level::Optional("runs-as-owner"), |c| {
+        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed", Level::Optional("runs-as-owner"), |c| {
             let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
             let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
             let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
@@ -2932,7 +2932,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     } else {
         r.skip("COMPOSE/PATTERN-RAO", "§Composition", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "§Execution identity", "needs a JS source tier");
-        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", "needs a JS source tier");
+        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed", "needs a JS source tier");
     }
 
     // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
@@ -2941,14 +2941,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     let operator = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty());
     match operator {
         None => {
-            r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
-            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed", "RESTACT_TOKEN_OPERATOR not set");
         }
         Some(op) => {
             let oh = format!("Bearer {op}");
             // Advertised implies the route exists. A caller that is not the operator is 403 and
             // a refused call changes nothing; the operator's dry run is 200 and changes nothing.
-            r.run("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", Level::Optional("admin-reown"), |c| {
+            r.run("OPT/ADMIN-REOWN-01", "§Ownership is fixed", Level::Optional("admin-reown"), |c| {
                 let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
                 let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
                 let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
@@ -2986,7 +2986,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                 // The operator moves bob's runs_as=owner verb and his onCreate hook to alice.
                 // `meta` then shows no runsAs and `paused: true`; a write under the hook's
                 // pattern does not run it; alice redeploying the hook's code clears `paused`.
-                r.run("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", Level::Optional("admin-reown"), |c| {
+                r.run("OPT/ADMIN-REOWN-02", "§Ownership is fixed", Level::Optional("admin-reown"), |c| {
                     let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
                     let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
                     let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
@@ -3027,7 +3027,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                     contains(&ran.body, "ran")
                 });
             } else {
-                r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "needs a JS source tier");
+                r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed", "needs a JS source tier");
             }
         }
     }
@@ -5435,6 +5435,24 @@ mod tests {
         orphans.sort();
         orphans.dedup();
         assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
+    }
+
+    /// restact#425: the runner's report is public output, so a check label or title cites the
+    /// spec section, never a design-record id. Ids stay in code comments, which are cut here.
+    #[test]
+    fn check_labels_carry_no_design_record_id() {
+        let src = runner_source();
+        let mut hits = Vec::new();
+        for (n, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if let Some(at) = code.find("ADR-") {
+                let digits = code[at + 4..].chars().take(4).filter(char::is_ascii_digit).count();
+                if digits == 4 {
+                    hits.push(format!("line {}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert_eq!(hits, Vec::<String>::new(), "design-record ids outside comments");
     }
 
     #[test]

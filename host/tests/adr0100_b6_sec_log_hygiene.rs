@@ -1453,7 +1453,7 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: skip '{FORGED_ROUTE_ESC}': InvalidComponent(\"uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript\")"
+            "warning: skip '{FORGED_ROUTE_ESC}': InvalidComponent(\"uses the retired core-module execution path; re-deploy as wasm or text/javascript\")"
         ),
         true,
     );
@@ -2603,7 +2603,7 @@ mod openbao {
         let stub = healthy_then(404, "{}");
         let url = format!("http://127.0.0.1:{}/secret", stub.port);
         let (host, _t) = boot_healthy(&url);
-        let expected = format!("secrets: openbao backend at {url} (ADR-0087)");
+        let expected = format!("secrets: openbao backend at {url}");
         let stdout = host.stdout_when(|s| has_line(s, &expected));
         assert!(
             has_line(&stdout, &expected),

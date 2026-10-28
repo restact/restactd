@@ -61,5 +61,5 @@ fn an_http_target_that_redirects_to_https_names_the_redirect_and_the_url() {
     let reply = got.expect("no tools/list answer within 30s");
     assert!(reply.contains("discovery failed"), "{reply}");
     assert!(reply.contains("redirects to https://host.example"), "{reply}");
-    assert!(reply.contains("ADR-0133"), "{reply}");
+    assert!(!reply.contains("ADR-"), "{reply}");
 }

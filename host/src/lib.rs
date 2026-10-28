@@ -367,7 +367,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>, object_cap: Optio
         }
         match pg::connect_with_object_cap(url, object_cap) {
             Ok(b) => {
-                println!("store: postgresql (durable, active-active capable; ADR-0050)");
+                println!("store: postgresql (durable, active-active capable)");
                 let transport = b.event_transport; // Arc<PgEventTransport>
                 let transport_dyn: Arc<dyn EventTransport> = transport.clone();
                 return Backends {
@@ -578,7 +578,7 @@ fn select_fs_coordinator(
                 Ok(c) => {
                     tracing::info!(
                         target: telemetry::facade::TARGET_BOOT,
-                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"
+                        "coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store)"
                     );
                     Arc::new(c)
                 }
@@ -1304,7 +1304,7 @@ pub(crate) fn governed_creation_refused() -> bool {
     if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
         return false;
     }
-    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
     true
 }
 
@@ -1354,12 +1354,12 @@ async fn serve(
     let host_allowlist = match origin_guard::HostAllowlist::parse(std::env::var("RESTACT_ALLOWED_HOSTS").ok().as_deref()) {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e} (ADR-0117)");
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
     };
     if host_allowlist.is_any() {
-        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding");
     }
     let bind_setting = bind_setting();
     if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
@@ -1370,7 +1370,7 @@ async fn serve(
     }
     let cors_origins = origin_guard::CorsOrigins::parse(std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok().as_deref());
     if cors_origins.lists_null() {
-        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check");
     }
     // restact#491 / ADR-0123: the operator's compile-only validation window; a bad value
     // refuses boot, with the other env checks, before the store opens.
@@ -1638,8 +1638,8 @@ async fn serve(
     let process_isolation = isolate;
     let exec: Arc<dyn Executor> = if process_isolation {
         println!(
-            "isolation: per-request worker process (ADR-0019){}",
-            if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
+            "isolation: per-request worker process{}",
+            if pg_active { ", postgresql-backed" } else { "" }
         );
         telemetry::facade::set_isolation_posture("process");
         // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
@@ -1737,7 +1737,7 @@ async fn serve(
     // read this SAME captured value so they can't drift from each other.
     let mcp_enabled = mcp_facet::enabled_from_env();
     println!(
-        "mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)",
+        "mcp facet: {} (set RESTACT_MCP=1 to enable)",
         if mcp_enabled { "on at /mcp" } else { "off" }
     );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
@@ -1749,7 +1749,7 @@ async fn serve(
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
             tracing::warn!(
                 target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
+                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
             );
         }
         policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
@@ -1768,7 +1768,7 @@ async fn serve(
         }
         _ => {}
     }
-    println!("object binding: {} (ADR-0030)", object_binding.as_str());
+    println!("object binding: {}", object_binding.as_str());
     // Accessor dispatch (ADR-0031): a bare-object CRUD request dispatches to a
     // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
     // forces stored-data serving even when an accessor is deployed.
@@ -1781,7 +1781,7 @@ async fn serve(
         })
         .unwrap_or(true);
     println!(
-        "accessor dispatch: {} (ADR-0031)",
+        "accessor dispatch: {}",
         if accessor_dispatch { "on" } else { "off" }
     );
     // Lifecycle hooks (ADR-0035/0039): a successful bare-object data-plane mutation
@@ -1799,7 +1799,7 @@ async fn serve(
         })
         .unwrap_or(true);
     println!(
-        "lifecycle hooks: {} (ADR-0035/0039)",
+        "lifecycle hooks: {}",
         if lifecycle_hooks { "on" } else { "off" }
     );
     // Operator clean-reset (ADR-0047): OFF unless RESTACT_ADMIN_RESET names the
@@ -1810,7 +1810,7 @@ async fn serve(
     let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
         Some(subs) => println!(
-            "admin reset: on for [{}] (POST /admin/reset, ADR-0047)",
+            "admin reset: on for [{}] (POST /admin/reset)",
             policy::render_subjects(subs).join(", ")
         ),
         None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
@@ -1823,7 +1823,7 @@ async fn serve(
         match policy::parse_reown_matchers(raw.as_deref(), auth_configured) {
             Ok(subs) => {
                 println!(
-                    "admin reown: on for [{}] (POST /admin/reown, ADR-0111; X-Restact-Operator-Exempt for direct creates)",
+                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
                     policy::render_subjects(&subs).join(", ")
                 );
                 Some(subs)
@@ -1875,7 +1875,7 @@ async fn serve(
     }
     match &checkpoint_policy {
         Some(subs) => println!(
-            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
+            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint)",
             policy::render_subjects(subs).join(", "),
             checkpoint_dir.display()
         ),
@@ -1891,7 +1891,7 @@ async fn serve(
         Some(path) => {
             let doc = openapi_doc::load_openapi_base(&path)
                 .with_context(|| format!("fatal: cannot load RESTACT_OPENAPI_SPEC={path}"))?;
-            println!("openapi: merging operator base spec from {path} (ADR-0055)");
+            println!("openapi: merging operator base spec from {path}");
             Some(doc)
         }
         None => None,
@@ -1998,7 +1998,7 @@ async fn serve(
     // (killed with everything else by RESTACT_DISABLE_EVENTS). Each firing runs
     // through the Executor seam under the registrant's attenuated authority.
     if state.regs.schedules_enabled {
-        println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)");
+        println!("schedules: on (RESTACT_DISABLE_SCHEDULES=1 to disable)");
         registrations::spawn_schedule_loop(state.clone());
     } else {
         println!("schedules: off (RESTACT_DISABLE_SCHEDULES)");
@@ -2165,7 +2165,7 @@ async fn serve(
             if flipped > 0 {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+                    "warning: {flipped} same-level pattern pairs resolve differently than in earlier releases; run restactd audit ancestry to list them"
                 );
             }
         }
@@ -2653,7 +2653,7 @@ fn custom_route_handler(
                         {
                             return delegation::bound(
                                 parts.uri.path(),
-                                "a delegated token may not use this surface (ADR-0109 D7)",
+                                "a delegated token may not use this surface",
                             );
                         }
                         return refusal;

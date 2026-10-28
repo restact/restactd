@@ -368,9 +368,9 @@ fn b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1() {
         "a fatal egress boot config must exit(1); stderr so far:\n{stderr}"
     );
     let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
-                     destination allowlist with nothing to splice is a misconfiguration \
-                     (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT \
-                     (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.";
+                     destination allowlist with nothing to splice is a misconfiguration. \
+                         Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
+                    or unset RESTACT_EGRESS_ALLOW.";
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -399,7 +399,7 @@ fn b6c34_egress_loopback_warning_stderr_byte_identical() {
     );
     let expected = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
                      loopback destination(s) [127.0.0.1] in plain http, with the blocked-range \
-                     exemption covering exactly those addresses (ADR-0094 D5.5). Deterministic \
+                     exemption covering exactly those addresses. Deterministic \
                      test harnesses only.";
     let stderr = host.stderr_text();
     assert!(
@@ -453,13 +453,13 @@ fn assert_json_line(
 }
 
 const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — \
-                          a destination allowlist with nothing to splice is a misconfiguration \
-                          (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT \
-                          (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.";
+                          a destination allowlist with nothing to splice is a misconfiguration. \
+                         Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
+                         or unset RESTACT_EGRESS_ALLOW.";
 const WARN_MSG: &str = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the \
                          loopback destination(s) [127.0.0.1] in plain http, with the \
-                         blocked-range exemption covering exactly those addresses (ADR-0094 \
-                         D5.5). Deterministic test harnesses only.";
+                         blocked-range exemption covering exactly those addresses. \
+                         Deterministic test harnesses only.";
 
 #[test]
 fn b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress() {

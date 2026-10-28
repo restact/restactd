@@ -374,7 +374,7 @@ impl ServerHandler for RestactMcpServer {
             ))
             .with_instructions(
                 "This server IS a REST:ACT host (https://github.com/stackumi/restactd) \
-                 speaking MCP directly over its own HTTP listener (ADR-0093) — there is no \
+                 speaking MCP directly over its own HTTP listener — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \
                  and an absent bearer is anonymous, following whatever posture the HTTP plane \
@@ -470,7 +470,7 @@ impl RestactMcpServer {
             let problem = problem_value(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "path-scoped sub-tokens are refused at the MCP facet (ADR-0093 D3)".into(),
+                "path-scoped sub-tokens are refused at the MCP facet".into(),
                 "",
             );
             return Ok(CallToolResult::structured_error(problem));

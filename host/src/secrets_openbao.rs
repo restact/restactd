@@ -296,7 +296,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
     }
 
     fn label(&self) -> &'static str {
-        "openbao (ADR-0087 D2)"
+        "openbao"
     }
 }
 
@@ -338,7 +338,7 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
             io::ErrorKind::InvalidInput,
             format!(
                 "RESTACT_SECRETS_URL='{redacted}' must include the KV v2 mount path after the \
-                 host, e.g. https://vault.internal:8200/secret (ADR-0087 D2)"
+                 host, e.g. https://vault.internal:8200/secret"
             ),
         )
     })?;
@@ -349,7 +349,7 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
             io::ErrorKind::InvalidInput,
             format!(
                 "RESTACT_SECRETS_URL='{redacted}' must include both a host and the KV v2 mount \
-                 path, e.g. https://vault.internal:8200/secret (ADR-0087 D2)"
+                 path, e.g. https://vault.internal:8200/secret"
             ),
         ));
     }

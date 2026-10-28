@@ -733,7 +733,7 @@ fn make_record_a_retired_core_module(dir: &Path, route: &str) {
 
 fn skip_line(route: &str) -> String {
     format!(
-        "warning: skip '{route}': InvalidComponent(\"uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript\")"
+        "warning: skip '{route}': InvalidComponent(\"uses the retired core-module execution path; re-deploy as wasm or text/javascript\")"
     )
 }
 

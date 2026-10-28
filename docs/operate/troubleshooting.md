@@ -22,7 +22,7 @@ Stop an old restactd by the port it listens on. Matching by process name also ki
 ### Refuses to start on a non-loopback address
 
 ```text
-fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)
+fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host
 ```
 
 A host bound beyond loopback must say which `Host` names it answers to. Set `RESTACT_ALLOWED_HOSTS=restact.example.com`. See [Allowed host names](docker.md#allowed-host-names).
@@ -82,7 +82,7 @@ Rebuild with `--features postgres` (or `make docker-build-pg`), or unset the var
 Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
@@ -114,7 +114,7 @@ The binary was built without `--features otel`. See [OpenTelemetry](observabilit
 ### `403` on every request from another machine
 
 ```json
-{"detail":"the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)","restact_code":"forbidden","status":403,"title":"Forbidden",…}
+{"detail":"the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use","restact_code":"forbidden","status":403,"title":"Forbidden",…}
 ```
 
 The `Host` header names something not in `RESTACT_ALLOWED_HOSTS`. Add the name clients use, including the public name behind a proxy, and make the proxy forward the original `Host`. `/healthz` and `/readyz` are exempt.

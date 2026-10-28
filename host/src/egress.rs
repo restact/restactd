@@ -919,8 +919,8 @@ pub(crate) fn decide_egress_boot(
     if !mount_in_service {
         return EgressBoot::Fatal(
             "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
-             destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). \
-             Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset \
+             destination allowlist with nothing to splice is a misconfiguration. \
+             Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset \
              RESTACT_EGRESS_ALLOW."
                 .to_string(),
         );
@@ -928,8 +928,7 @@ pub(crate) fn decide_egress_boot(
     let Some(prefix) = connector_prefix.map(str::trim).filter(|s| !s.is_empty()) else {
         return EgressBoot::Fatal(
             "error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — \
-             the host must know where connectors live before it will call through one \
-             (ADR-0094 open question 5, taken by the 2026-09-02 amendment). Set it to the \
+             the host must know where connectors live before it will call through one. Set it to the \
              positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'."
                 .to_string(),
         );
@@ -956,7 +955,7 @@ pub(crate) fn decide_egress_boot(
             Err(why) => {
                 return EgressBoot::Fatal(format!(
                     "error: RESTACT_EGRESS_ALLOW entry '{part}' is not a valid \
-                     host[:port] destination — {why} (ADR-0094 D5.1: a DNS name, a \
+                     host[:port] destination — {why} (a DNS name, a \
                      '*.'-prefixed suffix, or an address literal, optionally ':port')."
                 ));
             }
@@ -985,14 +984,14 @@ pub(crate) fn decide_egress_boot(
                 "error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [{}] — the only \
                  path by which a non-public destination is ever reachable, and never the \
                  default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic \
-                 test harnesses only, ADR-0094 D5.5), or remove the entry.",
+                 test harnesses only), or remove the entry.",
                 loopbacks.join(", ")
             ));
         }
         warnings.push(format!(
             "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the loopback \
              destination(s) [{}] in plain http, with the blocked-range exemption covering \
-             exactly those addresses (ADR-0094 D5.5). Deterministic test harnesses only.",
+             exactly those addresses. Deterministic test harnesses only.",
             loopbacks.join(", ")
         ));
     }
@@ -1216,7 +1215,7 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
                 tracing::warn!(target: crate::telemetry::facade::TARGET_EGRESS, "{w}");
             }
             println!(
-                "mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)",
+                "mediated egress: on for {} destination(s), connectors under '{}'{}",
                 config.allow.len(),
                 config.connector_prefix,
                 if config.allow_loopback {
@@ -1342,8 +1341,8 @@ fn mediated_call_inner(
         // it is stated structurally rather than assumed.
         return Some(Err(EgressError::new(
             EGRESS_UNAVAILABLE_IN_WORKER,
-            "a mediated outbound call runs only in the server process \
-             (ADR-0094 D2.2); an isolation worker never resolves a secret value",
+            "a mediated outbound call runs only in the server process; \
+            an isolation worker never resolves a secret value",
         )));
     }
     // D8: no allowlist, no feature — the embedder's route answers 404
@@ -2218,7 +2217,7 @@ fn validate(
     if principal.sub_scope.is_some() {
         return Err(denied(
             "sub-token",
-            "a path-scoped sub-token (ADR-0092) may not spend a mediated credential",
+            "a path-scoped sub-token may not spend a mediated credential",
         ));
     }
     // D2: six methods, exactly. Matched case-SENSITIVELY: HTTP method names are
@@ -2270,7 +2269,7 @@ fn validate(
             format!(
                 "the literal `${{secret:` appears in caller-supplied {where_}; it is refused, \
                  never passed through and never spliced — placeholders are honored only in \
-                 the connector's own splice templates (ADR-0094 D4.4); rule \
+                 the connector's own splice templates; rule \
                  placeholder-in-caller-data"
             ),
         ));
@@ -2349,7 +2348,7 @@ pub(crate) fn connector_policy(
             "own-policy",
             format!(
                 "the connector at {connector:?} carries no `$policy` of its own — a \
-                 capability is never inherited by accident (ADR-0094 D1 rule 1)"
+                 capability is never inherited by accident"
             ),
         )
     })?;
@@ -2365,8 +2364,7 @@ pub(crate) fn connector_policy(
             format!(
                 "the connector at {connector:?} must carry `write` and `delete` lists that are \
                  each exactly [\"owner\"] — its host-read members ARE the capability, so a \
-                 second writer could move the owner's credential (ADR-0094 D1 rule 3, amended \
-                 2026-09-02)"
+                 second writer could move the owner's credential"
             ),
         ));
     }
@@ -2397,7 +2395,7 @@ fn validate_record(
                 format!(
                     "connector {connector:?} declares kind {kind:?}; the mediated outbound \
                      call serves untyped (`http`) connectors only — a typed connector is \
-                     reached through its own interface (ADR-0095); rule connector-kind"
+                     reached through its own interface; rule connector-kind"
                 ),
             ));
         }
@@ -2955,7 +2953,7 @@ pub(crate) fn connector_birth_refusal(
                  (RESTACT_EGRESS_CONNECTOR_PREFIX), so it must be born governed: {why}. A \
                  connector is a capability — holding `read` on one means the host will splice \
                  its owner's credential on my behalf — and a capability is never inherited by \
-                 accident (ADR-0094 D1 rules 1 and 3, amendment item 6); rule born-governed"
+                 accident; rule born-governed"
             ),
         ))
     };

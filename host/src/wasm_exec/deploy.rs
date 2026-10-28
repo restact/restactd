@@ -140,7 +140,7 @@ fn validate_function_llm_purity(
     if kind == VerbKind::Function && declares_llm(imports) {
         return Err(DeployError::FunctionEffectfulImport(
             "a function may not import the effectful rest-act:plugin/llm typed-connector \
-             interface (ADR-0095 D4); deploy it as an action, or drop the llm import"
+             interface; deploy it as an action, or drop the llm import"
                 .to_string(),
         ));
     }
@@ -1023,7 +1023,7 @@ mod tests {
         let err = validate_function_llm_purity(VerbKind::Function, &with_llm)
             .expect_err("function + llm import must refuse");
         assert!(
-            matches!(&err, DeployError::FunctionEffectfulImport(m) if m.contains("ADR-0095")),
+            matches!(&err, DeployError::FunctionEffectfulImport(m) if m.contains("typed-connector")),
             "{err}"
         );
     }

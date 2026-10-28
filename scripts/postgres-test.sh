@@ -388,7 +388,7 @@ PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")"
 start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
-if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
+if grep -q "postgresql-backed" "$LOGA"; then
   ok "host selected the postgresql-backed isolation worker path"
 else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; fi
 

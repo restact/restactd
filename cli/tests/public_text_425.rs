@@ -59,12 +59,18 @@ fn stub_host() -> String {
 /// Spawns restact-mcp on stdio; `exchange` is a list of `(id, request)` pairs sent in order
 /// after the handshake closure runs. Returns the responses keyed by request id.
 fn session(handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
+    session_env(&[], handshake, requests)
+}
+
+/// `session` with extra environment variables for the bridge process.
+fn session_env(extra: &[(&str, &str)], handshake: Vec<Value>, requests: Vec<Value>) -> Vec<Value> {
     let host = stub_host();
     let mut child = Command::new(env!("CARGO_BIN_EXE_restact"))
         .arg("mcp")
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("RESTACT_MCP_HOST_URL", host)
+        .envs(extra.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -182,4 +188,33 @@ fn tool_descriptions_and_the_authoring_guide_name_no_design_record() {
         hits.push(format!("guide: {h}"));
     }
     assert!(hits.is_empty(), "bridge text carries design-record ids:\n  {}", hits.join("\n  "));
+}
+
+/// The tools whose descriptions carried an id before restact#425 sit behind the opt-in gates
+/// (`set_verb_policy` and the verb-admin tools, the llm and forge text). Open every gate and
+/// read the whole list.
+#[test]
+fn gated_admin_tool_descriptions_name_no_design_record() {
+    let out = session_env(
+        &[
+            ("RESTACT_MCP_ALLOW_VERB_ADMIN", "1"),
+            ("RESTACT_MCP_ALLOW_REGISTRATIONS", "1"),
+            ("RESTACT_MCP_ALLOW_DEPLOY", "1"),
+            ("RESTACT_MCP_ALLOW_DATA_WRITES", "1"),
+        ],
+        vec![],
+        vec![req(1, "tools/list", json!({}))],
+    );
+    let tools = out[0]["result"]["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for want in ["set_verb_policy", "set_verb_props", "rollback_verb", "deploy_verb", "delete_object"] {
+        assert!(names.contains(&want), "tool {want} missing from {names:?}: the gated tools are not listed");
+    }
+    let mut hits = Vec::new();
+    for t in tools {
+        for h in adr_ids(&t.to_string()) {
+            hits.push(format!("tool {}: {h}", t["name"]));
+        }
+    }
+    assert!(hits.is_empty(), "gated tool text carries design-record ids:\n  {}", hits.join("\n  "));
 }

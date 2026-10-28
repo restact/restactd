@@ -46,7 +46,7 @@ pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> O
     d.as_ref().map(|_| {
         bound(
             route_for_problem,
-            "a delegated token may not use this surface (ADR-0109 D7)",
+            "a delegated token may not use this surface",
         )
     })
 }
@@ -62,7 +62,7 @@ pub(crate) fn deny_change(
     if d.read_only && !matches!(*method, Method::GET | Method::HEAD) {
         return Some(bound(
             route_for_problem,
-            "this delegation grant is read-only (ADR-0109 D5)",
+            "this delegation grant is read-only",
         ));
     }
     None

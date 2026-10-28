@@ -596,7 +596,7 @@ impl WasmtimeExecutor {
         // indexing a landmine that masquerades as healthy in discovery.
         if rec.source_sha256.is_none() && !is_component {
             return Err(DeployError::InvalidComponent(
-                "uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript".into(),
+                "uses the retired core-module execution path; re-deploy as wasm or text/javascript".into(),
             ));
         }
         // The persisted manifest is authoritative: an empty list means the verb imports
