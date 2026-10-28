@@ -3,7 +3,7 @@
 The public documentation site for restactd, built with Astro Starlight from the pages under `docs/`.
 
 ```sh
-mise install            # Node 24, pnpm, graft
+mise install            # Node 24, pnpm
 make docs-site-install  # dependencies and the headless Chromium that draws diagrams
 make docs-site-dev      # http://127.0.0.1:9191/restactd/ (add C4_EXPORT=skip without Docker)
 make docs-site-check    # the full gate
@@ -21,7 +21,7 @@ The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. 
 
 | Check | What it guards |
 | --- | --- |
-| `scripts/gen-c4.mjs --check` | The committed `docs/architecture/c4/workspace.dsl` equals what the source and the call graph generate. |
+| `scripts/gen-c4.mjs --check` | The committed `docs/architecture/c4/workspace.dsl` equals what the source generates. |
 | `scripts/check-images.mjs` | Every image a published page references exists, is small enough and has alternative text. |
 | `scripts/check-no-innerhtml.mjs` | No raw-HTML sink in the site's own code. |
 | `scripts/check-docs-anchors.mjs` | Every `file.md#anchor` link in a published page matches a heading that exists. |

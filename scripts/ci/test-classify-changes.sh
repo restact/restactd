@@ -15,6 +15,7 @@ check false README.md CLAUDE.md DEFERRED.md
 check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
 check false docs/x/a.md README.md spec/decisions/0001-x.md
 check false docs/design/restact-brand-board.html docs/images/restact-mark.svg docs/notes/x.md
+check false docs/architecture/subsystems/http-surface.md
 check false spec/decisions/0114-x.md LICENSE.txt
 check false 'docs/design/café.md'
 check false docs/http-api.md

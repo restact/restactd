@@ -1,7 +1,6 @@
 ---
 slug: executor-backends
 name: 'Executor and store backends: in-process vs process isolation; Mem/Fs/Postgres'
-type: concept
 sources:
   - path: host/src/executors.rs
   - path: host/src/process_exec.rs
@@ -16,9 +15,6 @@ sources:
   - path: scripts/isolation-test.sh
   - path: scripts/conformance-test.sh
   - path: scripts/postgres-test.sh
-links:
-  - to: restact-execution-engine
-    relation: relates
 ---
 
 # Executor and store backends
@@ -42,6 +38,6 @@ Storage is the `Store` trait in `host/src/store.rs`: `MemStore` (ephemeral), `Fs
 active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
 fixed striped array (`coordinator.rs`; `pg/coordinator.rs` for Postgres).
 
-The test harnesses that prove "both backends" are unindexed shell: `scripts/conformance-test.sh`
+The test harnesses that prove "both backends" are shell scripts: `scripts/conformance-test.sh`
 runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
 and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).

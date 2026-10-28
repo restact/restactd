@@ -7,9 +7,9 @@ Fixtures: `fixtures/gen-c4/{full,minimal}` (the tests copy them to a temp dir be
 
 ## gen-c4.mjs
 
-`export function generate({ root, wiringPath, minCalls = 8 }) -> string` (Structurizr DSL).
-CLI: `node gen-c4.mjs [--root DIR] [--wiring FILE] [--out FILE] [--theme FILE] [--min-calls N] [--stdout | --check]`.
-Defaults: root = repo root (two levels above the script), wiring `<root>/graft/.graph/wiring.json`,
+`export function generate({ root, minWeight = 35, themePath }) -> string` (Structurizr DSL).
+CLI: `node gen-c4.mjs [--root DIR] [--out FILE] [--theme FILE] [--min-weight N] [--stdout | --check]`.
+`--min-weight` takes a non-negative integer. Any other flag, or a bad `--min-weight` value, is an error (exit 2). Defaults: root = repo root (two levels above the script),
 theme `<root>/docs-site/src/styles/theme.css`, out `<root>/docs/architecture/c4/workspace.dsl` (the committed
 model; parent dirs created). `--stdout` prints instead of writing. `--check` writes nothing: it compares the
 fresh output with the file at `--out`, exit 0 when equal, exit 1 naming the first differing line (or a missing
@@ -25,8 +25,7 @@ edge colour. The plate, ink-soft and edge-label tokens are required but carried 
 
 Errors: a missing required source makes `generate` throw an Error whose message contains the path; the CLI
 prints it to stderr and exits 2. Required: `README.md`, `host/Cargo.toml`, `host/src`,
-`docs/graft-concepts` (directory), the wiring file (its message also says `make graft-build`), and
-`cli/src/mcp` when `cli/src/mcp` exists. An optional `docs-site/c4-descriptions.json`
+`docs/architecture/subsystems` (directory), and `cli/src/mcp` when `cli/src/mcp` exists. An optional `docs-site/c4-descriptions.json`
 (`{ "system": text, "host": { module: text }, "mcp": { module: text } }`; `system` replaces the README-derived system description) overrides a module's description. Every module description is one line of at most 120 characters; a longer one is cut at a word with a trailing `…`.
 
 Output: line 1 is a `//` comment containing "generated". No timestamps. Sorted and byte-stable.
@@ -56,19 +55,25 @@ Layout (tests parse this with regexes, so keep it):
   passed through exported `scrubInternal` (removes ADR numbers, issue references, `spec/decisions/` paths,
   design-document and milestone history, leading punctuation and unbalanced parentheses), or the override
   file's text. A `"` becomes `'`; a missing doc comment gives "".
-- Groups: concept nodes `docs/graft-concepts/<slug>.md` list files as `  - path: X` entries under
-  `sources:`. A module is in a concept if it is listed as its file, its `mod.rs`, or any path inside its dir.
+- Groups: subsystem notes `docs/architecture/subsystems/<slug>.md` list files as `  - path: X` entries under
+  `sources:` in the frontmatter; a `- path:` line anywhere else is body text and is ignored. Every listed path of
+  every note, grouped or not, must exist: a missing one is an error naming the note and the path (exit 2). A module
+  is in a group if its note lists its file, its `mod.rs`, or any path inside its dir.
   Priority (first wins) and display names: http-surface "HTTP surface", restact-execution-engine
   "Execution engine", capability-confinement "Capability confinement", executor-backends "Executor
   backends", discovery-gated-features "Discovery". Ungrouped: "Support". Groups are emitted in that order
   (Support last), only when non-empty; components sorted by name within a group. `mcp-bridge` is ignored.
-- Edges: the SET is graft `imports` + `extracted` edges between two different included modules (node id is
-  `path#symbol` or a bare path; the module is derived from the path, `host/src/<x>.rs` or
-  `host/src/<x>/...` -> `<x>`). Edges whose either end is not an included host module (tests, bin, off-disk,
-  other crates) and same-module edges are ignored. The weight is the count of `calls` edges (any confidence)
-  for the same ordered pair; inferred calls alone never make an edge. Every label is plain `uses`; the weight only decides which edges are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
-  `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-calls` (default 8). Bridge
-  edges: `mcp.bridge.<a> -> mcp.bridge.<b> "<label>"`, Minor likewise.
+- Edges: `rust-deps.mjs` scans the crate source (`scanCrate`; its tests pin the lexing and resolution rules) and
+  returns, for each ordered pair of modules, a reference count (`weight`) and whether a non-test `use` links
+  the pair (`declared`). The count is use-tree leaves, qualified paths and later bare uses of an imported name;
+  method calls are not seen. The host maps the crate root (`lib.rs`) to the component `lib` and drops `*_tests`,
+  `tests` and `bin` paths; `cli/src` is scanned once, `mcp::<x>` landing on bridge component `x` and the rest on
+  the client core. An arrow joins two different included modules of the same system iff the pair is `declared` or
+  its weight reaches `--min-weight` (default 35). Every label is plain `uses`; the weight only decides which
+  host arrows are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id
+  collisions get `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-weight`.
+  Client-core and bridge edges (`cli.core.<a> -> cli.core.<b>`, `mcp.bridge.<a> -> mcp.bridge.<b>`) are never
+  Minor, at any weight.
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so
   `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`
   (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,

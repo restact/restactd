@@ -468,7 +468,7 @@ tracked = subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=Tr
 allowed = {"scripts/ci/workdir.sh", "scripts/ci/test-workdir.sh"}
 for f in tracked:
     p = repo / f
-    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/", "graft/")): continue
+    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/")): continue
     try: txt = p.read_text()
     except Exception: continue
     if f == ".github/workflows/ci.yml":  # a header comment may name the volume; code may not

@@ -1,12 +1,12 @@
 # Host components
 
-This diagram opens the host container. Each component is one module of the host crate, and an arrow means that one module imports and uses the other (`use crate::…`). Every arrow is labelled `uses`. The number of calls between the pair, taken from a static call graph, decides which arrows the overview shows, so an arrow is evidence of a real dependency in the source and nothing else.
+This diagram opens the host container. Each component is one module of the host crate, and an arrow means that one module imports and uses the other (`use crate::…`), or refers to it by path often enough to count. Every arrow is labelled `uses`. The number of references between the pair, counted from the source, decides which arrows the overview shows, so an arrow is evidence of a real dependency in the source and nothing else.
 
-The host container carries the accent outline; modules are neutral. Modules are grouped by the architectural concern they serve. The groups come from the repository's concept notes, and a module with no concept falls into support.
+The host container carries the accent outline; modules are neutral. Modules are grouped by the architectural concern they serve. The groups come from the repository's subsystem notes, and a module that no note lists falls into support.
 
 <!-- c4:HostComponents -->
 
-The overview shows the most-connected modules, those joined to another by an arrow of at least 8 calls, and the group views below list every module. It hides the arrows under 8 calls, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 8 calls. A group with more than 12 modules is split into several views.
+The overview shows the most-connected modules, those joined to another by an arrow of at least 35 references, and the group views below list every module. It hides the arrows under 35 references, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 35 references. A group with more than 12 modules is split into several views.
 
 ## HTTP surface
 

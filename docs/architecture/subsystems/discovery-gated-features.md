@@ -1,7 +1,6 @@
 ---
 slug: discovery-gated-features
 name: 'Discovery-gated optional features: small core + advertised extensions'
-type: concept
 sources:
   - path: host/src/discovery.rs
   - path: host/src/openapi_doc.rs
@@ -11,11 +10,6 @@ sources:
   - path: openapi/x-restact-extension.schema.json
   - path: openapi/scripts/validate.py
   - path: spec/decisions/0054-discovery-advertised-openapi.md
-links:
-  - to: http-surface
-    relation: relates
-  - to: mcp-bridge
-    relation: relates
 ---
 
 # Discovery-gated optional features
@@ -31,7 +25,7 @@ unsupported one is a `501`.
 normative definition is the protocol draft ([source](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md));
 the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
-new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
+new `$defs`, checked by `openapi/scripts/validate.py`).
 
 `conformance/src/main.rs` is the executable definition of "compliant": each check is gated on the
 advertised features (an unadvertised optional feature is skipped, not failed;

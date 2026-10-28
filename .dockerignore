@@ -13,9 +13,7 @@ host/.module-store/
 .gitignore
 .github/
 
-# Runtime data + review/scratch dirs (graft/: the local codebase-graph cache, ~40 MB)
-graft/
-.graft/
+# Runtime data + review/scratch dirs
 .data/
 .full-review/
 .full-review.archive-*/

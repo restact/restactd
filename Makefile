@@ -455,14 +455,6 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
 	./scripts/seed-docs.sh
 
-##@ Codebase graph (graft — .claude/skills/graft/SKILL.md; graft comes from mise.toml)
-.PHONY: graft-build
-graft-build: ## Build/refresh the LOCAL graft/ graph + cards (gitignored; tree-sitter, no API key, no model calls). Copies in the hand-authored concept nodes from docs/graft-concepts/ first. Run once per fresh checkout. NOT in ci.
-	@# The concept nodes' source lives in docs/graft-concepts/ (tracked) because a build rewrites the
-	@# copies under graft/: it regenerates each node's `covers:` frontmatter with live line spans.
-	mkdir -p graft && rm -f graft/*.md && cp docs/graft-concepts/*.md graft/
-	GRAFT_NO_GITIGNORE=1 GRAFT_NO_IGNORE=1 DO_NOT_TRACK=1 graft build
-
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh
@@ -534,9 +526,10 @@ help: ## Show this help
 
 ##@ Docs site
 # The public documentation site (Astro Starlight) in docs-site/. Pages are copied from docs/ by
-# docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and graft's
-# call graph. None of these targets is part of `make ci`: they need Docker, graft and a Chromium
-# for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml runs them).
+# docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and the
+# module references gen-c4.mjs counts. None of these targets is part of `make ci`: they need Docker
+# and a Chromium for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml
+# runs them).
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
@@ -545,7 +538,6 @@ STRUCTURIZR_IMAGE ?= structurizr/structurizr@sha256:251905a1a2d73195e84b784966ba
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl
-C4_WIRING := graft/.graph/wiring.json
 # C4_EXPORT=skip renders placeholders instead of diagrams (no Docker); docs-site-check refuses it.
 C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
@@ -567,12 +559,12 @@ docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
 
 .PHONY: c4-gen
-c4-gen: graft-build ## Rebuild the call graph, then regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl); commit the result
-	node docs-site/scripts/gen-c4.mjs --wiring $(C4_WIRING) --out $(C4_DSL)
+c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl) from the source tree; commit the result
+	node docs-site/scripts/gen-c4.mjs --out $(C4_DSL)
 
 .PHONY: check-c4
-check-c4: graft-build ## Drift guard: rebuild the call graph, regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl (no Docker; not in make ci because graft is not in the CI image)
-	node docs-site/scripts/gen-c4.mjs --check --wiring $(C4_WIRING)
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl; also fails on a subsystem note that lists a missing path (no Docker; not in make ci)
+	node docs-site/scripts/gen-c4.mjs --check
 
 .PHONY: c4-validate
 c4-validate: ## Validate the committed DSL with Structurizr (Docker)
@@ -605,7 +597,7 @@ docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SI
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check
-docs-site-check: ## The docs gate: graft wiring, C4 drift + validate + export, sync, build, selftests, theme contrast, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
+docs-site-check: ## The docs gate: C4 drift + validate + export, sync, build, selftests, theme contrast, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
 	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-check never runs on placeholders: drop C4_EXPORT=skip" >&2; exit 1; }
 	$(MAKE) check-c4 c4-validate c4-export docs-site
 	cd docs-site && pnpm test && pnpm -s contrast --check

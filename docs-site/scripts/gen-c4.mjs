@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// gen-c4.mjs: derive a Structurizr DSL workspace for restactd from the repository and graft's call graph.
+// gen-c4.mjs: derive a Structurizr DSL workspace for restactd from the repository: its directory layout,
+// doc comments, subsystem notes and the module references that rust-deps.mjs counts.
 // Node built-ins only, deterministic (sorted, no timestamps). See CONTRACT.md for the rules this encodes.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { scanCrate, libNameFromCargoToml } from './rust-deps.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
@@ -26,7 +28,7 @@ export function readPalette(themePath) {
   return out;
 }
 
-// Concept nodes in priority order (first listing a module wins) with their display names and view keys.
+// Subsystem notes (docs/architecture/subsystems) in priority order (first listing a module wins) with their display names and view keys.
 export const GROUPS = [
   { slug: 'http-surface', name: 'HTTP surface', key: 'HostHttpSurface' },
   { slug: 'restact-execution-engine', name: 'Execution engine', key: 'HostExecutionEngine' },
@@ -193,38 +195,14 @@ function modulesOf(srcDir, overrides = {}) {
   return out;
 }
 
-function moduleOfPath(p, srcPrefix, names) {
-  if (!p.startsWith(srcPrefix)) return null;
-  const rest = p.slice(srcPrefix.length);
-  const seg = rest.split('/')[0];
-  const name = seg.endsWith('.rs') && !rest.includes('/') ? seg.slice(0, -3) : seg;
-  return names.has(name) ? name : null;
-}
-
-// Edge set: graft `imports` edges (extracted) between two different included modules. Each edge is
-// weighted by the `calls` edges (any confidence) for the same ordered pair. Inferred calls alone never
-// create an edge: they are name-based guesses.
-function importEdges(wiring, srcPrefix, names, minCalls) {
-  const pair = (e) => {
-    const a = moduleOfPath(String(e.source).split('#')[0], srcPrefix, names);
-    const b = moduleOfPath(String(e.target).split('#')[0], srcPrefix, names);
-    return a && b && a !== b ? `${a}\0${b}` : null;
-  };
-  const set = new Set();
-  const weight = new Map();
-  for (const e of wiring.edges ?? []) {
-    const k = pair(e);
-    if (!k) continue;
-    if (e.relation === 'imports' && e.confidence === 'extracted') set.add(k);
-    else if (e.relation === 'calls') weight.set(k, (weight.get(k) ?? 0) + 1);
-  }
+// Edge set from a crate scan (rust-deps.mjs): an arrow joins two different included modules when a non-test
+// `use` links them or the references between them reach minWeight. With `minor`, an arrow below minWeight is
+// tagged Minor (the overview hides it); otherwise every arrow is strong.
+function edgesOf(pairs, names, minWeight, minor) {
   const used = new Set();
-  return [...set]
-    .map((k) => {
-      const [a, b] = k.split('\0');
-      const w = weight.get(k) ?? 0;
-      return { a, b, w, label: 'uses', minor: w < minCalls, id: `r_${a}_${b}` };
-    })
+  return pairs
+    .filter((p) => names.has(p.from) && names.has(p.to) && (p.declared || p.weight >= minWeight))
+    .map((p) => ({ a: p.from, b: p.to, w: p.weight, label: 'uses', minor: minor && p.weight < minWeight, id: `r_${p.from}_${p.to}` }))
     .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : x.a < y.a ? -1 : 1))
     .map((e) => {
       let id = e.id;
@@ -234,13 +212,50 @@ function importEdges(wiring, srcPrefix, names, minCalls) {
     });
 }
 
-function conceptSources(root) {
-  const dir = path.join(root, 'docs/graft-concepts');
-  const out = new Map();
-  for (const g of GROUPS) {
-    const f = path.join(dir, `${g.slug}.md`);
-    out.set(g.slug, exists(f) ? [...read(f).matchAll(/^\s*-\s+path:\s*(\S+)\s*$/gm)].map((m) => m[1]) : []);
+// Host module for a path of segments: the crate root is `lib`; test files and binaries are no component.
+function hostModule(segs) {
+  if (!segs.length) return 'lib';
+  const s = segs[0];
+  return s === 'tests' || s === 'bin' || s.endsWith('_tests') ? null : s;
+}
+
+// One scan of cli/src serves the client core (`core:<mod>`) and the bridge (`bridge:<mod>`, from `mcp::<mod>`).
+function cliModule(segs) {
+  if (!segs.length) return 'core:lib';
+  if (segs[0] === 'mcp') return segs.length > 1 ? `bridge:${segs[1]}` : 'bridge:mod';
+  const s = segs[0];
+  return s === 'tests' || s === 'bin' || s.endsWith('_tests') ? null : `core:${s}`;
+}
+
+/** The `- path:` entries of a note's frontmatter `sources:` list; a `- path:` line elsewhere is body text. */
+function frontmatterSources(text) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  if (!fm) return [];
+  const out = [];
+  let inSources = false;
+  for (const l of fm[1].split('\n')) {
+    if (/^sources:\s*$/.test(l)) { inSources = true; continue; }
+    if (!inSources) continue;
+    if (/^\S/.test(l)) break;
+    const m = /^\s*-\s+path:\s*(\S+)\s*$/.exec(l);
+    if (m) out.push(m[1]);
   }
+  return out;
+}
+
+/** Sources per note slug. Every note is read and every listed path must exist, so a stale list fails the build. */
+function subsystemSources(root) {
+  const dir = path.join(root, 'docs/architecture/subsystems');
+  const out = new Map();
+  for (const f of fs.readdirSync(dir).filter((n) => n.endsWith('.md')).sort()) {
+    const slug = f.slice(0, -3);
+    const paths = frontmatterSources(read(path.join(dir, f)));
+    for (const p of paths) {
+      if (!exists(path.join(root, p))) throw new Error(`subsystem note ${slug}: sources path does not exist: ${p}`);
+    }
+    out.set(slug, paths);
+  }
+  for (const g of GROUPS) if (!out.has(g.slug)) out.set(g.slug, []);
   return out;
 }
 
@@ -268,31 +283,28 @@ function serviceKeys(file) {
 
 const pad = (n) => '    '.repeat(n);
 
-// minCalls: the overview HostComponents hides edges whose call weight is below it (Minor tag).
-export function generate({ root, wiringPath, minCalls = 8, themePath }) {
+// minWeight: the overview HostComponents hides the Minor host arrows: those a `use` links that carry fewer references than this.
+export function generate({ root, minWeight = 35, themePath }) {
   root = path.resolve(root);
   const readme = read(need(root, 'README.md'));
   const hostCargo = read(need(root, 'host/Cargo.toml'));
   const hostSrc = need(root, 'host/src', true);
-  need(root, 'docs/graft-concepts', true);
+  need(root, 'docs/architecture/subsystems', true);
   const hasCli = exists(path.join(root, 'cli/Cargo.toml'));
   const cliSrc = hasCli ? need(root, 'cli/src', true) : null;
   // The MCP bridge (`restact mcp`) is the `mcp` module of the restact crate: a system of its own in the model.
   const hasMcp = hasCli && exists(path.join(root, 'cli/src/mcp'));
   const mcpSrc = hasMcp ? need(root, 'cli/src/mcp', true) : null;
-  if (!wiringPath || !exists(wiringPath)) {
-    throw new Error(`graft wiring graph missing: ${wiringPath} (run make graft-build)`);
-  }
   const P = readPalette(themePath ?? path.join(root, 'docs-site/src/styles/theme.css'));
-  const wiring = JSON.parse(read(wiringPath));
 
   const has = (rel) => exists(path.join(root, rel));
   const { wasmtime } = cargoInfo(hostCargo);
   const overrides = curated(root);
   const hostMods = modulesOf(hostSrc, overrides.host);
   const hostNames = new Set(hostMods.map((m) => m.name));
-  const hostEdges = importEdges(wiring, 'host/src/', hostNames, minCalls);
-  const concepts = conceptSources(root);
+  const hostPairs = scanCrate({ srcDir: hostSrc, libName: libNameFromCargoToml(hostCargo), mapModule: hostModule });
+  const hostEdges = edgesOf(hostPairs, hostNames, minWeight, true);
+  const concepts = subsystemSources(root);
 
   const ext = [
     ['idp', has('host/src/oidc.rs') || has('host/src/oidc'), 'OIDC provider', 'Issues the JWTs the host verifies against its JWKS.'],
@@ -305,7 +317,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const extIds = ext.map((e) => e[0]);
 
   const L = [];
-  L.push('// generated by docs-site/scripts/gen-c4.mjs from the repository and graft/.graph/wiring.json; do not edit.');
+  L.push('// generated by docs-site/scripts/gen-c4.mjs from the repository; do not edit.');
   L.push('workspace "restactd" "Architecture of the restactd reference server." {');
   L.push(`${pad(1)}!identifiers hierarchical`);
   L.push(`${pad(1)}model {`);
@@ -343,12 +355,13 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   let bridgeEdges = [];
   let cliEdges = [];
   let cliHasHost = false;
+  const cliPairs = hasCli ? scanCrate({ srcDir: cliSrc, libName: libNameFromCargoToml(read(path.join(root, 'cli/Cargo.toml'))), mapModule: cliModule }) : [];
   if (hasCli) {
     // `lib` is the crate root and `testing` is test support behind a feature: neither is architecture.
     // `mcp` is the bridge, drawn as its own system below.
     const mods = modulesOf(cliSrc, overrides.cli).filter((m) => m.name !== 'lib' && m.name !== 'testing' && m.name !== 'mcp');
     // Core edges are never Minor: the view has few boxes and each must stay connected.
-    cliEdges = importEdges(wiring, 'cli/src/', new Set(mods.map((m) => m.name)), minCalls).map((e) => ({ ...e, minor: false }));
+    cliEdges = edgesOf(cliPairs, new Set(mods.map((m) => `core:${m.name}`)), minWeight, false).map((e) => ({ ...e, a: e.a.slice(5), b: e.b.slice(5) }));
     cliHasHost = mods.some((m) => m.name === 'host');
     L.push('');
     L.push(`${pad(2)}cli = softwareSystem "restact client core" "The Rust library that talks to a REST:ACT host over HTTP. The MCP bridge builds on it." {`);
@@ -360,7 +373,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   if (hasMcp) {
     // `mod.rs` is the module root (the bridge's startup), like `lib` for the core: not a component.
     const mods = modulesOf(mcpSrc, overrides.mcp).filter((m) => m.name !== 'mod');
-    bridgeEdges = importEdges(wiring, 'cli/src/mcp/', new Set(mods.map((m) => m.name)), minCalls);
+    // Like the core, the bridge's arrows are never Minor: its views are small and each box must stay connected.
+    bridgeEdges = edgesOf(cliPairs, new Set(mods.map((m) => `bridge:${m.name}`)), minWeight, false).map((e) => ({ ...e, a: e.a.slice(7), b: e.b.slice(7) }));
     L.push('');
     L.push(`${pad(2)}mcp = softwareSystem "restact mcp" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);
     L.push(`${pad(3)}bridge = container "MCP bridge" "Builds MCP tools from the discovery document and forwards calls." "Rust" {`);
@@ -476,15 +490,18 @@ function main(argv) {
     const a = argv[i];
     if (a === '--stdout') opt.stdout = true;
     else if (a === '--check') opt.check = true;
-    else if (/^--(root|wiring|out|min-calls|theme)$/.test(a)) opt[a.slice(2)] = argv[++i];
+    else if (/^--(root|out|min-weight|theme)$/.test(a)) opt[a.slice(2)] = argv[++i];
     else { console.error(`unknown argument: ${a}`); return 2; }
+  }
+  if ('min-weight' in opt && !/^\d+$/.test(opt['min-weight'] ?? '')) {
+    console.error(`gen-c4: --min-weight needs a non-negative integer, got ${opt['min-weight'] === undefined ? 'no value' : `"${opt['min-weight']}"`}`);
+    return 2;
   }
   const root = path.resolve(opt.root ?? REPO_ROOT);
   try {
     const dsl = generate({
       root,
-      wiringPath: path.resolve(opt.wiring ?? path.join(root, 'graft/.graph/wiring.json')),
-      minCalls: opt['min-calls'] ? Number(opt['min-calls']) : 8,
+      ...('min-weight' in opt ? { minWeight: Number(opt['min-weight']) } : {}),
       themePath: opt.theme ? path.resolve(opt.theme) : undefined,
     });
     const out = path.resolve(opt.out ?? path.join(root, 'docs/architecture/c4/workspace.dsl'));
