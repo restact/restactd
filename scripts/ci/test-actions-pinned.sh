@@ -60,6 +60,7 @@ fails  "flow mapping, tag ref"                 "x/y@v4"                "- { uses
 # not stand in for the real ref.
 fails  "uses: repeated in the trailing comment" "evil/act@main" "- uses: evil/act@main # uses: actions/checkout@$SHA # v7.0.1"
 fails  "flow mapping, uses: inside a name string" "evil/act@main" "- { uses: evil/act@main, name: \"x uses: a/b@$SHA # v1\" }"
+fails  "flow mapping is refused even when pinned (use the block form)" "{ uses:" "- { uses: actions/checkout@$SHA # v7.0.1" "    }"
 passes "control: pinned use, ordinary comment after the version" "- uses: actions/checkout@$SHA # v7.0.1 (see the uses docs)"
 
 # A composite action file is scanned too.

@@ -2,7 +2,8 @@
 # Keep ONE tracking issue, "Pins behind the cooldown rule", in step with the report that
 # scripts/ci/check-pins-current.sh printed. Creates it when missing, edits its body otherwise,
 # closes it only when the check was complete and nothing is behind, and reopens it when something
-# is. Opens no PRs.
+# is, or when the check was incomplete. Opens no PRs. Exits non-zero after updating the issue when the
+# check was incomplete, so the nightly run goes red.
 #   update-pins-issue.sh REPORT-FILE [PRODUCER-EXIT]   (needs gh and GH_TOKEN with issues: write)
 # A non-zero PRODUCER-EXIT, or any SKIPPED line (a registry lookup failed), means the check was
 # incomplete: the issue is never closed and the body never says "Nothing is behind".
@@ -42,6 +43,8 @@ if [ -z "$num" ]; then
 else
   gh issue edit "$num" -R "$repo" --body-file "$body"
   state="$(gh issue view "$num" -R "$repo" --json state --jq .state)"
-  if [ "$behind" = 1 ] && [ "$state" = CLOSED ]; then gh issue reopen "$num" -R "$repo"; fi
+  if { [ "$behind" = 1 ] || [ "$incomplete" = 1 ]; } && [ "$state" = CLOSED ]; then gh issue reopen "$num" -R "$repo"; fi
   if [ "$incomplete" = 0 ] && [ ! -s "$report" ] && [ "$state" = OPEN ]; then gh issue close "$num" -R "$repo" --reason completed; fi
 fi
+# An incomplete check must not look clean: the issue is updated above, then the run goes red.
+if [ "$incomplete" = 1 ]; then echo "update-pins-issue: the pins check was incomplete" >&2; exit 1; fi

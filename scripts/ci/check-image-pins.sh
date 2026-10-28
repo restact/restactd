@@ -63,9 +63,10 @@ def dockerfile(rel, text):
     for n, line in logical_lines(text):
         if MARK in line:
             continue
-        a = re.match(r"\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S*)", line, re.I)
+        a = re.match(r"\s*ARG\s+(.*)$", line, re.I)
         if a:
-            args.setdefault(a.group(1), (n, a.group(2)))
+            for pair in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)=(\S*)", a.group(1)):
+                args.setdefault(pair.group(1), (n, pair.group(2)))
             continue
         for fm in re.finditer(r"(?:--from=|\bfrom=)([^\s,]+)", line):
             src = fm.group(1)
@@ -78,10 +79,15 @@ def dockerfile(rel, text):
         if not toks:
             continue
         ref = toks[0]
-        v = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", ref)
-        if v and v.group(1) in args:
-            an, ref = args[v.group(1)]
-            n = an
+        # substitute every known ARG default, whole or partial; the finding is reported at the ARG line
+        def sub(m):
+            nonlocal n
+            name = m.group(1) or m.group(2)
+            if name in args:
+                n, val = args[name]
+                return val
+            return m.group(0)
+        ref = re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", sub, ref)
         if ref.lower() not in stages:
             check(rel, n, ref)
         if len(toks) >= 3 and toks[1].upper() == "AS":
@@ -91,7 +97,7 @@ def compose(rel, text):
     for n, line in enumerate(text.splitlines(), 1):
         if MARK in line:
             continue
-        m = re.match(r"\s*(?:-\s*)?(?:image|container):\s*(\$\{[^}]*\}|[^\s{#][^\s,}#]*)", line)
+        m = re.match(r"\s*(?:-\s*)?(?:image|container):\s*[\"']?(\$\{[^}]*\}|[^\s{#\"'][^\s,}#\"']*)", line)
         if m:
             check(rel, n, m.group(1))
         for m in re.finditer(r"[{,]\s*image:\s*([^\s,}]+)", line):

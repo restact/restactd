@@ -38,7 +38,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: update the tracking issue
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
         run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt" "${CHECK_RC:-1}"
         env:

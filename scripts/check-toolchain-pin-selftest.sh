@@ -60,7 +60,7 @@ CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml
 CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
 
-# The real tree: mise.toml says 1.99.0 and the Dockerfile says rust:1-bookworm today.
+# The real tree: the guard passes only while mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder stage agree.
 OUT="$("$real/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
 if [ "$RC" -ne 0 ] || ! printf '%s' "$OUT" | grep -q 'ok'; then
   [ "$RC" -eq 0 ] && ok "this repository passes" || bad "this repository's own pins fail: $OUT"

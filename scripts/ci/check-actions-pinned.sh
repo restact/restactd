@@ -13,9 +13,13 @@ for f in "${files[@]}"; do
   rel="${f#"$root"/}"
   while IFS= read -r hit; do
     n="${hit%%:*}"; line="${hit#*:}"
-    ref="$(printf '%s' "$line" | sed -E 's/^.*(^|[[:space:]{,-])uses:[[:space:]]*//; s/^["'\'']//')"
-    # a flow mapping (`- { uses: x/y@v4 }`) ends at the next `,` or `}`
-    case "$line" in *"{"*uses:*) ref="$(printf '%s' "$ref" | sed -E 's/[[:space:]]*[,}].*$//')" ;; esac
+    # take the FIRST `uses:` on the line; a later one in a comment or string is not the use
+    [[ $line =~ (^|[[:space:]{,-])uses:[[:space:]]*(.*)$ ]]
+    pre="${line%%uses:*}"
+    case "$pre" in
+      *"{"*) echo "$rel:$n: flow-mapping uses: is refused, write the block form: ${line#"${line%%[![:space:]]*}"}"; bad=1; continue ;;
+    esac
+    ref="${BASH_REMATCH[2]}"; ref="${ref#[\"\']}"
     case "$ref" in
       ./*|../*) continue ;;
       docker://*)

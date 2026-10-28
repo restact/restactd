@@ -9,7 +9,8 @@ set -euo pipefail
 # the pinned toolchain is what gets installed, wherever this script is invoked from.
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# The cargo-component pin lives in one place: the "Install cargo-component (pinned)" step of ci.yml.
+# The cargo-component version is read from the "Install cargo-component (pinned)" step of ci.yml; check-toolchain-pin.sh
+# enforces that the Dockerfile and every ci.yml install carry the same version.
 # `bootstrap.sh --print-ci-pins` prints it, so scripts/ci/test-bootstrap.sh checks the same extraction
 # this script uses. RESTACT_BOOTSTRAP_CI_YML points the read at another file (the test's mutation copies).
 ci_cargo_component_pin() {
