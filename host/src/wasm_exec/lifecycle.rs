@@ -106,9 +106,10 @@ impl WasmtimeExecutor {
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
-    /// component instance (core instance, memory and table counts stay at their production
-    /// values: a component links several core instances), every other limit as in production. Sequential invocations are then guaranteed to reuse the one slot, and a
-    /// pool that cannot be built is an error, never the on-demand fallback.
+    /// component instance and one linear memory (both probe components define one memory), so
+    /// sequential invocations must reuse that slot. Core instance and table counts stay at their
+    /// production values (a component links several core instances), as does every other
+    /// limit. A pool that cannot be built is an error, never the on-demand fallback.
     #[cfg(test)]
     pub fn new_single_slot_pool(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
@@ -166,6 +167,9 @@ impl WasmtimeExecutor {
         #[cfg(test)]
         if single_slot {
             pool.total_component_instances(1);
+            // The memory pool is sharded per thread, so one component slot alone does not
+            // force a shared memory slot; one memory in total does.
+            pool.total_memories(1);
         }
         // Per-slot memory reservation = the per-verb memory CEILING (the same
         // value the management plane clamps `?mem_mb=` to), so every grant the

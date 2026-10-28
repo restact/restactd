@@ -8643,8 +8643,9 @@ async fn wasm_proposal_surface_is_pinned() {
         // Wasmtime 50 adds four more proposals/encodings to wasmparser. None may enter by
         // dependency bump (ADR-0082). Each probe below validates cleanly with its own feature
         // switched on (checked with `wasm-tools validate -f <feature>` 1.262), so the refusal is
-        // the feature pin and not a malformed fixture. Wasmtime 49 refuses them too (its
-        // wasmparser predates the encodings); the pin keeps them refused on 50.
+        // the feature pin and not a malformed fixture. On wasmtime 49 the cm-accessors probe is
+        // refused because its wasmparser (0.258.3) rejects the non-kebab-case name, and the other
+        // four are refused by the feature gate; the pin keeps all of them refused on 50.
         //
         // Compact import section: one module name shared by a group of items.
         (

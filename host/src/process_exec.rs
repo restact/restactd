@@ -3828,12 +3828,12 @@ mod tests {
         invoke: &InvokeFn<'_>,
     ) {
         let (a, b) = (tenant("n3-tenant-1"), tenant("n3-tenant-2"));
-        // (offset, grown pages needed) -- inside initial memory, and inside grown memory.
+        // (offset, grown pages needed). The initial offsets all lie inside A's fill [70_000, 160_000); the grown ones inside its grown-memory fill.
         let in_initial: [u32; 3] = [70_000, 105_000, 150_000];
         let in_grown: [u32; 2] = [3 * 65_536 + 64, 3 * 65_536 + 4_000];
         for round in 0..rounds {
             let canary = 0xA0 + (round as u8 % 16);
-            let r = invoke(&a, poke(70_000, canary, 40_000, 0)).expect("A: poke initial memory");
+            let r = invoke(&a, poke(70_000, canary, 90_000, 0)).expect("A: poke initial memory");
             assert_eq!(r, vec![canary], "{backend} round {round}: A's canary must land");
             let r = invoke(&a, poke(3 * 65_536 + 64, canary, 4_096, 2)).expect("A: poke grown memory");
             assert_eq!(r, vec![canary], "{backend} round {round}: A's grown-memory canary must land");
@@ -3854,11 +3854,11 @@ mod tests {
     #[test]
     fn n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker() {
         // In-process leg: the engine's pooling allocator holds exactly ONE component instance
-        // (`new_single_slot_pool`), so every instantiation, tenant B's included, necessarily
-        // runs on the slot tenant A just released. Wasmtime exposes no slot counter to assert
-        // reuse on; a pool of 1 with sequential invocations is the proof. Process leg: each
-        // invocation is its own worker process with a fresh pool, so it proves cross-process
-        // zeroing (B reads zero), not slot reuse.
+        // and ONE linear memory (`new_single_slot_pool`), so every instantiation, tenant B's
+        // included, runs on the slot tenant A just released; after the run that memory sits
+        // warm in the pool, which is asserted. Process leg: each invocation is its own worker
+        // process with a fresh pool, so it proves cross-process zeroing (B reads zero), not
+        // slot reuse.
         let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i")))
             .expect("poke/peek is valid WAT");
         let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
@@ -3866,6 +3866,7 @@ mod tests {
         assert_no_slot_residue("in-process", 12, &|who, input| {
             inproc.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
         });
+        assert_eq!(inproc.unused_warm_memories(), 1, "the one pooled memory slot was used and released warm");
         assert_no_slot_residue("process", 2, &|who, input| {
             pe.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
         });
@@ -3913,6 +3914,8 @@ mod tests {
         let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
         eprintln!("N4 fuel light={light} heavy={heavy}");
         assert!(light > 0, "control: an invocation always costs something");
+        // Wasmtime 49 baseline: light=4, heavy=5 (the 300 globals are not charged). The wasmtime
+        // 50 bump PR tightens this to `heavy - light >= 300`, or whatever 50 actually charges.
         assert!(
             heavy > light,
             "300 multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"

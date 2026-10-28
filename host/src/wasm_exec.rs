@@ -3664,6 +3664,12 @@ pub struct WasmtimeExecutor {
 }
 
 impl WasmtimeExecutor {
+    /// Test-only: warm (released, still resident) pooled memory slots of this executor's engine.
+    #[cfg(test)]
+    pub fn unused_warm_memories(&self) -> u64 {
+        self.ctx.engine.pooling_allocator_metrics().map_or(0, |m| m.unused_warm_memories() as u64)
+    }
+
     /// The shared event bus (ADR-0039), so the HTTP layer can serve SSE from the
     /// same bus this executor's verbs publish to (and the host auto-publishes to).
     pub fn event_bus(&self) -> Arc<crate::events::EventBus> {
