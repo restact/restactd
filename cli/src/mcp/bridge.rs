@@ -7,15 +7,16 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-    ResourceTemplate, ServerCapabilities, ServerConfig,
+    ResourceTemplate, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
 use crate::mcp::admin_tools;
 use crate::mcp::forge;
 use crate::mcp::guide;
+use crate::mcp::listen::{self, Listeners};
 use crate::mcp::problem::ProblemExt;
 use crate::mcp::openapi::LoadedDoc;
 use crate::mcp::resources;
@@ -150,6 +151,8 @@ pub struct BridgeServer {
     file_root_path: Option<std::path::PathBuf>,
     // `RESTACT_MCP_MAX_BLOB_BYTES` (D26): the largest file `put_blob` sends or `get_blob` saves.
     max_blob_bytes: usize,
+    // Live `subscriptions/listen` streams (2026-07-28), shared by every server of the process.
+    listeners: std::sync::Arc<Listeners>,
     // `RESTACT_MCP_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
 }
@@ -181,6 +184,7 @@ impl BridgeServer {
             file_root: false,
             file_root_path: None,
             max_blob_bytes: crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
+            listeners: std::sync::Arc::default(),
             max_source_bytes: crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
         }
     }
@@ -215,6 +219,29 @@ impl BridgeServer {
         self.file_root = true;
         self.file_root_path = Some(root);
         self
+    }
+
+    /// Share one set of listen slots across servers (Streamable HTTP serves each 2026-07-28
+    /// request with a fresh server, and a change made by one must reach another's stream).
+    pub fn with_listeners(mut self, listeners: std::sync::Arc<Listeners>) -> BridgeServer {
+        self.listeners = listeners;
+        self
+    }
+
+    /// Tell every client that the tool list changed: the plain notification on a
+    /// 2025-11-25 session, a tagged one on each live `subscriptions/listen` stream.
+    async fn announce_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
+        let legacy = context
+            .protocol_version()
+            .is_none_or(|version| version.has_initialize());
+        if legacy {
+            if let Err(err) = context.peer.notify_tool_list_changed().await {
+                eprintln!(
+                    "restact mcp: tools/list_changed notification after '{name}' failed: {err}"
+                );
+            }
+        }
+        self.listeners.notify_tools_list_changed();
     }
 
     /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
@@ -1201,8 +1228,8 @@ impl ServerHandler for BridgeServer {
                  tools/list again to see it as a callable tool, then call it; if \
                  your client never surfaces the new tool, skip the re-list and call \
                  the verb through invoke_verb with its route directly. delete_verb \
-                 removes a verb's code the same way, again followed by \
-                 tools/list_changed.",
+                 removes a verb's code and rollback_verb restores an earlier \
+                 version, each again followed by tools/list_changed.",
             );
         }
 
@@ -1215,6 +1242,48 @@ impl ServerHandler for BridgeServer {
         )
         .with_server_info(Implementation::new("restact-mcp", env!("CARGO_PKG_VERSION")))
         .with_instructions(instructions)
+    }
+
+    /// `subscriptions/listen` grants `tools/list_changed` only (see `listen::supported_filter`),
+    /// and nothing at all once every stream slot is taken.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        if self.listeners.is_full() {
+            return Some(SubscriptionFilter::new());
+        }
+        Some(requested.intersection(&listen::supported_filter()))
+    }
+
+    /// Hold a stream that was granted `tools/list_changed` open until the client cancels it. Each
+    /// stream writes its own notifications, bounded by `listen::SEND_TIMEOUT`, so a client that
+    /// stops reading ends its own stream and never delays a deploy.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        if context.accepted().tools_list_changed != Some(true) {
+            return Ok(());
+        }
+        let Some(mut slot) = self.listeners.acquire() else {
+            return Ok(());
+        };
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                changed = slot.changed() => {
+                    if !changed {
+                        return Ok(());
+                    }
+                    let sent = tokio::time::timeout(
+                        listen::SEND_TIMEOUT,
+                        context.sink().notify_tool_list_changed(),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     /// Re-fetches discovery from every host on *every* call — the host is
@@ -1281,20 +1350,23 @@ impl ServerHandler for BridgeServer {
                 if let Err(err) = self.refresh_catalog(bearer).await {
                     eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
                 }
-                if let Err(err) = context.peer.notify_tool_list_changed().await {
-                    eprintln!(
-                        "restact mcp: tools/list_changed notification after '{name}' failed: {err}"
-                    );
-                }
+                self.announce_tools_changed(&context, name).await;
             }
             return Ok(result.into());
         }
 
         if admin_tools::is_admin_tool(name) {
-            return self
+            let result = self
                 .call_admin_tool_impl(name, params.arguments, bearer)
-                .await
-                .map(Into::into);
+                .await?;
+            // A rollback swaps the verb's version, and with it the tool's schema.
+            if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
+                if let Err(err) = self.refresh_catalog(bearer).await {
+                    eprintln!("{}", catalog_refresh_failure_message(name, &err.to_string()));
+                }
+                self.announce_tools_changed(&context, name).await;
+            }
+            return Ok(result.into());
         }
 
         // The four M7 data-plane built-ins — same "reserved name, dispatched before the
@@ -4309,7 +4381,7 @@ mod m9_verb_admin_tests {
         );
     }
 
-    /// Orchestrator ruling 2026-10-03: `get_verb` also returns the policy (owner plus the
+    /// `get_verb` also returns the policy (owner plus the
     /// read/execute/write lists) so an agent can read the audience it can write. `:meta`
     /// carries neither.
     #[tokio::test]
@@ -5190,7 +5262,7 @@ mod m9_verb_admin_tests {
     }
 
     // =====================================================================================
-    // Gates: schema absence is Task 1's; here the call-time refusal with REAL arguments
+    // Gates: schema absence is pinned elsewhere; here the call-time refusal with REAL arguments
     // =====================================================================================
 
     fn valid_args(tool: &str) -> Option<rmcp::model::JsonObject> {
@@ -5554,7 +5626,7 @@ mod m9_verb_admin_tests {
         );
     }
     // =====================================================================================
-    // Orchestrator rulings 2026-10-03 the first test round did not pin
+    // get_verb's policy fields and the other behaviours pinned below
     // =====================================================================================
 
     /// A CREATE names its route in the POST query, not the path, but the same validator
@@ -7325,7 +7397,7 @@ mod m9_registration_tests {
     }
 }
 
-// ADR-0108 D8-D12 (Task 8b): `if_match` on the verb-management writes and `if_none_match`
+// ADR-0108 D8-D12: `if_match` on the verb-management writes and `if_none_match`
 // (create-only) on `deploy_verb`, each gated on the `verb-conditional-requests` token. Written
 // BEFORE the implementation.
 #[cfg(test)]
@@ -7750,7 +7822,7 @@ mod verb_conditional_tests {
     }
 }
 
-/// ADR-0109 (Task 9 / U4): `get_provenance`, the pass-through of the delegation stamps
+/// ADR-0109 D10: `get_provenance`, the pass-through of the delegation stamps
 /// (`boundVia`, `deployedVia`), and the `delegation-bound` refusal's tool-error wording.
 /// Written BEFORE the implementation (TDD).
 #[cfg(test)]
@@ -7811,7 +7883,7 @@ mod m10_provenance_tests {
     const PROV: &str = "/v1/rooms/lobby";
 
     /// A host advertising `object-provenance` whose `rooms/lobby` provenance is `prov`
-    /// (U2's shape: `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
+    /// (the shape `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
     /// refuses a stranger exactly as a plain GET does, and whose every write is a
     /// `delegation-bound` refusal.
     async fn prov_host(features: &'static [&'static str]) -> MockHost {

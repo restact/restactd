@@ -104,10 +104,10 @@ const F2_FORBIDDEN_KEYS: &[&str] = &[
     "target",
 ];
 
-/// Pin 5 (ADR-0100 C.8 superseding edit, orchestrator ruling 2026-09-28):
+/// Pin 5 (ADR-0100 C.8 superseding edit):
 /// C.7a's sampler was hard-coded `AlwaysOn`, so `OTEL_TRACES_SAMPLER` was
 /// never honoured and this pin asserted the root exported regardless. C.8
-/// makes the sampler local and ruled (ruling 1): under `always_off` NOTHING
+/// makes the sampler local and ruled: under `always_off` NOTHING
 /// is recorded, and the `always_on` control in the SAME test does export —
 /// this is now a control pair, not a single "env ignored" assertion.
 #[test]
@@ -139,7 +139,7 @@ fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() 
     let off_reqs = off_stub.requests();
     assert!(
         !has_span_named(&off_reqs, "http.server"),
-        "pin 5 (ADR-0100 C.8 ruling 1): OTEL_TRACES_SAMPLER=always_off must record NOTHING, even after a \
+        "pin 5 (ADR-0100 D8): OTEL_TRACES_SAMPLER=always_off must record NOTHING, even after a \
          flush; stub saw:\n{}\nstderr:\n{}",
         off_stub.summary(),
         off_host.stderr_text()

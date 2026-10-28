@@ -29,14 +29,14 @@
 //! `AlwaysOn` (today's C.7a sampler, F5) records 2,000 — which is why this pin
 //! is RED before C.8.
 //!
-//! **The sampler set (orchestrator ruling 1, 2026-09-28).** ACCEPTED:
+//! **The sampler set (ADR-0100 D8).** ACCEPTED:
 //! `always_on` (ratio 1), `always_off` (ratio 0), `traceidratio` + ARG, and
 //! unset (ratio 1.0). REFUSED with a `fatal:` line naming
 //! `OTEL_TRACES_SAMPLER`: every `parentbased_*`, `jaeger_remote`, `xray`, and
 //! any unknown value (pin 1b). Every refused value is paired, in the same
 //! test, with accepted values that boot.
 //!
-//! **ARG, the no-exporter case, and the boot line (ruling 2).** ARG must
+//! **ARG, the no-exporter case, and the boot line.** ARG must
 //! parse as a float in [0, 1]; anything else is a `fatal:` naming
 //! `OTEL_TRACES_SAMPLER_ARG` (pin 1c, with in-range controls). With NO
 //! exporter built (no endpoint, `OTEL_SDK_DISABLED=true`, or a worker) a bad
@@ -45,7 +45,7 @@
 //! exporting boot line prints `sampler=<ratio>` in Rust's f64 `Debug` form
 //! (`1.0`, `0.01`, `0.0`) — pin 1e.
 //!
-//! NOTE for the orchestrator (see state-C8.md): ruling 1 keeps C.7a pin 5's
+//! NOTE: the ADR-0100 D8 sampler set keeps C.7a pin 5's
 //! `always_off` BOOT valid, but that pin also asserts the `http.server` root
 //! is still EXPORTED under `always_off` ("AlwaysOn until C.8"); at ratio 0
 //! nothing is recorded, so C.7a pin 5 turns RED under the ruled sampler.
@@ -189,7 +189,7 @@ fn boots_exporting(label: &str, extra: &[(&str, &str)], failures: &mut Vec<Strin
     host.stderr_text().lines().filter(|l| l.starts_with("telemetry:")).map(str::to_string).collect()
 }
 
-/// Ruling 1: the accepted set boots; every other value refuses, naming the
+/// the accepted set boots; every other value refuses, naming the
 /// variable.
 #[test]
 fn c8_pin1_b_only_always_on_always_off_and_traceidratio_are_accepted() {
@@ -224,7 +224,7 @@ fn c8_pin1_b_only_always_on_always_off_and_traceidratio_are_accepted() {
     assert!(failures.is_empty(), "pin 1b failures:\n{}", failures.join("\n"));
 }
 
-/// Ruling 2: `OTEL_TRACES_SAMPLER_ARG` parses as a float in [0, 1], or the
+/// `OTEL_TRACES_SAMPLER_ARG` parses as a float in [0, 1], or the
 /// exporting host refuses to boot naming the variable. Controls: the
 /// in-range boundaries and an interior value boot.
 #[test]
@@ -253,7 +253,7 @@ fn c8_pin1_c_sampler_arg_outside_zero_one_or_unparseable_is_fatal() {
     assert!(failures.is_empty(), "pin 1c failures:\n{}", failures.join("\n"));
 }
 
-/// Ruling 2: only an EXPORTING host refuses. No endpoint, or
+/// only an EXPORTING host refuses. No endpoint, or
 /// `OTEL_SDK_DISABLED=true`, or a `RESTACT_WORKER` child → a bad sampler and
 /// a bad ARG are not refused (the headers rule's shape). Positive control in
 /// the same test: the same values ARE refused by an exporting host.
@@ -318,7 +318,7 @@ fn c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built() {
     assert!(failures.is_empty(), "pin 1d failures:\n{}", failures.join("\n"));
 }
 
-/// Ruling 2: the exporting boot line prints the EFFECTIVE ratio as
+/// the exporting boot line prints the EFFECTIVE ratio as
 /// `sampler=<f64 Debug>`.
 #[test]
 fn c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form() {

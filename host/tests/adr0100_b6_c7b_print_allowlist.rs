@@ -187,12 +187,12 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
     // -- checkpoint.rs (1) --
-    ("src/checkpoint.rs", r#"println!("interval checkpoints: every {secs}s (ADR-0048)")"#, "D3 residual: interval-checkpoint posture"),
+    ("src/checkpoint.rs", r#"println!("interval checkpoints: every {secs}s")"#, "D3 residual: interval-checkpoint posture"),
     // -- egress.rs (1) --
     (
         "src/egress.rs",
         r#"println!(
-                "mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)",
+                "mediated egress: on for {} destination(s), connectors under '{}'{}",
                 config.allow.len(),
                 config.connector_prefix,
                 if config.allow_loopback {
@@ -204,10 +204,10 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
         "D3 residual: egress posture",
     ),
     // -- secrets.rs (2) --
-    ("src/secrets.rs", r#"println!("secrets: file backend at {path} (ADR-0087)")"#, "D3 residual: secrets backend posture (file)"),
-    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url} (ADR-0087)")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 ruling 9/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
+    ("src/secrets.rs", r#"println!("secrets: file backend at {path}")"#, "D3 residual: secrets backend posture (file)"),
+    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 D10/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
-    ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable; ADR-0050)")"#, "D3 residual: store posture (pg)"),
+    ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable)")"#, "D3 residual: store posture (pg)"),
     ("src/lib.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
     ("src/lib.rs", r#"println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist")"#, "D3 residual: store posture (mem)"),
     (
@@ -231,8 +231,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-            "isolation: per-request worker process (ADR-0019){}",
-            if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
+            "isolation: per-request worker process{}",
+            if pg_active { ", postgresql-backed" } else { "" }
         )"#,
         "D3 residual: isolation posture",
     ),
@@ -265,21 +265,21 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
             cfg.header,
             crate::telemetry::redact_url(&cfg.jwks_url)
         )"#,
-        "D3 residual: OIDC auth posture (ADR-0100 ruling 9/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
+        "D3 residual: OIDC auth posture (ADR-0100 D10/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
     ),
     (
         "src/lib.rs",
         r#"println!(
-        "mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)",
-        if mcp_enabled { "on at /mcp" } else { "off" }
+        "mcp facet: {}",
+        if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     )"#,
         "D3 residual: MCP facet posture",
     ),
-    ("src/lib.rs", r#"println!("object binding: {} (ADR-0030)", object_binding.as_str())"#, "D3 residual: object-binding posture"),
+    ("src/lib.rs", r#"println!("object binding: {}", object_binding.as_str())"#, "D3 residual: object-binding posture"),
     (
         "src/lib.rs",
         r#"println!(
-        "accessor dispatch: {} (ADR-0031)",
+        "accessor dispatch: {}",
         if accessor_dispatch { "on" } else { "off" }
     )"#,
         "D3 residual: accessor-dispatch posture",
@@ -287,7 +287,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-        "lifecycle hooks: {} (ADR-0035/0039)",
+        "lifecycle hooks: {}",
         if lifecycle_hooks { "on" } else { "off" }
     )"#,
         "D3 residual: lifecycle-hooks posture",
@@ -295,7 +295,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-            "admin reset: on for [{}] (POST /admin/reset, ADR-0047)",
+            "admin reset: on for [{}] (POST /admin/reset)",
             policy::render_subjects(subs).join(", ")
         )"#,
         "D3 residual: admin-reset posture (on)",
@@ -304,7 +304,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-                    "admin reown: on for [{}] (POST /admin/reown, ADR-0111; X-Restact-Operator-Exempt for direct creates)",
+                    "admin reown: on for [{}] (POST /admin/reown; X-Restact-Operator-Exempt for direct creates)",
                     policy::render_subjects(&subs).join(", ")
                 )"#,
         "D3 residual: admin-reown posture (on)",
@@ -313,15 +313,15 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
+            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint)",
             policy::render_subjects(subs).join(", "),
             checkpoint_dir.display()
         )"#,
         "D3 residual: admin-checkpoint posture (on)",
     ),
     ("src/lib.rs", r#"println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)")"#, "D3 residual: admin-checkpoint posture (off)"),
-    ("src/lib.rs", r#"println!("openapi: merging operator base spec from {path} (ADR-0055)")"#, "D3 residual: openapi base-spec merge notice"),
-    ("src/lib.rs", r#"println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
+    ("src/lib.rs", r#"println!("openapi: merging operator base spec from {path}")"#, "D3 residual: openapi base-spec merge notice"),
+    ("src/lib.rs", r#"println!("schedules: on (RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
     ("src/lib.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
     ("src/lib.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
     ("src/lib.rs", r#"println!("{}", crate::cli::VERSION_LINE)"#, "D3 residual: the build line, first stdout line of a serving host"),
@@ -1112,12 +1112,12 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
     // m-5 / attack A25: appending a secret env var as a second argument to
     // an otherwise-allowlisted println! literal must be a new, unlisted
     // offender -- the entry only covers the call it was written against.
-    let allow: &[Entry] = &[("a.rs", r#"println!("object binding: {} (ADR-0030)", posture)"#, "test entry")];
+    let allow: &[Entry] = &[("a.rs", r#"println!("object binding: {}", posture)"#, "test entry")];
     let unchanged = PrintSite {
         file: "a.rs".to_string(),
         line: 1,
         family: Family::Stdout,
-        text: r#"println!("object binding: {} (ADR-0030)", posture)"#.to_string(),
+        text: r#"println!("object binding: {}", posture)"#.to_string(),
     };
     let (offenders, bad) = check_family(std::slice::from_ref(&unchanged), Family::Stdout, allow);
     assert!(offenders.is_empty() && bad.is_empty(), "the unchanged call must still match: {offenders:?} {bad:?}");
@@ -1126,7 +1126,7 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
         file: "a.rs".to_string(),
         line: 2,
         family: Family::Stdout,
-        text: r#"println!("object binding: {} (ADR-0030)", posture, std::env::var("SENTINEL").unwrap_or_default())"#
+        text: r#"println!("object binding: {}", posture, std::env::var("SENTINEL").unwrap_or_default())"#
             .to_string(),
     };
     let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);

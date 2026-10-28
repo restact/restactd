@@ -557,7 +557,7 @@ async fn cancel_operation_inner(
     }
     // ADR-0109 D5: cancelling an operation is a change, refused to a read-only
     // grant before the operation's existence is consulted. Listing and polling
-    // are reads (stackumi ruling 36).
+    // are reads.
     if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::DELETE, &id) {
         return resp;
     }

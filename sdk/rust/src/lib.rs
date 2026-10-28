@@ -180,9 +180,8 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
 }
 
 /// Read-only access to the **runs-as-caller** identity (the ambient `identity`
-/// capability, ADR-0027). Available with the `object` feature (its world imports
-/// `identity`); a verb reveals no new authority by reading its own caller. Ergonomic
-/// wrappers over `restact_sdk::bindings` (ADR-0036 follow-up).
+/// capability). Available with the `object` feature (its world imports
+/// `identity`); a verb reveals no new authority by reading its own caller.
 ///
 /// ```ignore
 /// if restact_sdk::caller::is_anonymous() { return Err(Error::new("forbidden", "sign in")); }
@@ -218,8 +217,8 @@ pub mod caller {
     }
 }
 
-/// Ergonomic access to the bound object's data (the gated `object` capability,
-/// ADR-0023/0033). Available with the `object` feature; the host enforces per-property
+/// Ergonomic access to the bound object's data (the gated `object` capability).
+/// Available with the `object` feature; the host enforces per-property
 /// scope/`final`/ACL against the runs-as-caller, so a verb reads/writes only what the
 /// caller could. A `set`/`set_at` is a side effect, so a `function` verb is refused
 /// (`forbidden-side-effect`). Ergonomic wrappers over `restact_sdk::bindings`.
@@ -233,11 +232,11 @@ pub mod object {
     use super::bindings::rest_act::plugin::object as raw;
     use crate::Error;
 
-    /// The shape of an object as visible to this verb (ADR-0033).
+    /// The shape of an object as visible to this verb.
     pub use raw::ObjectShape;
 
     /// The CONCRETE path of the bound object `this` — the object the verb was
-    /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+    /// invoked on, never the route pattern it was deployed at (feature
     /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
     /// invoked on `ws/w1/pages/p3` reads `ws/w1/pages/p3`, so it can address its
     /// own object (`get_at`/`set_at`/`query`/`publish`) without the caller passing
@@ -264,7 +263,7 @@ pub mod object {
     pub fn set_at(path: &str, name: &str, value: &str) -> Result<(), Error> {
         raw::set_at(path, name, value)
     }
-    /// Conditional write — a per-property compare-and-swap (ADR-0061). Write `value`
+    /// Conditional write — a per-property compare-and-swap. Write `value`
     /// to property `name` on `path` iff its current committed value equals `expected`
     /// (`None` = iff absent); returns `Err` with code `precondition-failed` on a
     /// mismatch. Atomic under the object's write lock and always a synchronous commit,
@@ -287,7 +286,7 @@ pub mod object {
         raw::shape_at(path)
     }
     /// Read the binary representation of the bound object `this` — `(content_type,
-    /// bytes)` of its stored `$blob`, or `None` (ADR-0053). The verb's output is
+    /// bytes)` of its stored `$blob`, or `None`. The verb's output is
     /// already binary, so a read-time media transform needs only this.
     pub fn get_bytes() -> Option<(String, Vec<u8>)> {
         raw::get_bytes()
@@ -298,14 +297,14 @@ pub mod object {
     }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
-    /// it (ADR-0071). A cursor is OPAQUE: since the ADR-0071 amendment (restact#291) it is a
-    /// host-sealed token carried in `order_value`, with `path` empty. Thread the one you were
-    /// handed back in unchanged; a cursor the host did not issue for this exact query and
-    /// caller is refused, and the invocation fails with `invalid-input`.
+    /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
+    /// empty. Thread the one you were handed back in unchanged; a cursor the host did not
+    /// issue for this exact query and caller is refused, and the invocation fails with
+    /// `invalid-input`.
     pub use raw::{QueryCursor, QueryObject, QueryPage};
 
     /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query
-    /// (ADR-0071, feature `verb-object-query`) — a whole page of objects' readable
+    /// (feature `verb-object-query`) — a whole page of objects' readable
     /// property maps in ONE host crossing, instead of the O(rows × properties)
     /// `get_at` loop a collection view otherwise costs.
     ///

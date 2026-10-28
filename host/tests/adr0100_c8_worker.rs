@@ -4,7 +4,7 @@
 //! its parent's spans are EXPORTED under (D9 "stderr correlation"; the
 //! `TRACEPARENT` carrier is inert as a trace hop in phase 1).
 //!
-//! "Graft-aware" (ruling §6-7): for a bearer request carrying an inbound
+//! "Graft-aware" (ADR-0100 D7): for a bearer request carrying an inbound
 //! `traceparent`, the child's `TRACEPARENT` names the INBOUND trace id (the
 //! id the request is exported under after the R2 graft), never the local id
 //! the request's spans started with; its span id is a span of that exported

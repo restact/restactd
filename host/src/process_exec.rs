@@ -2111,7 +2111,7 @@ mod tests {
         assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
 
-    /// ADR-0108 D7 (Task 10), process backend: the `readers:<path>` execute gate
+    /// ADR-0108 D7, process backend: the `readers:<path>` execute gate
     /// is enforced INSIDE the worker subprocess, against the shared durable store,
     /// and is live across invocations (each invoke is a fresh worker that reads
     /// the CURRENT object state). Mirrors the wasmtime-backend http tests; the

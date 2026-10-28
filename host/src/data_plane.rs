@@ -304,7 +304,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "a binary (non-JSON) PUT is refused on a secrets mount path (ADR-0087)".into(),
+                    "a binary (non-JSON) PUT is refused on a secrets mount path".into(),
                     object_path,
                 );
             }
@@ -368,7 +368,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "'version' is mediation-owned on a secrets mount and cannot be set directly (ADR-0087)".into(),
+                    "'version' is mediation-owned on a secrets mount and cannot be set directly".into(),
                     object_path,
                 );
             }
@@ -390,7 +390,7 @@ pub(crate) fn data_plane_op(
                     if delegated {
                         return crate::delegation::bound(
                             object_path,
-                            "a delegated token may not write a secret value (ADR-0109 D13)",
+                            "a delegated token may not write a secret value",
                         );
                     }
                     // R2/D6.3: the mediation never accepts caller-supplied
@@ -402,7 +402,7 @@ pub(crate) fn data_plane_op(
                         return problem(
                             StatusCode::BAD_REQUEST,
                             "invalid-input",
-                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT (ADR-0087)".into(),
+                            "'$'-prefixed members may not accompany 'value' on a secrets mount PUT".into(),
                             object_path,
                         );
                     }

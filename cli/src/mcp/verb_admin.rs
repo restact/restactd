@@ -247,7 +247,7 @@ pub(crate) async fn call(
                 let hint = match key.trim().to_ascii_lowercase().as_str() {
                     "owner" => {
                         "set_verb_policy does not set 'owner': a verb's owner is fixed \
-                         (ownership never changes hands, ADR-0111, so there is no ownership \
+                         (ownership never changes hands, so there is no ownership \
                          transfer), so it stays whoever deployed it"
                             .to_string()
                     }

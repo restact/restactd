@@ -147,7 +147,7 @@ fn if_match_property(what: &str) -> Value {
     json!({
         "type": "string",
         "description": format!(
-            "An ETag, sent as If-Match: {what} is refused with 412 unless the resource still \
+            "An ETag, sent as If-Match, taken from `get_object`'s result (`_meta.etag`): {what} is refused with 412 unless the resource still \
              has this ETag. Where an accessor verb serves the object (`:update`, `:set`, \
              `:create`, `:delete`), the host cannot evaluate it and refuses the call with 400 \
              invalid-input, and nothing is written. Needs the host's `conditional-requests` \
@@ -1083,7 +1083,9 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
              the caller may read. The object's field schema, when documented, is in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape. 404 if the object has no stored \
-             data."
+             data. The result's `_meta.etag` carries the object's ETag (some clients hide \
+             `_meta`); pass it as `if_match` to `put_object` or `delete_object` to write only \
+             if the object is unchanged."
         ),
         exact_schema(properties, &["path"]),
     )
@@ -1151,8 +1153,8 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
              /v1/<path>) — on a host running a coupled object-binding mode this can also \
-             cascade to the object's bound verbs and shared state (host-side decision, \
-             ADR-0030). This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
+             cascade to the object's bound verbs and shared state (host-side decision). \
+             This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
         ),
         exact_schema(properties, &["path"]),
@@ -1348,7 +1350,17 @@ pub async fn get_object_impl(
         Err(err) => return host_failure(err),
     };
     match invocation {
-        Invocation::Ok { body, .. } => Ok(json_success_result(body)),
+        Invocation::Ok { body, etag, .. } => {
+            let mut result = json_success_result(body);
+            // The host's ETag rides in `_meta.etag` so the body stays exactly the object;
+            // `put_object`/`delete_object` take it back as `if_match` (restact#201).
+            if let Some(etag) = etag {
+                let mut meta = serde_json::Map::new();
+                meta.insert("etag".to_string(), Value::String(etag));
+                result.meta = Some(rmcp::model::MetaObject(meta));
+            }
+            Ok(result)
+        }
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
     }
 }
@@ -4132,7 +4144,7 @@ mod tests {
         }
     }
 
-    // --- ADR-0108 (Task 8b): conditional verb management, offered only under the token -------
+    // --- ADR-0108 D9-D12: conditional verb management, offered only under the token ---------
 
     const VERB_COND: &str = "verb-conditional-requests";
 
@@ -4272,7 +4284,7 @@ mod tests {
         }
     }
 
-    // --- ADR-0109 (Task 9 / U4): get_provenance, listed on `object-provenance` only ---------
+    // --- ADR-0109 D10: get_provenance, listed on `object-provenance` only -------------------
 
     /// `get_provenance` is a READ tool: it follows the host's `object-provenance` token and no
     /// flag, and never the `delegated-tokens` token (the facet is usable without delegation).

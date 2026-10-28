@@ -111,7 +111,7 @@ pub(crate) mod metrics {
     }
 }
 
-/// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
+/// ADR-0100 D10 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
 /// B-1(a)/m-2, ROUND 2 R2-B1): the ONE place an operator-configured URL's
 /// userinfo is stripped before it can reach a log line, a boot banner, or an
 /// HTTP `detail`. `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_ISSUER` and
@@ -165,7 +165,7 @@ pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// ADR-0100 hardening ruling A3 (2026-09-25): every diagnostic line built
+/// ADR-0100 D10: every diagnostic line built
 /// from a `RESTACT_SECRETS_URL` strips a query string or fragment in
 /// ADDITION to [`redact_url`]'s userinfo strip -- a query can carry a
 /// bearer token, and the OpenBao secrets surface (ADR-0087 D2/D3) has its
@@ -591,7 +591,7 @@ pub enum TelemetryError {
     /// installed (defence in depth — [`init`]'s own idempotence guard
     /// should always prevent this from firing on a second call).
     SubscriberInit(String),
-    /// ADR-0100 C.7a (plan F3, ruling §6-2): an `OTEL_EXPORTER_OTLP_*HEADERS`
+    /// ADR-0100 D2: an `OTEL_EXPORTER_OTLP_*HEADERS`
     /// variable is set while an exporter would be built. otlp 0.33 merges
     /// those variables into every export request with no programmatic way
     /// to stop it, so "never read by this host" holds only by refusing to
@@ -629,12 +629,12 @@ pub enum TelemetryError {
     /// `SSL_CERT_DIR`), so honouring them silently would export nothing.
     /// Carries the variable's NAME -- never its value.
     CertificateVarSet(&'static str),
-    /// ADR-0100 C.8 ruling 1: `OTEL_TRACES_SAMPLER` is set to a value other
+    /// ADR-0100 D8: `OTEL_TRACES_SAMPLER` is set to a value other
     /// than `always_on`, `always_off`, `traceidratio`, or is unset (which
     /// means unset is fine — this variant only fires for an explicit,
     /// unaccepted value).
     Sampler,
-    /// ADR-0100 C.8 ruling 2: `OTEL_TRACES_SAMPLER_ARG` does not parse as a
+    /// ADR-0100 D8: `OTEL_TRACES_SAMPLER_ARG` does not parse as a
     /// finite float in `[0, 1]`.
     SamplerArg,
 }
@@ -691,7 +691,7 @@ impl std::fmt::Display for TelemetryError {
                 f,
                 "OTEL_TRACES_SAMPLER must be always_on, always_off, traceidratio, or unset \
                  (parentbased_*/jaeger_remote/xray and any other value are refused — this host \
-                 decides sampling locally, ADR-0100 D8)"
+                 decides sampling locally)"
             ),
             TelemetryError::SamplerArg => write!(
                 f,
@@ -738,7 +738,7 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
     init_with(&INIT_CLAIMED, config, install_subscriber)
 }
 
-/// ADR-0100 C.8 (D7/D9, ruling §6-7): the graft-aware W3C `traceparent` an
+/// ADR-0100 D7/D9: the graft-aware W3C `traceparent` an
 /// embedder may put on its OWN trusted hop (D.11) — in a server, the current
 /// request's context AFTER the R2 graft decision (the inbound trace id for an
 /// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
@@ -811,7 +811,7 @@ pub(crate) fn parse_traceparent(value: &str) -> Option<InboundTraceparent> {
 }
 
 /// ADR-0100 C.8 — D8's per-site decision, called ONLY from the four deciding
-/// `authenticate_request` call sites (ruling 3: every other authenticating
+/// `authenticate_request` call sites (every other authenticating
 /// call site in this crate never calls this at all, so its requests are
 /// never grafted or linked). `header` is the raw, unparsed `traceparent`
 /// header value (or absent); `authenticated` is
@@ -911,7 +911,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
             .and_then(otlp::Exporting::tracer)
             .or(worker_tracer)
             .map(otlp::trace_layer);
-        // ADR-0100 ruling 9 (C.7b): the hand-written log appender, gated by
+        // ADR-0100 D6: the hand-written log appender, gated by
         // the SAME `export_filter()` D6 gives the trace layer above (applied
         // inside `otlp::log_layer` itself, alongside D6's guest exclusion).
         let log_layer = exporting.as_ref().and_then(otlp::Exporting::logger).map(otlp::log_layer);
@@ -953,7 +953,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
 /// none of its `info_span!` invocations overrides `target:`, so each one's
 /// target is simply the module path of its call site, evaluated HERE, in the
 /// PARENT module (`restactd::telemetry`). Hoisted out of
-/// [`export_filter`] (ADR-0100 ruling 9, C.7b) so the log appender
+/// [`export_filter`] (ADR-0100 D6) so the log appender
 /// (`otlp::log_layer`, below) can identify a facade-minted span by the SAME
 /// constant, never a second `concat!` spelling.
 const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
@@ -1062,7 +1062,7 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
 /// and the bounded shutdown. Compiled only under the `otel` feature, and
 /// inline in THIS file on purpose: `telemetry.rs` is the one module that
 /// may name an OpenTelemetry crate or spell an `OTEL_` variable (D1; T6ii
-/// and `adr0100_c7a_d1_confinement.rs` pin both). ADR-0100 C.7b (ruling 9)
+/// and `adr0100_c7a_d1_confinement.rs` pin both). ADR-0100 D6
 /// adds the log signal HERE too: a hand-written appender layer
 /// (`log_layer`/`LogAppenderLayer`, below) — never
 /// `opentelemetry-appender-tracing`, which D1's 2026-09-24 amendment
@@ -1142,7 +1142,7 @@ mod otlp {
         /// SSE stream is the live case — is evicted after this age so its
         /// buffer cannot hold memory forever.
         const ROOT_MAX_AGE: Duration = Duration::from_secs(300);
-        /// R2's "sharded ... lock" requirement (ruling 4): the pending-root
+        /// R2's "sharded ... lock" requirement: the pending-root
         /// map is striped across this many independently-locked shards.
         const SHARDS: usize = 16;
 
@@ -1158,7 +1158,7 @@ mod otlp {
             /// forward unmodified, `parent_source=local`, no link.
             Local,
             /// An anonymous caller's inbound context, or a Remote grant
-            /// downgraded by an R2 overflow (ruling 4's fallback) —
+            /// downgraded by an R2 overflow (the overflow fallback) —
             /// forward unmodified plus ONE link, `parent_source=local`.
             Link { trace_id: TraceId, span_id: SpanId, flags: TraceFlags },
             /// A non-anonymous caller's inbound context, adopted as the
@@ -1168,7 +1168,7 @@ mod otlp {
         }
 
         /// Why a root stopped buffering before a decision resolved it — the
-        /// fix round 2 correlation line (ruling 1, review-C8-r2.md) needs to
+        /// fix round 2 correlation line needs to
         /// say WHICH, since the two read very differently to an operator: a
         /// `Budget` overflow means the request itself wrote a lot; `Aged`
         /// means the root's own `http.server` simply hasn't ended in over
@@ -1193,7 +1193,7 @@ mod otlp {
             /// exhausted (or it aged out) — every later span of this root
             /// passes straight through unmodified (R2 never re-buffers
             /// after giving up). The reason is read back by `decide`'s
-            /// caller (fix round 2, ruling 1) to word the correlation line
+            /// caller to word the correlation line
             /// accurately.
             overflowed: Option<OverflowReason>,
             started_at: Instant,
@@ -1220,14 +1220,14 @@ mod otlp {
             /// Spans that ended carrying a link into a trace that was
             /// STILL pending at that moment — released (and re-driven
             /// through `on_span_end`) once that trace's root resolves, or
-            /// evicted by the SAME age rule as a pending root (ruling 5c)
+            /// evicted by the SAME age rule as a pending root
             /// if its target kickoff never finalizes — the `Instant` is
             /// each entry's OWN first-park time, never refreshed by a later
             /// arrival, so a waiter cannot out-live `ROOT_MAX_AGE` merely
             /// because siblings keep parking behind it.
             link_waiters: Mutex<HashMap<TraceId, (Instant, Vec<SpanData>)>>,
-            /// Spans flushed off an AGED-OUT root (ruling 5b) or an
-            /// evicted [`Self::link_waiters`] entry (ruling 5c) — there is
+            /// Spans flushed off an AGED-OUT root or an
+            /// evicted [`Self::link_waiters`] entry — there is
             /// no synchronous return path from the background sweep thread
             /// back to the real exporter, so these wait here for the NEXT
             /// real [`GraftProcessor`] call (`on_end`/`force_flush`/
@@ -1236,7 +1236,7 @@ mod otlp {
             aged_span_flush: Mutex<Vec<SpanData>>,
             global_items: AtomicUsize,
             roots: AtomicUsize,
-            /// R2's required drop/overflow counter (ruling 4) — no metric
+            /// R2's required drop/overflow counter — no metric
             /// name is ruled yet (C.9 owns metric names), so this is
             /// exposed only for the in-process unit tests below.
             drops: AtomicU64,
@@ -1315,8 +1315,8 @@ mod otlp {
                 self.global_items.load(Ordering::Relaxed)
             }
 
-            /// Drains every span the age sweep (ruling 5b) or a
-            /// [`Self::link_waiters`] eviction (ruling 5c) has queued since
+            /// Drains every span the age sweep or a
+            /// [`Self::link_waiters`] eviction has queued since
             /// the last drain — the ONLY way those spans ever reach the
             /// real exporter, since the background sweep thread holds no
             /// processor handle of its own.
@@ -1325,7 +1325,7 @@ mod otlp {
             }
 
             /// `on_start` of a candidate root: tracked only under the
-            /// concurrent-root budget (ruling 4) — beyond it a root is
+            /// concurrent-root budget — beyond it a root is
             /// simply never registered, and every later call for its trace
             /// id is a plain, harmless no-op (untracked passthrough).
             fn start_root(&self, id: TraceId) -> bool {
@@ -1355,10 +1355,10 @@ mod otlp {
                 shard.pending.contains_key(&id)
             }
 
-            /// D8's per-site decision (ruling 3: called only from the four
+            /// D8's per-site decision (called only from the four
             /// deciding sites) — only ever moves a root OUT of `Unknown`,
             /// and downgrades a `Remote` grant to a `Link` if this root has
-            /// already overflowed (ruling 4's fallback applies to a
+            /// already overflowed (the overflow fallback applies to a
             /// decision made AFTER the overflow too, not only one made
             /// before it).
             /// Returns the decision actually RECORDED (which may be a
@@ -1366,8 +1366,7 @@ mod otlp {
             /// plus WHY, when it was already overflowed before this call —
             /// or `None` when `id` is not a tracked root at all — untracked
             /// because it was never started (the concurrent-root budget was
-            /// full), or because it already ended. The caller (ruling 7,
-            /// fix round 1; reworded fix round 2 ruling 1) uses this to tell
+            /// full), or because it already ended. The caller uses this to tell
             /// an actual graft from one that never happened, and a
             /// budget-downgrade from an age-downgrade, so the correlation
             /// line never claims more than what actually happened.
@@ -1579,7 +1578,7 @@ mod otlp {
             /// buffering the way the span side's `WRITES=400` pin does, so
             /// this stays the simpler of the two: once a decision is known
             /// a record is rewritten-or-passed-through immediately, never
-            /// held). Ruling 5a (fix round 1, review-C8.md): a buffered LOG
+            /// held). A buffered LOG
             /// record counts against the SAME per-root/global item budgets
             /// a buffered SPAN does (the ADR's "256 spans+logs"), degrading
             /// to an unmodified flush plus a link fallback exactly like the
@@ -1664,8 +1663,7 @@ mod otlp {
                 self.tombstone_lookup(local).unwrap_or(local)
             }
 
-            /// Ruling 5b (fix round 1, review-C8.md 2(c)), amended by fix
-            /// round 2 (m5, review-C8-r2.md): a root older than `max_age`
+            /// Age sweep: a root older than `max_age`
             /// whose `http.server` span never ended (a slow upload with no
             /// body timeout is the realistic case — the ADR's own
             /// "long-lived SSE stream" example is wrong, D4 gives an SSE
@@ -1687,7 +1685,7 @@ mod otlp {
             /// later) real removal of this entry checks the SAME
             /// `OverflowReason::Aged` marker and skips freeing the slot a
             /// second time. [`Self::link_waiters`] entries whose kickoff
-            /// never finalizes are evicted by the SAME age rule (ruling 5c)
+            /// never finalizes are evicted by the SAME age rule
             /// and their parked spans join the same flush queue, never
             /// silently dropped. Returns the number of pending-root buffers
             /// flushed this pass (link-waiter evictions are counted
@@ -1729,7 +1727,7 @@ mod otlp {
                         self.emit_via_sink(rec, scope);
                     }
                 }
-                // Ruling 5c: a link_waiters entry whose target kickoff never
+                // A link_waiters entry whose target kickoff never
                 // finalizes is evicted by this SAME age rule — its parked
                 // spans are flushed unmodified too, never lost.
                 let stale_waiters: Vec<TraceId> = {
@@ -1755,7 +1753,7 @@ mod otlp {
             }
         }
 
-        /// ADR-0100 C.8 ruling 4: the graft table's global budget, age
+        /// ADR-0100 D8: the graft table's global budget, age
         /// sweep, sharding and drop counter — written and run BEFORE any of
         /// this file's C.8 production code existed (commit order: this
         /// file's diff lands as the FIRST commit of the C.8 change).
@@ -1893,8 +1891,7 @@ mod otlp {
                 assert_eq!(t.pending_root_count(), 2);
             }
 
-            /// Ruling 5b (fix round 1, review-C8.md 2(c)), amended by fix
-            /// round 2 (m5, review-C8-r2.md): an age-sweep FLUSHES a root's
+            /// Age sweep: an age-sweep FLUSHES a root's
             /// buffer whose `http.server` span never ends in time (a slow
             /// upload with no body timeout is the realistic case) —
             /// unmodified, never dropped — and downgrades a desired `Remote`
@@ -1976,7 +1973,7 @@ mod otlp {
                 assert_eq!(t.pending_root_count(), 1);
             }
 
-            /// Ruling 5c: a [`link_waiters`] entry — a span parked because
+            /// A [`link_waiters`] entry — a span parked because
             /// its link target trace was still pending — is evicted by the
             /// SAME age rule when that target never finalizes, and its
             /// parked span is flushed (never silently lost) exactly like an
@@ -2006,7 +2003,7 @@ mod otlp {
                 );
             }
 
-            /// Ruling 5a: a buffered LOG record counts against the SAME
+            /// A buffered LOG record counts against the SAME
             /// per-root/global item budgets a buffered SPAN does (the
             /// ADR's "256 spans+logs") — overflowing via logs alone
             /// degrades to an unmodified flush plus a link fallback, and is
@@ -2141,7 +2138,7 @@ mod otlp {
             SpanId::from_hex(hex).unwrap_or(SpanId::INVALID)
         }
 
-        /// Fix round 2 (ruling 1, review-C8-r2.md B1): the correlation
+        /// Fix round 2: the correlation
         /// line's exact text, as a PURE function of `decide`'s outcome —
         /// pinned directly by the unit tests below, independent of the
         /// tracing/log-format plumbing. It describes the AUTH-TIME
@@ -2180,7 +2177,7 @@ mod otlp {
             }
         }
 
-        /// Fix round 2 (ruling 1, review-C8-r2.md): every correlation-line
+        /// Fix round 2: every correlation-line
         /// text, pinned by driving the PURE `correlation_text` function
         /// directly — no host process, no tracing subscriber, no timing.
         #[cfg(test)]
@@ -2264,7 +2261,7 @@ mod otlp {
             }
         }
 
-        /// D8's per-site call (ruling 3): `authenticated` decides parent
+        /// D8's per-site call: `authenticated` decides parent
         /// (non-anonymous) vs. link (anonymous) — `tp` was already
         /// strictly parsed by [`super::super::parse_traceparent`], so
         /// nothing here re-validates it.
@@ -2279,7 +2276,7 @@ mod otlp {
             }
             let flags = TraceFlags::new(tp.flags);
             if authenticated {
-                // ADR-0100 C.8 ruling 5: a PRE-DECISION event (the local id
+                // ADR-0100 D8: a PRE-DECISION event (the local id
                 // only) BEFORE the table is touched, then the correlation
                 // event (both ids) right after — `resolved_display_trace_id`
                 // makes the first show the local id and the second (and
@@ -2294,8 +2291,7 @@ mod otlp {
                 tracing::debug!(target: facade::TARGET_GRAFT, local_trace_id = %local, "{}", facade::MSG_PRE_GRAFT_DECISION);
                 let outcome =
                     table().decide(local, Decision::Remote { trace_id: remote_trace, span_id: remote_span, flags });
-                // Ruling 7 (fix round 1), reworded ruling 1 (fix round 2):
-                // the correlation line describes the AUTH-TIME decision,
+                // The correlation line describes the AUTH-TIME decision,
                 // truthfully, never the eventual export shape —
                 // `correlation_text` is the single pinned source of its
                 // wording; see its own doc comment for what each outcome
@@ -2586,9 +2582,9 @@ mod otlp {
             }
         }
 
-        /// ADR-0100 C.8 rulings 1/2: the local sampler, resolved from
+        /// ADR-0100 D8: the local sampler, resolved from
         /// `OTEL_TRACES_SAMPLER`/`_ARG` — called ONLY while building an
-        /// EXPORTING host's provider (ruling 2: a build with no exporter
+        /// EXPORTING host's provider (a build with no exporter
         /// never reaches this at all). Returns the sampler AND the ratio
         /// the boot line prints (`f64` `Debug` form).
         pub(super) fn resolve_sampler() -> Result<(Sampler, f64), TelemetryError> {
@@ -2599,7 +2595,7 @@ mod otlp {
         }
 
         /// The pure decision core of [`resolve_sampler`] — split out (fix
-        /// round 1, S1) so the Round-2 unit gaps ruling 1 asked for
+        /// round 1, S1) so the unit gaps
         /// (traceidratio with the ARG unset; the ARG set with
         /// always_on/always_off; an empty ARG) can be pinned directly,
         /// without mutating process env (this crate's `--lib` tests share
@@ -2630,7 +2626,7 @@ mod otlp {
             }
         }
 
-        /// ADR-0100 C.8 ruling 1's last bullet, dropped in the original
+        /// ADR-0100 D8's last bullet, dropped in the original
         /// round (S1, review-C8.md) — the behaviour was always correct
         /// (confirmed live by the reviewer's own boot probes); only the
         /// pins were missing.
@@ -2694,7 +2690,7 @@ mod otlp {
                 for out in table().on_span_end(sd) {
                     self.inner.on_end(out);
                 }
-                // Ruling 5b/5c: anything the background age sweep queued
+                // Anything the background age sweep queued
                 // since the last call rides out on the NEXT real span end —
                 // this is the only path back to the real exporter it has.
                 for out in table().drain_aged_span_flush() {
@@ -3099,13 +3095,13 @@ mod otlp {
         /// already admitted an exporter (endpoint set, not disabled, not a
         /// worker).
         pub(super) fn build(config: &TelemetryConfig) -> Result<Self, TelemetryError> {
-            // ADR-0100 C.8 ruling 1/2: the sampler is resolved and validated
+            // ADR-0100 D8: the sampler is resolved and validated
             // BEFORE any provider is built — only an EXPORTING host (this
             // function is only ever called when D2 has already admitted one)
             // refuses a bad value; a build with no exporter never reaches
             // here at all (pin 1d).
             let (sampler, ratio) = graft::resolve_sampler()?;
-            // F3 / ruling §6-2: refuse before ANY builder runs, so the
+            // ADR-0100 D2: refuse before ANY builder runs, so the
             // headers are never read into a request.
             for var in HEADER_VARS {
                 if std::env::var_os(var).is_some() {
@@ -3200,7 +3196,7 @@ mod otlp {
                 }
                 None => None,
             };
-            // ADR-0100 ruling 9 (C.7b): the log signal — a batch processor
+            // ADR-0100 D6: the log signal — a batch processor
             // over the hand-written appender's own records (never
             // `opentelemetry-appender-tracing`), with the SAME 2 s bounded
             // shutdown as the other two signals (ADR-0100 D12).
@@ -3279,7 +3275,7 @@ mod otlp {
                 .map(|p| p.tracer("restactd"))
         }
 
-        /// ADR-0100 ruling 9 (C.7b): the `SdkLogger` [`log_layer`] emits
+        /// ADR-0100 D6: the `SdkLogger` [`log_layer`] emits
         /// through — one per process, mirroring [`Self::tracer`]'s pattern.
         pub(super) fn logger(&self) -> Option<SdkLogger> {
             self.log_provider
@@ -3386,7 +3382,7 @@ mod otlp {
         }
     }
 
-    /// ADR-0100 ruling 9 (C.7b), §6-3/§6-6/D6 amendment — the log appender's
+    /// ADR-0100 D6 — the log appender's
     /// facade-owned span extension. Carries `http.route`/`restact.verb.route`/
     /// `enduser.id` up to wherever a log event needs them, WITHOUT the
     /// appender ever reading a span's own `tracing` FIELDS directly — only
@@ -3477,7 +3473,7 @@ mod otlp {
         }
     }
 
-    /// ADR-0100 ruling 9 (C.7b), P-2 option A — the hand-written OTLP log
+    /// ADR-0100 D6 — the hand-written OTLP log
     /// appender (D1 deviation: see this module's own header comment). Every
     /// EVENT this layer sees (after the SAME `export_filter()` D6 gives the
     /// trace layer, applied by [`log_layer`] below) becomes exactly one log
@@ -3644,7 +3640,7 @@ mod otlp {
                 }
             }
 
-            // ADR-0100 C.8 (ruling 3, C.7b carry m-2): MCP authenticates
+            // ADR-0100 D4: MCP authenticates
             // DIRECTLY under `restact.mcp.call_tool` (no dedicated
             // `restact.auth` child to carry FROM), so `record_auth_success`'s
             // `enduser.id` lands on THIS span itself — recorded onto its OWN
@@ -4645,7 +4641,7 @@ mod tests {
         );
     }
 
-    // ── ADR-0100 ruling 9 (2026-09-24): redact_url / redact_url_in ─────────
+    // ── ADR-0100 D10: redact_url / redact_url_in ─────────
 
     #[test]
     fn redact_url_strips_user_and_password() {

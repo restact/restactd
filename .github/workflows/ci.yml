@@ -791,7 +791,7 @@ jobs:
       # Full hard gate — advisories/licenses/bans/sources all pass clean against
       # both trees (validated locally; the licenses allow-list covers the whole
       # graph). RustSec covers the Rust crates only — the vendored QuickJS C is
-      # tracked manually; see DEFERRED.md.
+      # watched by scripts/quickjs-watch.sh.
       - name: deny — workspace
         run: cargo deny check
       # The optional `postgres` backend (ADR-0050) pulls sqlx + its rustls TLS chain,

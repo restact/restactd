@@ -216,7 +216,7 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip
 # ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
 # through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
 ring = "0.17"
-# ADR-0100 ruling 9 (2026-09-24, security round, B-1(a)): already in the
+# ADR-0100 D10: already in the
 # dependency tree transitively (via wasmtime-wasi and others), pinned at the SAME locked version and added here directly
 # so `telemetry.rs::redact_url` can parse a configured URL with the
 # spec-correct implementation instead of a hand-rolled scanner. Adds zero new

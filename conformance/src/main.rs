@@ -2081,7 +2081,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // object or a verb away, restating the current owner is a no-op, and a `client:`
     // subject is never an owner. Each case uses its own route so it is independent.
     let objpol_read = r.features.contains("object-policy-read");
-    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed", Must, |c| {
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
         // The owner cannot give the object away, even to a named subject.
@@ -2099,7 +2099,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
@@ -2121,7 +2121,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // A present-but-non-string owner is malformed.
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
     });
-    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed", Must, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
@@ -2154,11 +2154,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
+    // ADR-0108: born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
     // these SKIP until the implementation lands; they then run on both backends.
     let born = Level::Optional("verb-private-default");
-    r.run("AUTHZ/BORN-PRIVATE", "§Authorization (ADR-0108 D1)", born, |c| {
+    r.run("AUTHZ/BORN-PRIVATE", "§Authorization", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
@@ -2173,7 +2173,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         contains(&d.body, "conf:born")
     });
-    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration (ADR-0108 D2)", born, |c| {
+    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         for q in ["exec=bogus", "exec="] {
@@ -2182,7 +2182,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration (ADR-0108 D2)", born, |c| {
+    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
@@ -2191,7 +2191,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // read stays owner-only
         status(&c.send("GET", "/v1/conf:pubexec/meta", &b, None)?, 403)
     });
-    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration (ADR-0108 D3)", born, |c| {
+    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration", born, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
@@ -2202,9 +2202,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
     });
-    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
-    // advertised by Task 7c); reported SKIP until then.
-    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration (ADR-0108 D10)", Level::Optional("verb-conditional-requests"), |c| {
+    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12); reported SKIP
+    // on a host that does not advertise it.
+    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration", Level::Optional("verb-conditional-requests"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [
             ("authorization", ah.as_str()),
@@ -2225,7 +2225,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // facet validators come back on GET and on a successful write, a stale
     // `If-Match` is 412 and changes nothing, a fresh one succeeds.
     let vcond = Level::Optional("verb-conditional-requests");
-    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management (ADR-0108 D8-D9)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
@@ -2259,7 +2259,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management (ADR-0108 D9)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -2293,7 +2293,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
     if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
-    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", Level::Optional("lifecycle-hooks"), |c| {
+    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks", Level::Optional("lifecycle-hooks"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let wc = fixture("RESTACT_FIX_WC")?;
         let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
@@ -2332,10 +2332,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
     });
     } else {
-        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", "needs lifecycle-hooks, verb-history and code-management");
+        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks", "needs lifecycle-hooks, verb-history and code-management");
     }
     // D11: authorization is decided before the precondition.
-    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
+    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
@@ -2343,12 +2343,12 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
     // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
-    // `readers-matchers`). Parse and validation only; evaluation is Task 10. Accepted
-    // in a verb's policy (bare string and list, every action, round-tripped as
+    // `readers-matchers`). Parse and validation only; evaluation is checked below
+    // (the ADR-0108 D7 block). Accepted in a verb's policy (bare string and list, every action, round-tripped as
     // written), 400 for a malformed path, and 400 in object `$policy` and in a
     // per-property ACL.
     let rdm = Level::Optional("readers-matchers");
-    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
@@ -2373,7 +2373,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
@@ -2394,7 +2394,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             400,
         )
     });
-    // ADR-0108 D7 (Task 10): `readers:<path>` is EVALUATED, live, at every enforcement
+    // ADR-0108 D7: `readers:<path>` is EVALUATED, live, at every enforcement
     // site. RED against a host that parses it but treats it as deny-all. These run on
     // both executor backends (the process backend enforces inside the worker).
     let rdput = |c: &Client, path: &str, who: &str, read: &str| -> Result<(), String> {
@@ -2402,7 +2402,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
         status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
     };
-    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2435,7 +2435,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
         status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)
     });
-    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy", rdm, |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2458,7 +2458,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
         status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)
     });
-    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation (ADR-0108 D7)", Level::Optional("schedules"), |c| {
+    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
         let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
@@ -2487,7 +2487,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run(
         "AUTHZ/READERS-COMPOSE",
-        "§Execution identity (ADR-0108 D7)",
+        "§Execution identity",
         Level::Optional("source-languages"),
         |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -2516,7 +2516,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     );
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
-    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
+    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery", Level::Should, |c| {
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         contains(&d.body, "verb-reference-deployment")
     });
@@ -2567,7 +2567,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
-    // restact#284 (ruling 124): a declared property's ACL may only NARROW the
+    // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the
     // default policy (owner-only write). bob's PUT of `pub` is refused (403) and
@@ -2907,7 +2907,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // ADR-0111 (restact#254) variant A end to end: bob's runs_as=owner verb cannot be
         // handed to alice. The runner has only alice and bob tokens, so the "third party"
         // who invokes it afterwards is alice.
-        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", Level::Optional("runs-as-owner"), |c| {
+        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed", Level::Optional("runs-as-owner"), |c| {
             let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
             let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
             let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
@@ -2932,7 +2932,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     } else {
         r.skip("COMPOSE/PATTERN-RAO", "§Composition", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "§Execution identity", "needs a JS source tier");
-        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", "needs a JS source tier");
+        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed", "needs a JS source tier");
     }
 
     // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
@@ -2941,14 +2941,14 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     let operator = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty());
     match operator {
         None => {
-            r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
-            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed", "RESTACT_TOKEN_OPERATOR not set");
         }
         Some(op) => {
             let oh = format!("Bearer {op}");
             // Advertised implies the route exists. A caller that is not the operator is 403 and
             // a refused call changes nothing; the operator's dry run is 200 and changes nothing.
-            r.run("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", Level::Optional("admin-reown"), |c| {
+            r.run("OPT/ADMIN-REOWN-01", "§Ownership is fixed", Level::Optional("admin-reown"), |c| {
                 let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
                 let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
                 let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
@@ -2986,7 +2986,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                 // The operator moves bob's runs_as=owner verb and his onCreate hook to alice.
                 // `meta` then shows no runsAs and `paused: true`; a write under the hook's
                 // pattern does not run it; alice redeploying the hook's code clears `paused`.
-                r.run("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", Level::Optional("admin-reown"), |c| {
+                r.run("OPT/ADMIN-REOWN-02", "§Ownership is fixed", Level::Optional("admin-reown"), |c| {
                     let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
                     let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
                     let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
@@ -3027,7 +3027,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                     contains(&ran.body, "ran")
                 });
             } else {
-                r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "needs a JS source tier");
+                r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed", "needs a JS source tier");
             }
         }
     }
@@ -3380,11 +3380,10 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     });
 }
 
-// ---- ADR-0109 D1/D2: delegation grants API (U1) -----------------------------
+// ---- ADR-0109 D1/D2: delegation grants API -------------------------------
 //
-// Every case is `Level::Optional("delegated-tokens")`: nothing advertises it
-// until U2, so these SKIP on every host today and are written first so U2's
-// advertisement turns them on. They run on both executor backends via
+// Every case is `Level::Optional("delegated-tokens")`: a host that does not advertise it
+// SKIPs them, and advertising it turns them on. They run on both executor backends via
 // `./scripts/conformance-test.sh`. Principals: alice = the subject, bob = a
 // principal actor, gina (`RESTACT_TOKEN_GROUPS`) = the stranger. Subjects are
 // the harness's own mint names (`alice`, `bob`, `gina`).
@@ -3552,7 +3551,7 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
 
 // ---- ADR-0109 delegated tokens: exchange, bind-on-first-use, client actors, D6 c -------
 //
-// Task 6 (U2 part 3). Every case is `Level::Optional("delegated-tokens")` (or the
+// Every case is `Level::Optional("delegated-tokens")` (or the
 // stricter pair named at the case), so each SKIPs on a host that does not advertise;
 // run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=delegated-tokens` to make "not
 // advertised" a FAIL. Principals as above: alice = the subject, bob = the actor,
@@ -3841,7 +3840,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         res
     });
 
-    // bind-on-first-use (ruling 32): naming bob does not bind him; his first
+    // bind-on-first-use: naming bob does not bind him; his first
     // exchange does; revocation unbinds. `probe` = (create, renew, sub-token mint).
     let probe = |c: &Client, bg: &str, reap: &Reap| -> Result<[u16; 3], String> {
         let make = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
@@ -4427,13 +4426,13 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     }
 }
 
-// ---- ADR-0109 §Conformance, the remaining U2 cases (Task 6 follow-up) ---------------------
+// ---- ADR-0109 §Conformance, the remaining cases ----------------------
 //
 // REVOKE, EXPIRE, CEILING, READONLY, REFUSED-SURFACES, REGISTRATION, TRACES, SECRET-VALUE
-// and the schedule leg of the elevated door. Deferred to later PRs (they need `identity-actor`
-// or `object-provenance`, which U2 does not advertise): AUTHZ/DELEG-ACTOR (now in `deleg_actor_checks`) and
-// AUTHZ/DELEG-EVENT-ACTOR-FRAMES (U3, identity.actor()), AUTHZ/DELEG-PROVENANCE (U3,
-// ?meta=provenance).
+// and the schedule leg of the elevated door. Not here (they need `identity-actor`
+// or `object-provenance`): AUTHZ/DELEG-ACTOR (in `deleg_actor_checks`) and
+// AUTHZ/DELEG-EVENT-ACTOR-FRAMES (identity.actor()), AUTHZ/DELEG-PROVENANCE
+// (?meta=provenance).
 
 const COUNT_SRC: &[u8] = br#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 
@@ -4946,7 +4945,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 const PLAIN_SRC_RO: &[u8] = br#"function invoke(i){ return "plain"; }"#;
 const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
 
-// ---- ADR-0109 D9/D10 (U3 Task 7): the provenance facet and the event actor in frames ---------
+// ---- ADR-0109 D9/D10: the provenance facet and the event actor in frames ---------
 //
 // AUTHZ/DELEG-PROVENANCE is gated on `object-provenance` (the facet's own token, D10 "Why a
 // separate token"). AUTHZ/DELEG-EVENT-ACTOR-FRAMES is gated on `identity-actor` (D9: writes in
@@ -5108,7 +5107,7 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     }
 }
 
-// ---- ADR-0109 D11 (U3 Task 8): identity.actor() ------------------------------------------------
+// ---- ADR-0109 D11: identity.actor() ------------------------------------------------
 //
 // AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
 // `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:
@@ -5435,6 +5434,250 @@ mod tests {
         orphans.sort();
         orphans.dedup();
         assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
+    }
+
+    /// Every string literal in `src` (plain, byte and raw), with its 1-based line. Comments are
+    /// skipped, `//` inside a string is not a comment, and char literals are not mistaken for
+    /// the start of a string.
+    fn string_literals(src: &str) -> Vec<(usize, String)> {
+        let b: Vec<char> = src.chars().collect();
+        let mut out = Vec::new();
+        let (mut i, mut line) = (0usize, 1usize);
+        while i < b.len() {
+            let c = b[i];
+            if c == '\n' {
+                line += 1;
+                i += 1;
+            } else if c == '/' && b.get(i + 1) == Some(&'/') {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && b.get(i + 1) == Some(&'*') {
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if b[i] == '\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            } else if (c == 'r' || (c == 'b' && b.get(i + 1) == Some(&'r')))
+                && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+                && {
+                    let mut j = i + if c == 'b' { 2 } else { 1 };
+                    while b.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    b.get(j) == Some(&'"')
+                }
+            {
+                let mut j = i + if c == 'b' { 2 } else { 1 };
+                let mut hashes = 0;
+                while b[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                j += 1;
+                let start = j;
+                let close: Vec<char> = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                while j < b.len() && b[j..].len() >= close.len() && b[j..j + close.len()] != close[..] {
+                    j += 1;
+                }
+                let lit: String = b[start..j.min(b.len())].iter().collect();
+                line += lit.matches('\n').count();
+                out.push((line - lit.matches('\n').count(), lit));
+                i = j + close.len();
+            } else if c == '"' {
+                let start_line = line;
+                let mut j = i + 1;
+                let mut lit = String::new();
+                while j < b.len() && b[j] != '"' {
+                    if b[j] == '\\' {
+                        lit.push(b[j]);
+                        j += 1;
+                    }
+                    if j < b.len() {
+                        if b[j] == '\n' {
+                            line += 1;
+                        }
+                        lit.push(b[j]);
+                        j += 1;
+                    }
+                }
+                out.push((start_line, lit));
+                i = j + 1;
+            } else if c == '\'' {
+                // A char literal ('x', '\n', '\u{..}', '"') or a lifetime ('a).
+                if b.get(i + 1) == Some(&'\\') {
+                    let mut j = i + 2;
+                    while j < b.len() && b[j] != '\'' {
+                        j += 1;
+                    }
+                    i = j + 1;
+                } else if b.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Index of the `}` that closes the `{` at `open`, counting braces outside strings, char
+    /// literals and comments with the same rules as `string_literals`. `None` if unbalanced.
+    fn matching_brace(b: &[char], open: usize) -> Option<usize> {
+        let (mut i, mut depth) = (open, 0usize);
+        while i < b.len() {
+            let c = b[i];
+            if c == '/' && b.get(i + 1) == Some(&'/') {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && b.get(i + 1) == Some(&'*') {
+                let mut d = 0;
+                while i < b.len() {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                        d += 1;
+                        i += 2;
+                    } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                        d -= 1;
+                        i += 2;
+                        if d == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if (c == 'r' || (c == 'b' && b.get(i + 1) == Some(&'r')))
+                && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+                && {
+                    let mut j = i + if c == 'b' { 2 } else { 1 };
+                    while b.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    b.get(j) == Some(&'"')
+                }
+            {
+                let mut j = i + if c == 'b' { 2 } else { 1 };
+                let mut hashes = 0;
+                while b[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                j += 1;
+                let close: Vec<char> = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                while j < b.len() && b[j..].len() >= close.len() && b[j..j + close.len()] != close[..] {
+                    j += 1;
+                }
+                i = j + close.len();
+            } else if c == '"' {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != '"' {
+                    j += if b[j] == '\\' { 2 } else { 1 };
+                }
+                i = j + 1;
+            } else if c == '\'' {
+                if b.get(i + 1) == Some(&'\\') {
+                    let mut j = i + 2;
+                    while j < b.len() && b[j] != '\'' {
+                        j += 1;
+                    }
+                    i = j + 1;
+                } else if b.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                if c == '{' {
+                    depth += 1;
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    /// `src` with every `#[cfg(test)] mod name { .. }` block (at any nesting) blanked to spaces,
+    /// newlines kept so line numbers stay right. Code before and after each block is kept.
+    fn without_test_modules(src: &str) -> String {
+        let mut b: Vec<char> = src.chars().collect();
+        let attr: Vec<char> = "#[cfg(test)]".chars().collect();
+        let mut i = 0;
+        while i + attr.len() <= b.len() {
+            let at_line_start = b[..i].iter().rev().take_while(|c| **c != '\n').all(|c| c.is_whitespace());
+            if at_line_start && b[i..i + attr.len()] == attr[..] {
+                let mut j = i + attr.len();
+                while b.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                let line: String = b[j..].iter().take_while(|c| **c != '\n').collect();
+                let trimmed = line.trim_end();
+                let decl = trimmed.strip_prefix("pub ").unwrap_or(trimmed);
+                if decl.starts_with("mod ") && trimmed.ends_with('{') {
+                    let open = j + trimmed.chars().count() - 1;
+                    if let Some(close) = matching_brace(&b, open) {
+                        for c in &mut b[i..=close] {
+                            if *c != '\n' {
+                                *c = ' ';
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        b.into_iter().collect()
+    }
+
+    /// restact#425: the runner's report is public output, so a check label or title cites the
+    /// spec section, never a design-record id, an issue number or a bare decision id. Ids stay
+    /// in code comments.
+    #[test]
+    fn check_labels_carry_no_design_record_id() {
+        let mut hits = Vec::new();
+        for (line, lit) in string_literals(&without_test_modules(&include_str!("main.rs").replace("\r\n", "\n"))) {
+            let c: Vec<char> = lit.chars().collect();
+            let digit = |k: usize| c.get(k).is_some_and(char::is_ascii_digit);
+            let starts = |at: usize, pat: &str| pat.chars().enumerate().all(|(k, p)| c.get(at + k) == Some(&p));
+            for at in 0..c.len() {
+                let hit = (starts(at, "ADR-") && (4..8).all(|k| digit(at + k)))
+                    || (starts(at, "restact#") && digit(at + 8))
+                    || (starts(at, "(D") && digit(at + 2));
+                if hit {
+                    hits.push(format!("line {line}: {}", c[at.saturating_sub(20)..(at + 30).min(c.len())].iter().collect::<String>()));
+                }
+            }
+        }
+        assert_eq!(hits, Vec::<String>::new(), "design-record ids inside string literals");
+    }
+
+    #[test]
+    fn the_label_guard_skips_a_test_module_and_scans_the_rest() {
+        let src = "#[cfg(test)]\nmod t {\n fn x() { let _ = \"}\"; let _ = \"ADR-0009\"; }\n}\nfn prod() { let s = \"ADR-0001\"; }";
+        let lits: Vec<String> = string_literals(&without_test_modules(src)).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lits, vec!["ADR-0001".to_string()]);
     }
 
     #[test]

@@ -93,7 +93,7 @@ enum Cmd {
     },
     /// Move the verbs and objects one subject owns, under a path, to another subject
     ///
-    /// The offline door to POST /admin/reown (ADR-0111), through the same engine, needing no
+    /// The offline door to POST /admin/reown, through the same engine, needing no
     /// server and no bearer. On a filesystem store a real move holds the data directory (exit 6
     /// while a server or another command holds it); a dry run reads without the lock. On
     /// PostgreSQL it runs beside live servers as one more node and notifies them. It reads
@@ -142,7 +142,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum AuditCmd {
-    /// List what the ancestor-claim guard (ADR-0118) would leave in place in the store
+    /// List what the ancestor-claim guard would leave in place in the store
     ///
     /// Read-only: it opens the store without a lock and starts no listener, so it runs beside a
     /// live server. It reads RESTACT_DATA_DIR (or RESTACT_DATABASE_URL on a PostgreSQL build) and

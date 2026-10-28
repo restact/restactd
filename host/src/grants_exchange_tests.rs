@@ -1,5 +1,5 @@
 //! ADR-0109 D3/D7/D8/D12 — the exchange, client actors, redeem, the token
-//! endpoints' refusals and the `RESTACT_DELEGATION` switch. U1 / Task 2.
+//! endpoints' refusals and the `RESTACT_DELEGATION` switch.
 //!
 //! Written FIRST (TDD by dispatch order). Every test here fails against the
 //! `// T2 stub` seams in `grants.rs` and passes only once the exchange and redeem
@@ -22,9 +22,8 @@
 //!   grant's superseded secrets"), so a secret two rotations old still revokes.
 //!
 //! The conformance case `DELEG-EXCHANGE`'s last leg ("a request with it acts as
-//! alice") needs the delegated token's RECOGNITION, which is U2's: until then
-//! authentication refuses every delegated token `401` (D12). Here the token is
-//! checked by its claims.
+//! alice") needs the delegated token's RECOGNITION, which `delegation_edge_tests` covers.
+//! Here the token is checked by its claims.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -382,7 +381,7 @@ async fn deleg_ttl_clamp() {
 /// Step 1: ANY `Authorization` header is `400` `invalid_request`, even with every
 /// other part valid, and it precedes step 4 (an unknown grant is still `400`).
 /// The actor is proven only by `actor_token`. A sub-token or delegated token in
-/// the header is the same `400` (ruling 33: step 1 first), and issues nothing.
+/// the header is the same `400` (step 1 first), and issues nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step1_authorization_header() {
     for b in backends() {
@@ -399,7 +398,7 @@ async fn deleg_exchange_mismatch_step1_authorization_header() {
         let unknown = base("no-such-grant", &bt, ACCESS_TYPE);
         let r = status(xchg_raw(&st, &unknown, Some(&bt), fresh_source()).await, StatusCode::BAD_REQUEST);
         assert_eq!(oauth_error(&r), "invalid_request", "[{n}] step 1 precedes step 4: {}", r.text);
-        // A confined credential in the header: step 1 comes first (ruling 33), so it
+        // A confined credential in the header: step 1 comes first, so it
         // is the same strict 400, and no token.
         let sub = sub_token_of(&st, &token(&alice)).await;
         for bearer in [sub, delegated_looking_token(&bob)] {
@@ -729,7 +728,7 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
 // =========================================================================
 
 /// A source that keeps failing gets `429` `quota` with `Retry-After` on its next
-/// FAILURE, but a valid exchange from it still succeeds (ruling 34: a limit
+/// FAILURE, but a valid exchange from it still succeeds (a limit
 /// never refuses a proof that verifies). It is
 /// keyed by SOURCE: every failure here is a different stranger, so no actor key
 /// can be what trips. The real actor from another source is untouched, so the
@@ -757,7 +756,7 @@ async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
         assert_eq!(r.json["error"], "quota", "[{n}] the 429 body names the quota, ADR-0109 D3: {}", r.text);
         assert!(r.headers.get(header::RETRY_AFTER).is_some(), "[{n}] 429 carries Retry-After");
-        // Ruling 34: a limit never refuses a proof that verifies. The limited
+        // a limit never refuses a proof that verifies. The limited
         // source still exchanges a VALID proof (a shared proxy peer must not be
         // lockable by a stranger) ...
         ok(xchg_raw(&st, &base(&id, &token(&bob), ACCESS_TYPE), None, src).await);
@@ -796,7 +795,7 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
         assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] still limited from a fresh source");
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
-        // I5 / ruling 34: the LIMITED actor's own valid exchange (it is the
+        // I5: the LIMITED actor's own valid exchange (it is the
         // actor of another user's grant) still succeeds; only its failures are 429.
         let own = create(&st, &token(&uniq("carol")), &mallory, json!({})).await["id"].as_str().unwrap().to_string();
         ok(xchg(&st, &own, &mt, ACCESS_TYPE).await);
@@ -815,7 +814,8 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
 /// After bob exchanges it, all three are `403` `delegation-bound`; GET and DELETE
 /// of his own grants stay allowed; a stranger mints normally. After alice
 /// revokes, all three succeed again. Kills: the sub-token mint missing the
-/// refusal (the grants POST/PATCH sites are Task 1's), the refusal binding a
+/// refusal (the grants POST/PATCH sites are pinned by
+/// `grants_tests::deleg_actor_of_a_live_grant_cannot_mint_or_renew`), the refusal binding a
 /// merely-named actor, and a second predicate that is not `is_bound_actor`.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
@@ -905,7 +905,7 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
 /// DELEG-NO-REDELEGATION / DELEG-SUBTOKEN-NOT-A-PATH-IN at the token endpoints:
 /// a delegated token or a sub-token as the exchange's `actor_token`, and on
 /// redeem, is `403` `delegation-bound`. (A delegated token on the grants API and
-/// on `POST /v1/tokens/sub` is `401` until U2's recognition lands: D12.)
+/// on `POST /v1/tokens/sub` is `401` when recognition is off: D12.)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_no_redelegation_at_the_token_endpoints() {
     let _g = client_lock().await;
@@ -1239,7 +1239,7 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
     }
 }
 
-/// Ruling 34 on the client-secret path, from a source that is already limited:
+/// On the client-secret path, from a source that is already limited:
 /// a VALID secret still exchanges, and REUSE of the superseded one is the `429`
 /// answer yet still revokes the grant (ADR-0109 D8: "whatever the source").
 /// Kills: a limit check ahead of the secret success path, and one ahead of the
@@ -1291,7 +1291,7 @@ async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
     ok(xchg(&st, &gid, &s0, SECRET_TYPE).await);
 }
 
-/// Ruling 34, redeem: a limited source still redeems a VALID single-use code;
+/// Redeem: a limited source still redeems a VALID single-use code;
 /// `429` replaces only a failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
@@ -1324,7 +1324,7 @@ async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
 /// M3: a VERIFIED sub-token is a known subject, so its refusals count against
 /// that subject's actor key too (from fresh sources, so only the actor key can
 /// be what limits it). The subject's own later failure is then `429`, while its
-/// valid ordinary exchange still succeeds (ruling 34).
+/// valid ordinary exchange still succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_verified_sub_token_counts_against_its_subject() {
     let b = backends().into_iter().next().expect("a backend");

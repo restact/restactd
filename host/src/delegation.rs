@@ -46,7 +46,7 @@ pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> O
     d.as_ref().map(|_| {
         bound(
             route_for_problem,
-            "a delegated token may not use this surface (ADR-0109 D7)",
+            "a delegated token may not use this surface",
         )
     })
 }
@@ -62,7 +62,7 @@ pub(crate) fn deny_change(
     if d.read_only && !matches!(*method, Method::GET | Method::HEAD) {
         return Some(bound(
             route_for_problem,
-            "this delegation grant is read-only (ADR-0109 D5)",
+            "this delegation grant is read-only",
         ));
     }
     None
@@ -79,7 +79,7 @@ pub(crate) fn withheld_header(name: &str) -> bool {
 /// shares. Read from the durable store on every call -- there is no cache, so a
 /// revocation or a `read_only` flip is seen by the very next check, in the
 /// parent and in a process-isolation worker alike (which has its own handle on
-/// the same store). The liveness predicate is the one Task 4 uses for a
+/// the same store). The liveness predicate is the one used for a
 /// delegated request (`GrantRecord::binds_its_actor`), never a second one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GrantState {

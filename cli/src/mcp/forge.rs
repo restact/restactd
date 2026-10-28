@@ -440,7 +440,7 @@ pub(crate) fn canonical_route(route: &str) -> String {
 /// never from scanning its source; ruling Q1).
 const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
     capability. An elevated verb that can use llm makes its execute policy the spend policy of \
-    every connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
+    every connector it names, so keep its execute list narrower than the \
     connector's read grant and never let an agent subject execute it. Pass llm: \"deny\" if it \
     does not need an AI connector.";
 
@@ -1854,7 +1854,7 @@ mod m9_deploy_tests {
         assert_ne!(canonical_route("a/b:v"), canonical_route("a/c:v"));
     }
 
-    /// Task 2 re-review M1: the pins that kill the four mutations the first table let
+    /// The pins that kill the four mutations the first table let
     /// survive (first-`:` split, leading-`{`-only wildcard, trimmed verb, lowercased segments).
     #[test]
     fn canonical_route_pins_the_rules_the_first_table_left_open() {
@@ -2198,7 +2198,7 @@ mod m9_deploy_tests {
         assert_d12_warning(&result);
     }
 
-    // --- ADR-0108 (Task 8b): options redeploy on a born-private host --------------------------
+    // --- ADR-0108: options redeploy on a born-private host --------------------------
 
     fn requests_except_discovery(host: &MockHost) -> Vec<String> {
         host.requests()

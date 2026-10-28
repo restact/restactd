@@ -2953,7 +2953,7 @@ impl Store for FsStore {
             // corrupt/truncated state file is an error, not "no data" — masking
             // it lets the next write truncate the object (review H2).
             //
-            // ADR-0100 ruling 9 (2026-09-24, F-2, S-1 shape): a `Category::Data`
+            // ADR-0100 D10: a `Category::Data`
             // error (`invalid type`/`invalid value`/`missing field`) Displays the
             // offending JSON content VERBATIM -- a hand-corrupted (or, on a
             // rolling-upgrade schema drift, legitimately mismatched) state file
@@ -4391,7 +4391,7 @@ mod tests {
     // PRESENT manifest is swallowed into an empty `HashMap`, unlike:
     //   - the sibling `format.json` stamp two blocks above it in the SAME
     //     function, which refuses to load on an unparseable stamp;
-    //   - `FsStore::get_attrs` (line ~1547), fixed under ADR-0100 ruling 9 to
+    //   - `FsStore::get_attrs` (line ~1547), fixed under ADR-0100 D10 to
     //     turn a `Category::Data` parse failure into a position-only error
     //     ("invalid stored-object record at line L column C") instead of
     //     echoing the stored bytes;

@@ -162,7 +162,7 @@ fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
 
     let mut failures = Vec::new();
     for path in bad_in_otel_subtrees(&otel_tree, TLS_CRATES) {
-        failures.push(format!("forbidden TLS crate under an OTel crate (D12 amendment 2026-09-30): {path}"));
+        failures.push(format!("forbidden TLS crate under an OTel crate (D12): {path}"));
     }
     for c in TLS_CRATES {
         if otel_names.contains(*c) {
