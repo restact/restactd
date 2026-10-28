@@ -1,9 +1,9 @@
 # Guest SDKs
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract. It targets the world that
-names exactly the capabilities it imports, from `plugin` (log only) up to `plugin-object-compose-event`;
-the table in the `restact-sdk` section below lists them.
+component for the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract, in the world that names exactly
+the capabilities it imports (from `plugin`, log only, to `plugin-object-compose-event-llm`). The table in the
+`restact-sdk` section below lists the six worlds the SDK offers.
 
 ## Authoring a verb in Rust
 
@@ -165,7 +165,7 @@ arguments by keyword as well as by position; every other call is positional only
 - **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper
   (ADR-0036) are verified end-to-end by the examples and the host integration tests. Ergonomic
   wrappers cover `compose`, `event` (`publish`), `object` (`restact_sdk::object`) and `identity`
-  (`restact_sdk::caller`). `caller::invoker` and `caller::actor` are reachable raw under
+  (`restact_sdk::caller`). `invoker` and `actor` have no `caller` wrapper; call them raw under
   `restact_sdk::bindings::rest_act::plugin::identity`. The SDK has no world with the `llm` import.
 - **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as
   `text/javascript` and the reference host *interprets* it through a shared embedded-QuickJS runner
