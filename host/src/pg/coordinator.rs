@@ -157,19 +157,60 @@ impl Coordinator for PgCoordinator {
         let pool = self.backend.pool();
         let sub = sub_id.to_string();
         let seq = ev_seq as i64;
-        let now = crate::store::now_unix() as i64;
         let r: io::Result<bool> = self.backend.block(async move {
-            // One node wins each (subscription, event): the inserting node fires.
+            // Advance the subscription's cursor: the node whose statement moves it past `seq` wins, so one
+            // node decides each (subscription, event) and an event at or below the cursor is never decided
+            // again.
+            //
+            // Lock order against the reset's TRUNCATE, which locks `registrations` and then
+            // `subscription_cursors`. The hot path (the UPDATE and the presence check) touches
+            // `subscription_cursors` alone, so it holds nothing TRUNCATE needs first and cannot form a
+            // cycle. The insert arm, which runs only when a live subscription has no cursor row, reads
+            // `registrations` FIRST in its own transaction and writes the cursor after, the same order as
+            // TRUNCATE, so it cannot form one either.
             let won: Option<String> = sqlx::query_scalar(
-                "INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (sub_id, ev_seq) DO NOTHING RETURNING sub_id",
+                "UPDATE subscription_cursors SET seq = $2 WHERE sub_id = $1 AND seq < $2 RETURNING sub_id",
             )
             .bind(&sub)
             .bind(seq)
-            .bind(now)
             .fetch_optional(&pool)
             .await
             .map_err(to_io)?;
+            if won.is_some() {
+                return Ok(true);
+            }
+            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
+                .bind(&sub)
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+            if present {
+                // The cursor exists but the UPDATE didn't move it: either it is at or past `seq`,
+                // or a peer's insert arm created it between the UPDATE and this check. Either
+                // way this node doesn't take `seq`; the peer decides it when it reaches it.
+                return Ok(false);
+            }
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let live: Option<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
+                .bind(&sub)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            if live.is_none() {
+                return Ok(false);
+            }
+            let won: Option<String> = sqlx::query_scalar(
+                "INSERT INTO subscription_cursors (sub_id, seq) \
+                 SELECT r.id, $2 FROM registrations r WHERE r.id = $1 AND r.kind = 'subscription' \
+                 ON CONFLICT (sub_id) DO UPDATE SET seq = EXCLUDED.seq \
+                 WHERE subscription_cursors.seq < EXCLUDED.seq RETURNING sub_id",
+            )
+            .bind(&sub)
+            .bind(seq)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
             Ok(won.is_some())
         });
         r.unwrap_or_else(|e| {

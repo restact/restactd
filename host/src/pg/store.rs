@@ -724,6 +724,9 @@ impl Store for PgStore {
         let last_fired = rec.last_fired_unix as i64;
         let record = serde_json::to_value(rec).map_err(to_io)?;
         self.backend.block(async move {
+            // A subscription's cursor starts at the log head in the same transaction as the registration, so
+            // nothing published earlier is ever delivered; a rewrite keeps the cursor where it is.
+            let mut tx = pool.begin().await.map_err(to_io)?;
             sqlx::query(
                 "INSERT INTO registrations (id, record, kind, interval_seconds, last_fired_unix) \
                  VALUES ($1, $2, $3, $4, $5) \
@@ -737,9 +740,23 @@ impl Store for PgStore {
             .bind(&kind)
             .bind(interval)
             .bind(last_fired)
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .map_err(to_io)?;
+            if kind == "subscription" {
+                sqlx::query(
+                    concat!(
+                        "INSERT INTO subscription_cursors (sub_id, seq) SELECT $1, ",
+                        log_head_sql!(),
+                        " ON CONFLICT (sub_id) DO NOTHING"
+                    ),
+                )
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            }
+            tx.commit().await.map_err(to_io)?;
             Ok(())
         })
     }
@@ -1196,7 +1213,7 @@ impl Store for PgStore {
             let reset_at = top.max(trimmed_to).max(floor);
             sqlx::query(
                 "TRUNCATE blobs, deployments, object_attrs, object_counts, registrations, grants, \
-                 idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_fires",
+                 idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors",
             )
             .execute(&mut *tx)
             .await

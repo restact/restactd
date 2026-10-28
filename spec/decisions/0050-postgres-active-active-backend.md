@@ -83,7 +83,7 @@ The tables are illustrative; the migrations in `host/src/pg/migrations/` are the
 interval_seconds, last_fired_unix)`, `idempotency(ck pk, state, result bytea, owner, created_at)`,
 `operations(id pk, owner, done, cancelled, result bytea, error jsonb, created_at)`,
 `quota_usage(tenant pk, fuel, calls, window_start)` ([ADR-0057](0057-windowed-quota.md)), `event_log(seq bigserial pk, topic, name, data, created_at)`,
-`subscription_fires(sub_id, ev_seq, fired_at, pk(sub_id,ev_seq))`. Only core Postgres features
+`subscription_cursors(sub_id pk, seq)` (one row per subscription, cascading from `registrations`). Only core Postgres features
 (advisory locks, `LISTEN`/`NOTIFY`, `jsonb`, `bigserial`, `hashtextextended`) — **no extensions**, so
 any managed PG works. Whole records are stored as `jsonb` of the existing serde forms so backward-
 compat (e.g. `de_string_or_vec`) is preserved verbatim.
@@ -95,7 +95,7 @@ compat (e.g. `de_string_or_vec`) is preserved verbatim.
 | Object writes / atomic-invocation | a session `pg_advisory_lock(hashtextextended(path))` per key in **sorted** order (matches `persist_atomic`'s deadlock-avoidance) gives cross-node write **exclusion** across the reload→revalidate; the multi-key write set then **commits in ONE `sqlx` transaction** (`put_attrs_batch`) so it is atomic + isolated (a peer reader never sees a torn subset). The lock holder runs on a dedicated `lock_pool` connection and `pg_advisory_unlock_all`s on release |
 | Events | `INSERT … RETURNING seq` (bigserial = cluster-wide id) + `NOTIFY restact_events '<seq>'` (a tiny pointer, dodging the ~8 KB NOTIFY cap); every node `LISTEN`s, `SELECT`s the row, and `publish_local`s it — SSE + subscription loops work unchanged on top |
 | Schedules | a **due-based CAS** `UPDATE registrations SET last_fired_unix=now WHERE id=$id AND last_fired_unix + interval <= now RETURNING last_fired_unix` — the winner is whichever node's UPDATE still finds the DB row due (NOT a per-node `prev`, which goes stale), so exactly one node fires per interval AND any node fails over if the usual one dies. Updates only the denormalized column (no per-fire jsonb rewrite; `registrations()` reads the column). A `NOTIFY restact_registrations` + per-node reconcile loop keeps every node's live set current, so a schedule registered on one node is known cluster-wide |
-| Subscriptions | `INSERT INTO subscription_fires … ON CONFLICT DO NOTHING RETURNING` — one node fires each (sub, event) once cluster-wide; a fire marker is retained until its event falls out of the `event_log` replay window (so a delayed delivery can't re-fire) |
+| Subscriptions | advance the subscription's `subscription_cursors` row when it is below the event's seq (`INSERT … ON CONFLICT DO UPDATE … WHERE seq < $2 RETURNING`) — one node fires each (sub, event) once cluster-wide, in seq order; the cursor lives as long as its subscription, so nothing prunes it |
 | Idempotency | a single-statement claim-or-read CTE (`INSERT … ON CONFLICT DO NOTHING` + a co-selected current state); fails **closed** (→ 409) on a DB error so a blip can't double-execute a side effect; `UPDATE` on done, conditional `DELETE` on failure (matches the RAII `IdemClaim` drop) |
 | Async ops | rows; owner-scoped `WHERE`; `op_settle … WHERE NOT cancelled` so a cross-node cancel wins a race |
 | Quota | `INSERT … ON CONFLICT (tenant) DO UPDATE SET fuel=fuel+$, calls=calls+1 RETURNING` |
@@ -154,9 +154,8 @@ connection is held separately from the query pool.
 - **Bounded growth is mandatory.** Postgres rows lose the `BoundedMap` FIFO cap, reintroducing the
   unbounded-table DoS unless a background prune job runs: idempotency keys + settled ops are
   pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is bounded on every insert (see the
-  2026-10-27 amendment below); and a `subscription_fires` marker is dropped only once its event has
-  left the log (keeping the dedup window in lockstep with the replay window, so a delivery
-  delayed-but-still-replayable can't re-fire). The prune is **leader-elected** (a
+  2026-10-27 amendment below); and subscription claim state is one cursor per subscription, bounded
+  by the registration quota, so it needs no prune (2026-10-27 amendment, restact#683). The prune is **leader-elected** (a
   `pg_try_advisory_lock` per tick) so exactly one node scans/deletes per interval, not N×. The
   predicate columns are indexed. These are part of the backend, not optional.
 - **Quota overshoot widens to cluster scale.** The cap stays a *cumulative circuit breaker*
@@ -283,11 +282,24 @@ prune-based bound above left the log unbounded between ticks. The rule now:
   trim point, and when a replay query fails (`missed` is then omitted, the count being unknown). The
   gap reaches a subscriber even when the topic's object was deleted or became unreadable.
 - `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
-  `subscription_fires`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then
+  `subscription_cursors`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then
   gives a pre-reset cursor a `gap`; the in-memory and filesystem buses are unchanged.
-- The leader prune no longer touches `event_log`; it deletes `subscription_fires` markers at the
-  ledger's trim point. Migration `0010_event_log_bounds.sql`. Nodes should share the same bounds:
+- The leader prune no longer touches `event_log`. Migration `0010_event_log_bounds.sql`. Nodes should share the same bounds:
   each publish applies its own node's values.
+
+**Amendment (2026-10-27, restact#683, restact#220): one claim cursor per subscription.** The
+per-event `subscription_fires` markers grew between prune ticks with every claim, including read-gate
+skips, which no quota meters. Each subscription now has one cursor in `subscription_cursors`, created
+at the log head with the registration and removed with it (`ON DELETE CASCADE`). A node claims an
+event by advancing the cursor and wins only when the cursor was below the event's seq. So a
+subscription is delivered or skipped at most once per event and in seq order across the cluster; once
+any node decides an event, no node delivers an earlier event of that subscription; and an event
+published before the registration is never delivered. The claim state is one row per live
+subscription, bounded by `RESTACT_MAX_SUBSCRIPTIONS`, and nothing prunes it. Migration
+`0011_subscription_cursors.sql`. A node's event listener starts at the log head it read when it
+connected, so a node attempts only events published after it connected and a restart delivers nothing
+published before it. Cross-node replay (`Last-Event-ID`, first-subscribe replay) still comes from
+`event_log`. Delivery is live-only on every backend. Mem and Fs are unchanged.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

@@ -46,7 +46,7 @@ the backend.
 
 Postgres has no analogue of the in-memory FIFO caps. The `event_log` is bounded on every insert, in
 bytes and in rows, and a background prune (leader-elected — one node per tick) bounds the
-idempotency / operations / subscription_fires tables; the `RESTACT_PG_*` knobs below tune them and
+idempotency and operations tables; the `RESTACT_PG_*` knobs below tune them and
 the connection pools. Set the event log bounds to the same values on every node.
 
 | Variable | Default | Effect |
@@ -61,10 +61,10 @@ the connection pools. Set the event log bounds to the same values on every node.
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt timeout + 5000)* | Hard ceiling on how long a sync store call parks the calling thread waiting on the dedicated runtime/DB. Also backstops the `with_locks` advisory-lock acquire (the one PG path that doesn't flow through the generic sync bridge). |
 | `RESTACT_PG_CONNECT_ATTEMPTS` | `5` | Bounded retry on a **transient** startup connect (a slow/restarting/failing-over DB), so a node doesn't crash-loop. A bad URL / disallowed TLS mode is still fatal immediately. |
 | `RESTACT_PG_CONNECT_TIMEOUT_SECS` | `180` | Overall connect budget across the retry schedule. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` | `300` | How often the leader node prunes idempotency keys, operations and `subscription_fires`. The event log is not pruned here; it is bounded on insert. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` | `300` | How often the leader node prunes idempotency keys and settled operations. The event log is not pruned here; it is bounded on insert, and subscription claim state is one row per subscription, so it needs no pruning. |
 | `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. |
 | `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` (64 MiB) | Most bytes the shared `event_log` holds, counted as `RESTACT_EVENT_RING_MAX_BYTES` counts. Every publish deletes the oldest events until the new one fits, so the log never exceeds the larger of this value and the newest event. A positive whole number of bytes no larger than `i64::MAX` and no smaller than the largest event a verb can publish; any other value refuses to start, naming the variable. Not `RESTACT_EVENT_TOTAL_MAX_BYTES`, which sizes each node's memory. |
-| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most `event_log` rows kept for SSE replay, a **global** window across all topics: a hard cap checked at every insert alongside the byte bound, whichever binds first (a high-volume topic can evict a quiet topic's backlog, which the quiet topic's next resume reports as a `gap`). It also caps the per-topic bookkeeping that tells a resume what was trimmed. A positive whole number no larger than `i64::MAX`; `0`, junk or a larger value refuses to start, naming the variable. The `subscription_fires` dedup window tracks the trim point. |
+| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most `event_log` rows kept for SSE replay, a **global** window across all topics: a hard cap checked at every insert alongside the byte bound, whichever binds first (a high-volume topic can evict a quiet topic's backlog, which the quiet topic's next resume reports as a `gap`). It also caps the per-topic bookkeeping that tells a resume what was trimmed. A positive whole number no larger than `i64::MAX`; `0`, junk or a larger value refuses to start, naming the variable. |
 
 > **Process isolation composes with PostgreSQL.** `RESTACT_ISOLATION=process` needs
 > no data dir under PG: the worker subprocess inherits `RESTACT_DATABASE_URL` and shares
