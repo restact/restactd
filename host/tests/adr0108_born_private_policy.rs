@@ -1,4 +1,4 @@
-//! ADR-0108 D1 (Task 7) — the second `Policy` constructor, beside
+//! ADR-0108 D1 — the second `Policy` constructor, beside
 //! `Policy::default_for`, that a verb created through `POST /v1/modules` is
 //! born with: owner-only for every stored action.
 //!

@@ -56,7 +56,7 @@ adding numbers.
   arguments are sent as the JSON request body.
 - **Functions** (`kind: function`, side-effect-free) are invoked with `GET`; the same
   JSON arguments are sent as a GET body (unusual over plain HTTP, but this is exactly
-  what a pure function taking structured input needs — see ADR-0021). Some hosts may
+  what a pure function taking structured input needs). Some hosts may
   alternatively accept `?input=` as a query parameter for functions when a GET body
   isn't practical for a given client.
 

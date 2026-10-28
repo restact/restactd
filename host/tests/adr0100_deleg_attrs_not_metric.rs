@@ -13,7 +13,7 @@
 //! adds either key to a D5 allowlist (`LIFECYCLE_KEYS`, `INVOKE_DURATION_KEYS`,
 //! `INVOKE_FUEL_KEYS` in the view) turns this red.
 //!
-//! GREEN at Task 6 test time (it guards the implementer from widening the view).
+//! It guards against widening the view.
 //!
 //! Run: `cargo test -p restactd --features otel --test adr0100_deleg_attrs_not_metric`.
 #![cfg(feature = "otel")]

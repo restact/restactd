@@ -1153,8 +1153,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         format!(
             "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
              /v1/<path>) — on a host running a coupled object-binding mode this can also \
-             cascade to the object's bound verbs and shared state (host-side decision, \
-             ADR-0030). This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
+             cascade to the object's bound verbs and shared state (host-side decision). This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
              first if you're unsure whether this object's data is meant to be deleted."
         ),
         exact_schema(properties, &["path"]),

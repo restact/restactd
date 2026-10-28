@@ -3,7 +3,7 @@
 //! (`egress.rs:1355`) and one built by the LLM path (`llm.rs:412`
 //! `dispatch` → `egress::send`) carry no `traceparent`, no `tracestate` and
 //! no `baggage` — even while the request that triggered them HAS adopted
-//! inbound context (a bearer + `traceparent`, grafted per ruling 1), which
+//! inbound context (a bearer + `traceparent`, grafted per ADR-0100 D8), which
 //! is exactly when a propagator on egress would have something to inject.
 //!
 //! Controls in the same test:

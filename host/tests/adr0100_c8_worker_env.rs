@@ -1,4 +1,4 @@
-//! ADR-0100 C.8 pin 9b (orchestrator ruling 6, 2026-09-28): a malformed or
+//! ADR-0100 C.8 pin 9b: a malformed or
 //! all-zero `TRACEPARENT` in a WORKER's environment is IGNORED — the worker
 //! starts a fresh local trace id, prints no error, and exits 0.
 //!

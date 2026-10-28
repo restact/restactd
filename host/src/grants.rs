@@ -2,16 +2,17 @@
 //!
 //! A **grant** is a durable, server-held record: one principal (the subject)
 //! lets one actor act for them, within bounds. This module is the subject's
-//! management surface (create, list, read, renew/edit, revoke). It does not
-//! mint a token or authenticate one: the exchange, the delegated token and the
-//! bounds are U2 onward, so a grant stored here is not yet exercised by
-//! anything.
+//! management surface (create, list, read, renew/edit, revoke). It also serves the
+//! RFC 8693 exchange (D3), which mints the delegated token, and the client-actor
+//! code redemption (D8), which issues a client's grant secret (its `actor_token`).
+//! Recognising the delegated token (D4) and enforcing its bounds (D5) live in
+//! `auth.rs` and `delegation.rs`.
 //!
-//! **Unadvertised.** Until a server advertises `delegated-tokens` (D12), the
-//! ordinary router mounts [`dark_routes`]: every method on the grants paths and
+//! **Unadvertised.** While a server does not advertise `delegated-tokens` (D12), the
+//! router mounts [`dark_routes`]: every method on the grants paths and
 //! on `/v1/tokens/exchange` answers `404`, the same problem a path that does
-//! not exist answers. [`live_routes`] is mounted only by the test-only
-//! [`test_router`] until U2 moves the switch.
+//! not exist answers. [`live_routes`] is mounted when delegation is live
+//! (`delegation_live`), and by the test-only [`test_router`].
 //!
 //! **The one rule for every response:** it carries `Cache-Control: no-store`,
 //! and it is built field by field by [`wire`], never by serialising the stored
@@ -66,7 +67,7 @@ static WRITE_RATE: LazyLock<crate::sub_tokens::MintRateLimiter> =
 
 // ---- routing ------------------------------------------------------------
 
-/// The live grants routes (D2). Mounted by [`test_router`] only, until U2.
+/// The live grants routes (D2). Mounted when delegation is live, and by [`test_router`].
 pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
     axum::Router::new()
@@ -96,7 +97,7 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
 
 /// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (ADR-0109
 /// E1)? Being named binds no one. The one predicate the grants `POST` /
-/// `PATCH` refusal uses, and the one Task 2's sub-token refusal must call.
+/// `PATCH` refusal uses, and the one the sub-token refusal must call.
 pub(crate) fn is_bound_actor(
     store: &dyn crate::store::Store,
     subject: &str,
@@ -918,7 +919,7 @@ static REDEEM_SOURCE_FAILS: LazyLock<FailLimiter> =
 /// A proof FAILED (D3 "Rate limits"). If its source key or its verified actor
 /// key has used up its failure budget, the answer is `429` instead of the
 /// failure's own, and nothing more is counted; otherwise the failure is counted
-/// against both keys. A limit never refuses a proof that verifies (ruling 34):
+/// against both keys. A limit never refuses a proof that verifies:
 /// this is called only on a failure path.
 fn failure_is_limited(source_fails: &FailLimiter, source: &str, actor: Option<&str>) -> bool {
     let limited = source_fails.limited(source) || actor.is_some_and(|a| EXCHANGE_ACTOR_FAILS.limited(a));
@@ -1060,7 +1061,7 @@ enum Proof {
 async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
     let source = source_of(&req);
     // No limiter check here: a limit never refuses a proof that verifies, so it
-    // is applied only where a proof FAILS (`failure_is_limited`, ruling 34).
+    // is applied only where a proof FAILS (`failure_is_limited`).
     // Step 1: the actor is proven only by `actor_token`.
     if req.headers().contains_key(header::AUTHORIZATION) {
         return invalid_request("an exchange carries no Authorization header; the actor is proven by actor_token");
@@ -1258,7 +1259,7 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
         return resp;
     }
     // No limiter check up front: a valid single-use code succeeds from a limited
-    // source, and `429` replaces only a failure (ruling 34).
+    // source, and `429` replaces only a failure.
     // A sub-token or a delegated token on the request is refused (D7). This is
     // BEFORE the code is touched, so the refusal does not spend it.
     if let Some(tok) = bearer_of(&headers) {

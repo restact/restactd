@@ -217,7 +217,7 @@ impl HttpJwksProvider {
 
     /// Fetch + parse the JWKS, size-capped.
     fn fetch(&self) -> Result<JwkSet, JwksError> {
-        // ADR-0100 ruling 9 (2026-09-24, P-3): `ureq`'s `Error` `Display`
+        // ADR-0100 D10: `ureq`'s `Error` `Display`
         // reproduces the exact request URL, verbatim -- userinfo included
         // when `self.url` carries one (a loopback `http://user:pass@…` is
         // permitted by `secure_jwks_url`). Scrub every occurrence of
@@ -251,7 +251,7 @@ impl HttpJwksProvider {
                 )
             })?;
         serde_json::from_str(&body).map_err(|e| {
-            // ADR-0100 ruling 9 (2026-09-24, P-3(b)): a `Category::Data` error
+            // ADR-0100 D10: a `Category::Data` error
             // (e.g. `{"keys":"…"}`) Displays the offending JWKS body content
             // VERBATIM -- a position-only message here, the same S-1 shape as
             // F-2/`secrets.rs`'s `read_map`. `Category::Syntax`/`Category::Eof`
@@ -517,7 +517,7 @@ fn pin_algorithm(jwk: &Jwk) -> Result<Algorithm, OidcError> {
             }
             Ok(Algorithm::ES256)
         }
-        // ADR-0100 ruling 9 (2026-09-24, P-3(b)): `AlgorithmParameters`'s other
+        // ADR-0100 D10: `AlgorithmParameters`'s other
         // variants (`OctetKey`/`OctetKeyPair`/`Other`) carry raw key material
         // (`k`, oct or numeric) in their own `Debug` — never Debug-dump `other`
         // itself. Name only the variant KIND; no key bytes ever reach the log.

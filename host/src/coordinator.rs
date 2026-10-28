@@ -112,8 +112,7 @@ pub trait Coordinator: Send + Sync {
 
 /// Number of lock stripes. A storage key hashes to one stripe, so memory is a
 /// fixed `LOCK_STRIPES` mutexes regardless of how many distinct objects are
-/// touched (vs. the old unbounded per-key map — DEFERRED.md "object-data
-/// performance: ... lock map"). 4096 keeps false contention negligible for a
+/// touched. 4096 keeps false contention negligible for a
 /// reference impl while bounding memory.
 const LOCK_STRIPES: usize = 4096;
 

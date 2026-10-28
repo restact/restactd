@@ -1,7 +1,5 @@
 //! ADR-0109 D6 b and D6 c: registrations follow their grant, and code installed
-//! under a delegation carries the elevated-code stamp (U2 / PR 2, Task 5).
-//! Written FIRST (TDD by dispatch order): every test here fails against the
-//! Task 4 tree, where no registration remembers a grant and nothing is stamped.
+//! under a delegation carries the elevated-code stamp.
 //!
 //! **How the tests observe anything.** Only over HTTP and the two sweep seams
 //! (`registrations::fire_due_schedules`, `deliver_event`), never through a
@@ -320,7 +318,7 @@ impl W {
 
     // ---- grants
 
-    /// A REAL delegated token (U1's exchange): `subject_tok` grants `actor`,
+    /// A REAL delegated token (a real exchange): `subject_tok` grants `actor`,
     /// who exchanges. Returns (grant id, delegated token).
     async fn grant(&self, subject_tok: &str, actor: &str, read_only: bool) -> (String, String) {
         let g = create(
@@ -1665,8 +1663,7 @@ async fn deleg_rollback_restamp_under_process_isolation() {
 
 /// The exception: a rollback made with a non-delegated credential of THE GRANT'S
 /// SUBJECT is her "keep this" and re-stamps nothing, even to an entry deployed
-/// under that grant. (This one passes against the Task 4 tree, where nothing
-/// stamps at all; it pins the rule for the implementation.)
+/// under that grant. (This one pins the rule: nothing stamps there.)
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_rollback_by_the_subject_does_not_restamp() {
     for b in bk() {
@@ -1716,7 +1713,7 @@ async fn deleg_rollback_by_the_subject_does_not_restamp() {
     }
 }
 
-// ---- Task 5 mutation-check additions (rust-host-engineer) --------------------
+// ---- mutation-check additions ----------------------------------------
 // Each pins a branch the mutation pass found no original test could see.
 
 /// The actor's-own-registration rule is the ACTOR's only: a THIRD principal's
@@ -1889,7 +1886,7 @@ async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
     }
 }
 
-// ---- Task 5 fix round 1 (review M-1..M-5, B1) ---------------------------------
+// ---- review follow-ups -------------------------------------------------
 
 /// alice owns `route`'s object and gives carol `write` on it.
 async fn carol_may_write(w: &W, at: &str, route: &str, carol: &str) {
@@ -2449,11 +2446,11 @@ async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
     owner_swap_end_state(false).await;
 }
 
-/// D6 a / D9 (U3 Task 7 REWRITE of U2's interim pin, which asserted the opposite):
+/// D6 a / D9:
 /// a lifecycle hook a delegated write triggers runs under the registrant's authority
 /// AND carries the actor, so the writes that hook makes publish events with `subject` =
 /// the registrant and `actor` = the delegated request's actor. Kills: the actor cleared
-/// around `fire_hook` (the thread-local scope U2 used; the frame-carried record replaces
+/// around `fire_hook` (the thread-local scope; the frame-carried record replaces
 /// it). The depth-two chain and the provenance side are in `prov_hooks_and_hook_chains_*`.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_hooks_own_writes_carry_the_actor() {
@@ -3705,14 +3702,14 @@ async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
     assert_eq!(kinds(&format!("{o}:b")), vec!["delegated", "delegated"], "property-op lifecycle site");
 }
 
-// ADR-0109 U3 Task 7: D6 a / D9 frames / D10 provenance tests (child module).
+// ADR-0109 D6 a / D9 frames / D10 provenance tests (child module).
 #[path = "delegation_provenance_tests.rs"]
 mod prov;
 
-// ADR-0109 U3 Task 8: D11 `identity.actor()` tests (child module).
+// ADR-0109 D11 `identity.actor()` tests (child module).
 #[path = "delegation_actor_tests.rs"]
 mod act;
 
-// restact#266 (ruling 61): a guest-returned `delegation-bound` needs a host-recorded refusal.
+// restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]
 mod d266;

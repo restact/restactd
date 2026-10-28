@@ -1,4 +1,4 @@
-//! ADR-0109 D6 a / D9 / D10 (U3 Task 7) -- the delegation record over the WORKER WIRE.
+//! ADR-0109 D6 a / D9 / D10 -- the delegation record over the WORKER WIRE.
 //! The real `restactd` binary over one fs data dir, run twice: in-process (the
 //! control) and under `RESTACT_ISOLATION=process`, where frames execute in a re-exec'd
 //! worker that has no request, no grant and no `Principal` field to carry the record --
@@ -6,7 +6,7 @@
 //! carries no `sub_scope` today).
 //!
 //! Scenario (all over HTTP; the facet and a hook-recorded event payload are the
-//! observers, because `identity.actor()` is Task 8):
+//! observers, because `identity.actor()` is covered by `adr0109_actor_native.rs`):
 //! 1. alice owns `tgt` and a public action `act` that writes it; a hook on `tgt`
 //!    records the event payload it receives in `mark`;
 //! 2. CONTROL: alice's own `act` call -> provenance `updated` is `{subject: alice}` and

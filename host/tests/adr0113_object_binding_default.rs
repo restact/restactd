@@ -1,4 +1,4 @@
-//! restact#282 / ruling 125 (hardening batch, tests first): a host with
+//! restact#282 (hardening batch, tests first): a host with
 //! authentication configured defaults `RESTACT_OBJECT_BINDING` to `strict`; an
 //! explicit `implicit` stays possible and boots with a `warning:`; an unrecognized
 //! value on an authenticated host falls back CLOSED (`strict`). Black-box: each case
@@ -24,7 +24,7 @@ mod c7a_host;
 use c7a_host::HostProc;
 
 /// The §2.3 warning, character for character (plan §2.3).
-const IMPLICIT_WARNING: &str = "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE";
+const IMPLICIT_WARNING: &str = "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE";
 
 const SECRET: &str = "adr0113-secret-padding-to-32-bytes";
 
@@ -96,7 +96,7 @@ fn oidc_only_defaults_to_strict() {
 // ---- explicit values -------------------------------------------------------------------
 
 /// Row 4: explicit `implicit` on an authenticated host is honored, with exactly one
-/// §2.3 `warning:` (ruling 130 F4: warning only, no refusal). The warning half is RED today.
+/// §2.3 `warning:` (warning only, no refusal). The warning half is RED today.
 #[test]
 fn explicit_implicit_on_an_authenticated_host_is_honored_with_a_warning() {
     let host = HostProc::start(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_OBJECT_BINDING", "implicit")]);

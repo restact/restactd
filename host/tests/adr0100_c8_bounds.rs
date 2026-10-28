@@ -1,5 +1,5 @@
-//! ADR-0100 C.8 — the R2 bounds MUST-ADD (C.8a verdict, orchestrator
-//! ruling 2026-09-24 18:10): the graft buffer is bounded per root (C.8a
+//! ADR-0100 C.8 — the R2 bounds MUST-ADD (C.8a verdict):
+//! the graft buffer is bounded per root (C.8a
 //! proposed `max_items` = 256 spans+logs), by a GLOBAL item budget (proposed
 //! 64k), by an age sweep for roots that never end, and it is sharded. On
 //! overflow it "degrades to an unmodified flush + the link fallback + a

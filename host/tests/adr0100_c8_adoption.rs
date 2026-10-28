@@ -1,7 +1,7 @@
 //! ADR-0100 C.8 pins 2, 3, 4, 5, 6 and 8 — D8 (ii)–(vi) and D7's
 //! `tracestate` rule, process-level against the in-repo OTLP stub.
 //!
-//! Mechanism under test (ruling 1 + the C.8a spike's R2 "graft at export"):
+//! Mechanism under test (ADR-0100 D8, "Graft at export"):
 //! - an inbound `traceparent` from a NON-ANONYMOUS principal becomes the
 //!   exported root's PARENT — the root and every span of that request are
 //!   exported under the inbound trace id, the root's parent is the inbound
