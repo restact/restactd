@@ -380,7 +380,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/auth-test.sh
 	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
-	./scripts/accessor-test.sh
+	RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
 	./scripts/governed-creation-test.sh
 	./scripts/source-validate-test.sh

@@ -10,8 +10,8 @@ summary: >-
 # ADR-0125 — The data-directory lock, checkpoint and restore (restact#508, restact#522, restact#551)
 
 Proposed 2026-10-21, from the command-line design Chris approved on 2026-10-20. Accepted 2026-10-27.
-The lock (restact#508) and the commands (restact#522) are built; D5's admin-operation lock (restact#551)
-is not. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
+The lock (restact#508), the commands (restact#522) and D5's admin-operation lock (restact#551) are
+built. [ADR-0124](0124-restactd-command-line.md) holds the rest of the command line. Amends ADR-0048
 (the live copy order, the offline path, how the endpoint's copy runs, and how a snapshot is named while it
 is written; D2, D5) and ADR-0047 (a reset is refused while a checkpoint runs; D5). No feature token and
 no discovery change: the commands run on the server's machine, and the two admin endpoints change only
@@ -172,7 +172,7 @@ The live copy order (amends ADR-0048 D2): `FsStore::checkpoint` copies the index
 (`deployments.json`, `objects.json`, `registrations.json`, `grants.json`, `format.json`), then
 `state/`, then `blobs/`. Blobs are write-once outside `POST /admin/reset`, and every writer stores
 a blob before the record that names it, so each blob a copied record names is on disk before the
-blob copy starts. With D5 keeping resets out, every live snapshot is reference-closed, and the
+blob copy starts. With D5 keeping resets out (built), every live snapshot is reference-closed, and the
 verifier checks it. ADR-0048's crash-stop semantics are otherwise unchanged.
 
 A snapshot gets its name only when it is whole (amends ADR-0048 D3). Every copy, live or offline,
@@ -182,8 +182,7 @@ is therefore always complete and stamped. Prune's `checkpoint-` filter does not 
 which also stops a cut-off copy from counting against `RESTACT_CHECKPOINT_KEEP`. Stale `.partial-*`
 directories in the checkpoint directory are removed at boot by a filesystem-store host and by
 `restactd checkpoint` before it writes there (a stale `--out` sibling is left). A live checkpoint does not
-sweep until the admin-operation lock (D5, restact#551) lands, since a sweep could delete a copy still
-running. The endpoint replies only after the rename.
+sweep. The endpoint replies only after the rename.
 
 ### D3. restactd restore
 
@@ -285,18 +284,16 @@ inside the data directory, never at a path the caller or the marker supplies.
 A reset is the one writer that deletes blobs, so a checkpoint and a reset never overlap
 (restact#551). The server holds one admin-operation lock (amends ADR-0047 and ADR-0048 D3 and D4):
 
-- It covers `POST /admin/reset` and every checkpoint, whether from the endpoint (and so the
-  command's live path) or the interval loop. Any two of these exclude each other, two checkpoints
-  included.
+- It covers `POST /admin/reset` and every checkpoint, from the endpoint (and so the command's live
+  path) or the interval loop. Any two exclude each other, two checkpoints included.
 - An operation that finds the lock held is refused, never queued. The endpoints answer 409 with the
-  existing `conflict` problem type, whose detail names the operation in progress (a checkpoint or a
-  reset). This holds in both orders: a reset during a checkpoint, and a checkpoint during a reset.
-  The interval loop skips that tick with one stderr warning and publishes no event.
-- The 409 comes after the gate, authentication and authorization checks, so only a caller allowed
-  to run the operation learns that another is in progress.
+  existing `conflict` problem type, whose detail names the operation in progress. The interval loop
+  skips that tick with one stderr warning and publishes no event.
+- The 409 comes after the gate and the auth checks, so only a caller allowed to run the operation
+  learns that another is in progress.
 - A reset takes the lock before ADR-0047's quiesce, so a refused reset never drains the wasm
-  permits. Its guard then moves into the blocking task that wipes and reseeds, so a dropped request
-  cannot release the lock mid-wipe.
+  permits. One detached task then owns the guard and the permits and runs the whole sequence, wipe
+  and reseed, so a dropped request can neither release the lock mid-wipe nor skip the reseed.
 - A checkpoint's copy runs in a detached task that owns the lock. Once started, the task always
   finishes: it copies, stamps, renames (D2), prunes, publishes `checkpoint-finished` and releases
   the lock, whether or not the request that started it still waits. A caller that disconnects, or a
@@ -304,10 +301,10 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
 - `POST /admin/checkpoint` is exempt from the outer `RESTACT_REQUEST_TIMEOUT_MS` deadline, scoped to
   that method and path as the SSE subscribe exemption is, so the caller gets the real result rather
   than a 408 while the copy runs on. The request-body deadline (restact#215) still applies. One
-  checkpoint runs at a time, so at most one request waits past the deadline, and every other admin
-  request in that time gets its 409 at once.
+  checkpoint runs at a time, so at most one request waits past the deadline.
 - Once shutdown starts, the interval loop starts no new tick, and a graceful shutdown waits for a
-  running checkpoint task.
+  running checkpoint task. There is no cap on that wait: the copy is blocking work, and the process
+  exits when it ends, the way it waits for a running verb (D1).
 - The lock lives in the server process. The parent runs every checkpoint and reset itself under
   either executor, so `RESTACT_ISOLATION=process` behaves the same. PostgreSQL has no checkpoint,
   and on a multi-node PostgreSQL deployment the lock keeps two resets apart only within one node.
@@ -357,16 +354,15 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   under authentication, a bearer. A host without them uses interval checkpoints
   (`RESTACT_CHECKPOINT_INTERVAL_SECS`) or stops and takes the offline path.
 - A large store's `POST /admin/checkpoint` holds one connection and one `RESTACT_MAX_INFLIGHT`
-  permit for the copy's length. A reset or checkpoint sent meanwhile gets a 409.
-- A restore invalidates outstanding page tokens, and `pre-restore-<ts>` directories, each a full
-  store copy, accumulate until an operator removes them.
-- Coverage: `host/tests/data_dir_lock_508.rs` (D1); `cli_checkpoint_restore_522.rs` and `store.rs`
-  unit tests for the artifact list, the copy order, the partial-name rename, the verifier, a
-  rollback from every crash point, and a rollback cut off at each of its own steps and run again
-  (D2, D3); HTTP tests for the 409 in both orders, the reset's lock
-  before its quiesce, and a checkpoint that outlives its deadline or its caller (D5). Each runs
-  under the default executor and `RESTACT_ISOLATION=process`, and a restored directory is booted
-  under both.
+  permit for the copy's length; a reset or checkpoint sent meanwhile gets a 409.
+- A restore invalidates outstanding page tokens; `pre-restore-<ts>` directories, each a full store
+  copy, accumulate until an operator removes them.
+- Coverage: `host/tests/data_dir_lock_508.rs` (D1); `host/tests/checkpoint_restore_522.rs` and
+  `store.rs` unit tests for the copy order, rename, verifier and rollback (D2, D3); `host/tests/admin_lock_551.rs` for the 409 in both orders, a checkpoint that
+  outlives the request timeout or its caller, a reset whose caller left, and the 401 before the
+  409 (D5), plus unit tests for the interval loop's stop. Each black-box test runs under both
+  executors (a restored directory boots under the leg's), except the control test and the 401
+  test, which run in-process only.
 
 ## Channel reach
 
@@ -395,7 +391,6 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   reference-closed, not a transaction across artifacts. A write that lands mid-copy can appear in
   the object index but not in `state/`, or the reverse (restact#223). The offline path has no such
   gap.
-- restact#551 stays open until D5, the admin-operation lock, is built.
 - Two hosts that share one `RESTACT_CHECKPOINT_DIR` remove each other's `.partial-*` directories at
   boot and prune each other's snapshots; the storage guide says each host needs its own.
 

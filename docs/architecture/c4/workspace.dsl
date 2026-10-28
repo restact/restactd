@@ -174,6 +174,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_coordinator_sync = restactd.host.coordinator -> restactd.host.sync "uses" "" "Minor"
         r_coordinator_wasm_exec = restactd.host.coordinator -> restactd.host.wasm_exec "uses" "" "Minor"
         r_data_plane_executors = restactd.host.data_plane -> restactd.host.executors "uses" "" "Minor"
+        r_data_plane_http_util = restactd.host.data_plane -> restactd.host.http_util "uses"
+        r_data_plane_preconditions = restactd.host.data_plane -> restactd.host.preconditions "uses" "" "Minor"
         r_datadir_lock_coordinator = restactd.host.datadir_lock -> restactd.host.coordinator "uses" "" "Minor"
         r_delegation_http_util = restactd.host.delegation -> restactd.host.http_util "uses" "" "Minor"
         r_egress_app_state = restactd.host.egress -> restactd.host.app_state "uses" "" "Minor"
@@ -356,6 +358,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.data_plane
             include restactd.host.datadir_lock
             include restactd.host.egress
+            include restactd.host.http_util
             include restactd.host.llm
             include restactd.host.management
             include restactd.host.pg
