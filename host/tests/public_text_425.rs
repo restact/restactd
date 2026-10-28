@@ -302,11 +302,16 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
     let (_g2, dir_writable) = secrets_file(0o600, 0o777);
     let (_g3, ok_secrets) = secrets_file(0o600, 0o700);
 
-    let rows: Vec<Refusal> = vec![
+    let mut rows: Vec<Refusal> = vec![
         Refusal {
             name: "governed creation without policy inheritance",
             env: vec![s("RESTACT_GOVERNED_CREATION", "1")],
             expect: "RESTACT_GOVERNED_CREATION",
+        },
+        Refusal {
+            name: "allowed hosts with * combined with a name",
+            env: vec![s("RESTACT_ALLOWED_HOSTS", "*,example.com")],
+            expect: "cannot be combined",
         },
         Refusal { name: "non-loopback bind without an allowlist", env: vec![s("RESTACT_BIND", "0.0.0.0:0")], expect: "RESTACT_ALLOWED_HOSTS" },
         Refusal {
@@ -346,21 +351,6 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             expect: "RESTACT_SECRETS_URL",
         },
         Refusal {
-            name: "secrets url with userinfo",
-            env: vec![s("RESTACT_SECRETS_URL", "https://u:p@vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
-            expect: "RESTACT_SECRETS_URL",
-        },
-        Refusal {
-            name: "secrets url with a query",
-            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret?x=1"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
-            expect: "RESTACT_SECRETS_URL",
-        },
-        Refusal {
-            name: "openbao url without a token file",
-            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
-            expect: "RESTACT_SECRETS_URL",
-        },
-        Refusal {
             name: "secrets file looser than 0600",
             env: vec![s("RESTACT_SECRETS_URL", &perms_loose), s("RESTACT_SECRETS_MOUNT", MOUNT)],
             expect: "looser than 0600",
@@ -371,6 +361,33 @@ fn no_fatal_startup_refusal_carries_a_design_record_id() {
             expect: "writable",
         },
     ];
+
+    // An http(s) secrets URL selects the OpenBao backend. A default build cannot serve it.
+    #[cfg(not(feature = "openbao"))]
+    rows.push(Refusal {
+        name: "openbao url on a build without the feature",
+        env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+        expect: "without the `openbao` Cargo feature",
+    });
+    // These three reach the OpenBao URL checks, so they need `--features openbao`.
+    #[cfg(feature = "openbao")]
+    rows.extend([
+        Refusal {
+            name: "secrets url with userinfo",
+            env: vec![s("RESTACT_SECRETS_URL", "https://u:p@vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            expect: "carries userinfo",
+        },
+        Refusal {
+            name: "secrets url with a query",
+            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret?x=1"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            expect: "query string or fragment",
+        },
+        Refusal {
+            name: "openbao url without a token file",
+            env: vec![s("RESTACT_SECRETS_URL", "https://vault.internal/secret"), s("RESTACT_SECRETS_MOUNT", MOUNT)],
+            expect: "RESTACT_SECRETS_TOKEN_FILE is not set",
+        },
+    ]);
 
     let mut failures = Vec::new();
     for r in rows {
@@ -512,7 +529,7 @@ fn problem_bodies_carry_no_design_record_id() {
     let cases: Vec<(&str, String, u16, &str)> = vec![
         (
             "forged Host header",
-            "GET /healthz HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".replace("/healthz", "/v1"),
+            "GET /v1 HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".to_string(),
             403,
             "RESTACT_ALLOWED_HOSTS",
         ),

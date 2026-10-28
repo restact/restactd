@@ -949,7 +949,7 @@ fn validate_llm_record(
         return Err(invalid(
             "secret-refs",
             format!(
-                "an `llm` connector must declare exactly ONE `secretRefs` entry (D2); found {}",
+                "an `llm` connector must declare exactly ONE `secretRefs` entry; found {}",
                 secret_refs.len()
             ),
         ));
@@ -1025,7 +1025,7 @@ fn validate_llm_record(
         Some(other) => {
             return Err(invalid(
                 "meter-tier",
-                format!("`meterTier` must be \"0\", \"1\", or \"2\" (D5); found {other:?}"),
+                format!("`meterTier` must be \"0\", \"1\", or \"2\"; found {other:?}"),
             ))
         }
     };
@@ -1035,7 +1035,7 @@ fn validate_llm_record(
             return Err(invalid(
                 "estimate-usd-micros-per-call",
                 format!(
-                    "`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier} (D2/D5)"
+                    "`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier}"
                 ),
             ))
         }
@@ -1053,7 +1053,7 @@ fn validate_llm_record(
         None => {
             return Err(invalid(
                 "pricing",
-                "`pricing` is required when `meterTier` is \"2\" (D2/D5)".into(),
+                "`pricing` is required when `meterTier` is \"2\"".into(),
             ))
         }
         Some(raw) => {
@@ -1232,7 +1232,7 @@ fn parse_anthropic_response(
     if resp.truncated {
         return Err(EgressError::new(
             LLM_UPSTREAM_ERROR,
-            "the provider's response was truncated at the response size ceiling (D6) before it \
+            "the provider's response was truncated at the response size ceiling before it \
              could be parsed"
                 .to_string(),
         )

@@ -2439,8 +2439,7 @@ impl rest_act::plugin::object::Host for HostState {
                 "unsupported-consistency",
                 "set-at-if is not admitted under the atomic-invocation level; \
                  a compare-and-swap commits synchronously and cannot join a \
-                 buffered frame (the write-intent \
-                 journal re-admits it)"
+                 buffered frame"
                     .to_string(),
             ));
         }
@@ -2745,7 +2744,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
             crate::llm::LLM_CALLS_EXCEEDED,
             format!(
                 "this invocation tree has already made {} llm.complete call(s); the cap is {} \
-                 — a tree is not an agent loop",
+                 per invocation tree",
                 count_after_increment - 1,
                 crate::llm::MAX_CALLS_PER_TREE
             ),

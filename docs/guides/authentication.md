@@ -38,7 +38,7 @@ The log confirms the mode:
 ```text
 auth: HS256 bearer tokens
 …
-object binding: strict (…)
+object binding: strict
 …
 ```
 

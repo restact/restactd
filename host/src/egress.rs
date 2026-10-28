@@ -1920,7 +1920,7 @@ pub(crate) fn resolve_secret_refs<'a>(
                         SECRET_TOO_SHORT,
                         format!(
                             "the secret reference {reference:?} resolved to a value shorter \
-                             than {MIN_SECRET_LEN} bytes, which D7.1's scrub cannot redact from \
+                             than {MIN_SECRET_LEN} bytes, too short to scrub from \
                              a response without also redacting ordinary text of the same \
                              length; the call is refused rather than sent unspliceable; rule \
                              secret-too-short"

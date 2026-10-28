@@ -24,7 +24,7 @@ mod c7a_host;
 use c7a_host::HostProc;
 
 /// The §2.3 warning, character for character (plan §2.3).
-const IMPLICIT_WARNING: &str = "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE";
+const IMPLICIT_WARNING: &str = "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE";
 
 const SECRET: &str = "adr0113-secret-padding-to-32-bytes";
 
