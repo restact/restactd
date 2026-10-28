@@ -139,7 +139,7 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
 	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
-	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(PY_MANIFEST) --target wasm32-wasip2 --target x86_64-unknown-linux-gnu check --config deny.toml
 	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
 
 .PHONY: secrets-scan
