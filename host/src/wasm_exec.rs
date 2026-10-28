@@ -2430,7 +2430,7 @@ impl rest_act::plugin::object::Host for HostState {
         // CAS *reference* mid-frame while its buffered *referent* waits for
         // frame end, so a mere trap (no crash needed) could manufacture a
         // durable dangling reference. The refusal is interim by declaration —
-        // the write-intent journal (DEFERRED.md) lifts it by admitting CAS
+        // the write-intent journal (#229) lifts it by admitting CAS
         // into the atomic write set. Discovery withdraws the `object-cas`
         // token at this same level (`discovery.rs`, same `consistency_from_env()`
         // seam) so the incompatibility is discoverable before any call.

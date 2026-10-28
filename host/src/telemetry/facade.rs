@@ -1679,7 +1679,7 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// does not need the `restact.guest.` prefix (rule 8 does not apply) — but,
 /// unlike the rest of this crate's `restact.boot`-family diagnostics, it is
 /// not "host/library text only" either; see review-B6-c6.md m-2's full
-/// per-variant trace, and n-7 (DEFERRED, stage C) for the pre-existing
+/// per-variant trace, and n-7 for the pre-existing
 /// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
 /// exportable.
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
@@ -1722,7 +1722,7 @@ pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// "openbao")]`, `secrets_openbao.rs`'s own error text, which can echo an
 /// OpenBao HTTP error body or a `ureq` `Transport` error's connection-target
 /// URL — pre-existing content this conversion changes nothing about, per
-/// rule 1; DEFERRED for stage C review, `adr0100_b6_c7a_secrets_bootstrap.rs`'s
+/// rule 1; see `adr0100_b6_c7a_secrets_bootstrap.rs`'s
 /// credential findings) — never guest-authored, so rule 8 never applies to
 /// this target itself (contrast [`TARGET_GUEST_AUDIT_SECRETS`] below).
 pub(crate) const TARGET_SECRETS: &str = "restact.secrets";

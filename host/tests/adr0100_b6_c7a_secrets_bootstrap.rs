@@ -64,9 +64,7 @@
 //! message, for example) would reach stderr, and, once this cluster lands,
 //! the exportable `restact.secrets` target. Pre-existing (this conversion
 //! changes nothing about WHAT text `{e}` carries, only how it is emitted --
-//! rule 1). Recommend a DEFERRED row for stage C review, matching cluster
-//! 5's P-1/P-2 and cluster 6's n-7 precedent for a similar IdP/JWKS-URL
-//! finding.
+//! rule 1).
 //!
 //! **Finding 2 -- a `RESTACT_SECRETS_URL` an operator embeds with userinfo
 //! credentials (`https://user:pass@host/mount`, unusual but legal syntax)
