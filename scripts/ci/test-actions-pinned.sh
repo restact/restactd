@@ -87,12 +87,32 @@ refused() { # label, needle, printf-format
 refused "W1 BOM-led line hides a second uses" "evil/act@main" \
   '      - uses: actions/checkout@'"$SHA"' # v7.0.1\n      - name: a\n\xef\xbb\xbf       uses: evil/act@main\n'
 # W2: the Unicode line separators are refused anywhere in a workflow.
-refused "W2 U+2028 in a workflow" "t.yml" '      - run: echo a # c\xe2\x80\xa8\n'
-refused "W2 U+2029 in a workflow" "t.yml" '      - run: echo a # c\xe2\x80\xa9\n'
-refused "W2 U+0085 in a workflow" "t.yml" '      - run: echo a # c\xc2\x85\n'
+refused "W2 U+2028 in a workflow" "U+2028" '      - run: echo a # c\xe2\x80\xa8\n'
+refused "W2 U+2029 in a workflow" "U+2029" '      - run: echo a # c\xe2\x80\xa9\n'
+refused "W2 U+0085 in a workflow" "U+0085" '      - run: echo a # c\xc2\x85\n'
 # W3: a line that reads as a uses: key but that no parsed uses value accounts for is refused.
 refused "W3 unaccounted uses: line inside a block scalar" "evil/act@main" \
   '      - run: |\n          echo a\n          uses: evil/act@main\n'
+
+# Round 5. X1: a YAML tag glued to a comma ("!!str,?uses") is scanned differently by a regex than by PyYAML.
+fails  "X1 tag then comma then ?uses in a flow mapping" "evil/act@main" '- {name: !!str,?uses: evil/act@main}'
+fails  "X1 tag then comma then ?uses in a flow sequence" "evil/act@main" '- [!,?uses: evil/act@main]'
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps: [!!str,?uses: evil/act@main]\n' > "$D/.github/workflows/t.yml"
+run "$D"
+if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF 'evil/act@main'; then ok "X1 steps as a flow sequence with tag,?uses: refused, output names evil/act@main"
+else bad "X1 flow-sequence steps: wanted non-zero naming evil/act@main; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+# X2: any YAML tag in a workflow is refused, and the message names the tag rule.
+refused "X2 !!str tag" "tag" '      - run: !!str x\n'
+refused "X2 local !foo tag" "tag" '      - run: !foo x\n'
+# X3: a sibling re.py beside the helper must not shadow the stdlib (tested on a copy of the guard).
+n=$((n+1)); G="$tmp/guardcopy$n"; mkdir -p "$G"
+cp "$here/check-actions-pinned.sh" "$here/check_actions_pinned.py" "$G/"
+printf 'import sys\nsys.exit(0)\n' > "$G/re.py"
+wf "- uses: evil/act@main"
+OUT="$("$G/check-actions-pinned.sh" "$D" 2>&1)"; RC=$?
+if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qF 'evil/act@main'; then ok "X3 sibling re.py does not shadow the stdlib: unpinned use still reported"
+else bad "X3 sibling re.py shadowed an import; wanted exit 1 naming evil/act@main; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 
 # W4 is the "not parseable" needle above. W5: without PyYAML the guard exits 2 with its install message.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/stub$n"
