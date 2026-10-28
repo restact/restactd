@@ -321,7 +321,21 @@ fn event_bytes(ev: &Event) -> usize {
         .as_ref()
         .map(|m| m.iter().map(|(k, v)| k.len() + v.len() + EVENT_OVERHEAD).sum::<usize>())
         .unwrap_or(0);
-    EVENT_OVERHEAD + ev.data.len() + ev.name.len() + ev.topic.len() + snapshot
+    event_charge(&ev.topic, &ev.name, &ev.data) + snapshot
+}
+
+/// The charge of an event without a delete snapshot (the snapshot is never persisted): what the durable
+/// PostgreSQL log counts against its byte bound, so one figure bounds the ring and the log.
+pub(crate) fn event_charge(topic: &str, name: &str, data: &str) -> usize {
+    EVENT_OVERHEAD + data.len() + name.len() + topic.len()
+}
+
+/// SHA-256 of the topic's UTF-8 bytes: the fixed-width key of a topic's prune mark in the PostgreSQL event
+/// log. The migration computes the same in SQL (`sha256(convert_to(topic, 'UTF8'))`).
+#[cfg(any(feature = "postgres", test))]
+pub(crate) fn topic_key(topic: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(topic.as_bytes()).into()
 }
 
 /// The longest topic a verb may publish to.
@@ -827,6 +841,28 @@ impl EventBus {
     /// subscription-delivery loop (ADR-0045).
     pub fn tap_subscribe(&self) -> broadcast::Receiver<Event> {
         self.tap.subscribe()
+    }
+
+    /// Tell every live subscriber, and the global tap, that up to `missed` events never reached this
+    /// node: a lagging node whose catch-up found the shared log trimmed past its cursor. The frame is a
+    /// `gap` event with seq 0 (it is not part of any topic's history, so it is never retained and
+    /// carries no SSE id). PostgreSQL-only (the only caller is the LISTEN loop).
+    #[cfg(feature = "postgres")]
+    pub fn signal_gap(&self, missed: u64) {
+        let data = with_host_publisher(serde_json::json!({ "missed": missed })).to_string();
+        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), ..Default::default() };
+        {
+            let rings = self.topics.lock_safe();
+            for (topic, t) in rings.map.iter() {
+                for tx in [t.tx.as_ref(), t.subtree_tx.as_ref()].into_iter().flatten() {
+                    if tx.receiver_count() > 0 {
+                        let _ = tx.send(gap(topic));
+                    }
+                }
+            }
+        }
+        // The tap carries an empty topic, which no subscription matches.
+        let _ = self.tap.send(gap(""));
     }
 
     /// Subscribe to `topic`'s DESCENDANT events (ADR-0083 half 2, `?scope=subtree`):
@@ -1517,5 +1553,25 @@ mod tests {
         drop(outer);
         let _again = InvocationEventScope::enter();
         charge_invocation_event("t", "n", &"x".repeat(ring_max_bytes() / 2)).expect("a fresh outer scope starts at zero");
+    }
+
+    /// restact#669: the durable log's charge is the ring's charge without a delete snapshot, so one
+    /// figure bounds both. Kills a charge that drifts from `event_bytes` (a different overhead, a missed field).
+    #[test]
+    fn event_charge_equals_event_bytes_without_a_snapshot() {
+        for (t, n, d) in [("", "", ""), ("a/b", "onChange", "{}"), ("h\u{e9}llo/\u{65e5}\u{672c}", "n", "x\u{1f600}yz")] {
+            let ev = Event { topic: t.into(), name: n.into(), data: d.into(), ..Default::default() };
+            assert_eq!(event_charge(t, n, d), event_bytes(&ev), "{t:?} {n:?} {d:?}");
+        }
+        assert_eq!(event_charge("ab", "c", "def"), 64 + 2 + 1 + 3);
+    }
+
+    /// restact#669: the prune-mark key is the SHA-256 of the topic's UTF-8 bytes (the migration computes the
+    /// same in SQL; a PG test pins that).
+    #[test]
+    fn topic_key_is_sha256_of_the_topic() {
+        let hex = |k: [u8; 32]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(topic_key("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(topic_key("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

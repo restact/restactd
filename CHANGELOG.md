@@ -30,6 +30,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The PostgreSQL event log is bounded at every insert: `RESTACT_PG_EVENT_LOG_MAX_BYTES` (default 64 MiB) and a now-hard `RESTACT_PG_EVENT_LOG_CAP` both hold, the oldest events go first, and boot refuses a junk, zero or too-small value naming the variable (migration `0010_event_log_bounds.sql`). A resume past trimmed events, a node catching up below the trim point, a failed replay query or a reset gets a `gap` event (`missed` is omitted when the count is unknown), and event sequence numbers commit in order so delivery never skips a late commit (#669).
 - `restact-sdk` generates its bindings in `build.rs` on wit-bindgen 0.63 instead of `generate!` on a pinned 0.44; the built components' imports and exports are unchanged (#233).
 - Operator log escaping treats Unicode format characters (bidi controls, zero-width characters, the soft hyphen) like control characters, so they cannot reorder or hide text in a log viewer (#674).
 - `Executor::object_put_blob` and `RouteExecutor::object_put_blob` (a custom route's `rc.exec`) refuse a blob with `invalid-input` unless a non-empty content type is exactly one media type (an empty one is stored as `application/octet-stream`), the same test the data plane applies (#673).

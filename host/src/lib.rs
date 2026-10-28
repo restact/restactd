@@ -3909,8 +3909,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 }
 
 /// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+/// An unknown count (`u64::MAX`, a failed replay read) leaves `missed` out: it is optional, and the
+/// value is past what most clients can hold exactly.
 fn gap_data(missed: u64) -> String {
-    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+    let payload = if missed == u64::MAX { serde_json::json!({}) } else { serde_json::json!({ "missed": missed }) };
+    crate::events::with_host_publisher(payload).to_string()
 }
 
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
@@ -3939,6 +3942,11 @@ fn event_to_sse(
             ev.seq
         );
         return None;
+    }
+    // A `gap` the bus signals itself (seq 0) is no part of the topic's history, so it carries no id and
+    // leaves the client's resume cursor where it was.
+    if ev.name == "gap" && ev.seq == 0 {
+        return event_to_sse_no_id(ev);
     }
     let data = if ev.data.is_empty() {
         "{}".to_string()
@@ -4003,6 +4011,38 @@ mod event_to_sse_frame_tests {
             .await
             .unwrap()
             .to_vec()
+    }
+
+    /// restact#669: the gap the bus signals itself (seq 0) is no part of any topic's history, so its frame
+    /// carries NO `id:`. An `id: 0` would make the client reconnect with `Last-Event-ID: 0`, which means
+    /// "no cursor", i.e. silence. A real event still carries its id (the control).
+    #[tokio::test]
+    async fn the_bus_signalled_gap_frame_carries_no_id() {
+        let gap = crate::events::Event {
+            seq: 0,
+            topic: "room/1".to_string(),
+            name: "gap".to_string(),
+            data: r#"{"missed":3}"#.to_string(),
+            ..Default::default()
+        };
+        let bytes = wire_bytes(gap).await;
+        let frame = String::from_utf8_lossy(&bytes);
+        assert!(frame.contains("event: gap"), "{frame:?}");
+        assert!(!frame.contains("id:"), "a seq-0 gap must not set the client's Last-Event-ID: {frame:?}");
+        let real = crate::events::Event { seq: 7, topic: "room/1".into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let frame = String::from_utf8_lossy(&wire_bytes(real).await).to_string();
+        assert!(frame.contains("id: 7"), "control: an ordinary event carries its id: {frame:?}");
+    }
+
+    /// restact#669: a gap whose count is unknown (`u64::MAX`, a failed replay read) omits `missed` rather than
+    /// print 18446744073709551615, which is past 2^53 and so not a number most clients can hold. A known count
+    /// is carried as before.
+    #[test]
+    fn the_gap_data_omits_missed_when_it_is_unknown() {
+        let unknown: serde_json::Value = serde_json::from_str(&gap_data(u64::MAX)).expect("json");
+        assert!(unknown.get("missed").is_none(), "{unknown}");
+        let known: serde_json::Value = serde_json::from_str(&gap_data(3)).expect("json");
+        assert_eq!(known["missed"], 3);
     }
 
     /// The defect this pins: `event.publish(topic, "onChange", "")` (empty data —
@@ -4140,6 +4180,8 @@ fn sse_subscribe(
     let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
     let sse_admits = move |ev: &crate::events::Event| -> bool {
         gate_host_topic
+            // The gap the bus signals itself says nothing about any object, so no read gate applies.
+            || (ev.name == "gap" && ev.seq == 0)
             || matches!(
                 crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
                 Ok(()) | Err("no-pre-delete-snapshot")
@@ -4210,8 +4252,8 @@ fn sse_subscribe(
                             // (`ev.topic`), never against the subscribed anchor —
                             // subscribe authority on `topic` does not imply read
                             // authority on everything under it.
-                            let allowed =
-                                crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
+                            let allowed = (ev.name == "gap" && ev.seq == 0)
+                                || crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
                                 event_to_sse_no_id(ev)
                             } else {

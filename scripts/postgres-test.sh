@@ -157,7 +157,9 @@ say "Database: $RESTACT_DATABASE_URL"
 truncate_all() {
   [ -n "$PG_CONTAINER" ] || return 0
   docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
-    "TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, subscription_fires;" >/dev/null 2>&1
+    "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
+     TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_fires; \
+     UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
 }
 
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
@@ -821,32 +823,50 @@ done
   || bad "admin reset: code=$rcode (want 200) gone=$rgone"
 
 # ============================================================================
-# Phase K: the background prune fires + bounds the unbounded tables (review E; pg::prune).
-# Default interval is 300s, so it never runs in a short suite. With a 1s interval + a tiny
-# event_log cap, a few writes overflow the cap and a prune tick trims event_log to the
-# most-recent N — observable as a SHORTER SSE replay backlog.
-say "Phase K: background prune bounds the event_log (pg::prune, EVENT_LOG_CAP)"
+# Phase K: the event_log is bounded on insert (restact#669), with per-topic prune marks.
+# No prune tick is involved: the bound holds the instant a publish commits.
+say "Phase K: the event_log is bounded on insert (EVENT_LOG_CAP, EVENT_LOG_MAX_BYTES, per-topic marks)"
 truncate_all
-start_two RESTACT_PG_PRUNE_INTERVAL_SECS=1 RESTACT_PG_EVENT_LOG_CAP=3 RESTACT_PG_RETENTION_SECS=1 || exit 2
-# 6 writes to one object → 6 events (1 onCreate + 5 onChange), over the cap of 3.
+start_two RESTACT_PG_EVENT_LOG_CAP=3 || exit 2
+# 6 writes to one object -> 6 events (1 onCreate + 5 onChange), over the cap of 3.
 for i in 1 2 3 4 5 6; do
   curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
-    -d "{\"n\":\"$i\"}" "$A/v1/pruned/1" -o /dev/null
+    -d "{\"n\":\"$i\"}" "$A/v1/kpr$$/1" -o /dev/null
 done
-# A prune tick (interval 1s) trims event_log to the most-recent cap; observe it as the replay
-# backlog shrinking. Each attempt is a short capture of B's replay (the replay arrives on connect).
+# B replays exactly the newest 3 at once: no waiting for a tick (the default interval is 300 s).
 PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"
-pev=0
-for _ in $(seq 1 $((POLL_CAP / 2))); do
-  : > "$PF"
-  ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/pruned/1" > "$PF" ) &
-  pp=$!; wait "$pp" 2>/dev/null
-  pev=$(grep -ac '^event:' "$PF")
-  [ "$pev" -ge 1 ] && [ "$pev" -le 4 ] && break
+sse_events() { : > "$PF"; ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" ${2:+-H "Last-Event-ID: $2"} "$B/v1/$1" > "$PF" ) & wait $! 2>/dev/null; }
+sse_events kpr$$/1
+pev=$(grep -ac '^event:' "$PF")
+[ "$pev" = 3 ] \
+  && ok "the cap bounded the event_log on insert: B replays exactly $pev events (cap 3) with no prune tick" \
+  || bad "bounded log: replay returned $pev events (want exactly 3)"
+# A quiet topic whose own event was trimmed. Its cursor at that event gets no gap; one below it gets a gap of 1.
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"q":"1"}' "$A/v1/kq$$/1" -o /dev/null
+sse_events kq$$/1
+QID=$(sed -n 's/^id: *//p' "$PF" | head -1)
+for i in 1 2 3 4 5; do   # push the quiet topic's event out of the 3-row log
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d "{\"n\":\"$i\"}" "$A/v1/kpr$$/1" -o /dev/null
 done
-{ [ "$pev" -ge 1 ] && [ "$pev" -le 4 ]; } \
-  && ok "prune bounded the event_log: B replays $pev event(s) (cap 3), not all 6 (pg::prune ran)" \
-  || bad "prune: replay returned $pev events (want 1..4; 6 = prune never ran)"
+if [ -z "$QID" ]; then bad "quiet topic: no event id captured (the intercept did not fire; stream: $(head -c 200 "$PF" | tr "\n" " "))"; else
+  sse_events kq$$/1 "$QID"
+  g=$(grep -ac '^event: gap' "$PF")
+  [ "$g" = 0 ] && ok "a resume at the quiet topic's own trimmed event gets no gap" || bad "quiet topic resume at its own event got $g gap frame(s) (want 0)"
+  sse_events kq$$/1 "$((QID - 1))"
+  g=$(grep -ac '^event: gap' "$PF"); m=$(grep -a -A1 '^event: gap' "$PF" | grep -aoE '"missed": *[0-9]+' | grep -oE '[0-9]+' | head -1)
+  { [ "$g" = 1 ] && [ "$m" = 1 ]; } && ok "a cursor one below the trimmed event gets a gap with missed 1" || bad "cursor below the mark: $g gap frame(s), missed='$m' (want 1, 1)"
+fi
+# The host refuses to start on a bad bound and names the variable.
+for kv in RESTACT_PG_EVENT_LOG_MAX_BYTES=1000 RESTACT_PG_EVENT_LOG_CAP=0; do
+  stop_hosts; ports_free
+  RESTACT_BIND="$A" env "$kv" RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd >"$LOGA" 2>&1 &
+  hp=$!; PG_PIDS+=("$hp")
+  rc=""; for _ in $(seq 1 100); do kill -0 "$hp" 2>/dev/null || { wait "$hp"; rc=$?; break; }; sleep 0.1; done
+  if [ -z "$rc" ]; then bad "$kv: the host kept running"; stop_hosts
+  elif [ "$rc" != 0 ] && grep -aq "${kv%%=*}" "$LOGA"; then ok "$kv refused at boot (exit $rc, the message names the variable)"
+  else bad "$kv: exit $rc, log: $(head -c 200 "$LOGA" | tr '\n' ' ')"; fi
+done
 
 # ============================================================================
 say "Phase L: ordered/predicate/keyset query over PG (PgStore::query SQL override; ADR-0053)"

@@ -678,7 +678,10 @@ jobs:
         # URL and fail under REQUIRE_PG.
         # `link_at_deploy` runs the deploy-time link checks on the PostgreSQL store too (restact#625).
         # `object_count_tests` runs the per-owner object-count cap over the host's write sites on PostgreSQL too (restact#391).
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests
+        # `pg::events::tests::pg_` is the shared event log's byte/row bound, prune marks, in-order
+        # commit and gap tests, and `gap_669` the SSE gap delivery tests; without the URL they SKIP
+        # (restact#669).
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component

@@ -74,6 +74,10 @@ jobs:
     # Job-level permissions replace the top-level block, so contents: read is repeated. pages: read
     # is what actions/configure-pages needs to look up the Pages configuration.
     permissions: { contents: read, pages: read }
+    # graft's opt-out usage telemetry already stays off under CI/GITHUB_ACTIONS; this is the second
+    # switch it honours, kept on the whole job so a future step can't miss it.
+    env:
+      DO_NOT_TRACK: "1"
     steps:
       - uses: actions/checkout@v7
       # pnpm before setup-node: `cache: pnpm` shells out to `pnpm store path`. No `version:`; the
