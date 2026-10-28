@@ -1130,7 +1130,7 @@ mod tests {
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
-            // monty 1.1.0 implements eval/exec inside the VM (below), but what they
+            // monty 1.4.0 implements eval/exec inside the VM (below), but what they
             // compile gets no more reach than the script itself.
             "return eval(\"open('/etc/passwd')\")",
             "exec('import time')\n    return str(time.time())",
@@ -1149,7 +1149,7 @@ mod tests {
             assert_eq!(e.code, "script-error", "{body}: {e:?}");
             assert!(e.message.contains("Error") || e.message.contains("unsupported"), "{body}: not a refusal: {e:?}");
         }
-        // monty 1.1.0 runs eval()/exec() in the same VM, under the same limits and the
+        // monty 1.4.0 runs eval()/exec() in the same VM, under the same limits and the
         // same name resolution: a snippet resolves exactly the names the script can.
         assert_eq!(run(b"def invoke(i):\n    return str(eval('1+2'))\n", b"").unwrap(), b"3");
         let e = run(b"def invoke(i):\n    return eval('not_a_name')\n", b"").expect_err("undefined");
@@ -1562,8 +1562,8 @@ mod tests {
     /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
     /// or `SyntaxError`), not overflow the native stack in the parser.
     #[test]
-    #[ignore = "monty 1.1.0 defect, restact#454"]
-    // Root cause: monty 1.1.0 does not bound left-leaning binary chains, so dropping the deep AST overflows the native stack.
+    #[ignore = "first seen on monty 1.1.0 (restact#454); not re-run on 1.4.0 because the run aborts with a stack overflow"]
+    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
         let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
         assert_eq!(String::from_utf8(small).unwrap(), "2");
@@ -1574,5 +1574,15 @@ mod tests {
             ["RecursionError", "MemoryError", "SyntaxError"].iter().any(|k| msg.contains(k)),
             "wanted a RecursionError, MemoryError or SyntaxError, got: {msg}"
         );
+    }
+
+    /// A script may define its own dataclass with `field(default=...)` and
+    /// `field(default_factory=list)`; each instance gets its own factory-made list.
+    #[test]
+    fn dataclass_field_default_and_default_factory_work() {
+        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
+        assert_eq!(run(d, b"").unwrap(), b"5");
+        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
+        assert_eq!(run(f, b"").unwrap(), b"[][1]");
     }
 }

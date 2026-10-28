@@ -410,6 +410,7 @@ sandbox_matrix() {
     out="$(curl -gs -w '\n%{http_code}' -X POST --data x "$B/v1/sbx:r$i")"; c="${out##*$'\n'}"
     [ "$c" = 422 ] && ok "[$p] sbx:r$i is the script-error status (HTTP 422)" || bad "[$p] sbx:r$i wanted 422, got HTTP $c: '$out'"
     case "$out" in *root:*) bad "[$p] sbx:r$i leaked the host's /etc/passwd: '$out'";; *) ok "[$p] sbx:r$i body carries no passwd content";; esac
+    case "$i" in 1|2) case "$out" in *"unsupported operation"*) ok "[$p] sbx:r$i body carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in the body, got '$out'";; esac;; esac
     case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
   done
   # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
