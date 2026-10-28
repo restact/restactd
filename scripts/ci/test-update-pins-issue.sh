@@ -92,4 +92,29 @@ go OPEN 0 "BEHIND pnpm 12.11.2 -> 12.14.0
 printf '%s\n' "$LOG" | grep -q '^issue create' && ok "BEHIND, no issue: one is created" || bad "BEHIND with no issue must create it; log: $LOG"
 unset GH_NO_ISSUE
 
+# An incomplete check on a CLOSED tracking issue: reopen it, say so in the body, and exit non-zero so the
+# nightly run goes red instead of looking clean.
+go CLOSED 0 "SKIPPED cargo-deny registry unreachable
+"
+{ edited && printf '%s\n' "$LOG" | grep -q '^issue list'; } && ok "intercept: SKIPPED on a closed issue drove the stub gh (list + edit seen)" || bad "intercept: no list/edit recorded; log: $LOG"
+reopened && ok "SKIPPED on a closed issue: reopened" || bad "closed issue with a SKIPPED line must be reopened; log: $LOG"
+printf '%s' "$BODY" | grep -qi 'incomplete' && ok "SKIPPED on a closed issue: body says the check was incomplete" || bad "body lacks 'incomplete': $BODY"
+[ "$RC" -ne 0 ] && ok "SKIPPED on a closed issue: exits non-zero (rc=$RC)" || bad "incomplete check must exit non-zero; rc=$RC"
+
+go CLOSED 1 ""
+reopened && ok "producer exit 1 on a closed issue: reopened" || bad "closed issue with a failed producer must be reopened; log: $LOG"
+printf '%s' "$BODY" | grep -qi 'incomplete' && ok "producer exit 1 on a closed issue: body says the check was incomplete" || bad "body lacks 'incomplete': $BODY"
+[ "$RC" -ne 0 ] && ok "producer exit 1 on a closed issue: exits non-zero (rc=$RC)" || bad "failed producer must exit non-zero; rc=$RC"
+
+# Controls: a complete check stays green and does not reopen.
+go CLOSED 0 ""
+{ ! reopened && [ "$RC" -eq 0 ]; } && ok "control: complete empty report on a closed issue: not reopened, exit 0" || bad "complete clean report on a closed issue mishandled; rc=$RC log: $LOG"
+go OPEN 0 "BEHIND pnpm 12.11.2 -> 12.14.0
+"
+[ "$RC" -eq 0 ] && ok "control: a complete BEHIND report exits 0 (only an incomplete check goes red)" || bad "complete BEHIND report must exit 0; rc=$RC"
+
+# The lookup finds the issue by its bot author, so a look-alike issue by someone else is never edited.
+go OPEN 0 ""
+printf '%s\n' "$LOG" | grep '^issue list' | grep -qE -- '--author[ =]app/github-actions' && ok "issue lookup is restricted to --author app/github-actions" || bad "lookup argv lacks --author app/github-actions; log: $LOG"
+
 exit "$fail"

@@ -56,6 +56,12 @@ fails  "mixed: one good, one bad"        "actions/checkout@v7"        "- uses: t
 fails  "docker digest only inside a comment"   "docker://alpine:3"    "- uses: docker://alpine:3 # @sha256:$(printf 'a%.0s' $(seq 64))"
 fails  "flow mapping, tag ref"                 "x/y@v4"                "- { uses: x/y@v4 }"
 
+# Only the FIRST uses: on a line is the use; a later "uses:" in a trailing comment or a string value must
+# not stand in for the real ref.
+fails  "uses: repeated in the trailing comment" "evil/act@main" "- uses: evil/act@main # uses: actions/checkout@$SHA # v7.0.1"
+fails  "flow mapping, uses: inside a name string" "evil/act@main" "- { uses: evil/act@main, name: \"x uses: a/b@$SHA # v1\" }"
+passes "control: pinned use, ordinary comment after the version" "- uses: actions/checkout@$SHA # v7.0.1 (see the uses docs)"
+
 # A composite action file is scanned too.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/actions/x"
 printf 'name: x\nruns:\n  using: composite\n  steps:\n    - uses: actions/setup-node@v7\n' > "$D/.github/actions/x/action.yml"

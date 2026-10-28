@@ -84,6 +84,16 @@ docker_ pass "COPY --from= a stage index"                ""                 "$(p
 compose_ fail "compose image \${X:-default}, floating"   "postgres:16"      'image: ${X:-postgres:16}'
 compose_ pass "compose image \${X:-default}, pinned"     ""                 "image: \${X:-postgres:16@$DG}"
 
+# Indirection shapes the first pass missed: partial interpolation, several names on one ARG, quoted defaults.
+docker_ fail "FROM rust:\${V} with a floating ARG default"    "rust:1-bookworm"  "$(printf 'ARG V=1-bookworm\nFROM rust:${V} AS builder')"
+docker_ pass "FROM rust:\${V}@digest with a pinned-tag default" ""               "$(printf 'ARG V=1.99.1-bookworm\nFROM rust:${V}@%s AS builder' "$DG")"
+docker_ fail "multi-name ARG, floating image default"         "debian:12"        "$(printf 'ARG A=1 C=debian:12\nFROM ${C}')"
+docker_ pass "multi-name ARG, pinned image default"           ""                 "$(printf 'ARG A=1 C=debian:12@%s\nFROM ${C}' "$DG")"
+compose_ fail "compose image double-quoted \${X:-default}, floating" "postgres:17" 'image: "${X:-postgres:17}"'
+compose_ fail "compose image single-quoted \${X:-default}, floating" "redis:7"     "image: '\${X:-redis:7}'"
+compose_ pass "compose image double-quoted \${X:-default}, pinned"   ""            "image: \"\${X:-postgres:17@$DG}\""
+compose_ pass "compose image single-quoted \${X:-default}, pinned"   ""            "image: '\${X:-redis:7@$DG}'"
+
 # Workflows and composite actions: container:, run: lines, action.yml, and the test-* exemption.
 wf_() { # want label needle workflow-body
   mk; mkdir -p "$D/.github/workflows"; printf '%s\n' "$4" > "$D/.github/workflows/ci.yml"; run "$D"; verdict "$1" "$2" "$3"; }
