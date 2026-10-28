@@ -146,7 +146,8 @@ against a locally built host (`make plugins-e2e`):
   `./plugins/tools/sync-vendored.sh --update-lock`. The lock keeps one stanza per
   source, so re-blessing different docs on two branches merges cleanly.
 - `make plugins-e2e` — boots a host (auth on, strict binding) and drives the
-  client plugin's scripts through discover → verify → mint → deploy → invoke,
+  client plugin's commands (`restact discover`, `restactd token mint`,
+  `restact deploy`, `restact call`) through discover → verify → mint → deploy → invoke,
   including the negative paths, plus (M5) builds `restact` and drives the
   bootstrap script (via `RESTACT_MCP_BOOTSTRAP_BIN`, no network download) as an
   MCP client over stdio — asserting a deployed verb shows up in `tools/list`,

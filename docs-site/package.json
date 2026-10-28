@@ -8,11 +8,11 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "astro dev",
-    "start": "astro dev",
-    "build": "astro build",
-    "preview": "astro preview",
-    "astro": "astro",
+    "dev": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
+    "start": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
+    "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
+    "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview",
+    "astro": "ASTRO_TELEMETRY_DISABLED=1 astro",
     "sync": "node scripts/sync-content.mjs",
     "test": "node --test scripts/*.test.mjs && node scripts/check-images.selftest.mjs && node scripts/check-no-innerhtml.selftest.mjs && node scripts/check-docs-anchors.selftest.mjs && node scripts/rehype-base-links.selftest.mjs && node scripts/diagram-files.selftest.mjs",
     "check:leaks": "node scripts/check-public-leaks.mjs",

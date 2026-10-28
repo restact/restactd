@@ -186,11 +186,12 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Resolve a route to its verb kind on the given host — `invoke_verb`'s kind
-    /// lookup (M8). The rules (exact match first, then the wildcard template the host's
-    /// leftmost-literal precedence picks) live in [`restact::route::kind_for_route`].
-    pub fn kind_for_route(&self, host: usize, route: &str) -> Option<VerbKind> {
-        restact::route::kind_for_route(self.by_name.values(), host, route)
+    /// Resolve a route to its verb kind on the given host, `invoke_verb`'s kind lookup (M8). The
+    /// rules (exact match first, then the wildcard template the host's leftmost-literal
+    /// precedence picks) live in [`restact::route::resolve_route_kind`], which tells "no such
+    /// route" from "entries that disagree on kind" (restact#630).
+    pub fn resolve_route_kind(&self, host: usize, route: &str) -> restact::route::RouteKind {
+        restact::route::resolve_route_kind(self.by_name.values(), host, route)
     }
 }
 
@@ -205,7 +206,7 @@ pub(crate) fn route_is_templated(route: &str) -> bool {
 }
 
 /// The dynamic-tool half of restact#78 (the `invoke_verb` half — `Catalog::
-/// kind_for_route` becoming template-aware — landed in the sibling fix, PR #79):
+/// resolve_route_kind` becoming template-aware — landed in the sibling fix, PR #79):
 /// substitute a caller-supplied [`PATH_PARAM_ARG_NAME`] into `template_route`'s
 /// wildcard object segments to produce the concrete route to forward to the host.
 ///
@@ -337,13 +338,20 @@ fn warn_if_path_param_collision(schema: &Arc<JsonObject>, route: &str) {
         .and_then(Value::as_object)
         .is_some_and(|props| props.contains_key(PATH_PARAM_ARG_NAME));
     if collides {
-        eprintln!(
-            "restact-mcp: route '{route}''s OpenAPI-derived input schema already declares a \
-             '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
-             name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
-             consumed for routing and stripped, never reaching the verb as input"
-        );
+        eprintln!("{}", path_param_collision_message(route));
     }
+}
+
+/// The stderr line for [`warn_if_path_param_collision`].
+fn path_param_collision_message(route: &str) -> String {
+    // The route comes from discovery: clean it before it reaches the terminal.
+    let route = restact::output::sanitize_line(route);
+    format!(
+        "restact mcp: route '{route}''s OpenAPI-derived input schema already declares a \
+         '{PATH_PARAM_ARG_NAME}' property — this tool's own routing argument of the same \
+         name shadows it; any value a caller sends under '{PATH_PARAM_ARG_NAME}' is \
+         consumed for routing and stripped, never reaching the verb as input"
+    )
 }
 
 /// One configured host's current discovery, plus (M5) its OpenAPI-derived schema
@@ -597,7 +605,19 @@ pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
              host may still be working on it",
             timeout.after.as_secs()
         ),
-        None => err.to_string(),
+        None => {
+            // The wrapped causes (a refused redirect, a TLS failure) are what tell the user
+            // what to change; the top-level reqwest message alone does not.
+            let mut text = err.to_string();
+            for cause in err.chain().skip(1) {
+                let c = cause.to_string();
+                if !text.contains(&c) {
+                    text.push_str(": ");
+                    text.push_str(&c);
+                }
+            }
+            text
+        }
     }
 }
 
@@ -1404,7 +1424,10 @@ fn dedupe_name(
         let candidate = append_within_cap(&base_name, &format!("_{suffix}"));
         if used_names.insert(candidate.clone()) {
             eprintln!(
-                "restact-mcp: tool name collision for route '{route}': '{base_name}' taken, using '{candidate}'"
+                "restact mcp: tool name collision for route '{}': '{}' taken, using '{}'",
+                restact::output::sanitize_line(route),
+                restact::output::sanitize_line(&base_name),
+                restact::output::sanitize_line(&candidate)
             );
             return candidate;
         }
@@ -1476,6 +1499,16 @@ fn permissive_schema() -> Arc<JsonObject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use restact::route::RouteKind;
+
+    /// A route comes from discovery, so its text must not reach the terminal raw (ESC, a newline
+    /// that starts a forged `restact mcp:` line).
+    #[test]
+    fn the_path_param_collision_warning_cleans_a_hostile_route() {
+        let msg = path_param_collision_message("x:y\u{1b}[31m\nrestact mcp: FORGED ROUTE");
+        assert!(!msg.contains('\u{1b}'), "{msg:?}");
+        assert!(!msg.contains('\n'), "{msg:?}");
+    }
 
     /// A deadline overrun names the variable that sets it; any other error is its own text.
     #[test]
@@ -1554,16 +1587,16 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
-    // --- kind_for_route: template-aware resolution (fix for T21.47) -------------------
+    // --- resolve_route_kind: template-aware resolution (fix for T21.47) -------------------
 
     #[test]
-    fn kind_for_route_exact_match_still_resolves() {
+    fn resolve_route_kind_exact_match_still_resolves() {
         let doc = doc_with_routes(&[("demo:shout", VerbKind::Function)]);
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
         assert_eq!(
-            catalog.kind_for_route(0, "demo:shout"),
-            Some(VerbKind::Function)
+            catalog.resolve_route_kind(0, "demo:shout"),
+            RouteKind::Kind(VerbKind::Function)
         );
     }
 
@@ -1572,38 +1605,38 @@ mod tests {
     /// (`ws/m11fixture:rowCreate`) — that must resolve without the caller ever spelling
     /// out the literal template.
     #[test]
-    fn kind_for_route_matches_a_concrete_route_against_a_wildcard_template() {
+    fn resolve_route_kind_matches_a_concrete_route_against_a_wildcard_template() {
         let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
         assert_eq!(
-            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
-            Some(VerbKind::Action)
+            catalog.resolve_route_kind(0, "ws/m11fixture:rowCreate"),
+            RouteKind::Kind(VerbKind::Action)
         );
     }
 
     #[test]
-    fn kind_for_route_no_match_is_none_on_verb_tail_or_segment_count_mismatch() {
+    fn resolve_route_kind_no_match_is_none_on_verb_tail_or_segment_count_mismatch() {
         let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
         // Different verb tail.
-        assert_eq!(catalog.kind_for_route(0, "ws/m11fixture:rowDelete"), None);
+        assert_eq!(catalog.resolve_route_kind(0, "ws/m11fixture:rowDelete"), RouteKind::NoMatch);
         // Different segment count.
         assert_eq!(
-            catalog.kind_for_route(0, "ws/m11fixture/extra:rowCreate"),
-            None
+            catalog.resolve_route_kind(0, "ws/m11fixture/extra:rowCreate"),
+            RouteKind::NoMatch
         );
     }
 
     /// An unbound route (`:verb`) must never match a bound template — zero segments is
     /// not a valid instantiation of a one-`{param}`-segment template.
     #[test]
-    fn kind_for_route_does_not_match_an_unbound_route_against_a_bound_template() {
+    fn resolve_route_kind_does_not_match_an_unbound_route_against_a_bound_template() {
         let doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
-        assert_eq!(catalog.kind_for_route(0, ":rowCreate"), None);
+        assert_eq!(catalog.resolve_route_kind(0, ":rowCreate"), RouteKind::NoMatch);
     }
 
     /// A concrete entry discovery ALSO happens to advertise directly wins over any
@@ -1611,7 +1644,7 @@ mod tests {
     /// "wrong" kind here so the assertion proves which one actually won, not just that
     /// something resolved.
     #[test]
-    fn kind_for_route_prefers_an_exact_entry_over_a_template_match_on_a_tie() {
+    fn resolve_route_kind_prefers_an_exact_entry_over_a_template_match_on_a_tie() {
         let doc = doc_with_routes(&[
             ("ws/{id}:rowCreate", VerbKind::Action),
             ("ws/m11fixture:rowCreate", VerbKind::Function),
@@ -1619,8 +1652,8 @@ mod tests {
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
         assert_eq!(
-            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
-            Some(VerbKind::Function)
+            catalog.resolve_route_kind(0, "ws/m11fixture:rowCreate"),
+            RouteKind::Kind(VerbKind::Function)
         );
     }
 
@@ -1629,14 +1662,14 @@ mod tests {
     /// route resolves anyway — only the HTTP method matters here, and the concrete
     /// route (not either template's spelling) is what actually gets forwarded.
     #[test]
-    fn kind_for_route_resolves_when_multiple_matching_templates_agree_on_kind() {
+    fn resolve_route_kind_resolves_when_multiple_matching_templates_agree_on_kind() {
         let doc = doc_with_routes(&[
             ("{a}/y:go", VerbKind::Action),
             ("x/{b}:go", VerbKind::Action),
         ]);
         let docs = vec![hd(0, "default", &doc)];
         let catalog = build_catalog(&docs, false, true, true);
-        assert_eq!(catalog.kind_for_route(0, "x/y:go"), Some(VerbKind::Action));
+        assert_eq!(catalog.resolve_route_kind(0, "x/y:go"), RouteKind::Kind(VerbKind::Action));
     }
 
     /// Two templates that both match one concrete route and disagree on kind are not
@@ -1644,7 +1677,7 @@ mod tests {
     /// the first segment where one has a literal and the other a placeholder the literal wins.
     /// `x/{b}:go` wins over `{a}/y:go` for `x/y:go`, whichever order discovery lists them in.
     #[test]
-    fn kind_for_route_follows_the_leftmost_literal_when_templates_disagree_on_kind() {
+    fn resolve_route_kind_follows_the_leftmost_literal_when_templates_disagree_on_kind() {
         for flip in [false, true] {
             let mut routes = [
                 ("{a}/y:go", VerbKind::Function),
@@ -1657,8 +1690,8 @@ mod tests {
             let docs = vec![hd(0, "default", &doc)];
             let catalog = build_catalog(&docs, false, true, true);
             assert_eq!(
-                catalog.kind_for_route(0, "x/y:go"),
-                Some(VerbKind::Action),
+                catalog.resolve_route_kind(0, "x/y:go"),
+                RouteKind::Kind(VerbKind::Action),
                 "the template with the earlier literal decides (listed flipped: {flip})"
             );
         }
@@ -1667,7 +1700,7 @@ mod tests {
     /// A literal further right never outranks an earlier one, however many literals the
     /// other template has: `a/b/{p}/{q}:go` beats `a/{p}/c/d:go` for `a/b/c/d:go`.
     #[test]
-    fn kind_for_route_an_earlier_literal_beats_more_literals_further_right() {
+    fn resolve_route_kind_an_earlier_literal_beats_more_literals_further_right() {
         for flip in [false, true] {
             let mut routes = [
                 ("a/b/{p}/{q}:go", VerbKind::Function),
@@ -1680,24 +1713,24 @@ mod tests {
             let docs = vec![hd(0, "default", &doc)];
             let catalog = build_catalog(&docs, false, true, true);
             assert_eq!(
-                catalog.kind_for_route(0, "a/b/c/d:go"),
-                Some(VerbKind::Function),
+                catalog.resolve_route_kind(0, "a/b/c/d:go"),
+                RouteKind::Kind(VerbKind::Function),
                 "listed flipped: {flip}"
             );
         }
     }
 
     #[test]
-    fn kind_for_route_is_scoped_to_the_given_host() {
+    fn resolve_route_kind_is_scoped_to_the_given_host() {
         let doc_a = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
         let doc_b = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action)]);
         let docs = vec![hd(0, "alpha", &doc_a), hd(1, "beta", &doc_b)];
         let catalog = build_catalog(&docs, true, true, true);
         assert_eq!(
-            catalog.kind_for_route(0, "ws/m11fixture:rowCreate"),
-            Some(VerbKind::Action)
+            catalog.resolve_route_kind(0, "ws/m11fixture:rowCreate"),
+            RouteKind::Kind(VerbKind::Action)
         );
-        assert_eq!(catalog.kind_for_route(7, "ws/m11fixture:rowCreate"), None);
+        assert_eq!(catalog.resolve_route_kind(7, "ws/m11fixture:rowCreate"), RouteKind::NoMatch);
     }
 
     #[test]
@@ -2983,7 +3016,7 @@ mod tests {
     }
 
     #[test]
-    fn kind_for_route_resolves_per_host_and_misses_cleanly() {
+    fn resolve_route_kind_resolves_per_host_and_misses_cleanly() {
         let routes_a: Vec<(&str, VerbKind)> = vec![("demo:shout", VerbKind::Function)];
         let routes_b: Vec<(&str, VerbKind)> = vec![("demo:shout", VerbKind::Action)];
         let doc_a = doc_with_routes(&routes_a);
@@ -2991,14 +3024,14 @@ mod tests {
         let docs = vec![hd(0, "alpha", &doc_a), hd(1, "beta", &doc_b)];
         let catalog = build_catalog(&docs, true, true, true);
         assert_eq!(
-            catalog.kind_for_route(0, "demo:shout"),
-            Some(VerbKind::Function)
+            catalog.resolve_route_kind(0, "demo:shout"),
+            RouteKind::Kind(VerbKind::Function)
         );
         assert_eq!(
-            catalog.kind_for_route(1, "demo:shout"),
-            Some(VerbKind::Action)
+            catalog.resolve_route_kind(1, "demo:shout"),
+            RouteKind::Kind(VerbKind::Action)
         );
-        assert_eq!(catalog.kind_for_route(0, "demo:missing"), None);
+        assert_eq!(catalog.resolve_route_kind(0, "demo:missing"), RouteKind::NoMatch);
     }
 
     #[test]

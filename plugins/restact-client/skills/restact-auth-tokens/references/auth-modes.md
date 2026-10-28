@@ -34,7 +34,7 @@ were going to write anyway.
 ## Getting a credential, by mode
 
 - **Your own / dev server (HS256)**: mint one yourself — you know the secret:
-  `scripts/mint-hs256-token.sh --sub alice --role admin --secret <the-secret>`
+  `RESTACT_JWT_SECRET=<the-secret> restactd token mint --sub alice --role admin`
   (or export `RESTACT_JWT_SECRET`). The secret must match the server's
   `RESTACT_JWT_SECRET` **exactly** or every token is silently rejected (`401`).
 - **OIDC server**: you cannot mint. Obtain a token from the IdP (client
