@@ -38,14 +38,14 @@ Run `cargo run -p restactd` from the repository root. The host looks for the run
 
 ### Optional pieces
 
-Without them the server still starts. It prints a `warning:` line for each example verb it cannot find, and it omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`.
+Without them the server still starts. It omits a language tier whose runner is missing: discovery does not list the language, and an upload in it returns `415`. With `RESTACT_EXAMPLES=1` it also prints a `warning:` line for each example verb it cannot find.
 
 | You want | Run | Notes |
 |---|---|---|
 | Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` 1.1.0 from crates.io, pinned to that exact version. |
-| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`. |
+| The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
-| The browser playground | `make run` | Serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
+| The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
 
 `./scripts/bootstrap.sh` installs the whole toolchain in one step: the pinned Rust, the `wasm32-wasip2` target, `wasm-tools`, `cargo-component`, `wac` and `wkg`, and the repository's git hooks. It is idempotent. You need it only if you will write Rust verbs or work on the repository; the JavaScript path above needs `cargo-component` alone.
 
@@ -86,7 +86,7 @@ Things to know about the image:
 - It persists to the `/data` volume. `make docker-run` mounts the named volume `restact-data` there, so data survives restarts.
 - It answers only to the `Host` names `localhost`, `127.0.0.1` and `[::1]` until you set `RESTACT_ALLOWED_HOSTS` to the names your clients use.
 - It has a health check that calls `/healthz` every 30 seconds.
-- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`).
+- `make docker-run` also turns on the built-in site and playground (`RESTACT_BUILTIN_SITE=1`) and the example content (`RESTACT_EXAMPLES=1`); the image itself seeds no example content.
 
 For a lighter image with no JavaScript or Python tier, use `make docker-build-core`. It builds faster and serves only compiled verbs.
 

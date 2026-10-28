@@ -90,7 +90,7 @@ commands still work:
 
 ```sh
 cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
-RESTACT_BUILTIN_SITE=1 cargo run -p restactd          # serves :8080 (site + API) — make run
+RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
