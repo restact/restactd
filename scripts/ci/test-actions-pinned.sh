@@ -103,8 +103,8 @@ run "$D"
 if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF 'evil/act@main'; then ok "X1 steps as a flow sequence with tag,?uses: refused, output names evil/act@main"
 else bad "X1 flow-sequence steps: wanted non-zero naming evil/act@main; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
 # X2: any YAML tag in a workflow is refused, and the message names the tag rule.
-refused "X2 !!str tag" "tag" '      - run: !!str x\n'
-refused "X2 local !foo tag" "tag" '      - run: !foo x\n'
+refused "X2 !!str tag" "YAML tag is refused" '      - run: !!str x\n'
+refused "X2 local !foo tag" "YAML tag is refused" '      - run: !foo x\n'
 # X3: a sibling re.py beside the helper must not shadow the stdlib (tested on a copy of the guard).
 n=$((n+1)); G="$tmp/guardcopy$n"; mkdir -p "$G"
 cp "$here/check-actions-pinned.sh" "$here/check_actions_pinned.py" "$G/"

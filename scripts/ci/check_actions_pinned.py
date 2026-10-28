@@ -13,9 +13,10 @@ import sys
 
 # -E ignores PYTHON* variables; -P (3.11+) is not used because CI's setup-python is `3.x` and
 # local Pythons may be older. So drop this script's own directory from sys.path here, before any
-# other import (stdlib included), so a sibling file such as re.py cannot shadow a module.
-_here = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
-sys.path[:] = [p for p in sys.path if __import__("os").path.abspath(p or ".") != _here]
+# other import (stdlib included), so a sibling file such as re.py cannot shadow a module. realpath
+# on both sides, because CPython builds sys.path[0] from the resolved path of a symlinked script.
+_here = __import__("os").path.dirname(__import__("os").path.realpath(__file__))
+sys.path[:] = [p for p in sys.path if __import__("os").path.realpath(p or ".") != _here]
 
 import os
 import re
