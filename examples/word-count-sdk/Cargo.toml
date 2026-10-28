@@ -3,7 +3,7 @@ name = "word-count-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 # A pure FUNCTION authored with `restact-sdk` instead of the raw `bindings`

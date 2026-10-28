@@ -3,17 +3,28 @@ name = "restact-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
-publish = false
+rust-version = "1.88"
+description = "Write REST:ACT verbs in Rust: a Verb trait, host capability wrappers and one export macro, built for wasm32-wasip2"
+repository = "https://github.com/stackumi/restactd"
+readme = "README.md"
+documentation = "https://docs.rs/restact-sdk"
+keywords = ["restact", "wasm", "wasi", "component-model", "sdk"]
+categories = ["wasm", "api-bindings", "web-programming"]
+exclude = ["abi-golden/", "target/"]
+
+[package.metadata.docs.rs]
+targets = ["wasm32-wasip2"]
+all-features = true
 
 [dependencies]
-# The 0.44 pin is LOAD-BEARING: the module-wrapped `generate!` fix for the
-# `pub_export_macro` cabi double-emit (ADR-0036) is validated against 0.44; bumping
-# requires re-checking that the export macro still compiles. `default-features =
-# false` drops the `realloc` feature — safe ONLY on wasm32-wasip2 (the target this
-# crate builds for), where the wasip2 runtime provides `cabi_realloc`; do not build
-# this crate for non-wasip2 targets without re-enabling it.
-wit-bindgen = { version = "0.44", default-features = false, features = ["macros"] }
+# The bindings are generated in build.rs (see build.rs), so only the runtime half of
+# wit-bindgen is needed here. `default-features = false` drops `macros`, `async`, `std`,
+# `bitflags` and `macro-string`, none of which the generated code uses (the WIT has no
+# `flags` types). `cabi_realloc` is linked by wit-bindgen's build script from the target.
+wit-bindgen = { version = "0.63", default-features = false }
+
+[build-dependencies]
+wit-bindgen-rust = "0.63"
 
 [features]
 default = []

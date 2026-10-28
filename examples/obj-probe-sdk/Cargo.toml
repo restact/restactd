@@ -1,0 +1,20 @@
+[package]
+name = "obj-probe-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.88"
+publish = false
+
+# Test fixture (restact#233, #497): the SDK counterpart to `examples/obj-probe`, authored with
+# `restact-sdk` on the `object` + `event` features, i.e. the `plugin-object-event` world. It
+# exercises the object, identity and event imports so the lift/lower code the bindings
+# generator emits for them is built and run, not only the `plugin` world's. Build with plain
+# `cargo build --release --target wasm32-wasip2`.
+[dependencies]
+restact-sdk = { path = "../../sdk/rust", features = ["object", "event"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]
