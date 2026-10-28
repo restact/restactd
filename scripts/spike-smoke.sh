@@ -727,7 +727,7 @@ check_body "SDK query lists a sibling"         'ops/2'   -X POST --data-binary '
 check_body "SDK caller is anonymous here"      'true'    -X POST --data-binary 'anon' "$B/v1/ops/1:probe"
 check_code "SDK publish -> 200"                200       -X POST --data-binary 'publish ops/1 pinged {"sdk":1}' "$B/v1/ops/1:probe"
 check_body "SDK publish reached the replay ring (event name)" 'event: pinged' -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
-check_body "SDK publish reached the replay ring (payload)"    '{"sdk":1}'     -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
+check_body "SDK publish reached the replay ring (payload)"    '"verb":"ops/{id}:probe"},"sdk":1}' -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
 
 say "Object policy + inheritance + accessor dispatch (ADR-0031)"
 # --- Object-level read gate via $policy (the one client-writable $-field) ------
