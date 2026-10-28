@@ -3703,7 +3703,9 @@ mod tests {
         o.grant_event = false;
         o.grant_llm = false;
         let in_dir = tempfile::tempdir().unwrap();
-        let inproc = WasmtimeExecutor::new(Arc::new(FsStore::open(in_dir.path()).unwrap())).unwrap();
+        // One pooled slot in total: every later instantiation lands on the slot the previous
+        // invocation released, so the in-process N3 leg cannot pass without reusing a slot.
+        let inproc = WasmtimeExecutor::new_single_slot_pool(Arc::new(FsStore::open(in_dir.path()).unwrap())).unwrap();
         inproc.deploy(route, bytes, o.clone()).expect("deploy in-process");
         let (pe, pe_dir) = process_executor_with_host()
             .expect("the restactd worker binary must build: a skipped worker leg is a vacuous pass");
@@ -3851,12 +3853,12 @@ mod tests {
 
     #[test]
     fn n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker() {
-        // The pool holds 1000 slots and has no test knob, so "the same slot" rests on wasmtime's
-        // per-module slot affinity: a freed slot is handed straight back to the next
-        // instantiation of the same module, which is what sequential A/B invocations are. Many
-        // rounds make a miss a sampled coincidence, not the design. Under process isolation each
-        // invocation is its own worker process with its own fresh pool, so that leg pins the
-        // cross-process answer (also zero) rather than slot reuse.
+        // In-process leg: the engine's pooling allocator holds exactly ONE component instance
+        // (`new_single_slot_pool`), so every instantiation, tenant B's included, necessarily
+        // runs on the slot tenant A just released. Wasmtime exposes no slot counter to assert
+        // reuse on; a pool of 1 with sequential invocations is the proof. Process leg: each
+        // invocation is its own worker process with a fresh pool, so it proves cross-process
+        // zeroing (B reads zero), not slot reuse.
         let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i")))
             .expect("poke/peek is valid WAT");
         let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
