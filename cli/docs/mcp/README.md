@@ -209,7 +209,11 @@ one-time local setup cost, not a per-push one.
 
 - `RESTACT_MCP_BEARER` — global fallback bearer token presented to the host(s); the bridge's whole
   authority when nothing more specific applies. Unset → anonymous (the host's posture decides what
-  that may do).
+  that may do). Neither `RESTACT_MCP_BEARER` nor `RESTACT_TOKEN` is sent to the built-in default
+  `http://127.0.0.1:8080` when no host was chosen (no `--url`, `--context`, `RESTACT_URL`,
+  `RESTACT_CONTEXT`, current context, `RESTACT_MCP_HOST_URL` or `RESTACT_MCP_HOSTS`), under
+  `RESTACT_MCP_LISTEN` too. The bridge then runs anonymously and prints one line on stderr naming
+  the variable it held back; set `RESTACT_URL` (or `RESTACT_MCP_HOST_URL`) to send it to a host.
 - `RESTACT_MCP_BEARER_<NAME>` — per-host bearer override (`<NAME>` is the host's `RESTACT_MCP_HOSTS`
   name, uppercased, e.g. `RESTACT_MCP_BEARER_ALPHA` for host `alpha`). Only meaningful in multi-host
   mode.

@@ -26,11 +26,14 @@ pub(crate) fn parse_ack(key: &str, raw: &str) -> Result<bool, String> {
 /// The host URL and bearer of the selected `restact` context (or `--url`), used only when
 /// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
 /// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
-/// when set, still wins over it.
+/// when set, still wins over it, except on the built-in default target (`is_default`), which
+/// takes no environment bearer at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextDefault {
     pub url: String,
     pub bearer: Option<String>,
+    /// Nothing named a server and the built-in default address was used.
+    pub is_default: bool,
 }
 
 /// One REST:ACT host the bridge talks to. Single-host (`RESTACT_MCP_HOST_URL`, one entry
@@ -165,8 +168,11 @@ impl Config {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
         let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
-        let bearer = get("RESTACT_MCP_BEARER")
-            .or_else(|| default.as_ref().and_then(|d| d.bearer.clone()));
+        let bearer = if default.as_ref().is_some_and(|d| d.is_default) {
+            None
+        } else {
+            get("RESTACT_MCP_BEARER").or_else(|| default.as_ref().and_then(|d| d.bearer.clone()))
+        };
 
         let (hosts, multi_host) = match (explicit_target_var(get), get("RESTACT_MCP_HOSTS")) {
             // `RESTACT_MCP_HOSTS` REPLACES `RESTACT_MCP_HOST_URL` entirely when set to a
@@ -381,10 +387,23 @@ mod tests {
         move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
+    #[test]
+    fn the_built_in_default_target_takes_no_mcp_bearer() {
+        let d = Some(ContextDefault {
+            url: DEFAULT_HOST_URL.to_string(),
+            bearer: None,
+            is_default: true,
+        });
+        let cfg = Config::from_vars_with_default(&vars(&[("RESTACT_MCP_BEARER", "tok")]), d).unwrap();
+        assert_eq!(cfg.bearer, None);
+        assert_eq!(cfg.hosts[0].bearer, None);
+    }
+
     fn ctx(url: &str, bearer: Option<&str>) -> Option<ContextDefault> {
         Some(ContextDefault {
             url: url.to_string(),
             bearer: bearer.map(str::to_string),
+            is_default: false,
         })
     }
 

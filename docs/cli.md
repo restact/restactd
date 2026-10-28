@@ -137,6 +137,7 @@ allow-plaintext = true
 
 A token comes from `RESTACT_TOKEN` first, then from the stored token of the selected context. There is no `--token` flag, because command-line arguments are visible to every local user.
 
+- An environment token goes only to a server someone chose. When nothing names one (no `--url`, `--context`, `RESTACT_URL`, `RESTACT_CONTEXT` or current context), the built-in `http://127.0.0.1:8080` gets no `RESTACT_TOKEN`: another local process may be listening there. The command runs without a token and prints one line on stderr naming `RESTACT_TOKEN` and saying to set `RESTACT_URL`. Writing `--url http://127.0.0.1:8080` or `RESTACT_URL=http://127.0.0.1:8080` is a chosen server and gets the token.
 - A stored token goes only to its own context's URL. With `--url` or `RESTACT_URL`, only `RESTACT_TOKEN` is used, so `restact --url https://other.example get x` cannot leak the current context's token.
 - The CLI refuses to send a token over plain `http://` to a host that is not loopback (`localhost`, `127.0.0.0/8`, `[::1]`). The refusal is exit 2. A context sets `allow-plaintext = true` (or `context add --allow-plaintext`) to accept the risk for that server.
 - `credentials.toml` is refused (exit 2) when other users can read or change it, when another user owns it, or when it is a symlink.

@@ -53,14 +53,22 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     let mcp_bearer = std::env::var("RESTACT_MCP_BEARER").ok();
     let mut bearer = mcp_bearer.clone();
     let mut source = None;
+    // Nothing named a server: the built-in default gets no environment token (restact::config).
+    let mut held_back = None;
     // Under RESTACT_MCP_LISTEN the context supplies the URL only: a token here would become the
     // fallback identity of every header-less HTTP client. An explicit RESTACT_MCP_BEARER is the
     // operator's own choice and still works.
     let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
-    if mcp_bearer.is_none() && !listening {
+    if target.is_default && mcp_bearer.as_deref().is_some_and(|b| !b.is_empty()) {
+        bearer = None;
+        held_back = Some("RESTACT_MCP_BEARER");
+    } else if mcp_bearer.is_none() && !listening {
         let env_token = env.token.as_deref().filter(|t| !t.is_empty());
         if let Some(t) = env_token {
             check_token(t, "RESTACT_TOKEN")?;
+        }
+        if target.is_default && env_token.is_some() {
+            held_back = Some("RESTACT_TOKEN");
         }
         let creds = match (&cfg_path, &target.context, env_token) {
             (Some(p), Some(_), None) => load_credentials(&credentials_path(p))?,
@@ -102,11 +110,16 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             e
         }
     })?;
+    if let Some(var) = held_back {
+        eprintln!("{}", restact::config::held_back_hint(var));
+    }
     if verbose {
         let how = match (mcp_bearer.is_some(), source) {
+            (true, _) if held_back.is_some() => "no token; RESTACT_MCP_BEARER not sent to the default",
             (true, _) => "token from RESTACT_MCP_BEARER",
             (false, Some(TokenSource::Env)) => "token from RESTACT_TOKEN",
             (false, Some(TokenSource::Stored)) => "stored token",
+            (false, None) if held_back.is_some() => "no token; RESTACT_TOKEN not sent to the default",
             (false, None) => "no token",
         };
         eprintln!("* target {} ({how})", sanitize(&target.url));
@@ -114,5 +127,6 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     Ok(Some(ContextDefault {
         url: target.url,
         bearer,
+        is_default: target.is_default,
     }))
 }

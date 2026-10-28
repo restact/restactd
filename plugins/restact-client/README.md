@@ -22,11 +22,12 @@ required. The bridge picks its host in this order:
 2. Otherwise the host `restact` itself would use: `RESTACT_URL`, then `RESTACT_CONTEXT`, then the current
    context (`restact context add NAME --url URL --token-stdin --use`, `restact context use NAME`). A
    context's stored token goes only to that context's URL.
-3. Otherwise `http://127.0.0.1:8080`. No stored token is sent to it, so it is anonymous unless
-   `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` is set.
+3. Otherwise `http://127.0.0.1:8080`. No token is sent to it, neither a stored one nor
+   `RESTACT_MCP_BEARER` or `RESTACT_TOKEN`, so the bridge is anonymous and prints a stderr line naming
+   the variable it held back. Set `RESTACT_URL` to send a token to a host.
 
-Whatever the host, a set `RESTACT_MCP_BEARER` is the token (per host under `RESTACT_MCP_HOSTS`:
-`RESTACT_MCP_BEARER_<NAME>`); `RESTACT_TOKEN` applies in steps 2 and 3. Under `RESTACT_MCP_LISTEN` a
+Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token (per host under `RESTACT_MCP_HOSTS`:
+`RESTACT_MCP_BEARER_<NAME>`); `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
 context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the

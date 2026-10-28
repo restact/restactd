@@ -374,12 +374,15 @@ pub struct TargetInputs<'a> {
 }
 
 /// The server a command talks to. `context` is `None` for an ad-hoc target (`--url`,
-/// `RESTACT_URL`, the default), which never gets a stored token.
+/// `RESTACT_URL`, the default), which never gets a stored token. `is_default` is set only when
+/// nothing named a server and [`DEFAULT_URL`] was used; a spelled-out URL that equals it is a
+/// chosen host and leaves it false.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub url: String,
     pub context: Option<String>,
     pub allow_plaintext: bool,
+    pub is_default: bool,
 }
 
 fn adhoc(url: &str) -> Target {
@@ -387,6 +390,7 @@ fn adhoc(url: &str) -> Target {
         url: url.to_string(),
         context: None,
         allow_plaintext: false,
+        is_default: false,
     }
 }
 
@@ -396,6 +400,7 @@ fn from_context(name: &str, cfg: &ConfigFile) -> Result<Target> {
             url: c.url.clone(),
             context: Some(name.to_string()),
             allow_plaintext: c.allow_plaintext,
+            is_default: false,
         }),
         None => Err(anyhow!(
             "no context named {name:?}; see `restact context ls`"
@@ -421,7 +426,10 @@ pub fn resolve_target(inputs: &TargetInputs<'_>, cfg: &ConfigFile) -> Result<Tar
     if let Some(c) = cfg.current_context.as_deref() {
         return from_context(c, cfg);
     }
-    Ok(adhoc(DEFAULT_URL))
+    Ok(Target {
+        is_default: true,
+        ..adhoc(DEFAULT_URL)
+    })
 }
 
 /// Where a bearer token came from.
@@ -433,12 +441,16 @@ pub enum TokenSource {
 
 /// `RESTACT_TOKEN` first, then the token stored for the target's own context. An ad-hoc target
 /// has no stored token: `restact --url https://evil.example get x` must not leak the current
-/// context's credential.
+/// context's credential. The built-in default target gets no token at all: an environment token
+/// goes only to a host someone chose, and another local process may hold the default address.
 pub fn resolve_token(
     target: &Target,
     env_token: Option<&str>,
     creds: &Credentials,
 ) -> Option<(String, TokenSource)> {
+    if target.is_default {
+        return None;
+    }
     if let Some(t) = non_empty(env_token) {
         return Some((t.to_string(), TokenSource::Env));
     }
@@ -446,6 +458,14 @@ pub fn resolve_token(
     creds
         .token(ctx)
         .map(|t| (t.to_string(), TokenSource::Stored))
+}
+
+/// The stderr line printed when `var` held a token that was not sent because no server was
+/// chosen. Never goes to stdout.
+pub fn held_back_hint(var: &str) -> String {
+    format!(
+        "restact: {var} is set but was not sent: no server was chosen, so the built-in {DEFAULT_URL} was used. Set RESTACT_URL to send it to a server."
+    )
 }
 
 /// Whether the URL's host is the local machine: `localhost`, 127.0.0.0/8 or `[::1]`. The URL
