@@ -148,7 +148,7 @@ impl Claim {
 impl Flip {
     fn line(&self) -> String {
         format!(
-            "ancestry-audit: precedence {} vs {}: deploy-order {}, route-order {}, D8 {} (the leftmost literal wins)",
+            "ancestry-audit: precedence {} vs {}: deploy-order {}, route-order {}, leftmost-literal {} (the leftmost literal wins)",
             escape_field(&self.first),
             escape_field(&self.second),
             self.deploy_order_text(),

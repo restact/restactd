@@ -609,7 +609,7 @@ fn a_crossed_same_level_pair_exits_three_in_either_deploy_order_and_names_all_th
             .finding("deploy-order")
             .unwrap_or_else(|| panic!("[literal first: {literal_first}] no finding line names the deploy-order winner\n{}", o.dump()));
         assert!(f.contains("route-order"), "{f}");
-        assert!(f.contains("D8"), "{f}");
+        assert!(f.contains("leftmost-literal"), "{f}");
         assert!(f.contains("px/{id}") && f.contains("{id}/leaf"), "the line names both patterns: {f}");
         assert_eq!(o.last(), "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)", "{}", o.dump());
     }
