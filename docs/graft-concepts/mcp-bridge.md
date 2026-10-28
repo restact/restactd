@@ -1,6 +1,6 @@
 ---
 slug: mcp-bridge
-name: 'restact-mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
+name: 'restact mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
 type: concept
 sources:
   - path: cli/src/mcp/mod.rs
@@ -30,7 +30,7 @@ it embeds nothing and grants nothing; its whole authority is the bearer it forwa
 
 The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/host.rs`), the discovery model (`cli/src/discovery.rs`), RFC 9457 parsing
-(`cli/src/problem.rs`), the route rules and `kind_for_route` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
+(`cli/src/problem.rs`), the route rules and `resolve_route_kind` (`cli/src/route.rs`). `cli/src/mcp/` keeps the
 rmcp half, in the same crate.
 
 The mapping: MCP `tools/list` ← the host's discovery document (`cli/src/host.rs` `discover`,

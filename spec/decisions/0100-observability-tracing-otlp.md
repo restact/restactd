@@ -540,9 +540,9 @@ delegated-grant create/update/redeem/token-exchange (ADR-0109), and an MCP `tool
 `MCP`, status fixed `200`), with the site list kept in `docs/configuration.md`.
 
 1. **Escape.** `path` and `subject` go through `escape_field`: every ASCII control byte (tab included), the
-   space and the backslash become `\xNN`, and NEL/LS/PS count as line breaks. One event is exactly one
-   line and **one field exactly one token**: a parser may split on the single ASCII space and read each
-   field at its first occurrence. Non-ASCII whitespace (U+00A0, U+3000) passes through, so a
+   space and the backslash become `\xNN`, as do C1 controls and U+00AD; LS/PS and every other Unicode
+   format character (Cf) become `\u{XXXX}`. One event is exactly one line and **one field exactly one
+   token**: a parser may split on the single ASCII space and read each field at its first occurrence. Non-ASCII whitespace (U+00A0, U+3000) passes through, so a
    Unicode-aware tokenizer can still be shadowed; split on 0x20 only.
 2. **Verb invocations behind their own switch**, `RESTACT_ACCESS_LOG_INVOCATIONS` (default off), a scope
    widener on an already opt-in line, inert unless `RESTACT_ACCESS_LOG` is on. The grammar does not
@@ -624,10 +624,8 @@ a CA store and any `https` redirect fails closed; an `https://` signal keeps the
 an HTTP-client build failure there is the distinct `TrustStore` refusal naming the system trust store,
 `ca-certificates` and `SSL_CERT_FILE`, never the URL.
 
-**reqwest 0.13.** `reqwest-blocking-client` brings reqwest `^0.13` into the workspace beside `mcp/`'s
-held 0.12.28; two majors live in one lockfile (compiled and audited twice) until `mcp/` moves, which is
-accepted as transitional (the graph already carries two `tower-http` majors for the same reason).
-Consequences adopted knowingly: certificate verification uses the OS trust store with no opt-out, the
+**reqwest 0.13.** `reqwest-blocking-client` brings reqwest `^0.13` into the workspace, the version the
+`restact` client also uses ([ADR-0133](0133-client-https-trust-store.md)). Consequences adopted knowingly: certificate verification uses the OS trust store with no opt-out, the
 default crypto provider would change ring → aws-lc-rs (avoided by the `ring` choice above), and slim
 bases need `ca-certificates`.
 
@@ -688,7 +686,7 @@ sake: a diagnostic site converts only if its stderr bytes are preserved. No clai
 - `tracing` becomes an unconditional dependency and the subscriber part of boot; an embedder wanting its
   own subscriber calls `telemetry::init` (or accepts the host's), a new embedder-visible contract.
 - The access log's scope is operator-selectable (amends ADR-0028).
-- reqwest `^0.13` and rustls on `ring` enter the `otel` tree beside `mcp/`'s reqwest 0.12.
+- reqwest `^0.13` and rustls on `ring` enter the `otel` tree.
 - The host has a second outbound HTTP channel that egress mediation does not see.
 
 ## Residual risk

@@ -288,6 +288,14 @@ check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'ech
 check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
 check_code "non-reader refused on the next call (live)" 401 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
 
+say "Data plane: a non-empty write with no Content-Type is refused (restact#660)"
+# '-H "Content-Type:"' removes the header curl would add for -d, so the body goes out unlabelled.
+check_code "unlabelled JSON PUT -> 415" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_body "unlabelled PUT is an invalid-input problem" "invalid-input" -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
+check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
+
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"

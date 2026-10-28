@@ -41,6 +41,7 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 | Page | Contents |
 |---|---|
 | [HTTP API](http-api.md) | The invocation, management and data planes, discovery, errors, and conditional, idempotent and async requests. |
+| [The restact command line](cli.md) | Every `restact` command and flag, contexts, tokens, exit codes and the client environment variables. |
 | [Configuration](configuration.md) | Every environment variable, the security posture and the production checklist. |
 | [Authoring verbs](authoring-verbs.md) | Writing verbs in Rust, JavaScript and Python, the WIT worlds, object data and composition. |
 | [Building applications](building-applications.md) | Embedding the host as a library, native verbs, custom routes and the query primitive. |

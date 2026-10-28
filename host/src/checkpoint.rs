@@ -52,6 +52,7 @@ pub(crate) fn checkpoint_interval_configured() -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug)]
 pub(crate) struct SnapshotInfo {
     pub(crate) name: String,
     pub(crate) duration_ms: u128,
@@ -63,7 +64,7 @@ pub(crate) struct SnapshotInfo {
 /// sub-second interval would be an accidental I/O storm). Runs even when the
 /// HTTP endpoint is unconfigured: the interval is operator config, not a
 /// caller-reachable mutation.
-pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
+pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::watch::Receiver<bool>) {
     let secs: u64 = std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -73,26 +74,79 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>) {
     }
     let secs = secs.max(30);
     println!("interval checkpoints: every {secs}s (ADR-0048)");
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await; // the first tick fires immediately — skip it
-        loop {
-            tick.tick().await;
-            // Failures are already announced on @host/checkpoint; keep looping.
-            let _ = run_checkpoint(&state, "interval").await;
+    tokio::spawn(interval_loop(std::time::Duration::from_secs(secs), stop, move || {
+        let state = state.clone();
+        async move {
+            // Failures are already announced on @host/checkpoint; keep looping. A tick that finds
+            // another admin operation running is skipped (ADR-0125 D5).
+            if let Err(CheckpointError::Busy(op)) = run_checkpoint(&state, "interval").await {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "interval checkpoint skipped: a {op} is in progress (ADR-0125 D5)"
+                );
+            }
         }
-    });
+    }));
+}
+
+/// The loop body: run `run` every `period` until `stop` is set (or its sender is gone). The signal
+/// is checked again after each tick fires, so no tick starts a checkpoint once shutdown began; a
+/// checkpoint already running is not interrupted (ADR-0125 D5).
+pub(crate) async fn interval_loop<F, Fut>(period: std::time::Duration, mut stop: tokio::sync::watch::Receiver<bool>, mut run: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // The first tick is one period away, not immediate.
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => {}
+            _ = tick.tick() => {}
+        }
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return;
+        }
+        run().await;
+    }
+}
+
+/// Why a checkpoint did not produce a snapshot.
+#[derive(Debug)]
+pub(crate) enum CheckpointError {
+    /// Another admin operation (`checkpoint` or `reset`) holds the lock (ADR-0125 D5).
+    Busy(&'static str),
+    Failed(String),
 }
 
 /// Run one checkpoint: announce `checkpoint-started`, copy the store off the
 /// reactor, stamp the snapshot with `CHECKPOINT.json`, prune old snapshots,
 /// announce `checkpoint-finished{ok}` — failures are announced too (the world
 /// hears a failed save, the `$checkpoint_finished(success)` contract).
+///
+/// It takes the admin-operation lock (ADR-0125 D5) or returns [`CheckpointError::Busy`], and the
+/// copy runs in a detached task that owns the lock, so a caller that goes away leaves a complete,
+/// announced snapshot behind.
 pub(crate) async fn run_checkpoint(
     state: &Arc<AppState>,
     reason: &str,
-) -> Result<SnapshotInfo, String> {
+) -> Result<SnapshotInfo, CheckpointError> {
+    let guard = state.admin_lock.try_acquire("checkpoint").map_err(CheckpointError::Busy)?;
+    let (st, why) = (state.clone(), reason.to_string());
+    tokio::spawn(async move {
+        let _guard = guard;
+        checkpoint_locked(&st, &why).await
+    })
+    .await
+    .map_err(|e| CheckpointError::Failed(e.to_string()))?
+}
+
+async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<SnapshotInfo, CheckpointError> {
     let started = now_unix();
     let t0 = std::time::Instant::now();
     state.event_bus.publish(
@@ -145,7 +199,7 @@ pub(crate) async fn run_checkpoint(
                 "checkpoint-finished",
                 &crate::events::with_host_publisher(serde_json::json!({ "at": now_unix(), "ok": false, "error": e })).to_string(),
             );
-            Err(e)
+            Err(CheckpointError::Failed(e))
         }
     }
 }
@@ -264,11 +318,87 @@ pub(crate) async fn admin_checkpoint(
         ),
         // checkpoint-finished{ok:false} was already published — the world hears
         // failures too.
-        Err(e) => problem(
+        Err(CheckpointError::Busy(op)) => problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("a {op} is in progress; retry when it finishes"),
+            ROUTE,
+        ),
+        Err(CheckpointError::Failed(e)) => problem(
             StatusCode::INTERNAL_SERVER_ERROR,
             "host-error",
             format!("checkpoint failed: {e}"),
             ROUTE,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// ADR-0125 D5: once the stop signal is set, no tick starts another checkpoint.
+    #[tokio::test]
+    async fn interval_loop_starts_no_tick_after_the_stop_signal() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t2 = ticks.clone();
+        let task = tokio::spawn(interval_loop(Duration::from_millis(20), rx, move || {
+            let t = t2.clone();
+            async move {
+                t.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(ticks.load(Ordering::SeqCst) >= 2, "the loop should be ticking before the signal");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.expect("the loop ends on the signal").unwrap();
+        let at_stop = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), at_stop, "a tick started after the stop signal");
+    }
+
+    /// A tick that came due while a checkpoint was running does not start another once the signal
+    /// was set during that run.
+    #[tokio::test]
+    async fn interval_loop_does_not_run_a_due_tick_after_a_signal_set_mid_run() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t2 = ticks.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            interval_loop(Duration::from_millis(10), rx, move || {
+                let t = t2.clone();
+                let tx = tx.clone();
+                async move {
+                    t.fetch_add(1, Ordering::SeqCst);
+                    // Longer than the period, so the next tick is already due when this returns.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    tx.send(true).unwrap();
+                }
+            }),
+        )
+        .await
+        .expect("the loop ends on the signal");
+        assert_eq!(ticks.load(Ordering::SeqCst), 1, "a due tick ran after the stop signal");
+    }
+
+    /// A signal that is already set when the loop starts runs no checkpoint at all.
+    #[tokio::test]
+    async fn interval_loop_with_the_signal_already_set_never_ticks() {
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t2 = ticks.clone();
+        interval_loop(Duration::from_millis(10), rx, move || {
+            let t = t2.clone();
+            async move {
+                t.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 0);
     }
 }

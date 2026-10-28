@@ -1,5 +1,5 @@
 //! restact#486 (T8): unit tests for the pure helpers behind `history`, `rollback` and `events tail`
-//! (design: oss-readiness cli.md section 3.1, task T8).
+//! (grammar: docs/cli.md).
 //!
 //! These tests do not compile until the implementer adds `pub mod sse;` and `pub mod history;` to
 //! `cli/src/lib.rs` with the items used below. The names and signatures are the contract; the

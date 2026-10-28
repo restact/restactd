@@ -14,7 +14,7 @@ use restact::cmdargs::{
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::exit;
 use restact::output::{json_text, sanitize, sanitize_line};
-use restact::route::{drop_empty_segments, kind_for_route, CatalogEntry};
+use restact::route::{drop_empty_segments, resolve_route_kind, CatalogEntry, RouteKind};
 use serde_json::{json, Value};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
@@ -85,6 +85,9 @@ pub struct DeployArgs {
     /// Run with the owner's authority
     #[arg(long, value_enum)]
     pub runs_as: Option<RunsAsArg>,
+    /// Prepend a library file to a .js or .py source (repeatable; each is followed by a newline)
+    #[arg(long, value_name = "FILE")]
+    pub lib: Vec<String>,
     /// Replace the code of an existing verb (PUT .../code)
     #[arg(long)]
     pub update: bool,
@@ -237,6 +240,16 @@ pub(crate) fn header_ok(name: &str, v: &str) -> Result<(), CliError> {
 /// open handle, and the read goes through the cap, so a file swapped or grown after the first
 /// check cannot get past either.
 fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
+    read_file_within(path, max)?.ok_or_else(|| {
+        CliError::usage(format!(
+            "{} is larger than --max-bytes ({max} bytes)",
+            sanitize_line(path)
+        ))
+    })
+}
+
+/// Reads `path`, or `None` when it is larger than `budget` bytes (nothing past the budget is read).
+fn read_file_within(path: &str, budget: u64) -> Result<Option<Vec<u8>>, CliError> {
     let cannot =
         |e: std::io::Error| CliError::usage(format!("cannot read {}: {e}", sanitize_line(path)));
     let not_a_file = || CliError::usage(format!("{} is not a file", sanitize_line(path)));
@@ -247,12 +260,7 @@ fn read_file(path: &str, max: u64) -> Result<Vec<u8>, CliError> {
     if !f.metadata().map_err(cannot)?.is_file() {
         return Err(not_a_file());
     }
-    read_capped(f, max).map_err(cannot)?.ok_or_else(|| {
-        CliError::usage(format!(
-            "{} is larger than --max-bytes ({max} bytes)",
-            sanitize_line(path)
-        ))
-    })
+    read_capped(f, budget).map_err(cannot)
 }
 
 fn read_stdin(max: u64) -> Result<Vec<u8>, CliError> {
@@ -300,7 +308,42 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "--update replaces only the code (PUT .../code); the other deploy options cannot be sent with it",
         ));
     }
-    let body = read_file(&a.file, cx.max_bytes)?;
+    if !a.lib.is_empty() && lang == "application/wasm" {
+        return Err(CliError::usage(
+            "--lib is for script tiers only (.js or .py); a .wasm component has no libraries",
+        ));
+    }
+    // Script tiers have no module system, so the upload is each lib then the source, every lib
+    // followed by one newline.
+    // Nothing read yet: the file alone is over the cap, so name it. After that the refusal is about
+    // the total.
+    let too_big = |path: &str, read_so_far: usize| {
+        if read_so_far == 0 {
+            CliError::usage(format!(
+                "{} is larger than --max-bytes ({} bytes)",
+                sanitize_line(path),
+                cx.max_bytes
+            ))
+        } else {
+            CliError::usage(format!(
+                "the libraries and {} together are larger than --max-bytes ({} bytes)",
+                sanitize_line(path),
+                cx.max_bytes
+            ))
+        }
+    };
+    let mut body = Vec::new();
+    for lib in &a.lib {
+        let budget = cx.max_bytes.saturating_sub(body.len() as u64);
+        let read = read_file_within(lib, budget)?.ok_or_else(|| too_big(lib, body.len()))?;
+        body.extend(read);
+        body.push(b'\n');
+    }
+    let budget = cx.max_bytes.saturating_sub(body.len() as u64);
+    body.extend(read_file_within(&a.file, budget)?.ok_or_else(|| too_big(&a.file, body.len()))?);
+    if body.len() as u64 > cx.max_bytes {
+        return Err(too_big(&a.file, body.len()));
+    }
     // application/wasm is REQUIRED of every server (restact-specs/registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
@@ -529,7 +572,15 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
                 kind: v.verb.kind,
             })
             .collect();
-        kind_for_route(&entries, 0, &drop_empty_segments(&a.route))
+        let route = drop_empty_segments(&a.route);
+        match resolve_route_kind(&entries, 0, &route) {
+            RouteKind::Kind(kind) => Some(kind),
+            RouteKind::NoMatch => None,
+            conflict => {
+                let why = conflict.conflict_message(&route).unwrap_or_default();
+                return Err(CliError::usage(why));
+            }
+        }
     };
     let method = call_method(kind, a.get, a.post).map_err(CliError::usage)?;
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
@@ -853,4 +904,19 @@ pub async fn rm(cx: &Ctx<'_>, a: &RmArgs) -> Result<(), CliError> {
         print_json(&json!({ "removed": a.path, "status": reply.status }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_file_within;
+
+    #[test]
+    fn read_file_within_gives_none_when_the_file_exceeds_the_budget() {
+        let p = std::env::temp_dir().join(format!("restact-rfw-{}", std::process::id()));
+        std::fs::write(&p, [b'x'; 10]).unwrap();
+        let path = p.to_str().unwrap();
+        assert_eq!(read_file_within(path, 9).unwrap(), None);
+        assert_eq!(read_file_within(path, 10).unwrap().map(|b| b.len()), Some(10));
+        let _ = std::fs::remove_file(&p);
+    }
 }

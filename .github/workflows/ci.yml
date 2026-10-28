@@ -35,7 +35,7 @@
 #                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
 #                              `restact mcp` bridge suites (`make mcp-black-box`, only when `mcp` is true).
-#   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host (gated: `plugins_e2e`).
+#   plugins-e2e    arc-restact heavy, needs lint-test: the `restact` CLI and the remaining plugin scripts against a local host (gated: `plugins_e2e`).
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
 #
@@ -203,6 +203,10 @@ jobs:
         run: make bootstrap-test
       - name: docker release-version static check
         run: make docker-release-version-test
+      - name: release.yml release-version static check
+        run: make release-yml-version-test
+      - name: env-namespace guard (host vs client)
+        run: make check-env-namespaces check-env-namespaces-selftest
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
@@ -372,10 +376,12 @@ jobs:
       # Object policy ($policy CRUD gate + the manage-gated ?meta=policy read-back),
       # property inheritance, and accessor-verb dispatch (ADR-0031), on BOTH executor
       # backends. The ONLY automated coverage of the policy-read DENY path under
-      # process isolation; builds its own host + obj-probe/word-count guests (no
-      # scripting tier required). Mirror of `make suites`.
+      # process isolation; builds its own host + obj-probe/word-count guests. The
+      # precondition legs (#576, #659) deploy JavaScript accessors, so they need the
+      # JS runner built above; RESTACT_REQUIRE_JS=1 fails the step instead of skipping
+      # them. Mirror of `make suites`.
       - name: object policy + inheritance + accessors (ADR-0031)
-        run: bash scripts/accessor-test.sh
+        run: RESTACT_REQUIRE_JS=1 bash scripts/accessor-test.sh
       # Prefix-inherited object policy (ADR-0062): a marked (`inherit:true`) anchor
       # governs policy-less descendants — read/create/manage/delete + revoke +
       # un-marking + the `?meta=policy` source — under HS256 auth on BOTH backends,
@@ -517,8 +523,8 @@ jobs:
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: a fast static lint (frontmatter, path references, shellcheck,
   # vendored-copy + sources.lock drift sentinels), and an end-to-end job that
-  # drives ONLY the shipped plugin scripts (discover/verify/mint/deploy/invoke/
-  # preflight + the installer's lock semantics) against a locally built host —
+  # drives the `restact` CLI and the remaining plugin scripts (verify-discovery.sh,
+  # preflight, the installer's lock semantics and the MCP bootstrap) against a locally built host —
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift

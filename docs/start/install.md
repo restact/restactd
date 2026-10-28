@@ -32,6 +32,8 @@ curl localhost:8080/healthz
 ok
 ```
 
+The `restact` command line is a separate binary from the same checkout: `cargo build -p restact` writes `target/debug/restact`. The [quickstart](quickstart.md) uses it, and the [reference](../cli.md) lists its commands.
+
 Run `cargo run -p restactd` from the repository root. The host looks for the runners and example verbs at paths relative to the working directory.
 
 ### Optional pieces
@@ -95,10 +97,10 @@ Pass any configuration variable with `docker run -e`. [Run with Docker](../opera
 With the server running, discovery lists what this build supports:
 
 ```sh
-curl localhost:8080/.well-known/restact
+restact discover
 ```
 
-Look for `text/javascript` in `service.acceptedSourceLanguages`. If it is missing, the JavaScript runner was not built or was not found; rerun `make build-js-runner` and restart from the repository root.
+Look for `text/javascript` in the `languages` line (`service.acceptedSourceLanguages` in the raw document, which `curl localhost:8080/.well-known/restact` also returns). If it is missing, the JavaScript runner was not built or was not found; rerun `make build-js-runner` and restart from the repository root.
 
 > [!WARNING]
 > With no authentication configured, every caller is anonymous and may deploy, replace or delete any verb. The default bind address keeps that to your machine. Read [Add authentication](../guides/authentication.md) and the [production checklist](../operate/production.md) before you expose a host.
