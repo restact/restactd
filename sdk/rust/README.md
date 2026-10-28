@@ -52,10 +52,11 @@ A verb's world is its deny-by-default capability manifest, and a Cargo feature p
 | `event` (implies `object`) | `log`, `object`, `identity`, `event` (publish to a topic) |
 | `compose,event` | everything |
 
-With `object`, `restact_sdk::object` wraps the bound object's data (`path`, `get`, `set`, `get_at`,
+With `object`, `restact_sdk::object` wraps the `object` capability (`path`, `get`, `set`, `get_at`,
 `set_at`, `set_at_if`, `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and the paginated `query`), and
 `restact_sdk::caller` reads the caller's identity (`subject`, `is_anonymous`, `roles`, `scopes`,
-`groups`, `claim`). `restact_sdk::bindings` exposes the raw generated bindings.
+`groups`, `claim`). `invoker` and `actor` are reachable raw under
+`restact_sdk::bindings::rest_act::plugin::identity`.
 
 Keep the verb crate a leaf of its build: Cargo unifies features across a dependency graph, so a
 transitive dependency that enables one widens the world. The host derives a component's capabilities

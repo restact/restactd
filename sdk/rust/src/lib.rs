@@ -297,10 +297,10 @@ pub mod object {
     }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
-    /// it. A cursor is OPAQUE: it is a
-    /// host-sealed token carried in `order_value`, with `path` empty. Thread the one you were
-    /// handed back in unchanged; a cursor the host did not issue for this exact query and
-    /// caller is refused, and the invocation fails with `invalid-input`.
+    /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
+    /// empty. Thread the one you were handed back in unchanged; a cursor the host did not
+    /// issue for this exact query and caller is refused, and the invocation fails with
+    /// `invalid-input`.
     pub use raw::{QueryCursor, QueryObject, QueryPage};
 
     /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query

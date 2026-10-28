@@ -1,10 +1,11 @@
 # Guest SDKs
 
 Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
-component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
-minimal `plugin` world (host/log only) or `plugin-compose` (adds the gated `compose`).
+component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract. It targets the world that
+names exactly the capabilities it imports, from `plugin` (log only) up to `plugin-object-compose-event`;
+the table in the `restact-sdk` section below lists them.
 
-## Authoring a verb in Rust (the current reference path)
+## Authoring a verb in Rust
 
 Build with [`cargo-component`](https://github.com/bytecodealliance/cargo-component), which generates
 the `wit-bindgen` bindings for you. The two annotated examples are the canonical reference:
@@ -94,11 +95,11 @@ cargo build --release --target wasm32-wasip2
 | `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`) |
 | `compose,event` | `plugin-object-compose-event` | everything |
 
-With the `object` feature, `restact_sdk::object` wraps the bound object's data: `path`, `get`, `set`,
+With the `object` feature, `restact_sdk::object` wraps the `object` capability: `path`, `get`, `set`,
 `get_at`, `set_at`, `set_at_if` (compare-and-swap), `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and
 the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
-`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. The raw generated bindings stay reachable as
-`restact_sdk::bindings` for anything the wrappers don't cover.
+`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. `invoker` and `actor` are reachable raw under
+`restact_sdk::bindings::rest_act::plugin::identity`, as is anything else the wrappers don't cover.
 
 World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).
 Cargo features unify across a build, so a transitive dependency that enabled `compose` would widen
@@ -108,8 +109,7 @@ verb crates lean to keep the manifest minimal.
 
 The crate is **self-contained**: it vendors the WIT under `sdk/rust/wit/` (kept in sync with
 the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. Until the
-crate is on crates.io, depend on it by path from a checkout, as the examples do:
-`restact-sdk = { path = "…/sdk/rust" }`.
+crate is on crates.io, depend on it by path from a checkout, as shown above.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
@@ -164,7 +164,9 @@ arguments by keyword as well as by position; every other call is positional only
 
 - **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper
   (ADR-0036) are verified end-to-end by the examples and the host integration tests. Ergonomic
-  wrappers cover every capability: `compose`, `publish`, `restact_sdk::object` and `restact_sdk::caller`.
+  wrappers cover `compose`, `event` (`publish`), `object` (`restact_sdk::object`) and `identity`
+  (`restact_sdk::caller`). `caller::invoker` and `caller::actor` are reachable raw under
+  `restact_sdk::bindings::rest_act::plugin::identity`. The SDK has no world with the `llm` import.
 - **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as
   `text/javascript` and the reference host *interprets* it through a shared embedded-QuickJS runner
   component — no toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm
