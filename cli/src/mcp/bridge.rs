@@ -4381,7 +4381,7 @@ mod m9_verb_admin_tests {
         );
     }
 
-    /// Orchestrator ruling 2026-10-03: `get_verb` also returns the policy (owner plus the
+    /// `get_verb` also returns the policy (owner plus the
     /// read/execute/write lists) so an agent can read the audience it can write. `:meta`
     /// carries neither.
     #[tokio::test]
@@ -5262,7 +5262,7 @@ mod m9_verb_admin_tests {
     }
 
     // =====================================================================================
-    // Gates: schema absence is Task 1's; here the call-time refusal with REAL arguments
+    // Gates: schema absence is pinned elsewhere; here the call-time refusal with REAL arguments
     // =====================================================================================
 
     fn valid_args(tool: &str) -> Option<rmcp::model::JsonObject> {
@@ -5626,7 +5626,7 @@ mod m9_verb_admin_tests {
         );
     }
     // =====================================================================================
-    // Orchestrator rulings 2026-10-03 the first test round did not pin
+    // get_verb's policy fields and the other behaviours pinned below
     // =====================================================================================
 
     /// A CREATE names its route in the POST query, not the path, but the same validator
@@ -7397,7 +7397,7 @@ mod m9_registration_tests {
     }
 }
 
-// ADR-0108 D8-D12 (Task 8b): `if_match` on the verb-management writes and `if_none_match`
+// ADR-0108 D8-D12: `if_match` on the verb-management writes and `if_none_match`
 // (create-only) on `deploy_verb`, each gated on the `verb-conditional-requests` token. Written
 // BEFORE the implementation.
 #[cfg(test)]
@@ -7822,7 +7822,7 @@ mod verb_conditional_tests {
     }
 }
 
-/// ADR-0109 (Task 9 / U4): `get_provenance`, the pass-through of the delegation stamps
+/// ADR-0109 D10: `get_provenance`, the pass-through of the delegation stamps
 /// (`boundVia`, `deployedVia`), and the `delegation-bound` refusal's tool-error wording.
 /// Written BEFORE the implementation (TDD).
 #[cfg(test)]
@@ -7883,7 +7883,7 @@ mod m10_provenance_tests {
     const PROV: &str = "/v1/rooms/lobby";
 
     /// A host advertising `object-provenance` whose `rooms/lobby` provenance is `prov`
-    /// (U2's shape: `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
+    /// (the shape `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
     /// refuses a stranger exactly as a plain GET does, and whose every write is a
     /// `delegation-bound` refusal.
     async fn prov_host(features: &'static [&'static str]) -> MockHost {

@@ -4144,7 +4144,7 @@ mod tests {
         }
     }
 
-    // --- ADR-0108 (Task 8b): conditional verb management, offered only under the token -------
+    // --- ADR-0108 D9-D12: conditional verb management, offered only under the token ---------
 
     const VERB_COND: &str = "verb-conditional-requests";
 
@@ -4284,7 +4284,7 @@ mod tests {
         }
     }
 
-    // --- ADR-0109 (Task 9 / U4): get_provenance, listed on `object-provenance` only ---------
+    // --- ADR-0109 D10: get_provenance, listed on `object-provenance` only -------------------
 
     /// `get_provenance` is a READ tool: it follows the host's `object-provenance` token and no
     /// flag, and never the `delegated-tokens` token (the facet is usable without delegation).
