@@ -61,6 +61,9 @@ pub async fn serve(
     max_blob_bytes: usize,
     file_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
+    // One set of listen slots for the whole process: a 2026-07-28 request gets a fresh server, and
+    // the deploy it makes must reach the `subscriptions/listen` stream another request holds.
+    let listeners = Arc::new(crate::mcp::listen::Listeners::default());
     let service = StreamableHttpService::new(
         move || {
             let server = BridgeServer::new(
@@ -75,7 +78,8 @@ pub async fn serve(
             )
             .with_opt_in(opt_in.0, opt_in.1, opt_in.2)
             .with_max_source_bytes(max_source_bytes)
-            .with_max_blob_bytes(max_blob_bytes);
+            .with_max_blob_bytes(max_blob_bytes)
+            .with_listeners(Arc::clone(&listeners));
             Ok(match file_root.clone() {
                 Some(root) => server.with_file_root(root),
                 None => server,
