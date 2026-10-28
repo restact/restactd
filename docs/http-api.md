@@ -62,6 +62,7 @@ curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # 
 
 ```sh
 POST /v1/<obj>:<action>
+# with the demo verb seeded (RESTACT_EXAMPLES=1, or `make run`)
 curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 ```
 
@@ -113,7 +114,7 @@ Boundaries:
     (after the usual trim), which is a no-op, so a GET-then-PUT keeps working. Any other value, or any
     other caller, is `403` and the write changes nothing; an empty or non-string `$owner` is `400`.
     There is no transfer: *grant* access with `$policy` instead (sharing lends access without moving
-    the owner), and copy an object to give someone their own. The one recovery path is the operator's
+    the owner), and copy an object to give someone their own. An operator can recover ownership with
     [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
@@ -384,8 +385,8 @@ A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read l
 | a string that differs | `403` `forbidden`; nothing in the body is applied |
 | present but not a string | `400` `invalid-input` |
 
-Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. Ownership never changes
-hands except through the operator's [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
+Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. An operator can recover
+ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
 
 **History and rollback (feature `verb-history`).** `GET …:verb/history` returns the verb's current
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
@@ -661,7 +662,7 @@ Returns a running host to its **post-bootstrap state** — equivalent to stoppin
 deleting the data dir, and starting again, without restarting. Wipes all tenant state:
 deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
 durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
-same idempotent startup bootstrap. The SSE event-id counter deliberately survives, so a client
+same idempotent startup bootstrap (which seeds the example content only with `RESTACT_EXAMPLES=1`, and always registers the script runners). The SSE event-id counter deliberately survives, so a client
 reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
 end and `EventSource` clients auto-reconnect.
 
@@ -684,7 +685,7 @@ Only delegated and path-scoped tokens are refused.
 
 Ownership is fixed, so
 nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
-roots would freeze; this route is the one recovery. It moves the verbs and objects that one subject
+roots would freeze; this route recovers them. It moves the verbs and objects that one subject
 owns, under one path, to another subject.
 
 **OFF by default.** Enable with `RESTACT_ADMIN_REOWN=<sub:…,sub:…>`: `sub:` matchers only, none of
@@ -711,7 +712,11 @@ after trimming, has leading or trailing whitespace, or contains a control charac
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
 data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
-boolean. `from: "anonymous"` is allowed. The request body is limited to about 64 KiB: a larger one is
+boolean. `from: "anonymous"` is allowed.
+
+When the server is down or the route is off, [`restactd reown`](operate/storage.md#move-ownership-offline) runs the same move offline and prints this `200` body with `--json`.
+
+The request body is limited to about 64 KiB: a larger one is
 `413` (and with the route off, `404`).
 
 What moves, and what does not:

@@ -245,6 +245,69 @@ To restore, stop every restactd node first. Restore into an empty database (`pg_
 
 The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
 
+## Audit a store for ancestor claims
+
+`restactd audit ancestry` reads a store and lists what the ancestor-claim guard would leave in place. It reads the same `RESTACT_*` variables as the server (`RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` on a PostgreSQL build, the auth, `RESTACT_OBJECT_BINDING` and `RESTACT_POLICY_INHERITANCE` settings, `RESTACT_ADMIN_REOWN`, and the bootstrap file settings), prints `ancestry-audit:` lines on stdout and exits. Run it with the server's environment and working directory: the environment decides what is in scope, and the bootstrap files (`docs/`, `site/examples/`, the example `.wasm` files) are found by the same relative paths the server uses.
+
+```sh
+restactd audit ancestry
+# ancestry-audit: claimed ancestor area/x owner alice class after: 3 descendants, 2 other owners, hosts 1 verbs; remedy: POST /admin/reown on area/x
+# ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 0 orphan definitions)
+```
+
+It reports three things:
+
+- **Claimed ancestors.** A stored object with at least one descendant owned by someone else. The line names the ancestor and its owner, the descendant and other-owner counts, and whether the ancestor hosts verbs. `class` says whether the ancestor was created `after` its descendants, `before` them, or `unknown` (a missing stamp, the same second, or a mix). It rests on one-second wall-clock stamps, so treat it as a hint. An ancestor whose owner matches `RESTACT_ADMIN_REOWN` is listed as `exempt` and is neither counted nor reflected in the exit code, since an operator-owned ancestor is not a squat.
+- **Precedence changes.** Same-level pattern pairs for one verb, such as `px/{id}:v` and `{id}/leaf:v`, whose winner may differ from the rule before ADR-0118. The line names the deploy-order, route-order and ADR-0118 D8 winners; D8 serves the pattern with the leftmost literal.
+- **Orphan definitions.** A verb definition whose anchor object is absent or owned by someone other than the definition's owner.
+
+Claims and orphans belong to the ancestor-creation guard, so they are listed and counted only when the guard is on in the audit's own environment: authentication configured, and either a coupled `RESTACT_OBJECT_BINDING` mode (`strict` is the default under HS256) or `RESTACT_POLICY_INHERITANCE`. Orphans are in scope only under a coupled mode. When the guard is off the audit prints one `ancestry-audit: note:` line saying so. Precedence changes are always listed and counted.
+
+With `RESTACT_EXAMPLES` unset the bootstrap writes no example content, so nothing is classed `host-bootstrap`. What this host's own startup bootstrap writes is listed with class `host-bootstrap` and is not counted: the backing objects, each `docs/<name>` with exactly the title and document the docs directory gives, and the bootstrap verbs whose stored record equals what the bootstrap deploy writes: the route and file hash, and also the kind, limits, allowed calls, policy, grants, `produces`, `runs_as` and paused settings, with no declared data property. The match is exact. An extra anonymous object under `docs/`, an edited doc, a verb the bootstrap did not deploy or deployed with other options, a different hash, or a file the audit cannot read is counted, and its line names the first item that differs. A claim is also listed `host-bootstrap` when its ancestor is exactly such an object and every foreign descendant is a direct child of an object a bootstrap action is bound to by `{id}` (`counters/<id>` under `counters`), and that bound verb is stored exactly as the bootstrap deploys it; a tampered ancestor, a deeper descendant or a redeployed verb is counted (ADR-0132).
+
+The last line is always `ancestry-audit: done (<claims> claimed ancestors, <pairs> precedence changes, <orphans> orphan definitions)`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | No findings. |
+| 3 | At least one finding. |
+| 1 | The audit could not complete: the data directory holds an interrupted restore (`RESTORE-IN-PROGRESS.json`; finish it with `restactd restore`), or the store could not be read. |
+| 2 | Usage error; `RESTACT_DATA_DIR` is missing, empty, unset, has no `format.json` naming a format this binary reads, or lacks its `blobs/` or `state/` directory; or the environment is one the server refuses to start on. |
+
+The audit writes nothing, by construction: it never creates or stamps a store or a directory, uses the in-process coordinator whatever `RESTACT_ISOLATION` says (so it creates no `locks/`), keeps its own page-token key in memory (so a snapshot, a restored store or one without `page-token.key` or the `host_keys` row audits like any other), takes no data-directory lock and opens no listener. It can run beside a live server, and it can run from a one-off container or Job before a new binary starts serving. On PostgreSQL, run it from one node or one Job. Warnings the store and the registry load raise while it reads print to stderr. A host serving a store with changed pairs prints one stderr line once serving has started, `warning: N same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them`.
+
+To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#recovering-from-ancestor-claim); the remedy for a claim or an orphan is `POST /admin/reown`, or [`restactd reown`](#move-ownership-offline) when no server is running.
+
+## Move ownership offline
+
+`restactd reown` moves the verbs and objects that one subject owns, under one path, to another subject. It is the offline door to [`POST /admin/reown`](../http-api.md#operator-ownership-recovery-post-adminreown) and runs the same code, so the result is the same. It needs no running server, no bearer token and no `RESTACT_ADMIN_REOWN`. Use it when an owner has left and the server is down, or when no operator subject is set up.
+
+```sh
+restactd reown --from alice --to bob --path area/x --subtree --dry-run
+# verb area/x/{id}:render runs-as-cleared=true invoker-cleared=false paused=false
+# object area/x
+# done from=alice to=bob path=area/x subtree=true dry-run=true verbs=1 objects=1 secret-slots-skipped=0
+restactd reown --from alice --to bob --path area/x --subtree --yes
+```
+
+It reads the same `RESTACT_*` variables as the server: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`, and the secrets settings. It reads no authentication setting. A real move on a terminal selects first and asks `Move N verbs and M objects that alice owns under area/x to bob? [y/N]`; off a terminal it refuses with exit 2 unless you pass `--yes`. A dry run never asks.
+
+The server skips a verb's secret slot when the slot lies under its secrets mount, so the command needs the same mount. Set `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` as the server has them, or pass `--no-secrets` if the server runs without one. With neither, the command exits 2 before it opens the store, a dry run included. It never opens the secrets backend.
+
+**Filesystem.** A real move takes the data-directory lock, so it exits 6 while a server or another command holds the directory. Stop the server first, or send the move through the running server with `restact admin reown`. The change goes live when a server next starts on the directory and loads the records. A dry run takes no lock and runs beside a live server. A directory with an interrupted restore is refused (exit 1) and a directory that is not a store root is refused (exit 2).
+
+**PostgreSQL.** The command connects as one more node beside live servers, checks that the database schema matches this build (exit 2 if it does not), and tells the other nodes about each moved verb. It takes no data-directory lock. A reown on another node, or a deploy racing the command on a single node, can leave a window the command does not cover. Run `--dry-run` again afterwards: it selects nothing when the move held. A stopped cluster has no such windows.
+
+Stdout has one line per moved item, verbs first and then objects, and a final `done` line; `--json` prints the HTTP route's `200` body on one line instead. Stderr carries a note naming the secrets mount in effect and, for a real move, the audit line `warning: admin reown by 'restactd:reown': ...`. Moved objects are stamped in their provenance with the subject `restactd:reown` and no actor. A verb's record does not record the move.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done, including a dry run and a run that matched nothing. |
+| 1 | The move could not complete (a store error part-way, an interrupted restore, an unreachable database, or stdout could not be written). Committed items are listed on stdout when it can be written and the audit line ends `(stopped part-way)`; run it again to finish. If stdout fails only after a complete move, when the `done` line or the `--json` body is written, the exit is still 1 but the audit line says the move completed, and a re-run then reports that nothing matched. |
+| 2 | Usage or configuration: a refused value; no confirmation, or a declined prompt; no secrets setting, a half secrets pair, or `--no-secrets` beside a set secrets variable; no store configured; a directory that is not a store root; a PostgreSQL URL the server's TLS rule refuses; or a database schema this build does not match. |
+| 3 | The filesystem cannot lock. |
+| 6 | Busy: a server or another restactd command holds the directory. |
+
 ## Related
 
 - [Run with Docker](docker.md)

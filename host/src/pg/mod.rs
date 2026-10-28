@@ -381,6 +381,91 @@ pub fn connect_worker(url: &str, object_cap: Option<u64>) -> io::Result<PgWorker
     })
 }
 
+/// Why `restactd reown` could not use the database (ADR-0131 D4, D8): a URL the server's rules
+/// refuse (exit 2), a schema this build does not match (exit 2), or a connection or query failure
+/// (exit 1). Every text has the URL's credentials removed.
+pub enum ReownConnectError {
+    Config(String),
+    Schema(String),
+    Io(String),
+}
+
+/// Connect as one more node for `restactd reown` (ADR-0131 D4): the worker connection (no
+/// migrations, small lazy pools, no prune loop and no listener), after the schema check. The
+/// command never migrates.
+pub fn connect_reown(url: &str) -> Result<PgWorkerBackends, ReownConnectError> {
+    let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
+    // The server's TLS rule and URL parsing, before anything connects.
+    connect_options(url).map_err(|e| ReownConnectError::Config(clean(&e)))?;
+    let backend = PgBackend::connect_worker(url).map_err(|e| ReownConnectError::Io(clean(&e)))?;
+    check_schema(&backend, url)?;
+    Ok(PgWorkerBackends {
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
+        coordinator: Arc::new(PgCoordinator::new(backend)),
+    })
+}
+
+/// [`connect_worker`] for a read-only command (`restactd audit ancestry`): refuses, with
+/// `InvalidData`, a database no restact node ever migrated (no `_sqlx_migrations` table), so the
+/// caller can say "not a restact database" instead of surfacing a missing-relation error.
+pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
+    let clean = |e: &dyn std::fmt::Display| crate::telemetry::redact_url_in(&e.to_string(), url).into_owned();
+    // The server's TLS rule and URL parsing first: a refused URL is `InvalidInput` (a usage error).
+    // Unlike `connect_reown` this does not require the schema to be complete, so an audit still
+    // runs against a database an upgrade has not migrated yet.
+    connect_options(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, clean(&e)))?;
+    let backend = PgBackend::connect_worker(url).map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
+    let pool = backend.pool();
+    let migrated: bool = backend.block(async move {
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))
+    })
+    .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
+    if !migrated {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
+    }
+    Ok(PgWorkerBackends {
+        store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
+        coordinator: Arc::new(PgCoordinator::new(backend)),
+    })
+}
+
+/// ADR-0131 D4: every applied migration is one this build knows, successful and with a matching
+/// checksum, and every built-in migration is applied.
+fn check_schema(backend: &PgBackend, url: &str) -> Result<(), ReownConnectError> {
+    let pool = backend.pool();
+    let applied: Vec<(i64, bool, Vec<u8>)> = backend
+        .block(async move {
+            let present: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+                .fetch_one(&pool)
+                .await
+                .map_err(to_io)?;
+            if present.is_none() {
+                return Ok(Vec::new());
+            }
+            sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+                .fetch_all(&pool)
+                .await
+                .map_err(to_io)
+        })
+        .map_err(|e| ReownConnectError::Io(crate::telemetry::redact_url_in(&e.to_string(), url).into_owned()))?;
+    let built: std::collections::BTreeMap<i64, &[u8]> =
+        MIGRATOR.iter().map(|m| (m.version, m.checksum.as_ref())).collect();
+    let known = applied.iter().all(|(v, ok, sum)| *ok && built.get(v).is_some_and(|c| *c == sum.as_slice()));
+    let complete = built.keys().all(|v| applied.iter().any(|(a, _, _)| a == v));
+    if known && complete {
+        return Ok(());
+    }
+    let at = |it: Option<i64>| it.map_or("none".to_string(), |v| v.to_string());
+    Err(ReownConnectError::Schema(format!(
+        "this restactd build does not match the database schema (database at {}, build at {}); run reown from the build the servers run",
+        at(applied.iter().map(|(v, _, _)| *v).max()),
+        at(built.keys().next_back().copied())
+    )))
+}
+
 /// A fixed advisory-lock key so EXACTLY ONE node prunes per tick (review 4B-M3).
 const PRUNE_LEADER_KEY: i64 = 0x7245_5354_4163_7401;
 
@@ -639,7 +724,7 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{connect_options, parse_resync_interval, run_blocking};
+    use super::{connect_audit, connect_options, parse_resync_interval, run_blocking};
     use sqlx::postgres::PgSslMode;
     use std::io;
     use std::time::Duration;
@@ -702,6 +787,17 @@ pub(crate) mod tests {
 
     /// No `sslmode` defaults to `require` (encrypt, no silent plaintext); `verify-full` is
     /// always allowed; the loopback opt-out permits + defaults to `prefer`.
+    #[test]
+    fn connect_audit_maps_a_refused_url_to_invalid_input_without_the_secret() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+        for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
+            let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{url}: {e}");
+            assert!(!e.to_string().contains("SENTINEL"), "{e}");
+        }
+    }
+
     #[test]
     fn connect_options_default_require_then_optout_prefer() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -250,7 +250,9 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_DEMO_WASM")
         .env_remove("RESTACT_RENDER_WASM")
         .env_remove("RESTACT_RENDER_PDF_WASM")
-        .env_remove("RESTACT_DOCS_DIR");
+        .env_remove("RESTACT_DOCS_DIR")
+        // Example content is opt-in (ADR-0132); these tests pin the bootstrap's own output.
+        .env("RESTACT_EXAMPLES", "1");
 }
 
 // ── Harness: spawn the real restactd binary, capture its stderr ───────
