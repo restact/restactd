@@ -46,7 +46,6 @@ if now.tzinfo is None:
 # Where each tool's releases are published. Unknown `cargo-*` tools default to crates.io.
 SOURCES = {
     "pnpm": ("npm", "pnpm"),
-    "npm:@nanonets/graft": ("npm", "@nanonets/graft"),
     "gitleaks": ("github", "gitleaks/gitleaks"),
     "shellcheck": ("github", "koalaman/shellcheck"),
     "rust": ("github", "rust-lang/rust"),

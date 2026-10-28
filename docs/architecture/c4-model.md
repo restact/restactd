@@ -12,11 +12,11 @@ The architecture diagrams are derived from the repository, not drawn by hand, so
 | External systems | Files | An external system appears only when its source does: the identity provider needs `host/src/oidc.rs`, PostgreSQL needs `host/src/pg`, outbound origins need `host/src/egress.rs`, telemetry needs `host/src/telemetry`, the secrets backend needs `docker-compose.openbao.yml`, and the conformance suite needs `conformance/Cargo.toml`. |
 | Host components | `host/src` | One component per `.rs` file or subdirectory. Test files, modules the crate root declares under `#[cfg(test)]`, and the `tests` and `bin` directories are left out. |
 | Component description | The module's leading `//!` comment | The first sentence of the first paragraph, with markdown and references to internal documents removed, cut at 120 characters with a trailing `…`. A module whose comment cannot be made to read well on its own gets an entry in `docs-site/c4-descriptions.json`. |
-| Groups | `docs/graft-concepts/*.md` | Each concept note lists the files of one concern. A module belongs to the first group, in a fixed priority order, that lists its file or a path inside its directory. Modules in none go to Support. |
-| Arrows between components | Graft's call graph | An arrow exists when one module imports another, as graft records it in `graft/.graph/wiring.json`. Every arrow is labelled `uses`. Calls that graft only guessed from names never create an arrow. |
-| Which arrows show | `--min-calls` (default 8) | An arrow whose ordered pair of modules has fewer call edges than that is minor. The `HostComponents` overview hides minor arrows. A group view shows its members and the neighbours joined to a member by a non-minor arrow. |
+| Groups | `docs/architecture/subsystems/*.md` | Each subsystem note lists the files of one concern under `sources:` in its frontmatter. A module belongs to the first group, in a fixed priority order, that lists its file or a path inside its directory. Modules in none go to Support. Every listed path must exist, or the generator fails and names the note and the path. |
+| Arrows between components | The crate source | A lexical scan counts the references from each module to each other module: the names a `use` brings in, qualified paths such as `store::Store::new`, and later uses of an imported name. Comments, strings and `#[cfg(test)]` items are not counted, and method calls are not seen. An arrow exists when a non-test `use` links two modules, or when the references between them reach the minimum weight. The crate root `lib.rs` is the component `lib`. Every arrow is labelled `uses`. |
+| Which arrows show | `--min-weight` (default 35) | A host arrow whose ordered pair of modules has fewer references than that is minor. The `HostComponents` overview hides minor arrows. A group view shows its members and the neighbours joined to a member by a non-minor arrow. Arrows in the client core and the bridge are never minor. |
 | Split views | Member count | A group of more than 12 members becomes numbered views (`HostSupport1`, `HostSupport2`, …) over the module names in sorted order. |
-| restact mcp components | `cli/src/mcp` | The same module rule as the host, without groups. |
+| restact mcp components | `cli/src/mcp` | The same module rule as the host, without groups. One scan of `cli/src` serves the bridge and the client core. |
 | Client core components | `cli/src` | The same module rule as the host, without groups, when `cli/Cargo.toml` exists. The crate root `lib` and the `testing` support module are left out. The bridge builds on the core (a library) and reaches its `host` module; the core has no edge to the host, because the bridge process makes the HTTP calls. |
 | Deployment | `Dockerfile`, `docker-compose.postgres.yml`, `docker-compose.openbao.yml` | One node per service in the compose files and one for the image. |
 
@@ -26,22 +26,22 @@ The diagram colours are not set in the generator. It reads the `--c4-*` colour t
 
 ## From DSL to page
 
-1. `make c4-gen` rebuilds the call graph and writes `docs/architecture/c4/workspace.dsl`. Commit the result.
-2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It rebuilds the call graph with `make graft-build` first, so a stale graph cannot be committed, and needs no Docker.
+1. `make c4-gen` scans the source and writes `docs/architecture/c4/workspace.dsl`. Commit the result.
+2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It reads only the repository, so it needs no Docker and no prebuilt data.
 3. Structurizr validates the file and exports each view to Mermaid with `export -format mermaid`, run from a Docker image pinned by digest. The exports land under `docs-site/build/c4/` and are not committed.
 4. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name. In the container view it also removes the restactd boundary box, because Mermaid cannot lay the external systems out cleanly around it.
 5. The Mermaid renders to SVG at build time.
 
-If a required source is missing, the generator exits with an error that names the path. If the call graph is missing, it tells you to run `make graft-build`. Output is sorted and has no timestamps, so two runs on the same tree are byte-identical, and a fresh checkout reproduces the committed file.
+If a required source is missing, the generator exits with an error that names the path. If a subsystem note lists a file that does not exist, it names the note and the path. Output is sorted and has no timestamps, so two runs on the same tree are byte-identical, and a fresh checkout reproduces the committed file.
 
 ## Build the site locally
 
-You need the tools in `mise.toml` (`mise install` gives Node 24, pnpm and graft) and Docker for real diagrams. `make docs-site-install` installs the site's dependencies and also downloads the headless Chromium that draws the diagrams; it draws them even when `C4_EXPORT=skip` replaces the C4 views with placeholders.
+You need the tools in `mise.toml` (`mise install` gives Node 24 and pnpm) and Docker for real diagrams. `make docs-site-install` installs the site's dependencies and also downloads the headless Chromium that draws the diagrams; it draws them even when `C4_EXPORT=skip` replaces the C4 views with placeholders.
 
 ```sh
 make docs-site-install                 # dependencies and the diagram browser
-make c4-gen                            # rebuilds the call graph, rewrites docs/architecture/c4/workspace.dsl
-make check-c4                          # rebuilds the call graph; fails if the committed file is stale
+make c4-gen                            # rewrites docs/architecture/c4/workspace.dsl from the source
+make check-c4                          # fails if the committed file is stale
 make c4-local                          # serves the Structurizr views for browsing
 make docs-site-dev C4_EXPORT=skip      # site dev server with placeholders, no Docker
 make docs-site-dev                     # dev server with real diagrams (needs Docker)
@@ -52,4 +52,4 @@ The dev server listens on `http://127.0.0.1:9191/restactd/`. It serves the copy 
 
 ## Changing what the diagrams show
 
-To change a group, edit the concept note that lists the files. To change an arrow, change the code: the diagram reports the calls that exist. To change a description, edit the module's doc comment, or add an entry to `docs-site/c4-descriptions.json`. To change a colour, edit the `--c4-*` tokens. Then run `make c4-gen` and commit the DSL with the change. Do not edit the generated file by hand.
+To change a group, edit the subsystem note that lists the files. When code moves, update the `sources:` of the note that names it, because a missing path fails the generator. To change an arrow, change the code: the diagram reports the references that exist, and a pair drawn as minor becomes visible in the overview once it reaches 35. To change a description, edit the module's doc comment, or add an entry to `docs-site/c4-descriptions.json`. To change a colour, edit the `--c4-*` tokens. Then run `make c4-gen` and commit the DSL with the change. Do not edit the generated file by hand.

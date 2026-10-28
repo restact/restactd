@@ -18,7 +18,7 @@ exec python3 -I - "$root" <<'PY'
 import os, re, sys
 
 root = sys.argv[1]
-SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", "graft", ".venv"}
+SKIP_DIRS = {".git", "target", "node_modules", ".superpowers", ".claude", "fixtures", ".venv"}
 PIN = re.compile(r"^[^@\s]+:[A-Za-z0-9_][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}$")
 MARK = "image-pin: local"
 # docker run/create options that consume the following word.

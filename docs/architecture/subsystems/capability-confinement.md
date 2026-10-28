@@ -1,7 +1,6 @@
 ---
 slug: capability-confinement
 name: 'Capability confinement: a verb never exceeds its caller'
-type: concept
 sources:
   - path: host/src/wasm_exec/data.rs
   - path: host/src/wasm_exec.rs
@@ -19,11 +18,6 @@ sources:
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
-links:
-  - to: restact-execution-engine
-    relation: relates
-  - to: http-surface
-    relation: relates
 ---
 
 # Capability confinement: a verb never exceeds its caller
@@ -53,5 +47,5 @@ state: `object.set`/`set-at` and `event.publish` refuse with `403 forbidden-side
 
 The subject-matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
 plus the instance-only `prop:<name>`) lives in `host/src/policy.rs` and is shared by verb policy,
-property ACLs and `$policy`. The black-box proof is unindexed shell: `scripts/spike-smoke.sh`
+property ACLs and `$policy`. The black-box proof is shell: `scripts/spike-smoke.sh`
 (the security spine) and `scripts/auth-test.sh`.

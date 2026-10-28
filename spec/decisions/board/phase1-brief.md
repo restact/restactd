@@ -29,5 +29,5 @@ agent file.
 
 5. Don't edit the ADR or any code. Don't commit.
 6. Context hygiene: search with `rg` (never `grep -r` from the root; it crawls `target/`); use
-   `graft callers`/`graft ask` for "who calls X"; read big docs by heading.
+   `rg` for "who calls X"; read big docs by heading.
 7. Return a summary of no more than 10 lines: verdict, your top 2 findings, and any objections.

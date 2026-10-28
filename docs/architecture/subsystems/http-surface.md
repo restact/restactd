@@ -3,7 +3,6 @@ slug: http-surface
 name: >-
   HTTP surface: router, invocation, management, data plane, registrations,
   egress
-type: concept
 sources:
   - path: host/src/lib.rs
   - path: host/src/app_state.rs
@@ -18,13 +17,6 @@ sources:
   - path: docs/http-api.md
   - path: spec/decisions/0001-url-verb-convention.md
   - path: spec/decisions/0094-mediated-outbound-call.md
-links:
-  - to: restact-execution-engine
-    relation: relates
-  - to: capability-confinement
-    relation: relates
-  - to: discovery-gated-features
-    relation: relates
 ---
 
 # HTTP surface
@@ -47,5 +39,5 @@ request's principal ONCE, before the handler runs — ADR-0094 amendment A1), an
   caller of `SecretsBackend::resolve()`.
 
 Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
-documented in `docs/http-api.md` (unindexed); when it changes, the vendored cheat-sheets under
+documented in `docs/http-api.md`; when it changes, the vendored cheat-sheets under
 `plugins/**/references/*.md` change in the same PR.

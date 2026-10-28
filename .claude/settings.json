@@ -21,8 +21,7 @@
       "Bash(curl http://127.0.0.1:9180/*)",
       "Bash(curl http://localhost:9180/*)",
       "Bash(curl -g http://127.0.0.1:9180/*)",
-      "mcp__plugin_playwright_playwright__*",
-      "Bash(graft:*)"
+      "mcp__plugin_playwright_playwright__*"
     ]
   },
   "hooks": {
@@ -64,8 +63,5 @@
         ]
       }
     ]
-  },
-  "footerLinksRegexes": [
-    "graft/[\\w./-]+\\.md"
-  ]
+  }
 }

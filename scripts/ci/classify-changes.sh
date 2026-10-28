@@ -12,7 +12,7 @@
 # sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
 #   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds docs/ with
 #                       a NON-recursive read_dir, and no test or script names docs/design, images,
-#                       notes or graft-concepts (the only hits are comments and the rebrand excludes).
+#                       notes or architecture/subsystems (the only hits are comments and the rebrand excludes).
 #   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
 #                       host/tests/adr0100_c9_table.rs parses. No other test, script or crate opens
 #                       an ADR; scripts/adr-index.py and test-adr-index.sh read them all, but only in

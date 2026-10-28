@@ -61,9 +61,7 @@ make tests pass.
   is not, `git diff --stat`, and the exact next command, so a fresh dispatch can continue.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
-  `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
-  gitignored, so `rg` skips them. Reach for Graft first for
-  "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
+  `.superpowers/`, and returns build-artifact hits as noise.
 - Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.

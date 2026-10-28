@@ -25,10 +25,18 @@ function variant(mutate, src = FULL) {
   return d;
 }
 const THEME = path.join(HERE, 'fixtures/gen-c4/theme.css');
-const gen = (root, minCalls) =>
-  generate({ root, wiringPath: path.join(root, 'wiring.json'), themePath: THEME, ...(minCalls ? { minCalls } : {}) });
+const gen = (root, minWeight) => generate({ root, themePath: THEME, ...(minWeight ? { minWeight } : {}) });
 const cli = (...args) => spawnSync(process.execPath, [GEN, ...args], { encoding: 'utf8' });
 const rm = (d, p) => fs.rmSync(path.join(d, p), { recursive: true, force: true });
+// Delete a source and drop it from every subsystem note: a note that lists a missing path is an error.
+const rmSource = (d, p) => {
+  rm(d, p);
+  const dir = path.join(d, 'docs/architecture/subsystems');
+  for (const f of fs.readdirSync(dir)) {
+    const note = path.join(dir, f);
+    fs.writeFileSync(note, fs.readFileSync(note, 'utf8').replace(new RegExp(`^\\s*-\\s+path:\\s*${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$\\n`, 'm'), ''));
+  }
+};
 
 // Return the text inside the braces opened by the first `{` at/after `from` (string-aware).
 function block(dsl, from) {
@@ -66,10 +74,19 @@ const viewBody = (dsl, key) => {
 const edges = (dsl) =>
   [...dsl.matchAll(/^\s*r_\w+ = restactd\.host\.(\w+) -> restactd\.host\.(\w+) "([^"]*)"(.*)$/gm)].map(
     (m) => `${m[1]}->${m[2]}:${m[3]}${/"Minor"/.test(m[4]) ? '*' : ''}`);
+// The same for the client core (`cli.core.*`) and the bridge (`mcp.bridge.*`), whose arrows are never Minor.
+const sysEdges = (dsl, sys) =>
+  [...dsl.matchAll(new RegExp(`^\\s*${sys.replace('.', '\\.')}\\.(\\w+) -> ${sys.replace('.', '\\.')}\\.(\\w+) "([^"]*)"(.*)$`, 'gm'))].map(
+    (m) => `${m[1]}->${m[2]}:${m[3]}${/"Minor"/.test(m[4]) ? '*' : ''}`);
+const coreEdges = (dsl) => sysEdges(dsl, 'cli.core');
+const bridgeEdges = (dsl) => sysEdges(dsl, 'mcp.bridge');
 
-test('header says the file is generated', () => {
+test('header says the file is generated, and names the repository as its only source', () => {
   const first = gen(FULL).split('\n')[0];
   assert.match(first, /^\/\/.*generated/i);
+  assert.match(first, /repository/);
+  assert.doesNotMatch(first, /graft|wiring|call graph/i);
+  assert.doesNotMatch(gen(FULL), /graft/i, 'no graft anywhere in the output');
 });
 
 test('context: persons and externals appear when their sources exist', () => {
@@ -87,8 +104,9 @@ test('context: persons and externals appear when their sources exist', () => {
 
 test('context: externals and agent vanish when their source is absent', () => {
   const d = variant((r) => {
-    rm(r, 'host/src/pg'); rm(r, 'host/src/oidc.rs'); rm(r, 'host/src/egress.rs');
-    rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml'); rm(r, 'cli/src/mcp');
+    rmSource(r, 'host/src/pg/mod.rs'); rmSource(r, 'host/src/oidc.rs'); rmSource(r, 'host/src/egress.rs');
+    rm(r, 'host/src/pg'); rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml');
+    rmSource(r, 'cli/src/mcp/mod.rs'); rmSource(r, 'cli/src/mcp/tools.rs'); rm(r, 'cli/src/mcp');
   });
   const dsl = gen(d);
   for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'mcp']) {
@@ -164,31 +182,95 @@ test('groups follow concept-node priority; ungrouped go to Support; empty groups
   assert.ok(!viewKeys(gen(d)).includes('HostSupport'));
 });
 
-test('edges: the set is graft imports (extracted) between included modules, weighted by calls of any confidence, labelled plain uses', () => {
-  assert.deepEqual(edges(gen(FULL)).sort(), [
+test('edges: an arrow is a non-test use, labelled plain uses; test code, test files and the crate-root mapping add none', () => {
+  // W = 100: only `use` arrows survive, and every one is Minor at that W.
+  assert.deepEqual(edges(gen(FULL, 100)).sort(), [
     'discovery->util:uses*',
-    'executor->caps:uses',
-    'executor->store:uses*', // import with no calls at all
+    'executor->caps:uses*',
+    'executor->store:uses*',
     'invoke->caps:uses*',
     'invoke->executor:uses*',
-    'lib->invoke:uses*',
+    'lib->invoke:uses*', // the crate root is the component `lib`
     'lib->store:uses*',
+    'oidc->store:uses*', // through the crate-root re-export `pub use crate::store::Store`
+    'pg->store:uses*', // `use super::store::Store`
   ]);
-  // not edges: inferred-only calls (executor->util), inferred imports (discovery->caps), same-module, tests, off-disk
-  assert.doesNotMatch(gen(FULL, 1), /executor -> restactd\.host\.util|discovery -> restactd\.host\.caps|ghost/);
+  // never an arrow, at any W: a #[cfg(test)] use (executor->oidc), a #[cfg(test)] mod with 40 references
+  // (egress->util), a `*_tests.rs` file (invoke->discovery), `tests/` and `bin/` (neither lands on `lib`),
+  // a store file importing its own module (store->store).
+  const all = edges(gen(FULL, 1)).join('\n');
+  for (const bad of ['executor->oidc', 'egress->util', 'invoke->discovery', 'lib->executor', 'lib->util', 'store->store']) {
+    assert.ok(!all.includes(bad), `${bad} in\n${all}`);
+  }
+  assert.doesNotMatch(gen(FULL, 1), /restactd\.host\.(invoke_tests|tests|bin|it|tool|mem)\b/);
 });
 
-test('edges: --min-calls only decides which edges the overview HostComponents hides (Minor tag)', () => {
+test('edges: a qualified-only pair is an arrow iff its weight reaches W (34 references below the default 35, 35 at it)', () => {
+  const at = (w) => edges(gen(FULL, w)).filter((e) => e.startsWith('telemetry->'));
+  assert.deepEqual(edges(gen(FULL)).filter((e) => e.startsWith('telemetry->')), ['telemetry->discovery:uses'], 'default W is 35');
+  assert.deepEqual(at(35), ['telemetry->discovery:uses']);
+  assert.deepEqual(at(34).sort(), ['telemetry->discovery:uses', 'telemetry->util:uses']);
+  assert.deepEqual(at(36), [], '35 references fall short of 36');
+  assert.deepEqual(at(100), []);
+});
+
+test('edges: --min-weight only decides Minor on a use arrow, and weight is use leaves plus qualified paths', () => {
   const minor = (dsl) => edges(dsl).filter((e) => e.endsWith('*')).length;
-  assert.equal(edges(gen(FULL, 1)).length, 7);
-  assert.equal(minor(gen(FULL, 1)), 1);
-  assert.equal(minor(gen(FULL, 3)), 2);
-  assert.equal(minor(gen(FULL, 100)), 7);
+  // weights: executor->store, pg->store, oidc->store 1; invoke->caps 2; discovery->util, invoke->executor,
+  // lib->invoke, lib->store 3; executor->caps 9; telemetry->util 34, telemetry->discovery 35.
+  assert.equal(edges(gen(FULL, 1)).length, 11);
+  assert.equal(minor(gen(FULL, 1)), 0);
+  assert.equal(edges(gen(FULL, 3)).length, 11);
+  assert.equal(minor(gen(FULL, 3)), 4);
+  assert.equal(edges(gen(FULL, 100)).length, 9, 'the qualified-only pairs fall away');
+  assert.equal(minor(gen(FULL, 100)), 9);
+  assert.equal(minor(gen(FULL)), 9, 'at the default 35 only telemetry->discovery is strong');
   const dsl = gen(FULL);
   assert.match(viewBody(dsl, 'HostComponents'), /exclude "relationship\.tag==Minor"/);
   assert.doesNotMatch(viewBody(dsl, 'HostHttpSurface'), /Minor/);
   assert.match(viewBody(dsl, 'BridgeComponents'), /exclude "relationship\.tag==Minor"/);
-  assert.doesNotMatch(gen(FULL, 1), /mcp\.bridge\.tools -> mcp\.bridge\.client .*Minor/);
+});
+
+test('edges: the bridge and the client core never carry Minor, at any W', () => {
+  for (const w of [undefined, 1, 5, 100]) {
+    const dsl = gen(FULL, w);
+    for (const e of [...coreEdges(dsl), ...bridgeEdges(dsl)]) assert.ok(!e.endsWith('*'), `W=${w}: ${e}`);
+    assert.ok(coreEdges(dsl).includes('host->route:uses'), `W=${w}: a core use arrow stays`);
+    assert.ok(bridgeEdges(dsl).includes('tools->client:uses'), `W=${w}: a bridge use arrow stays (super::)`);
+  }
+  assert.deepEqual(coreEdges(gen(FULL)), ['host->route:uses'], 'five qualified references are below the default W');
+  assert.deepEqual(bridgeEdges(gen(FULL)), ['tools->client:uses']);
+  assert.deepEqual(coreEdges(gen(FULL, 5)).sort(), ['host->route:uses', 'route->host:uses']);
+  assert.deepEqual(bridgeEdges(gen(FULL, 5)).sort(), ['client->tools:uses', 'tools->client:uses']);
+  assert.doesNotMatch(viewBody(gen(FULL, 100), 'ClientCoreComponents'), /exclude/);
+});
+
+test('edges: nothing crosses between the bridge and the core, and the bridge module root is no source', () => {
+  // mcp/client.rs uses crate::host, but that is the hand-written `mcp.bridge -> cli.core` relationship.
+  for (const w of [undefined, 1, 100]) {
+    const dsl = gen(FULL, w);
+    assert.doesNotMatch(dsl, /mcp\.bridge\.\w+ -> cli\.core/);
+    assert.doesNotMatch(dsl, /cli\.core\.\w+ -> mcp\.bridge/);
+    assert.doesNotMatch(dsl, /mcp\.bridge\.(mod|mcp) /);
+  }
+});
+
+test('CLI: --min-weight needs a non-negative integer', () => {
+  for (const args of [['--min-weight', 'abc'], ['--min-weight', '-1'], ['--min-weight', '2.5'], ['--min-weight', ''], ['--min-weight']]) {
+    const r = cli('--root', FULL, ...args, '--stdout');
+    assert.equal(r.status, 2, args.join(' '));
+    assert.ok(r.stderr.includes('--min-weight'), `${args.join(' ')}: ${r.stderr}`);
+    assert.equal(r.stdout, '');
+  }
+});
+
+test('CLI: --wiring, and --min-calls, are unknown arguments', () => {
+  for (const flag of ['--wiring', '--min-calls']) {
+    const r = cli('--root', FULL, flag, '8', '--stdout');
+    assert.equal(r.status, 2, flag);
+    assert.ok(r.stderr.includes(`unknown argument: ${flag}`), `${flag}: ${r.stderr}`);
+    assert.equal(r.stdout, '');
+  }
 });
 
 const INTERNAL = [/\bADR-?\d/i, /#\d+/, /spec\/decisions/, /\bD\d+\b/, /\bM\d+\b/, /\bT\d+[a-z]?\.\d+/, /SEC-\w+/, /DESIGN\.md|CLAUDE\.md/, /\bPhase \d/, /[Mm]ilestone/, /amendment §/, /\bspike\b/i];
@@ -256,10 +338,6 @@ test('component descriptions are scrubbed of internal references', () => {
   assert.equal(comps(containerBlock(gen(d), 'host')).find((c) => c.name === 'scrub').desc, 'Scrubbed plane.');
 });
 
-test('edges naming a module that is not on disk are ignored', () => {
-  assert.doesNotMatch(gen(FULL, 1), /ghost/);
-});
-
 test('views: exact key set', () => {
   assert.deepEqual(viewKeys(gen(FULL)).sort(), [
     'BridgeComponents', 'ClientCoreComponents', 'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
@@ -277,21 +355,23 @@ const inc = (dsl, k) => [...viewBody(dsl, k).matchAll(/include\s+restactd\.host\
 const exc = (dsl, k) => [...viewBody(dsl, k).matchAll(/exclude\s+(r_\w+)/g)].map((m) => m[1]).sort();
 
 test('group view: members plus only neighbours joined by a non-Minor edge', () => {
-  const dsl = gen(FULL); // min-calls 8: only executor->caps is strong
+  const dsl = gen(FULL, 9); // strong: executor->caps (9), telemetry->util (34), telemetry->discovery (35)
   assert.deepEqual(inc(dsl, 'HostHttpSurface'), ['egress', 'invoke', 'lib']);
-  assert.deepEqual(inc(dsl, 'HostDiscovery'), ['discovery']);
   assert.deepEqual(inc(dsl, 'HostExecutionEngine'), ['caps', 'executor']);
-  const d3 = gen(FULL, 3); // weak: executor->store (0), invoke->caps (2)
+  assert.deepEqual(inc(dsl, 'HostDiscovery'), ['discovery', 'telemetry']);
+  const d3 = gen(FULL, 3); // weak: executor->store (1), invoke->caps (2), pg->store (1), oidc->store (1)
   assert.deepEqual(inc(d3, 'HostHttpSurface'), ['egress', 'executor', 'invoke', 'lib', 'store']);
-  assert.deepEqual(inc(d3, 'HostDiscovery'), ['discovery', 'util']);
+  assert.deepEqual(inc(d3, 'HostDiscovery'), ['discovery', 'telemetry', 'util']);
 });
 
 test('group view: Minor edges touching a non-member are excluded by relationship id; member-member edges stay', () => {
   const d3 = gen(FULL, 3);
-  assert.match(d3, /^\s*r_executor_store = restactd\.host\.executor -> restactd\.host\.store "uses"/m);
+  assert.match(d3, /^\s*r_executor_store = restactd\.host\.executor -> restactd\.host\.store "uses" "" "Minor"/m);
   assert.deepEqual(exc(d3, 'HostHttpSurface'), ['r_executor_store']);
+  assert.deepEqual(exc(d3, 'HostExecutionEngine'), ['r_invoke_caps']);
   assert.deepEqual(exc(d3, 'HostDiscovery'), []);
-  const all = gen(FULL, 100); // every edge Minor, so no neighbours at all
+  assert.deepEqual(exc(gen(FULL, 9), 'HostSupport'), ['r_discovery_util']);
+  const all = gen(FULL, 100); // every arrow Minor, so no neighbours at all
   assert.deepEqual(inc(all, 'HostHttpSurface'), ['egress', 'invoke', 'lib']);
   assert.deepEqual(exc(all, 'HostHttpSurface'), []);
 });
@@ -300,7 +380,7 @@ test('a group over 12 members splits into numbered views by sorted module name',
   const d = variant((r) => {
     for (let i = 0; i < 14; i++) fs.writeFileSync(path.join(r, `host/src/zz${String(i).padStart(2, '0')}.rs`), `//! Module ${i}.\n`);
   });
-  const dsl = gen(d);
+  const dsl = gen(d, 100); // no strong arrow, so no neighbour joins a view
   const keys = viewKeys(dsl).filter((k) => k.startsWith('HostSupport'));
   assert.deepEqual(keys.sort(), ['HostSupport1', 'HostSupport2']);
   const m1 = inc(dsl, 'HostSupport1'), m2 = inc(dsl, 'HostSupport2');
@@ -315,7 +395,7 @@ test('restact mcp components come from cli/src/mcp, without the module root', ()
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();
   assert.deepEqual(names, ['client', 'tools']);
-  assert.match(dsl, /mcp\.bridge\.tools -> mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /mcp\.bridge\.tools -> mcp\.bridge\.client "uses"$/m, 'a bridge arrow is never Minor');
 });
 
 test('client core: the bridge builds on the core and still calls the host itself', () => {
@@ -333,7 +413,7 @@ test('client core: the bridge builds on the core and still calls the host itself
   const nh = gen(noHost);
   assert.match(nh, /^\s*mcp\.bridge -> cli\.core "Builds on" "Rust crate"$/m);
   assert.doesNotMatch(nh, /cli\.core\.host/, 'no edge to a host module the core does not have');
-  const noBridge = gen(variant((r) => rm(r, 'cli/src/mcp')));
+  const noBridge = gen(variant((r) => { rmSource(r, 'cli/src/mcp/mod.rs'); rmSource(r, 'cli/src/mcp/tools.rs'); rm(r, 'cli/src/mcp'); }));
   assert.match(noBridge, /^\s*cli = softwareSystem/m);
   assert.doesNotMatch(noBridge, /mcp\.bridge|agent/);
   assert.ok(!viewKeys(noBridge).includes('BridgeComponents'));
@@ -347,7 +427,7 @@ test('deployment: compose services and Dockerfile become deployment nodes', () =
 });
 
 test('minimal repo generates (no mcp, no externals, no deployment)', () => {
-  const dsl = generate({ root: MINIMAL, wiringPath: path.join(MINIMAL, 'wiring.json'), themePath: THEME });
+  const dsl = gen(MINIMAL);
   assert.match(dsl, /HostComponents/);
   assert.deepEqual(groups(containerBlock(dsl, 'host')), { 'HTTP surface': ['lib'] });
   assert.ok(!viewKeys(dsl).includes('BridgeComponents'));
@@ -366,29 +446,49 @@ test('deterministic and sorted', () => {
 test('missing required sources: exit 2 naming the path', () => {
   for (const [rmPath, needle] of [
     ['README.md', 'README.md'], ['host/Cargo.toml', 'host/Cargo.toml'], ['host/src', 'host/src'],
-    ['docs/graft-concepts', 'graft-concepts'],
+    ['docs/architecture/subsystems', 'docs/architecture/subsystems'],
   ]) {
     const d = variant((r) => rm(r, rmPath));
-    const r = cli('--root', d, '--wiring', path.join(d, 'wiring.json'), '--stdout');
+    const r = cli('--root', d, '--stdout');
     assert.equal(r.status, 2, `${rmPath}: ${r.stderr}`);
     assert.ok(r.stderr.includes(needle), `${rmPath}: stderr=${r.stderr}`);
   }
+  const d = variant((r) => rm(r, 'docs/architecture/subsystems'));
+  assert.throws(() => gen(d), /docs\/architecture\/subsystems/);
 });
 
-test('missing wiring.json: exit 2, names the path and make graft-build', () => {
-  const d = variant((r) => rm(r, 'wiring.json'));
-  const r = cli('--root', d, '--stdout');
-  assert.equal(r.status, 2);
-  assert.match(r.stderr, /make graft-build/);
-  assert.ok(r.stderr.includes('wiring.json'));
-  assert.throws(() => generate({ root: d, wiringPath: path.join(d, 'wiring.json'), themePath: THEME }), /wiring\.json/);
-});
-
-test('CLI: --stdout prints the DSL; default wiring and out are under root', () => {
+test('groups: a sources path that does not exist is an error naming the note and the path', () => {
   const d = variant((r) => {
-    fs.mkdirSync(path.join(r, 'graft/.graph'), { recursive: true });
-    fs.renameSync(path.join(r, 'wiring.json'), path.join(r, 'graft/.graph/wiring.json'));
+    const note = path.join(r, 'docs/architecture/subsystems/capability-confinement.md');
+    fs.writeFileSync(note, fs.readFileSync(note, 'utf8').replace('sources:\n', 'sources:\n  - path: host/src/missing.rs\n'));
   });
+  const r = cli('--root', d, '--stdout');
+  assert.equal(r.status, 2, r.stderr);
+  assert.ok(r.stderr.includes('capability-confinement'), r.stderr);
+  assert.ok(r.stderr.includes('host/src/missing.rs'), r.stderr);
+  assert.equal(r.stdout, '');
+  assert.throws(() => gen(d), (e) => e.message.includes('capability-confinement') && e.message.includes('host/src/missing.rs'));
+  // a note that is not one of the groups is checked too
+  const e = variant((r2) => {
+    const note = path.join(r2, 'docs/architecture/subsystems/mcp-bridge.md');
+    fs.writeFileSync(note, fs.readFileSync(note, 'utf8').replace('sources:\n', 'sources:\n  - path: cli/src/gone.rs\n'));
+  });
+  assert.throws(() => gen(e), (x) => x.message.includes('mcp-bridge') && x.message.includes('cli/src/gone.rs'));
+});
+
+test('groups: only the frontmatter `sources:` list counts; a `- path:` line in the body is ignored', () => {
+  const d = variant((r) => {
+    const note = path.join(r, 'docs/architecture/subsystems/discovery-gated-features.md');
+    // an existing module that must not move into Discovery, and a path that does not exist and must not be an error
+    fs.appendFileSync(note, '\n- path: host/src/oidc.rs\n  - path: host/src/not-a-file.rs\n\n```yaml\nsources:\n  - path: host/src/util.rs\n```\n');
+  });
+  const g = groups(containerBlock(gen(d), 'host'));
+  assert.deepEqual(g.Discovery, ['discovery']);
+  assert.deepEqual(g.Support, ['oidc', 'telemetry', 'util']);
+});
+
+test('CLI: --stdout prints the DSL; the default out is under root; --min-weight reaches the arrows', () => {
+  const d = variant();
   const so = cli('--root', d, '--stdout');
   assert.equal(so.status, 0, so.stderr);
   assert.match(so.stdout, /HostComponents/);
@@ -396,22 +496,23 @@ test('CLI: --stdout prints the DSL; default wiring and out are under root', () =
   assert.equal(r.status, 0, r.stderr);
   const out = path.join(d, 'docs/architecture/c4/workspace.dsl');
   assert.equal(fs.readFileSync(out, 'utf8'), so.stdout);
+  assert.equal(so.stdout, gen(d), 'the CLI default is the library default (W = 35)');
   const custom = path.join(d, 'x/y/w.dsl');
-  assert.equal(cli('--root', d, '--out', custom, '--min-calls', '2').status, 0);
-  assert.equal(edges(fs.readFileSync(custom, 'utf8')).filter((e) => e.endsWith('*')).length, 1);
+  assert.equal(cli('--root', d, '--out', custom, '--min-weight', '2').status, 0);
+  // at W = 2 the weight-1 arrows are Minor: executor->store, pg->store, oidc->store
+  assert.equal(edges(fs.readFileSync(custom, 'utf8')).filter((e) => e.endsWith('*')).length, 3);
 });
 
-// Smoke: the real repo. The worktree has no graft cache unless one is built or GEN_C4_SMOKE_WIRING points at one.
-const realWiring = process.env.GEN_C4_SMOKE_WIRING || path.join(REPO_ROOT, 'graft/.graph/wiring.json');
-test('smoke: real repo generates >= 10 host components',
-  { skip: fs.existsSync(realWiring) ? false : `no ${realWiring} (run make graft-build or set GEN_C4_SMOKE_WIRING)` },
-  () => {
-    const dsl = generate({ root: REPO_ROOT, wiringPath: realWiring, themePath: THEME });
-    assert.match(dsl, /HostComponents/);
-    assert.ok(comps(containerBlock(dsl, 'host')).length >= 10);
-    const all = [...comps(containerBlock(dsl, 'host')), ...comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index))];
-    for (const c of all) assert.ok(looksClean(c.desc.replace(/\\"/g, '"')), `${c.name}: ${c.desc}`);
-  });
+// Smoke: the real repo, always (the scanner needs no cache).
+test('smoke: real repo generates >= 10 host components, lib has arrows, and no graft is named', () => {
+  const dsl = generate({ root: REPO_ROOT, themePath: THEME });
+  assert.match(dsl, /HostComponents/);
+  assert.ok(comps(containerBlock(dsl, 'host')).length >= 10);
+  assert.ok(edges(dsl).some((e) => e.startsWith('lib->')), 'the crate root is no longer an island');
+  assert.doesNotMatch(dsl, /graft/i);
+  const all = [...comps(containerBlock(dsl, 'host')), ...comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index))];
+  for (const c of all) assert.ok(looksClean(c.desc.replace(/\\"/g, '"')), `${c.name}: ${c.desc}`);
+});
 
 test('styles: deployment nodes are styled; each view carries its chosen autoLayout keyword', () => {
   const dsl = gen(FULL);
@@ -453,9 +554,9 @@ test('palette: a missing token is an error naming it; so is a missing theme file
   const css = fs.readFileSync(THEME, 'utf8').replace(/\s*--c4-edge-label:[^;]*;/, '');
   const f = path.join(d, 'theme.css');
   fs.writeFileSync(f, css);
-  assert.throws(() => generate({ root: FULL, wiringPath: path.join(FULL, 'wiring.json'), themePath: f }), /--c4-edge-label/);
-  assert.throws(() => generate({ root: FULL, wiringPath: path.join(FULL, 'wiring.json'), themePath: path.join(d, 'none.css') }), /none\.css/);
-  const r = cli('--root', FULL, '--wiring', path.join(FULL, 'wiring.json'), '--theme', f, '--stdout');
+  assert.throws(() => generate({ root: FULL, themePath: f }), /--c4-edge-label/);
+  assert.throws(() => generate({ root: FULL, themePath: path.join(d, 'none.css') }), /none\.css/);
+  const r = cli('--root', FULL, '--theme', f, '--stdout');
   assert.equal(r.status, 2);
   assert.match(r.stderr, /--c4-edge-label/);
 });
@@ -466,13 +567,8 @@ test('palette: the exported palette is parsed from the theme, not hard-coded', (
   assert.equal(Object.keys(p).length, 13);
 });
 
-const wired = () => variant((r) => {
-  fs.mkdirSync(path.join(r, 'graft/.graph'), { recursive: true });
-  fs.renameSync(path.join(r, 'wiring.json'), path.join(r, 'graft/.graph/wiring.json'));
-});
-
 test('--check: passes on the committed file, fails on drift or a missing file, and never writes', () => {
-  const d = wired();
+  const d = variant();
   const committed = path.join(d, 'docs/architecture/c4/workspace.dsl');
   const missing = cli('--root', d, '--check');
   assert.equal(missing.status, 1);
@@ -494,18 +590,21 @@ test('--check: passes on the committed file, fails on drift or a missing file, a
 });
 
 test('--check: a missing source is exit 2, not a drift report', () => {
-  const d = wired();
+  const d = variant();
   assert.equal(cli('--root', d).status, 0);
-  fs.rmSync(path.join(d, 'graft/.graph/wiring.json'));
+  rm(d, 'docs/architecture/subsystems');
   const r = cli('--root', d, '--check');
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /make graft-build/);
+  assert.ok(r.stderr.includes('docs/architecture/subsystems'), r.stderr);
+  assert.doesNotMatch(r.stderr, /drift/i);
 });
 
 test('output is byte-identical across runs', () => {
-  const d = wired();
-  const a = cli('--root', d, '--stdout').stdout;
-  assert.equal(cli('--root', d, '--stdout').stdout, a);
+  const d = variant();
+  const first = cli('--root', d, '--stdout');
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /HostComponents/);
+  assert.equal(cli('--root', d, '--stdout').stdout, first.stdout);
 });
 
 test('system description ends on a sentence boundary when one fits under the cap', () => {

@@ -1,4 +1,11 @@
 //! Invocation plane.
 //! Second doc line that must not be used.
 
-fn x() {}
+use crate::caps::Gate;
+use crate::executor::Engine;
+
+fn x() {
+    crate::caps::check();
+    crate::executor::run();
+    crate::executor::run();
+}

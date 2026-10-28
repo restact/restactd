@@ -35,24 +35,3 @@ gitleaks = "8.30.1"
 # CI's plugins-static job (`tool: shellcheck@0.11.0`); the same script fails if those differ too.
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
-
-# graft (2026-10-14, Claude-config parity with stackumi): the codebase context engine — a
-# LOCAL, gitignored graph of markdown cards under `graft/` (built by `make graft-build`), queried
-# via the `graft` CLI or the MCP server in `.mcp.json`. Same tooling as stackumi's (its
-# `docs/notes/graft-setup-2026-09.md` is the full record), except stackumi commits its cards. Pinned, and repo-local rather than user-global so setting it up changes nothing
-# outside this checkout. `npm_args` is load-bearing: graft ships ~12 tree-sitter grammars as
-# native addons that compile in an npm `install` script, and mise installs with
-# --ignore-scripts by default, which yields a graft that throws "No native build was found for
-# platform=linux ... abi=137" on every invocation. The `[settings.npm]` block below is what makes
-# `npm_args` reach npm at all.
-"npm:@nanonets/graft" = { version = "0.16.0", npm_args = "--ignore-scripts=false" }
-
-# Scoped to this repo: mise only honours a tool's `npm_args` when it shells out to the real npm
-# instead of its own internal package manager. Project-scoped, so no other repo's `npm:` tools
-# change behaviour -- but WITHIN this checkout it applies to every `npm:` tool mise resolves
-# here, global ones included: mise merges the user-global `[tools]` into this context, so a
-# `mise install`/`mise up` run from anywhere under this repo reinstalls any global `npm:` tool
-# through the shell-out path too.
-[settings.npm]
-shell_out = true
-package_manager = "npm"

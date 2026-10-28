@@ -12,7 +12,7 @@ on:
       - "docs/**"
       - "docs-site/**"
       - "CHANGELOG.md"
-      # The C4 diagrams are generated from these trees and graft's call graph over them; the pages
+      # The C4 diagrams are generated from these trees (`docs-site/scripts/rust-deps.mjs` scans the Rust modules); the pages
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
       - "host/Cargo.toml"
@@ -34,12 +34,14 @@ on:
       - "Makefile"
       - "mise.toml"
       - ".github/**"
+      # The subsystem notes list ADR paths under `sources:`, and a missing path fails check-c4.
+      - "spec/decisions/**"
   pull_request:
     paths:
       - "docs/**"
       - "docs-site/**"
       - "CHANGELOG.md"
-      # The C4 diagrams are generated from these trees and graft's call graph over them; the pages
+      # The C4 diagrams are generated from these trees (`docs-site/scripts/rust-deps.mjs` scans the Rust modules); the pages
       # link into the rest of the repository, and a link target that moves breaks the build.
       - "host/src/**"
       - "host/Cargo.toml"
@@ -61,6 +63,8 @@ on:
       - "Makefile"
       - "mise.toml"
       - ".github/**"
+      # The subsystem notes list ADR paths under `sources:`, and a missing path fails check-c4.
+      - "spec/decisions/**"
   workflow_dispatch:
 permissions:
   contents: read
@@ -74,10 +78,6 @@ jobs:
     # Job-level permissions replace the top-level block, so contents: read is repeated. pages: read
     # is what actions/configure-pages needs to look up the Pages configuration.
     permissions: { contents: read, pages: read }
-    # graft's opt-out usage telemetry already stays off under CI/GITHUB_ACTIONS; this is the second
-    # switch it honours, kept on the whole job so a future step can't miss it.
-    env:
-      DO_NOT_TRACK: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # pnpm before setup-node: `cache: pnpm` shells out to `pnpm store path`. No `version:`; the
@@ -91,10 +91,6 @@ jobs:
       - id: pages
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      # Same version as mise.toml. `--ignore-scripts=false` is required: graft's tree-sitter
-      # grammars are native addons built by an install script, and without it every graft command
-      # fails with "No native build was found".
-      - run: npm i -g @nanonets/graft@0.16.0 --ignore-scripts=false
       - run: make docs-site-install
       # Chromium itself comes from `make docs-site-install`; the system libraries need root.
       - run: cd docs-site && pnpm exec playwright install-deps chromium
