@@ -8622,7 +8622,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // this test deploys all three probes 201 and the untrusted-upload surface
     // silently tracks upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 4] = [
+    let probes: [(&str, &str); 9] = [
         (
             "gc",
             "(component (core module (func (result anyref) unreachable)))",
@@ -8639,6 +8639,38 @@ async fn wasm_proposal_surface_is_pinned() {
         (
             "wide-arithmetic",
             "(component (core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128)))",
+        ),
+        // Wasmtime 50 adds four more proposals/encodings to wasmparser. None may enter by
+        // dependency bump (ADR-0082). Each probe below validates cleanly with its own feature
+        // switched on (checked with `wasm-tools validate -f <feature>` 1.262), so the refusal is
+        // the feature pin and not a malformed fixture. Wasmtime 49 refuses them too (its
+        // wasmparser predates the encodings); the pin keeps them refused on 50.
+        //
+        // Compact import section: one module name shared by a group of items.
+        (
+            "compact-imports",
+            r#"(component (core module (import "m" (item "a" (func)) (item "b" (func)))))"#,
+        ),
+        // Component-model canonical names: a `(version-suffix ...)` on an import name.
+        (
+            "cm-canon-names",
+            r#"(component (import "foo:bar/baz@1" (version-suffix ".2.3") (instance)))"#,
+        ),
+        // Component-model accessors: a `[get]` annotation on a function name.
+        (
+            "cm-accessors",
+            r#"(component (import "[get]x" (func (result u32))))"#,
+        ),
+        // Component-model `implements`: an arbitrary import label naming the interface it
+        // implements ("named imports").
+        (
+            "cm-implements",
+            r#"(component (import "lbl" (implements "foo:bar/baz@1.0.0") (instance)))"#,
+        ),
+        // Named imports carrying an `external-id`, gated on the same feature.
+        (
+            "cm-implements-external-id",
+            r#"(component (import "lbl" (external-id "x") (instance)))"#,
         ),
     ];
     for (proposal, wat_src) in probes {
