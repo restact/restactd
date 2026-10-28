@@ -334,6 +334,27 @@ pub(crate) fn empty_response(status: StatusCode) -> Response {
     resp
 }
 
+/// The base media type (lowercased, parameters + whitespace stripped), e.g.
+/// `application/activity+json; charset=utf-8` → `application/activity+json`.
+pub(crate) fn media_base(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Is `ct` exactly one RFC 9110 `type "/" subtype` media type (each half a non-empty run of
+/// token characters), with optional `;` parameters? A comma-joined list (`image/png,
+/// text/html`), a slash-less value (`x+json`) or any whitespace inside the type is not one:
+/// a filter and the host could read it as different types, so the host refuses it like a
+/// missing type. This is the one test that both the JSON and the blob decision go through.
+pub(crate) fn is_single_media_type(ct: &str) -> bool {
+    let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    // A comma anywhere (even in a parameter) could make a list-reading filter see a second type.
+    !ct.contains(',')
+        && matches!(
+            media_base(ct).split_once('/'),
+            Some((t, s)) if !t.is_empty() && !s.is_empty() && t.chars().all(tchar) && s.chars().all(tchar)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

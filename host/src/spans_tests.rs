@@ -2221,6 +2221,7 @@ async fn put_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (S
         .method("PUT")
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
     send(state, req).await
@@ -2246,7 +2247,12 @@ async fn put_blob_as(
 }
 
 async fn put_plain(state: &Arc<AppState>, uri: &str, body: &str) -> (StatusCode, String) {
-    let req = Request::builder().method("PUT").uri(uri).body(Body::from(body.to_string())).unwrap();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
     send(state, req).await
 }
 
@@ -2255,6 +2261,7 @@ async fn put_if_match(state: &Arc<AppState>, uri: &str, if_match: &str, body: &s
         .method("PUT")
         .uri(uri)
         .header(header::IF_MATCH, if_match)
+        .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
     send(state, req).await

@@ -27,13 +27,13 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 B=localhost:$RESTACT_TEST_PORT
 TMO_MS=2000                 # RESTACT_REQUEST_TIMEOUT_MS under test
 CUT_MAX=$((TMO_MS/1000 + 8))  # seconds: generous bound on a cut (load-tolerant)
-PASS=0; FAIL=0; HOST=; LOG="$(mktemp "${TMPDIR:-/tmp}/restact-body-deadline.XXXXXX.log")"
+PASS=0; FAIL=0; HOST=; DATA=; LOG="$(mktemp "${TMPDIR:-/tmp}/restact-body-deadline.XXXXXX.log")"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { stop_host; test_host_kill_port; }
+cleanup()   { stop_host; test_host_kill_port; [ -z "$DATA" ] || rm -rf "$DATA"; }
 trap cleanup EXIT
 
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: python3 is needed for the raw-socket client"; exit 1; }
@@ -42,7 +42,9 @@ start_host() {
   stop_host
   test_host_kill_port
   curl -sf "$B/healthz" >/dev/null 2>&1 && { bad "a host already answers on :$RESTACT_TEST_PORT"; return 1; }
-  env RESTACT_REQUEST_TIMEOUT_MS="$TMO_MS" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  [ -z "$DATA" ] || rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-body-deadline.XXXXXX")"
+  env RESTACT_REQUEST_TIMEOUT_MS="$TMO_MS" RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 300); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }

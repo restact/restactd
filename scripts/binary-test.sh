@@ -69,6 +69,12 @@ run_matrix() {  # run_matrix <label> [extra env...]
   code "[$label] PUT blob with a tab in its Content-Type" 422 -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
   code "[$label] the refused tabbed blob was not stored" 404 -X GET "$B/v1/users/alice/tabbed"
   body "[$label] the tabbed Content-Type is invalid-input" 'invalid-input' -X PUT -H $'Content-Type: image/png\tx' --data-binary @"$TMP/avatar2.png" "$B/v1/users/alice/tabbed"
+  # restact#660: a non-empty body with no Content-Type is refused, not read as a JSON merge.
+  # '-H "Content-Type:"' removes the header curl would add for --data-binary.
+  code "[$label] unlabelled JSON PUT is refused" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+  body "[$label] the unlabelled PUT is an invalid-input problem" 'invalid-input' -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+  code "[$label] the refused unlabelled PUT wrote nothing" 404 -X GET "$B/v1/nolabel660/a"
+  code "[$label] the same body labelled application/json merges" 204 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
   curl -gs "$B/v1/users/alice/avatar" -o "$TMP/back2.png"
   if cmp -s "$TMP/avatar2.png" "$TMP/back2.png"; then
     ok "[$label] overwrite serves the new bytes"

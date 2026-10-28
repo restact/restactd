@@ -384,10 +384,12 @@ jobs:
       # Object policy ($policy CRUD gate + the manage-gated ?meta=policy read-back),
       # property inheritance, and accessor-verb dispatch (ADR-0031), on BOTH executor
       # backends. The ONLY automated coverage of the policy-read DENY path under
-      # process isolation; builds its own host + obj-probe/word-count guests (no
-      # scripting tier required). Mirror of `make suites`.
+      # process isolation; builds its own host + obj-probe/word-count guests. The
+      # precondition legs (#576, #659) deploy JavaScript accessors, so they need the
+      # JS runner built above; RESTACT_REQUIRE_JS=1 fails the step instead of skipping
+      # them. Mirror of `make suites`.
       - name: object policy + inheritance + accessors (ADR-0031)
-        run: bash scripts/accessor-test.sh
+        run: RESTACT_REQUIRE_JS=1 bash scripts/accessor-test.sh
       # Prefix-inherited object policy (ADR-0062): a marked (`inherit:true`) anchor
       # governs policy-less descendants — read/create/manage/delete + revoke +
       # un-marking + the `?meta=policy` source — under HS256 auth on BOTH backends,
