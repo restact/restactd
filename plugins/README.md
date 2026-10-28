@@ -66,9 +66,10 @@ with the argument `mcp`, which resolves a `restact` binary (the `cli/` crate; th
 bridge is its `mcp` subcommand, see `cli/docs/mcp/README.md` and `cli/CLAUDE.md`)
 and `exec`s it as `restact mcp`. No env is baked into
 `.mcp.json`; `RESTACT_MCP_HOST_URL` / `RESTACT_MCP_BEARER` / etc. pass through
-from whatever environment Claude Code launches the server in (the bridge's
-own default host is `http://127.0.0.1:8080` when `RESTACT_MCP_HOST_URL` is
-unset).
+from whatever environment Claude Code launches the server in. With those unset
+the bridge uses the selected `restact` context and its stored token, and with
+no context either, `http://127.0.0.1:8080` anonymously (see
+[`restact-client/README.md`](restact-client/README.md)).
 
 The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-bootstrap.sh`:
 

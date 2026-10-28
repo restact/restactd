@@ -181,8 +181,7 @@ pub fn publish(topic: &str, name: &str, data: &str) -> Result<(), Error> {
 
 /// Read-only access to the **runs-as-caller** identity (the ambient `identity`
 /// capability, ADR-0027). Available with the `object` feature (its world imports
-/// `identity`); a verb reveals no new authority by reading its own caller. Ergonomic
-/// wrappers over `restact_sdk::bindings` (ADR-0036 follow-up).
+/// `identity`); a verb reveals no new authority by reading its own caller.
 ///
 /// ```ignore
 /// if restact_sdk::caller::is_anonymous() { return Err(Error::new("forbidden", "sign in")); }

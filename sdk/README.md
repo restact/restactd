@@ -1,6 +1,6 @@
 # Guest SDKs
 
-Guidance and (eventually) libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
+Guidance and libraries for *writing* ACT verbs. A verb is a `wasm32-wasip2`
 component targeting the [`rest-act:plugin@0.1.0`](../wit/world.wit) contract — either the
 minimal `plugin` world (host/log only) or `plugin-compose` (adds the gated `compose`).
 
@@ -89,8 +89,16 @@ cargo build --release --target wasm32-wasip2
 |---|---|---|
 | *(none)* | `plugin` | `log` |
 | `compose` | `plugin-compose` | `log`, `compose` (`restact_sdk::compose`) |
-| `object` | `plugin-object` | `log`, `object`, `identity` (raw, via `restact_sdk::bindings`) |
+| `object` | `plugin-object` | `log`, `object` (`restact_sdk::object`), `identity` (`restact_sdk::caller`) |
 | `compose,object` | `plugin-object-compose` | all of the above |
+| `event` (implies `object`) | `plugin-object-event` | the `object` set plus `event` (`restact_sdk::publish`) |
+| `compose,event` | `plugin-object-compose-event` | everything |
+
+With the `object` feature, `restact_sdk::object` wraps the bound object's data: `path`, `get`, `set`,
+`get_at`, `set_at`, `set_at_if` (compare-and-swap), `shape`, `shape_at`, `get_bytes`, `get_bytes_at` and
+the paginated `query`. `restact_sdk::caller` reads the runs-as-caller identity: `subject`,
+`is_anonymous`, `roles`, `scopes`, `groups` and `claim`. The raw generated bindings stay reachable as
+`restact_sdk::bindings` for anything the wrappers don't cover.
 
 World selection is exact when the verb crate is a **leaf** in its feature graph (the usual case).
 Cargo features unify across a build, so a transitive dependency that enabled `compose` would widen
@@ -99,8 +107,9 @@ from the binary's real imports, not any guest claim), so it is never a silent es
 verb crates lean to keep the manifest minimal.
 
 The crate is **self-contained**: it vendors the WIT under `sdk/rust/wit/` (kept in sync with
-the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. It is not
-yet published to crates.io (the examples use a `path` dependency); that is a noted follow-up.
+the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the repo layout. Until the
+crate is on crates.io, depend on it by path from a checkout, as the examples do:
+`restact-sdk = { path = "…/sdk/rust" }`.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
@@ -155,8 +164,7 @@ arguments by keyword as well as by position; every other call is positional only
 
 - **Tier 1 (Rust):** both the raw `cargo-component` pattern above **and** the `restact-sdk` wrapper
   (ADR-0036) are verified end-to-end by the examples and the host integration tests. Ergonomic
-  wrappers for the `object`/`identity` capabilities (reachable raw via `restact_sdk::bindings` under
-  the `object` feature) and a published-crate release are noted follow-ups.
+  wrappers cover every capability: `compose`, `publish`, `restact_sdk::object` and `restact_sdk::caller`.
 - **JavaScript (first-class, host-interpreted):** upload a `function invoke(input){…}` file as
   `text/javascript` and the reference host *interprets* it through a shared embedded-QuickJS runner
   component — no toolchain, no per-upload compilation, same sandbox/limits/capabilities as a wasm

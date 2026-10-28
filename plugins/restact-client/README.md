@@ -15,9 +15,19 @@ On Claude Code, installing this plugin also registers a live MCP server named
 `restact mcp` bridge) — so an agent gets real `mcp__restact__*` tools (one per
 discovered verb, plus `deploy_verb`/`delete_verb`) and resources (the object
 data plane) against whatever server you configure, no HTTP scripting
-required. Configure it with environment variables where you launch Claude
-Code: `RESTACT_MCP_HOST_URL` (default `http://127.0.0.1:8080`), `RESTACT_MCP_BEARER`
-(bearer token, if the server has auth on). See
+required. The bridge picks its host in this order:
+
+1. The environment: `RESTACT_MCP_HOST_URL` (one host) or `RESTACT_MCP_HOSTS` (several), with
+   `RESTACT_MCP_BEARER` as the token. Set them where you launch Claude Code.
+2. The selected `restact` context and its stored token. Pick one with
+   `restact context add NAME --url URL --token-stdin --use`, switch with `restact context use NAME`, or
+   set `RESTACT_CONTEXT`. A stored token goes only to that context's own URL.
+3. The default, `http://127.0.0.1:8080`, anonymous. No token is ever sent to it. It can deploy and write
+   only on a host with no auth configured, which is the local quickstart; a host with any auth configured
+   refuses anonymous writes.
+
+The `restact` commands and context file are described in [`docs/cli.md`](../../docs/cli.md), and the
+bridge's other settings in [`cli/docs/mcp/README.md`](../../cli/docs/mcp/README.md). See
 [`../README.md`](../README.md#mcp-bridge-restact-client) for how the bootstrap
 script resolves a `restact` binary.
 
