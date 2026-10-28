@@ -1,7 +1,7 @@
 //! restact#425: a source scan behind `public_text_425.rs`. The black-box tests only reach the
 //! strings they can trigger, so this one reads every string literal in the host and client
 //! sources (test code excluded) and refuses a design-record id, an issue number or a bare
-//! decision id such as `(D5)`. Ids stay in comments.
+//! decision id such as `D5` or `D7.1`. Ids stay in comments.
 //!
 //! Run with `cargo test -p restactd --test public_text_425_scan`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -232,12 +232,26 @@ fn id_hits(lit: &str) -> Vec<String> {
     for at in 0..c.len() {
         let hit = (starts(at, "ADR-") && digits(at + 4, 4))
             || (starts(at, "restact#") && digits(at + 8, 1))
-            || (starts(at, "(D") && digits(at + 2, 1));
+            || bare_decision_id(&c, at);
         if hit {
             out.push(c[at.saturating_sub(30)..(at + 40).min(c.len())].iter().collect::<String>().replace('\n', " "));
         }
     }
     out
+}
+
+/// A design-record decision id such as `D8` or `D7.1` standing as its own word: `D`, one or more
+/// digits, with no letter, digit or `_` on either side.
+fn bare_decision_id(c: &[char], at: usize) -> bool {
+    let word = |ch: &char| ch.is_ascii_alphanumeric() || *ch == '_';
+    if c[at] != 'D' || at.checked_sub(1).and_then(|k| c.get(k)).is_some_and(word) {
+        return false;
+    }
+    let mut end = at + 1;
+    while c.get(end).is_some_and(char::is_ascii_digit) {
+        end += 1;
+    }
+    end > at + 1 && !c.get(end).is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -289,6 +303,16 @@ fn the_scanner_sees_what_it_should() {
     assert_eq!(id_hits(&lits[0]).len(), 1);
     assert_eq!(id_hits(&lits[1]).len(), 2, "every match on a line counts");
     assert!(id_hits(&lits[2]).is_empty());
+}
+
+#[test]
+fn a_bare_decision_id_is_a_hit_and_a_word_containing_one_is_not() {
+    for hit in ["(D5)", "D8 {}", "by D7.1's scrub", "D2/D5"] {
+        assert!(!id_hits(hit).is_empty(), "{hit}");
+    }
+    for miss in ["DD8", "AD8", "D", "Dx", "D8x", "my_D8", "PID 42", "SHA-256 D"] {
+        assert!(id_hits(miss).is_empty(), "{miss}");
+    }
 }
 
 fn hits_in(src: &str) -> Vec<(usize, String)> {
