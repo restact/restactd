@@ -41,6 +41,8 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod reown;
+mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
 mod app_state;
@@ -153,6 +155,8 @@ mod hook_read_gate_tests;
 mod publish_integrity_tests;
 #[cfg(test)]
 mod admin_reown_tests;
+#[cfg(test)]
+mod reown_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
@@ -1293,6 +1297,26 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     result
 }
 
+/// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
+/// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
+/// refusal and returns true; the caller exits.
+pub(crate) fn governed_creation_refused() -> bool {
+    if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
+        return false;
+    }
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
+    true
+}
+
+/// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
 async fn serve(
@@ -1307,7 +1331,7 @@ async fn serve(
     // every verb-driven create on the host would refuse. That is not a posture
     // anyone configures on purpose; it looks like protection and behaves like an
     // outage, so it never boots rather than run silently in that shape. This
-    // check runs ONLY here, in the parent's `serve()` — never on the
+    // check runs only in `serve()` and the audit command — never on the
     // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
     // `serve` is ever called), matching `open_backends`'s bad
     // `RESTACT_DATABASE_URL` fatal-exit precedent below, itself parent-only
@@ -1315,13 +1339,7 @@ async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
-    if crate::wasm_exec::governed_creation_from_env()
-        && !crate::wasm_exec::policy_inheritance_from_env()
-    {
-        tracing::error!(
-            target: telemetry::facade::TARGET_BOOT,
-            r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#
-        );
+    if governed_creation_refused() {
         std::process::exit(1);
     }
     // A custom route under `/v1` would shadow the object plane: refuse to start.
@@ -1566,6 +1584,8 @@ async fn serve(
     // `AppState`, and `run_worker` never reaches this function at all).
     let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
+    // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
+    let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
@@ -2134,6 +2154,22 @@ async fn serve(
     // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
     // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
+    // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
+    // (`restactd audit ancestry`) lists the pairs.
+    // Dropped when `serve` returns, before the runtime is, so a stop never waits for the count.
+    let count_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_count = StopOnDrop(count_stop.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Some(flipped) = precedence_registry.precedence_change_count(&count_stop) {
+            if flipped > 0 {
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+                );
+            }
+        }
+    });
     println!("REST:ACT host on http://{bound_addr}");
     if let Some(lock) = &data_dir_lock {
         lock.mark_serving();
@@ -3144,6 +3180,39 @@ fn build_worker_executor(
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
+}
+
+/// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
+/// opens it, but with the in-process coordinator whatever isolation the environment names (so no
+/// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
+/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
+/// created. The caller has already checked a filesystem root.
+pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
+    let key = page_token::ephemeral_key()?;
+    let quotas = Arc::new(Quotas::for_worker(None));
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key);
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key)
+}
+
+/// The auth switches the audit computes from its own environment, through the server's own
+/// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
+/// server would refuse to boot on.
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+    let secret = check_auth_env()?;
+    let oidc = build_oidc_config()?;
+    let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
+    let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
+    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
+    Ok((auth, guard))
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this

@@ -97,6 +97,12 @@ pub(crate) fn operator_origin(
     CreateOrigin::Request { operator_exempt: signalled, signal_absent: !signalled }
 }
 
+/// Whether an anchor object's stored attributes name `def_owner` as its owner. An absent object has
+/// none. The guard's orphan test and the ancestry audit (ADR-0118 D11) share it.
+pub(crate) fn anchor_owned_by(attrs: &std::collections::BTreeMap<String, String>, def_owner: &str) -> bool {
+    attrs.get("$owner").map(String::as_str) == Some(def_owner)
+}
+
 /// The one detail text of every refusal; `x` is escaped for a single line.
 pub(crate) fn claim_detail(x: &str) -> String {
     let x = crate::egress::escape_for_audit(x);

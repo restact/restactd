@@ -119,7 +119,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
-| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own bootstrap state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root; `restactd restore --from <snapshot>` restores one into a stopped host). |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |
@@ -131,13 +131,14 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 |---|---|---|
 | `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
-| `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
+| `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
+| `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |
 | `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
 | `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. |
-| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data at startup. |
-| `RESTACT_RENDER_WASM` | *(built path)* | Markdown renderer for `docs:renderHTML`; absent → docs bootstrap skipped. |
+| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data with `RESTACT_EXAMPLES=1`. |
+| `RESTACT_RENDER_WASM` | `examples/render-html/target/wasm32-wasip1/release/render_html.wasm` | Markdown renderer for `docs:renderHTML` with `RESTACT_EXAMPLES=1`; absent → docs seeding skipped. |
 
 ## PostgreSQL cluster tunables (`--features postgres`)
 
