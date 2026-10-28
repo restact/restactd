@@ -222,7 +222,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_origin_guard_sync = restactd.host.origin_guard -> restactd.host.sync "uses" "" "Minor"
         r_page_token_store = restactd.host.page_token -> restactd.host.store "uses" "" "Minor"
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
-        r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
+        r_pg_events = restactd.host.pg -> restactd.host.events "uses"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
@@ -358,6 +358,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.data_plane
             include restactd.host.datadir_lock
             include restactd.host.egress
+            include restactd.host.events
             include restactd.host.http_util
             include restactd.host.llm
             include restactd.host.management
@@ -440,6 +441,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         }
         component restactd.host "HostExecutorBackends" {
             include restactd.host.coordinator
+            include restactd.host.events
             include restactd.host.executors
             include restactd.host.pg
             include restactd.host.policy
@@ -449,6 +451,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
+            exclude r_events_store
             exclude r_executors_policy
             exclude r_executors_store
             exclude r_executors_wasm_exec
@@ -478,6 +481,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.datadir_lock
             include restactd.host.delegation
             include restactd.host.events
+            include restactd.host.pg
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_bootstrap_store
@@ -485,6 +489,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_budget_store
             exclude r_checkpoint_store
             exclude r_events_store
+            exclude r_pg_wasm_exec
             exclude r_wasm_exec_ancestry_guard
             autoLayout tb
         }
