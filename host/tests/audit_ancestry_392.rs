@@ -625,7 +625,7 @@ fn an_uncrossed_pair_is_no_precedence_change() {
     assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
 }
 
-const BOOT_LINE: &str = "1 same-level pattern pairs resolve differently than in earlier releases; run restactd audit ancestry to list them";
+const BOOT_LINE: &str = "1 same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them";
 
 #[test]
 fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {

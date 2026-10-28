@@ -1737,8 +1737,8 @@ async fn serve(
     // read this SAME captured value so they can't drift from each other.
     let mcp_enabled = mcp_facet::enabled_from_env();
     println!(
-        "mcp facet: {} (set RESTACT_MCP=1 to enable)",
-        if mcp_enabled { "on at /mcp" } else { "off" }
+        "mcp facet: {}",
+        if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
     // existing object is a no-op (`implicit`, the backward-compatible default),
@@ -1749,7 +1749,7 @@ async fn serve(
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
             tracing::warn!(
                 target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282); unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
+                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own; unset it to use the default strict. Under implicit binding the ancestor-creation guard is on only with RESTACT_POLICY_INHERITANCE"
             );
         }
         policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
@@ -2165,7 +2165,7 @@ async fn serve(
             if flipped > 0 {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: {flipped} same-level pattern pairs resolve differently than in earlier releases; run restactd audit ancestry to list them"
+                    "warning: {flipped} same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them"
                 );
             }
         }

@@ -270,8 +270,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
-        "mcp facet: {} (set RESTACT_MCP=1 to enable)",
-        if mcp_enabled { "on at /mcp" } else { "off" }
+        "mcp facet: {}",
+        if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     )"#,
         "D3 residual: MCP facet posture",
     ),

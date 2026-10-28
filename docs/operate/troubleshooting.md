@@ -88,13 +88,13 @@ error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a dest
 Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one … Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
+error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one. Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
 ```
 
 Set `RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors`.
 
 ```text
-error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it …, or remove the entry.
+error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic test harnesses only), or remove the entry.
 ```
 
 Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` exists for test harnesses only.

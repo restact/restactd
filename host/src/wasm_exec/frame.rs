@@ -185,7 +185,7 @@ mod tests {
                 .lines()
                 .map(str::trim)
                 .find(|l| l.starts_with("const SCRIPT_HEAP_BYTES") || l.starts_with("pub const SCRIPT_HEAP_BYTES"))
-                .unwrap_or_else(|| panic!("{who} must define `const SCRIPT_HEAP_BYTES` (ADR-0126 D5)"));
+                .unwrap_or_else(|| panic!("{who} must define `const SCRIPT_HEAP_BYTES`"));
             let rhs = line.split_once('=').expect("const has a value").1.trim().trim_end_matches(';');
             rhs.split('*')
                 .map(|t| t.trim().replace('_', "").parse::<usize>().unwrap_or_else(|_| panic!("{who}: `{rhs}`")))

@@ -190,9 +190,11 @@ fn tool_descriptions_and_the_authoring_guide_name_no_design_record() {
     assert!(hits.is_empty(), "bridge text carries design-record ids:\n  {}", hits.join("\n  "));
 }
 
-/// The tools whose descriptions carried an id before restact#425 sit behind the opt-in gates
-/// (`set_verb_policy` and the verb-admin tools, the llm and forge text). Open every gate and
-/// read the whole list.
+/// The tool descriptions that carried an id before restact#425 sit behind the opt-in gates
+/// (`set_verb_policy` and the other verb-admin tools). Open every gate, read the whole list,
+/// then drive the `owner` hint in `set_verb_policy`, which the bridge refuses before any host
+/// call. The warning text in `forge.rs` shows only on a deploy result that needs a live host
+/// with the llm capability, so the m9 black-box suite covers it, not this test.
 #[test]
 fn gated_admin_tool_descriptions_name_no_design_record() {
     let out = session_env(
@@ -217,4 +219,17 @@ fn gated_admin_tool_descriptions_name_no_design_record() {
         }
     }
     assert!(hits.is_empty(), "gated tool text carries design-record ids:\n  {}", hits.join("\n  "));
+
+    let out = session_env(
+        &[("RESTACT_MCP_ALLOW_VERB_ADMIN", "1")],
+        vec![],
+        vec![req(
+            1,
+            "tools/call",
+            json!({"name": "set_verb_policy", "arguments": {"object": "docs", "verb": "read", "policy": {"owner": ["alice"]}}}),
+        )],
+    );
+    let msg = out[0].to_string();
+    assert!(msg.contains("does not set 'owner'"), "the owner hint did not fire: {msg}");
+    assert!(adr_ids(&msg).is_empty(), "owner hint carries a design-record id: {msg}");
 }
