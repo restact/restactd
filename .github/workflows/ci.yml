@@ -154,6 +154,8 @@ jobs:
         run: make check-toolchain-pin
       - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
         run: make check-toolchain-pin-selftest
+      - name: install PyYAML for the actions pin guard
+        run: python -m pip install --quiet pyyaml
       - name: every third-party action is pinned to a commit SHA
         run: make check-actions-pinned-test
       - name: every external container image is pinned by tag and digest
