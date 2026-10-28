@@ -28,6 +28,8 @@ flag it to the orchestrator instead of guessing.
 
 - **Docs update is part of the change, not a follow-up.** When a program or task closes, update
   every doc that described the old state in the same pass.
+- **Keep the architecture notes current.** The hand-written notes in `docs/architecture/subsystems/` list the code
+  they cover in `sources:`; revise a note when that code moves or changes shape, and keep `make check-c4` green.
 - **Records close = issues, not rows.** At a close, file the residuals as GitHub issues (labels,
   Program field, sub-issue / blocked-by links), close the issues the work resolved, and never mint
   a `D-` id or add a row to `DEFERRED.md`.
@@ -66,9 +68,7 @@ flag it to the orchestrator instead of guessing.
   is not, `git diff --stat`, and the exact next command, so a fresh dispatch can continue.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
-  `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
-  gitignored, so `rg` skips them. Reach for Graft first for
-  "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
+  `.superpowers/`, and returns build-artifact hits as noise.
 - Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.

@@ -1,4 +1,47 @@
 //! Tests for invoke.
 //! Second doc line that must not be used.
 
-fn x() {}
+use crate::discovery::Doc;
+
+fn x() {
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+    crate::discovery::doc();
+}

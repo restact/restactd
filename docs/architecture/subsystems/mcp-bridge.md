@@ -1,7 +1,6 @@
 ---
 slug: mcp-bridge
 name: 'restact mcp: the MCP bridge as a pure HTTP client of a REST:ACT host'
-type: concept
 sources:
   - path: cli/src/mcp/mod.rs
   - path: cli/src/mcp/bridge.rs
@@ -14,19 +13,14 @@ sources:
   - path: cli/src/mcp/forge.rs
   - path: cli/CLAUDE.md
   - path: cli/docs/mcp/SPEC-GAPS.md
-links:
-  - to: discovery-gated-features
-    relation: relates
-  - to: http-surface
-    relation: relates
 ---
 
 # restact mcp: the MCP bridge
 
 `cli/src/mcp/` (`restact mcp`, the `mcp` feature of the `restact` crate) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
 it embeds nothing and grants nothing; its whole authority is the bearer it forwards
-(runs-as-caller end to end). There are NO in-process call edges between `cli/src/mcp` and
-`host/src` — every hop is HTTP, so the wiring graph cannot connect them; this node does.
+(runs-as-caller end to end). There are NO in-process references between `cli/src/mcp` and
+`host/src`: every hop is HTTP, so no module arrow joins them.
 
 The HTTP client itself is the `restact` library core in `cli/src/`: `HostClient`
 (`cli/src/host.rs`), the discovery model (`cli/src/discovery.rs`), RFC 9457 parsing
@@ -41,7 +35,7 @@ object data plane (`resources.rs`); `deploy_verb`/`delete_verb` ← `PUT`/`DELET
 through the one safe route builder: the rules in `cli/src/route.rs`, the MCP error wrappers in
 `cli/src/mcp/route.rs`.
 
-Rules live in `cli/CLAUDE.md` (unindexed): the draft wins over host behavior, unadvertised
+Rules live in `cli/CLAUDE.md`: the draft wins over host behavior, unadvertised
 features are absent, config is the `RESTACT_MCP_*` environment with the selected context as the default target, and a gap in the standard is recorded in
 `cli/docs/mcp/SPEC-GAPS.md`, never silently worked around. Black-box proof: `cli/scripts/mcp/m*.sh`
 (`make mcp-black-box`).

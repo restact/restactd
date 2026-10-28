@@ -12,12 +12,6 @@ You are deliberately run on the most capable model tier available for planning w
 run on Fable: Chris ruled 2026-09-08 that Fable is the main orchestrator session only, so the
 orchestrator does Fable-grade design judgment itself rather than by model override.
 
-**Consult Graft first for code-structure questions** — "where is X / who calls Y / what does
-this module touch" over `.rs`/`.js`/`.ts`/`.py` — via `graft ask` / `graft callers` / `graft map` (MCP
-tools or CLI) before any broad Explore or `grep` sweep, remembering that it indexes only those
-four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `wit/`, `openapi/` or the
-`Makefile` means unindexed, never absent (CLAUDE.md §"Orchestration").
-
 ## Scope
 
 - Cross-cutting decisions: anything spanning the host (`host/src/`), the conformance suite
@@ -75,9 +69,7 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
   is not, `git diff --stat`, and the exact next command, so a fresh dispatch can continue.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
-  `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
-  gitignored, so `rg` skips them. Reach for Graft first for
-  "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
+  `.superpowers/`, and returns build-artifact hits as noise.
 - Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.

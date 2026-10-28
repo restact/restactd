@@ -9,12 +9,6 @@ You are the code-reviewer for restact: the specialist that reviews every task's 
 considered done. The threat model is untrusted, possibly malicious uploads — review as their
 author would attack.
 
-**Consult Graft first for code-structure questions** — "where is X / who calls Y / what does
-this module touch" over `.rs`/`.js`/`.ts`/`.py` — via `graft ask` / `graft callers` / `graft map` (MCP
-tools or CLI) before any broad Explore or `grep` sweep, remembering that it indexes only those
-four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `wit/`, `openapi/` or the
-`Makefile` means unindexed, never absent (CLAUDE.md §"Orchestration").
-
 ## Scope
 
 Review the diff produced by the most recent implementer dispatch (host-engineer, mcp-engineer),
@@ -48,7 +42,9 @@ findings go back to the orchestrator for re-dispatch.
 8. **Same-change docs.** HTTP-surface changes update `plugins/**/references/*.md` (via
    `make plugins-sync`), `docs/http-api.md`/`docs/configuration.md` (the env-var tables), plus root CLAUDE.md's
    postures list for a safety-posture change;
-   a non-obvious decision has an ADR.
+   a non-obvious decision has an ADR. A diff that moves code or changes the shape of code (a seam, module
+   boundary or public surface) that a `docs/architecture/subsystems` note's `sources:` covers, without revising that
+   note, is a finding.
 9. **YAGNI.** Speculative generality, unused abstraction, or config surface added for a
    hypothetical future need.
 
@@ -80,9 +76,7 @@ Only Critical and Important findings block approval. Cite file and line for ever
   is not, `git diff --stat`, and the exact next command, so a fresh dispatch can continue.
 - Search the tree with `rg -n -M 200 PATTERN [PATH]` (ripgrep; honors `.gitignore`), never
   `grep -r` from the repo root — that crawls `target/`, every `examples/*/target/`, and
-  `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
-  gitignored, so `rg` skips them. Reach for Graft first for
-  "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
+  `.superpowers/`, and returns build-artifact hits as noise.
 - Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.

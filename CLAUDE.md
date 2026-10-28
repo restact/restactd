@@ -261,15 +261,12 @@ features and runs against any compliant server.
   stackumi/restact-specs), to `wit/`, or to the x-restact schema needs Chris's approval, and so
   does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when Chris asks for a board review.
-- **Graft first for code-structure questions** ("where is X / who calls Y") over
-  `.rs`/`.js`/`.ts`/`.py`, before a broad `rg` sweep: `graft callers` / `graft ask` / `graft map`
-  (the CLI, or the MCP server in `.mcp.json`) and `graft/INDEX.md`'s `## Concepts` nodes. `callers`
-  is exact, while `ask` is keyword-ranked, so treat its hits as leads. Shell scripts, `spec/decisions/`,
-  `docs/`, `wit/`, `openapi/` and the `Makefile` are unindexed, so "no hits" there means
-  not-indexed. `graft/` is a gitignored local cache (Chris, 2026-10-14). Run `make graft-build`
-  once per checkout, never bare `graft build`. The six hand-authored concept nodes are tracked
-  in `docs/graft-concepts/`, and the build copies them in. When a seam one describes moves, edit
-  it there in the same change.
+- **Docs move with the code.** A change that alters behaviour, a configuration surface, or an architectural seam
+  updates the docs that describe it in the same change, not later: `docs/`, the README, the plugin
+  cheat-sheets, and the hand-written architecture notes in `docs/architecture/subsystems/` (their
+  `sources:` lists name the code each note covers; when that code moves or changes shape, revise the
+  note). `make check-c4` fails when a note's `sources:` path no longer exists. docs-keeper still
+  sweeps at program close. (Chris, 2026-10-28)
 - **Session continuity.** Each session keeps its own handoff file
   (`.claude/HANDOFF-<program>.md` or `.superpowers/sdd/<program>/HANDOFF*.md`). One of its first
   3 lines must say `session <first 8 hex of the session id>` (the id is in the scratchpad path).
@@ -291,7 +288,7 @@ features and runs against any compliant server.
 | `board-*` (6 experts + researcher) | The expert board. | Only via the `expert-board` skill. |
 
 Skills: `verify-green` (which gate to run, flake triage), `run-host` (a local host on :9180),
-`expert-board`, `graft`.
+`expert-board`.
 
 # Compact instructions
 
