@@ -1714,7 +1714,8 @@ A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on 
 opens with `subscriptions/listen`. The bridge accepts it with the requested filter intersected with
 `{toolsListChanged: true}` (no prompts, no resource changes, no per-resource updates) and
 acknowledges it. A stream granted nothing tools-related, including every stream once the slots are
-full, ends at once with the final result and takes no slot.
+full, ends at once with the final result and takes no slot. So does a stream granted tools that
+loses the race for the last slot to another listen in the same instant.
 
 A stream granted `toolsListChanged` takes one of 256 slots (`cli/src/mcp/listen.rs`). The slots are
 one pool for the whole process, across all callers; a slot is freed when the client cancels or the

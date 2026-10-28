@@ -24,13 +24,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-env RESTACT_BIND=127.0.0.1:$HOST_PORT RESTACT_DATA_DIR="$DATA" RESTACT_EXAMPLES=1 \
+env RESTACT_BIND="127.0.0.1:$HOST_PORT" RESTACT_DATA_DIR="$DATA" RESTACT_EXAMPLES=1 \
   RESTACT_JS_RUNNER_WASM="$WT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm" \
   "$WT/target/debug/restactd" >"$LOGDIR/host.log" 2>&1 &
 HOST=$!
 for _ in $(seq 1 150); do curl -fsS "http://127.0.0.1:$HOST_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 
-env RESTACT_MCP_LISTEN=127.0.0.1:$BR_PORT RESTACT_MCP_HOST_URL=http://127.0.0.1:$HOST_PORT \
+env RESTACT_MCP_LISTEN="127.0.0.1:$BR_PORT" RESTACT_MCP_HOST_URL="http://127.0.0.1:$HOST_PORT" \
   "$WT/target/debug/restact" mcp >"$LOGDIR/bridge.log" 2>&1 &
 BR=$!
 for _ in $(seq 1 100); do curl -sS -o /dev/null "http://127.0.0.1:$BR_PORT/mcp" >/dev/null 2>&1; [ $? -ne 7 ] && break; sleep 0.1; done

@@ -61,7 +61,7 @@ impl Drop for Slot {
 
 impl Slot {
     /// Wait until the tool list changes after this slot was taken (or the last wait).
-    /// `false` when the registry is gone.
+    /// `false` when the listen state is gone.
     pub async fn changed(&mut self) -> bool {
         self.seen.changed().await.is_ok()
     }
@@ -85,8 +85,7 @@ impl Listeners {
         if !taken {
             return None;
         }
-        let mut seen = self.generation.subscribe();
-        seen.borrow_and_update();
+        let seen = self.generation.subscribe();
         Some(Slot {
             listeners: Arc::clone(self),
             seen,

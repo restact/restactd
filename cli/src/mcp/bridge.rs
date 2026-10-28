@@ -221,7 +221,7 @@ impl BridgeServer {
         self
     }
 
-    /// Share one listen registry across servers (Streamable HTTP serves each 2026-07-28
+    /// Share one set of listen slots across servers (Streamable HTTP serves each 2026-07-28
     /// request with a fresh server, and a change made by one must reach another's stream).
     pub fn with_listeners(mut self, listeners: std::sync::Arc<Listeners>) -> BridgeServer {
         self.listeners = listeners;

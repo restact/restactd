@@ -61,7 +61,7 @@ pub async fn serve(
     max_blob_bytes: usize,
     file_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    // One listen registry for the whole process: a 2026-07-28 request gets a fresh server, and
+    // One set of listen slots for the whole process: a 2026-07-28 request gets a fresh server, and
     // the deploy it makes must reach the `subscriptions/listen` stream another request holds.
     let listeners = Arc::new(crate::mcp::listen::Listeners::default());
     let service = StreamableHttpService::new(
