@@ -127,7 +127,7 @@ ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs 
 	RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
 
 .PHONY: openapi-validate
-openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
+openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test

@@ -4,19 +4,21 @@ Each value must be a `./` local path, `owner/repo[/path]@<40 lowercase hex>`, or
 `docker://...@sha256:<64 hex>`, AND must sit on a block-form `uses: <value> # vX.Y.Z` line
 (docker refs need no version comment) at the line PyYAML read it from. Anything else (flow
 mappings, quoted keys, multi-line strings, unparseable files) is refused.
-Also refused: a U+FEFF after the first character and U+0085/U+2028/U+2029 anywhere (parsers
+Also refused: any YAML tag, a U+FEFF after the first character and U+0085/U+2028/U+2029 anywhere (parsers
 disagree on whether they end a line), a `uses:` line no parsed value accounts for (e.g. text in a
 block scalar), and any file that cannot be decoded or parsed (reported, then the scan goes on).
 Usage: python3 -E check_actions_pinned.py ROOT FILE...   Exit 1 on any violation, 2 without PyYAML.
 """
-import os
-import re
 import sys
 
-# -E keeps the user site (a `pip install --user` PyYAML); drop this script's own directory so a
-# sibling file can never shadow an import.
-_here = os.path.dirname(os.path.abspath(__file__))
-sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _here]
+# -E ignores PYTHON* variables; -P (3.11+) is not used because CI's setup-python is `3.x` and
+# local Pythons may be older. So drop this script's own directory from sys.path here, before any
+# other import (stdlib included), so a sibling file such as re.py cannot shadow a module.
+_here = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if __import__("os").path.abspath(p or ".") != _here]
+
+import os
+import re
 
 try:
     import yaml
@@ -69,6 +71,12 @@ def check(f, rel):
     except yaml.YAMLError as e:
         print(f"{rel}: not parseable YAML, refused: {str(e).splitlines()[0] if str(e) else e}")
         return True
+    for tok in yaml.scan(text, Loader=yaml.SafeLoader):
+        if isinstance(tok, yaml.TagToken):
+            n = tok.start_mark.line + 1
+            print(f"{rel}:{n}: a YAML tag is refused (parsers disagree on where it ends): {lines[n - 1].strip()}")
+            bad = True
+            break
     found, keylines = [], set()
     for d in doc:
         if d is not None:
