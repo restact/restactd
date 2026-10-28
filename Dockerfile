@@ -20,7 +20,7 @@
 # is best-effort — a missing runner wasm is skipped, not fatal).
 
 # ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
-FROM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS builder
+FROM rust:1.99.1-bookworm@sha256:e9da6f6c3ed5095fd5d33bf7cdf309830a178a8147888f1b2f76d5769bd9306c AS builder
 ARG WITH_JS=true
 ARG WITH_PY=true
 

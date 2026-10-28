@@ -30,7 +30,7 @@ macOS yet; only the `restact` client (with `restact mcp`) is built for Apple sil
 supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
-first build. The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
+first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
 and `cargo-component` builds the JavaScript runner; installing it compiles it from source and
 takes a few minutes.
 

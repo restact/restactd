@@ -5,7 +5,7 @@ How to build, run, test and extend restactd. If you are new to the code, read
 
 ## Toolchain
 
-Rust is pinned to an exact version (currently 1.99.0). [`mise.toml`](../mise.toml) is the source
+Rust is pinned to an exact version (currently 1.99.1). [`mise.toml`](../mise.toml) is the source
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
 in `Cargo.toml` is its major.minor. `make check-toolchain-pin` fails if the three disagree.
