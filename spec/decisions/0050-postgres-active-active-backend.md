@@ -153,14 +153,12 @@ connection is held separately from the query pool.
   design (the cross-node lost-update guarantee); `statement_timeout` bounds the worst case.
 - **Bounded growth is mandatory.** Postgres rows lose the `BoundedMap` FIFO cap, reintroducing the
   unbounded-table DoS unless a background prune job runs: idempotency keys + settled ops are
-  pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is kept to the most-recent
-  `RESTACT_PG_EVENT_LOG_CAP` rows by seq — a **GLOBAL** most-recent-N window across all topics, coarser
-  than the in-memory per-topic 256-entry ring it replaces (a high-volume topic can evict a quiet
-  topic's `Last-Event-ID` backlog, so a reconnect past the window restarts fresh); and a
-  `subscription_fires` marker is dropped only once its event has fallen out of that window (keeping the
-  dedup window in lockstep with the replay window — so a delivery delayed-but-still-replayable can't
-  re-fire). The prune is **leader-elected** (a `pg_try_advisory_lock` per tick) so exactly one node
-  scans/deletes per interval, not N×. The predicate columns are indexed. These are part of the backend, not optional.
+  pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is bounded on every insert (see the
+  2026-10-27 amendment below); and a `subscription_fires` marker is dropped only once its event has
+  left the log (keeping the dedup window in lockstep with the replay window, so a delivery
+  delayed-but-still-replayable can't re-fire). The prune is **leader-elected** (a
+  `pg_try_advisory_lock` per tick) so exactly one node scans/deletes per interval, not N×. The
+  predicate columns are indexed. These are part of the backend, not optional.
 - **Quota overshoot widens to cluster scale.** The cap stays a *cumulative circuit breaker*
   (`quota.rs`'s soft-cap stance), now bounded by cluster-wide in-flight rather than per-node — a
   larger but still-bounded overshoot, not a hard rate limit. The cross-node usage read fails **open**
@@ -264,6 +262,32 @@ a schedule or subscription deleted on a peer must not fire once the delete has r
 - The periodic reconcile (`RESTACT_PG_RESYNC_INTERVAL_SECS`) reloads them too.
 - A reload holds the live table's write lock across the store read, so it cannot drop a
   registration created while it ran.
+
+**Amendment (2026-10-27, restact#669): the `event_log` is bounded at every insert.** The
+prune-based bound above left the log unbounded between ticks. The rule now:
+
+- Every publish runs the plpgsql function `restact_event_append` as one statement. It locks the
+  single row of `event_log_ledger`, deletes the oldest events until the new one fits both bounds,
+  inserts the event, updates the ledger, sends the `NOTIFY` and returns the seq. The lock is taken
+  before the seq is allocated, so seq order is commit order and delivery never skips a late commit.
+- `RESTACT_PG_EVENT_LOG_MAX_BYTES` (default 64 MiB, counted as the in-memory ring counts) and
+  `RESTACT_PG_EVENT_LOG_CAP` (default 10000, now a hard row cap) both hold at every insert, so the
+  log never exceeds `max(bytes, newest event)`. Boot refuses a byte bound below the largest verb
+  event, and refuses junk, `0` or a value above `i64::MAX` for either variable, naming it.
+- `event_prune_marks` records, per topic (keyed by the SHA-256 of the topic), the highest trimmed
+  seq and how many rows were trimmed. A resume misses only what was trimmed from its own topic, so a
+  quiet topic whose cursor is its last event gets no `gap`. The marks are capped at the row cap;
+  folding the overflow raises a floor that gaps every resume below it, which can only be a false
+  gap, never silence.
+- Replay signals a `gap` when the rows a cursor needs were trimmed, when a node catches up below the
+  trim point, and when a replay query fails (`missed` is then omitted, the count being unknown). The
+  gap reaches a subscriber even when the topic's object was deleted or became unreadable.
+- `reset` / `wipe_all` locks the ledger row, truncates `event_log`, the marks and
+  `subscription_fires`, and zeroes the ledger; the seq still survives. On PostgreSQL a reset then
+  gives a pre-reset cursor a `gap`; the in-memory and filesystem buses are unchanged.
+- The leader prune no longer touches `event_log`; it deletes `subscription_fires` markers at the
+  ledger's trim point. Migration `0010_event_log_bounds.sql`. Nodes should share the same bounds:
+  each publish applies its own node's values.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

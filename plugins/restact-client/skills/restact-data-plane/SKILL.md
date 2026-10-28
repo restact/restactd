@@ -56,7 +56,7 @@ Anonymous writes are `401` once auth is configured.
   `$`/`@`-prefixed is reserved (`400`). A `$policy` dimension write REPLACES
   its matcher list — include `owner` again on purpose.
 - **`$owner` is fixed.** No write changes it: only the owner may send it, and
-  only restating the current owner works (a no-op); anything else is `403`. Only an
+  only restating the current owner works (a no-op); anything else is `403`. An
   operator can recover it, via `POST /admin/reown` (feature `admin-reown`, `RESTACT_ADMIN_REOWN`).
   Share with `$policy` instead. (Recovering a departed owner's objects is an
   operator act, not something an agent does.)
@@ -68,7 +68,7 @@ Anonymous writes are `401` once auth is configured.
 ## Binary values
 
 `PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); `GET`
-serves them back byte-identical with the stored type and a content-hash ETag.
+serves them back byte-identical with the stored type and a content-hash ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
 Server-capped size (`413`); HTML/SVG downloads instead of rendering
 (anti-XSS). Details: `references/objects.md`.
 

@@ -483,7 +483,7 @@ pub(crate) fn wants_cross_process_locks(
 ) -> bool {
     // No filesystem store → nothing to lock on the filesystem. Isolation with a
     // PostgreSQL backend coordinates via advisory locks; isolation with neither is
-    // refused by `serve` (it falls back to in-process execution).
+    // refused by `serve` (exit 1).
     let Some(dir) = data_dir else { return false };
     if dir.is_empty() {
         return false;

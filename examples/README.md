@@ -23,6 +23,9 @@ bindings` does it without compiling.
 - **[`word-count-sdk/`](word-count-sdk)** and **[`summarize-sdk/`](summarize-sdk)** — the same
   pair written with the [`restact-sdk`](../sdk/rust) crate ([ADR-0036](../spec/decisions/0036-rust-guest-sdk.md)):
   a `Verb` impl and one `export_verb!` line. Built with plain `cargo build --target wasm32-wasip2`.
+- **[`obj-probe-sdk/`](obj-probe-sdk)** — a test fixture on the SDK's `object` and `event` features (the
+  `plugin-object-event` world): bound and foreign reads and writes, the caller's identity, the object's own path and
+  `event::publish`. `scripts/spike-smoke.sh` and `scripts/isolation-test.sh` drive it.
 
 ## Object-data capability
 

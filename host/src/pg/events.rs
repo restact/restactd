@@ -1,8 +1,9 @@
 //! `PgEventTransport` + the per-node LISTEN loop (ADR-0050): cross-node SSE / event
 //! fan-out over PostgreSQL.
 //!
-//! `publish` INSERTs into `event_log` (the `bigserial` is the cluster-wide seq) then
-//! `pg_notify`s a tiny seq pointer (dodging the ~8 KB NOTIFY payload cap). Every node
+//! `publish` runs `restact_event_append`: under one ledger lock it trims the oldest rows until the
+//! event fits the byte and row bounds, INSERTs it (the `bigserial` is the cluster-wide seq, allocated
+//! in commit order) and `pg_notify`s a tiny seq pointer (dodging the ~8 KB NOTIFY payload cap). Every node
 //! runs [`spawn_listener`](PgEventTransport::spawn_listener): on each notification it
 //! drains the new rows and re-injects them onto the LOCAL [`EventBus`] via
 //! `publish_local`, so SSE subscribers + the subscription-delivery loop on every node
@@ -17,21 +18,24 @@ use sqlx::postgres::PgListener;
 
 use crate::events::{Event, EventBus, EventTransport};
 
-use super::{to_io, PgBackend};
+use super::{to_io, EventLogBounds, PgBackend};
 
-/// An `event_log` row as selected for fan-out / replay.
-type EventRow = (i64, String, String, String);
+/// A catch-up row: the ledger's `trimmed_to` beside one `event_log` row's `(seq, topic, name, data)`
+/// (all `None` when the log is empty).
+type CatchUpRow = (i64, Option<i64>, Option<String>, Option<String>, Option<String>);
 
 pub struct PgEventTransport {
     backend: Arc<PgBackend>,
     /// How often the node re-reads the whole deployment registry from the store, whatever
     /// the LISTEN connection did (see [`spawn_deployment_listener`](Self::spawn_deployment_listener)).
     resync_interval: Duration,
+    /// The byte and row bounds each publish from this node applies.
+    bounds: EventLogBounds,
 }
 
 impl PgEventTransport {
-    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration) -> Self {
-        Self { backend, resync_interval }
+    pub(crate) fn new(backend: Arc<PgBackend>, resync_interval: Duration, bounds: EventLogBounds) -> Self {
+        Self { backend, resync_interval, bounds }
     }
 
     /// Spawn the LISTEN loop on the dedicated runtime: tail `restact_events`, draining
@@ -259,18 +263,31 @@ impl PgEventTransport {
 }
 
 /// Drain `event_log` rows with `seq > *last_seen` onto the local bus, advancing
-/// `last_seen`. Routing is by `ev.topic` inside `publish_local`.
+/// `last_seen`. Routing is by `ev.topic` inside `publish_local`. Rows commit in seq order, so
+/// nothing at or below the cursor can still arrive. The rows and the ledger's `trimmed_to` come from
+/// one statement; a cursor below `trimmed_to` means rows were trimmed before this node read them, and
+/// its live subscribers are told so with a `gap` rather than left in silence. A cursor of 0 is a node's
+/// first read, with nobody waiting on what came before.
 async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64) {
-    let rows: Result<Vec<EventRow>, _> =
-        sqlx::query_as("SELECT seq, topic, name, data FROM event_log WHERE seq > $1 ORDER BY seq")
-            .bind(*last_seen)
-            .fetch_all(pool)
-            .await;
+    let rows: Result<Vec<CatchUpRow>, _> = sqlx::query_as(
+        "SELECT l.trimmed_to, e.seq, e.topic, e.name, e.data FROM event_log_ledger l \
+         LEFT JOIN event_log e ON e.seq > $1 ORDER BY e.seq",
+    )
+    .bind(*last_seen)
+    .fetch_all(pool)
+    .await;
     match rows {
         Ok(rows) => {
-            for (seq, topic, name, data) in rows {
-                bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
-                *last_seen = seq;
+            let trimmed_to = rows.first().map(|r| r.0).unwrap_or(0);
+            if *last_seen > 0 && trimmed_to > *last_seen {
+                bus.signal_gap((trimmed_to - *last_seen) as u64);
+            }
+            *last_seen = (*last_seen).max(trimmed_to);
+            for (_, seq, topic, name, data) in rows {
+                if let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) {
+                    bus.publish_local(Event { seq: seq as u64, topic, name, data, ..Default::default() });
+                    *last_seen = seq;
+                }
             }
         }
         Err(e) => tracing::warn!(
@@ -285,23 +302,23 @@ impl EventTransport for PgEventTransport {
         let pool = self.backend.pool();
         let (t, n, d) = (topic.to_string(), name.to_string(), data.to_string());
         let now = crate::store::now_unix() as i64;
+        let charge = crate::events::event_charge(topic, name, data) as i64;
+        let key = crate::events::topic_key(topic).to_vec();
+        let (max_bytes, max_rows) = (self.bounds.max_bytes as i64, self.bounds.max_rows as i64);
         let r: io::Result<u64> = self.backend.block(async move {
-            // INSERT allocates the cluster seq (bigserial); NOTIFY carries only the seq
-            // pointer, so arbitrary-size `data` is fine.
-            let seq: i64 = sqlx::query_scalar(
-                "INSERT INTO event_log (topic, name, data, created_at) \
-                 VALUES ($1, $2, $3, $4) RETURNING seq",
-            )
-            .bind(&t)
-            .bind(&n)
-            .bind(&d)
-            .bind(now)
-            .fetch_one(&pool)
-            .await
-            .map_err(to_io)?;
-            sqlx::query("SELECT pg_notify('restact_events', $1)")
-                .bind(seq.to_string())
-                .execute(&pool)
+            // One statement: lock the ledger, trim the oldest rows until this event fits, INSERT it (the
+            // bigserial allocates the cluster seq under the lock) and NOTIFY the seq pointer, so
+            // arbitrary-size `data` is fine.
+            let seq: i64 = sqlx::query_scalar("SELECT restact_event_append($1, $2, $3, $4, $5, $6, $7, $8)")
+                .bind(&t)
+                .bind(&n)
+                .bind(&d)
+                .bind(now)
+                .bind(charge)
+                .bind(&key[..])
+                .bind(max_bytes)
+                .bind(max_rows)
+                .fetch_one(&pool)
                 .await
                 .map_err(to_io)?;
             Ok(seq as u64)
@@ -319,23 +336,39 @@ impl EventTransport for PgEventTransport {
     fn replay(&self, topic: &str, after: u64, max_events: usize, max_bytes: usize) -> (Vec<Event>, u64) {
         let pool = self.backend.pool();
         let t = topic.to_string();
+        let key = crate::events::topic_key(topic).to_vec();
         let after_i = after as i64;
         let limit = max_events as i64;
         let r: io::Result<(Vec<Event>, u64)> = self.backend.block(async move {
-            // The newest rows first, so the read stops at the count cap whatever the log holds.
-            let rows: Vec<EventRow> = sqlx::query_as(
-                "SELECT seq, topic, name, data FROM event_log \
-                 WHERE topic = $1 AND seq > $2 ORDER BY seq DESC LIMIT $3",
+            // One statement, so the newest rows, the count of the topic's rows after the cursor, its
+            // prune mark and the marks floor all come from one snapshot. The newest rows first, so the
+            // read stops at the count cap whatever the log holds.
+            type Row = (Option<i64>, Option<String>, Option<String>, Option<String>, i64, Option<i64>, Option<i64>, i64);
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT e.seq, e.topic, e.name, e.data, \
+                        CASE WHEN $3 > 0 THEN (SELECT count(*) FROM event_log WHERE topic_key = $1 AND topic = $2 AND seq > $3) ELSE 0 END, \
+                        m.seq, m.n, l.marks_floor \
+                 FROM event_log_ledger l \
+                 LEFT JOIN event_prune_marks m ON m.topic_key = $1 \
+                 LEFT JOIN LATERAL (SELECT seq, topic, name, data FROM event_log \
+                                    WHERE topic_key = $1 AND topic = $2 AND seq > $3 ORDER BY seq DESC LIMIT $4) e ON true \
+                 ORDER BY e.seq DESC",
             )
+            .bind(&key[..])
             .bind(&t)
             .bind(after_i)
             .bind(limit)
             .fetch_all(&pool)
             .await
             .map_err(to_io)?;
+            let (total, mark, floor) = rows
+                .first()
+                .map(|r| (r.4.max(0) as u64, r.5.zip(r.6).map(|(s, n)| (s.max(0) as u64, n.max(0) as u64)), r.7.max(0) as u64))
+                .unwrap_or((0, None, 0));
             let mut kept: Vec<Event> = Vec::with_capacity(rows.len());
             let mut bytes = 0usize;
-            for (seq, topic, name, data) in rows {
+            for (seq, topic, name, data, ..) in rows {
+                let (Some(seq), Some(topic), Some(name), Some(data)) = (seq, topic, name, data) else { continue };
                 bytes = bytes.saturating_add(data.len() + name.len() + topic.len());
                 if bytes > max_bytes && !kept.is_empty() {
                     break;
@@ -343,47 +376,37 @@ impl EventTransport for PgEventTransport {
                 kept.push(Event { seq: seq as u64, topic, name, data, ..Default::default() });
             }
             kept.reverse();
-            // A resume whose cursor predates the oldest row returned is told how many rows it missed,
-            // and so is one whose cursor predates what the count-only prune left in the log at all (an
-            // upper bound: the removed rows may belong to other topics).
+            // A resume is told how many of its topic's rows after the cursor it never gets: those cut by the
+            // replay bounds, plus those the log trimmed (an upper bound, from the topic's prune mark and the
+            // marks floor).
             let mut missed = 0u64;
             if after > 0 {
-                if let Some(oldest) = kept.first() {
-                    let n: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM event_log WHERE topic = $1 AND seq > $2 AND seq < $3",
-                    )
-                    .bind(&t)
-                    .bind(after_i)
-                    .bind(oldest.seq as i64)
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(to_io)?;
-                    missed = n.max(0) as u64;
-                }
-                let first: i64 = sqlx::query_scalar("SELECT COALESCE(min(seq), 0) FROM event_log")
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(to_io)?;
-                missed += pruned_after(after, first.max(0) as u64);
+                missed = total.saturating_sub(kept.len() as u64).saturating_add(pruned_missed(after, mark, floor));
             }
             Ok((kept, missed))
         });
         r.unwrap_or_else(|e| {
+            // A failed read is a gap, never silence: the cursor may have missed anything. Without a cursor
+            // there is nothing to have missed.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "event replay failed: {e}"
             );
-            (Vec::new(), 0)
+            (Vec::new(), if after > 0 { u64::MAX } else { 0 })
         })
     }
 }
 
-/// How many seqs between a resume cursor and the oldest row the log still holds were pruned.
-fn pruned_after(after: u64, oldest_in_log: u64) -> u64 {
-    if oldest_in_log == 0 {
-        return 0;
-    }
-    oldest_in_log.saturating_sub(after.saturating_add(1))
+/// How many rows a resume at `after` never gets because the log trimmed them: its topic's prune mark
+/// `(highest trimmed seq, rows trimmed since the mark was made)` bounds its own, and the marks floor
+/// (every mark at or below it was folded away) gaps any cursor below it. Saturating.
+fn pruned_missed(after: u64, mark: Option<(u64, u64)>, floor: u64) -> u64 {
+    let own = match mark {
+        Some((m, n)) if after < m => n.min(m - after),
+        _ => 0,
+    };
+    let below = floor.saturating_sub(after);
+    own.saturating_add(below)
 }
 
 #[cfg(test)]
@@ -461,59 +484,740 @@ mod tests {
         assert!(missed > 0 && (rows.len() as u64) + missed == 99, "{} rows, missed {missed}", rows.len());
     }
 
-    /// Run `body` against a freshly created database, so a test may delete log rows the way the prune does
-    /// without touching rows any other test reads.
-    async fn with_scratch_db<F, Fut>(body: F)
+    // ---- restact#669: the event log's byte and row bounds, per-topic prune marks -------------------------
+
+    use crate::pg::EventLogBounds;
+    use sqlx::Connection;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn bounds(max_bytes: u64, max_rows: u64) -> EventLogBounds {
+        EventLogBounds { max_bytes, max_rows }
+    }
+
+    /// What one event costs against the byte bound (the ring's charge, no delete snapshot).
+    fn charge(topic: &str, name: &str, data: &str) -> i64 {
+        (64 + topic.len() + name.len() + data.len()) as i64
+    }
+
+    /// Create a scratch database and hand `body` its URL; dropped afterwards. The shared database's log is
+    /// global, and these tests trim it, so none of them use it.
+    async fn scratch<F, Fut>(body: F)
     where
-        F: FnOnce(crate::pg::PgBackends, String) -> Fut,
+        F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        use sqlx::Connection;
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
             assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
-            eprintln!("SKIP pg event replay: RESTACT_DATABASE_URL unset");
+            eprintln!("SKIP pg event log: RESTACT_DATABASE_URL unset");
             return;
         };
         let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let name = format!("evgap{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let scratch = format!("{}/{name}{query}", &base[..slash]);
+        let name = format!("evlog{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let mut admin = sqlx::PgConnection::connect(&url).await.expect("admin connection");
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut admin).await.expect("create scratch database");
-        let pg = {
-            let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
-            crate::pg::connect(&scratch).expect("connect scratch database")
-        };
-        body(pg, scratch).await;
+        body(scratch_url).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await;
     }
 
-    /// Rows the count-only prune removed are not silent: a resume whose cursor predates the oldest row
-    /// the log still holds is told of a gap, with or without retained rows on its topic.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pg_replay_signals_a_gap_for_rows_the_prune_removed() {
-        with_scratch_db(|pg, url| async move {
-            use sqlx::Connection;
-            let t = &pg.event_transport;
-            let seqs: Vec<u64> = (0..5).map(|i| t.publish("pgev/a", &format!("e{i}"), "{}")).collect();
-            let other: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}")).collect();
-            let cut = seqs[2] as i64;
-            let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
-            sqlx::query("DELETE FROM event_log WHERE seq <= $1").bind(cut).execute(&mut conn).await.expect("prune");
-            // Retained rows on the topic, cursor in the pruned span.
-            let (rows, missed) = t.replay("pgev/a", seqs[0], 256, 1 << 20);
-            assert_eq!(rows.len(), 2);
-            assert_eq!(missed, 2, "the two pruned rows after the cursor");
-            // Nothing retained on the topic at all.
-            let (rows, missed) = t.replay("pgev/gone", seqs[0], 256, 1 << 20);
-            assert!(rows.is_empty());
-            assert!(missed > 0, "a topic with no rows still signals what the prune removed");
-            // A cursor inside the retained rows and a fresh subscriber see no gap.
-            assert_eq!(t.replay("pgev/a", seqs[3], 256, 1 << 20).1, 0);
-            assert_eq!(t.replay("pgev/b", other[0] - 1, 256, 1 << 20).1, 0);
-            assert_eq!(t.replay("pgev/a", 0, 256, 1 << 20).1, 0);
+    /// One node on `url` with the given bounds. Several calls on one URL are several nodes of one cluster.
+    fn node(url: &str, b: EventLogBounds) -> crate::pg::PgBackends {
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        crate::pg::connect_with_event_bounds(url, b).expect("connect scratch database")
+    }
+
+    async fn with_scratch_db<F, Fut>(b: EventLogBounds, body: F)
+    where
+        F: FnOnce(crate::pg::PgBackends, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        scratch(|url| async move {
+            let pg = node(&url, b);
+            body(pg, url).await;
         })
         .await;
+    }
+
+    async fn conn(url: &str) -> sqlx::PgConnection {
+        sqlx::PgConnection::connect(url).await.expect("connect")
+    }
+
+    /// `(Σ charge, row count)` of the rows actually in `event_log`.
+    async fn log_totals(c: &mut sqlx::PgConnection) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT COALESCE(sum(64 + octet_length(topic) + octet_length(name) + octet_length(data)), 0)::bigint, count(*) FROM event_log",
+        )
+        .fetch_one(c)
+        .await
+        .expect("log totals")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Ledger {
+        bytes: i64,
+        n_rows: i64,
+        n_marks: i64,
+        trimmed_to: i64,
+        floor: i64,
+    }
+
+    async fn ledger(c: &mut sqlx::PgConnection) -> Ledger {
+        let r: (i64, i64, i64, i64, i64) =
+            sqlx::query_as("SELECT bytes, n_rows, n_marks, trimmed_to, marks_floor FROM event_log_ledger")
+                .fetch_one(c)
+                .await
+                .expect("the one ledger row");
+        Ledger { bytes: r.0, n_rows: r.1, n_marks: r.2, trimmed_to: r.3, floor: r.4 }
+    }
+
+    async fn retained_seqs(c: &mut sqlx::PgConnection) -> Vec<u64> {
+        let v: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_log ORDER BY seq").fetch_all(c).await.expect("seqs");
+        v.into_iter().map(|s| s as u64).collect()
+    }
+
+    async fn mark_seqs(c: &mut sqlx::PgConnection) -> Vec<u64> {
+        let v: Vec<i64> = sqlx::query_scalar("SELECT seq FROM event_prune_marks ORDER BY seq").fetch_all(c).await.expect("marks");
+        v.into_iter().map(|s| s as u64).collect()
+    }
+
+    /// Everything a live receiver gets until `last` arrives (plus a short grace for a trailing frame):
+    /// whether it was told of a gap (a `Lagged` error or a `gap` event) and the seqs it saw.
+    async fn drain(rx: &mut tokio::sync::broadcast::Receiver<Event>, last: u64) -> (bool, Vec<u64>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let (mut gap, mut seen, mut reached) = (false, Vec::new(), false);
+        loop {
+            let wait = if reached { Duration::from_millis(800) } else { Duration::from_secs(15) };
+            match tokio::time::timeout(wait, rx.recv()).await {
+                Ok(Ok(ev)) if ev.name == "gap" => gap = true,
+                Ok(Ok(ev)) => {
+                    seen.push(ev.seq);
+                    reached |= ev.seq >= last;
+                }
+                Ok(Err(RecvError::Lagged(_))) => gap = true,
+                Ok(Err(RecvError::Closed)) | Err(_) => break,
+            }
+        }
+        (gap, seen)
+    }
+
+    async fn seq_state(c: &mut sqlx::PgConnection) -> (i64, bool) {
+        sqlx::query_as("SELECT last_value, is_called FROM event_log_seq_seq").fetch_one(c).await.expect("sequence")
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Publishing past the byte bound never leaves more than the bound in the log, at any instant after a
+    /// publish, and the ledger agrees with the rows. The oldest events go, the newest stay. A publish that lands
+    /// exactly on the bound trims nothing.
+    /// Kills: dropping the byte condition; `>` for `>=` (exact fit); no ledger decrement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_event_log_bytes_never_exceed_the_budget() {
+        const B: u64 = 1 << 20;
+        with_scratch_db(bounds(B, 10_000), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let data = "d".repeat(20 * 1024);
+            let mut seqs = Vec::new();
+            for i in 0..200 {
+                seqs.push(pg.event_transport.publish("pgev/budget", &format!("e{i}"), &data));
+                let (sum, n) = log_totals(&mut c).await;
+                assert!(sum as u64 <= B, "publish {i}: the log holds {sum} bytes, the bound is {B}");
+                let _ = n;
+            }
+            let (sum, n) = log_totals(&mut c).await;
+            let l = ledger(&mut c).await;
+            assert_eq!((l.bytes, l.n_rows), (sum, n), "the ledger matches the rows");
+            let kept = retained_seqs(&mut c).await;
+            assert!(kept.len() >= 40 && kept.len() < 200, "{} rows kept", kept.len());
+            assert_eq!(kept, seqs[200 - kept.len()..], "the newest events are the ones kept");
+        })
+        .await;
+
+        // Exact fit: five events of equal charge fill B exactly and trim nothing; the sixth trims one.
+        let data = "x".repeat(1000);
+        let c1 = charge("pgev/fit", "e0", &data) as u64;
+        with_scratch_db(bounds(5 * c1, 10_000), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let seqs: Vec<u64> = (0..5).map(|i| pg.event_transport.publish("pgev/fit", &format!("e{i}"), &data)).collect();
+            assert_eq!(retained_seqs(&mut c).await, seqs, "an event that lands exactly on the bound trims nothing");
+            let sixth = pg.event_transport.publish("pgev/fit", "e5", &data);
+            let mut want = seqs[1..].to_vec();
+            want.push(sixth);
+            assert_eq!(retained_seqs(&mut c).await, want, "one over the bound trims exactly the oldest");
+        })
+        .await;
+    }
+
+    /// The newest event stays even when it alone exceeds the bound, and a later publish evicts it.
+    /// Kills: refusing or dropping the oversized event; leaving older rows beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_event_log_keeps_the_newest_event_even_when_it_alone_exceeds_the_budget() {
+        with_scratch_db(bounds(10_000, 10_000), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            let small = t.publish("pgev/big", "s", "{}");
+            let big = t.publish("pgev/big", "b", &"B".repeat(50_000));
+            assert!(small > 0 && big > small);
+            assert_eq!(retained_seqs(&mut c).await, vec![big], "only the oversized newest event remains");
+            let after = t.publish("pgev/big", "s", "{}");
+            assert_eq!(retained_seqs(&mut c).await, vec![after]);
+            let l = ledger(&mut c).await;
+            assert_eq!((l.bytes, l.n_rows), (charge("pgev/big", "s", "{}"), 1));
+        })
+        .await;
+    }
+
+    /// The row cap is hard: the log holds exactly the newest N events.
+    /// Kills: dropping the row condition; trimming the newest instead of the oldest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_event_log_rows_never_exceed_the_cap() {
+        with_scratch_db(bounds(1 << 30, 50), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let mut seqs = Vec::new();
+            for i in 0..120 {
+                seqs.push(pg.event_transport.publish("pgev/rows", &format!("e{i}"), "{}"));
+                let n = log_totals(&mut c).await.1;
+                assert!(n <= 50, "publish {i}: {n} rows against a cap of 50");
+            }
+            assert_eq!(retained_seqs(&mut c).await, seqs[70..], "exactly the newest 50 remain");
+            assert_eq!(ledger(&mut c).await.n_rows, 50);
+        })
+        .await;
+    }
+
+    /// Two nodes and sixteen publishers: the committed bytes stay under the bound on every sampled read, and the
+    /// ledger equals the rows at the end.
+    /// Kills: taking the lock after the INSERT (probabilistic); no `FOR UPDATE`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_event_log_bound_holds_across_two_nodes() {
+        const B: u64 = 512 * 1024;
+        scratch(|url| async move {
+            let (a, b) = (node(&url, bounds(B, 10_000)), node(&url, bounds(B, 10_000)));
+            let done = Arc::new(AtomicBool::new(false));
+            let sampler = {
+                let (done, url) = (done.clone(), url.clone());
+                tokio::spawn(async move {
+                    let mut c = conn(&url).await;
+                    let (mut worst, mut reads) = (0i64, 0u32);
+                    while !done.load(Ordering::SeqCst) {
+                        worst = worst.max(log_totals(&mut c).await.0);
+                        reads += 1;
+                    }
+                    (worst, reads)
+                })
+            };
+            let publishers = tokio::task::spawn_blocking(move || {
+                let hs: Vec<_> = (0..16u64)
+                    .map(|i| {
+                        let t = if i % 2 == 0 { a.event_transport.clone() } else { b.event_transport.clone() };
+                        std::thread::spawn(move || {
+                            let mut st = 0x9E37_79B9_7F4A_7C15u64 ^ (i + 1);
+                            for k in 0..40 {
+                                let len = 1 + (xorshift(&mut st) % 40_000) as usize;
+                                assert!(t.publish(&format!("pgev/two/{i}"), &format!("e{k}"), &"z".repeat(len)) > 0);
+                            }
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    h.join().expect("publisher");
+                }
+            });
+            publishers.await.expect("publishers");
+            done.store(true, Ordering::SeqCst);
+            let (worst, reads) = sampler.await.expect("sampler");
+            assert!(reads >= 5, "the sampler ran ({reads} reads)");
+            assert!(worst as u64 <= B, "a sampled read saw {worst} bytes against a bound of {B}");
+            let mut c = conn(&url).await;
+            let (sum, n) = log_totals(&mut c).await;
+            let l = ledger(&mut c).await;
+            assert_eq!((l.bytes, l.n_rows), (sum, n), "the ledger equals the rows after concurrent publishes");
+        })
+        .await;
+    }
+
+    /// Every returned seq reaches every node's local bus under concurrent publishers on two nodes (a roomy
+    /// bound, nothing trimmed). Regression guard for restact#681; the deterministic case is the next test.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_concurrent_publishers_reach_every_node() {
+        scratch(|url| async move {
+            let (a, b) = (node(&url, bounds(1 << 30, 100_000)), node(&url, bounds(1 << 30, 100_000)));
+            let (bus_a, bus_b) = (Arc::new(EventBus::new()), Arc::new(EventBus::new()));
+            a.event_transport.spawn_listener(bus_a.clone());
+            b.event_transport.spawn_listener(bus_b.clone());
+            let (ta, tb) = (a.event_transport.clone(), b.event_transport.clone());
+            let got: Vec<(String, Vec<u64>)> = tokio::task::spawn_blocking(move || {
+                let hs: Vec<_> = (0..16usize)
+                    .map(|i| {
+                        let t = if i % 2 == 0 { ta.clone() } else { tb.clone() };
+                        std::thread::spawn(move || {
+                            let topic = format!("pgev/all/{i}");
+                            let seqs: Vec<u64> = (0..60).map(|k| t.publish(&topic, &format!("e{k}"), "{}")).collect();
+                            (topic, seqs)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("publisher")).collect()
+            })
+            .await
+            .expect("publishers");
+            for (name, bus) in [("A", &bus_a), ("B", &bus_b)] {
+                for (topic, seqs) in &got {
+                    let end = std::time::Instant::now() + Duration::from_secs(20);
+                    loop {
+                        let have: Vec<u64> = bus.subscribe(topic, 0).0.iter().map(|e| e.seq).collect();
+                        if *seqs == have {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < end, "node {name} never saw every event of {topic}: {} of {}", have.len(), seqs.len());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// restact#681: a publish whose commit lands after a later seq was allocated is never skipped by the
+    /// listener. Here one publisher holds its transaction open while another publishes; the second must wait
+    /// (seqs are allocated in commit order) and both reach the node's bus.
+    /// Kills: allocating the seq before taking the lock; a `seq > last_seen` drain over out-of-order commits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_late_commit_is_never_skipped_by_deliver_since_681() {
+        scratch(|url| async move {
+            let (a, b) = (node(&url, bounds(1 << 30, 100_000)), node(&url, bounds(1 << 30, 100_000)));
+            let bus = Arc::new(EventBus::new());
+            a.event_transport.spawn_listener(bus.clone());
+            let topic = "pgev/late";
+            let mut c = conn(&url).await;
+            let mut tx = c.begin().await.expect("begin");
+            let s1: i64 = sqlx::query_scalar(
+                "SELECT restact_event_append($1, 'held', '{}', 0, $2, sha256(convert_to($1, 'UTF8')), 1073741824, 100000)",
+            )
+            .bind(topic)
+            .bind(charge(topic, "held", "{}"))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("restact_event_append must exist and take (topic, name, data, created_at, bytes, key, max_bytes, max_rows)");
+            let t = b.event_transport.clone();
+            let h = std::thread::spawn(move || t.publish("pgev/late", "second", "{}"));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!h.is_finished(), "the second publish must wait for the first transaction, or seq order is not commit order");
+            tx.commit().await.expect("commit");
+            let s2 = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
+            assert!(s2 as i64 > s1, "the later commit has the later seq ({s1} then {s2})");
+            let end = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let have: Vec<u64> = bus.subscribe(topic, 0).0.iter().map(|e| e.seq).collect();
+                if have == vec![s1 as u64, s2] {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "the node's bus has {have:?}, want [{s1}, {s2}]");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    }
+
+    /// A quiet topic's resume gets no false gap after other topics' rows were trimmed, a resume below its own
+    /// topic's mark gets a gap, and the figure is the topic's own count (not the span of seqs).
+    /// Kills: no mark written; `max` for `min`; `<` for `<=` against the mark; `n` not applied; keeping the
+    /// bus-wide `min(seq)` gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_quiet_topic_resume_has_no_false_gap() {
+        with_scratch_db(bounds(1 << 30, 5), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let q1 = t.publish("pgev/q", "q1", "{}");
+            let q2 = t.publish("pgev/q", "q2", "{}");
+            let t1 = t.publish("pgev/t", "t1", "{}");
+            let _x1 = t.publish("pgev/x", "x1", "{}");
+            let _t2 = t.publish("pgev/t", "t2", "{}");
+            let _x2 = t.publish("pgev/x", "x2", "{}");
+            let t3 = t.publish("pgev/t", "t3", "{}");
+            for i in 0..10 {
+                t.publish("pgev/flood", &format!("f{i}"), "{}");
+            }
+            // Q's own events are gone (cap 5), and so are the others'.
+            let (rows, missed) = t.replay("pgev/q", q2, 256, 1 << 20);
+            assert_eq!((rows.len(), missed), (0, 0), "a cursor at the topic's own last event: no gap");
+            let (rows, missed) = t.replay("pgev/q", q1, 256, 1 << 20);
+            assert_eq!((rows.len(), missed), (0, 1), "one Q event after the cursor was trimmed");
+            assert_eq!(t.replay("pgev/q", 0, 256, 1 << 20).1, 0, "no cursor, no gap");
+            assert_eq!(t.replay("pgev/never", q1, 256, 1 << 20).1, 0, "a topic that never lost a row has no gap");
+            // T lost t1..t3, interleaved with X's rows: the count is T's three, not the seq span.
+            assert!(t3 - q2 > 3, "the fixture interleaves another topic ({q2}..{t3})");
+            assert_eq!(t.replay("pgev/t", q2, 256, 1 << 20).1, 3);
+            // An upper bound, never silence: the true count is 2 (t2, t3), the mark's n is 3.
+            let m = t.replay("pgev/t", t1, 256, 1 << 20).1;
+            assert!((2..=3).contains(&m), "missed {m}: at least the true 2, at most the topic's 3 trimmed rows");
+            assert_eq!(t.replay("pgev/t", t3, 256, 1 << 20).1, 0);
+        })
+        .await;
+    }
+
+    /// A resume reports exactly the rows of its own topic that were trimmed, with the retained ones replayed.
+    /// (Replaces the test that deleted rows by hand: a topic with no trimmed rows no longer gaps.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_signals_a_gap_for_rows_the_bound_removed() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let a: Vec<u64> = (0..5).map(|i| t.publish("pgev/a", &format!("e{i}"), "{}")).collect();
+            let b: Vec<u64> = (0..2).map(|i| t.publish("pgev/b", &format!("o{i}"), "{}")).collect();
+            let (rows, missed) = t.replay("pgev/a", a[0], 256, 1 << 20);
+            assert_eq!(rows.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![a[4]]);
+            assert_eq!(missed, 3, "a1..a3 were trimmed");
+            assert_eq!(t.replay("pgev/a", a[4], 256, 1 << 20).1, 0);
+            assert_eq!(t.replay("pgev/a", 0, 256, 1 << 20).1, 0);
+            assert_eq!(t.replay("pgev/b", b[0] - 1, 256, 1 << 20).1, 0, "B lost nothing");
+            assert_eq!(t.replay("pgev/gone", a[0], 256, 1 << 20).1, 0, "a topic that never had a row has no gap");
+        })
+        .await;
+    }
+
+    /// The marks are bounded by the row cap and fold toward a gap: the lowest-seq marks fold into the floor,
+    /// the floor is the highest folded seq, and a cursor below the floor gaps on every topic.
+    /// Kills: folding the highest marks; the floor not raised; `n_marks` drift; unbounded marks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_marks_are_bounded_and_fold_toward_a_gap() {
+        with_scratch_db(bounds(1 << 30, 8), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let mut seqs: Vec<u64> = Vec::new();
+            for i in 0..40usize {
+                seqs.push(pg.event_transport.publish(&format!("pgev/m{i}"), "e", "{}"));
+                let trimmed: Vec<u64> = seqs[..(i + 1).saturating_sub(8)].to_vec();
+                let marks = mark_seqs(&mut c).await;
+                let l = ledger(&mut c).await;
+                assert!(marks.len() <= 8, "publish {i}: {} marks against a cap of 8", marks.len());
+                assert_eq!(marks.len() as i64, l.n_marks, "publish {i}: n_marks matches the table");
+                let folded: Vec<u64> = trimmed.iter().copied().filter(|s| !marks.contains(s)).collect();
+                assert_eq!(l.floor as u64, folded.iter().copied().max().unwrap_or(0), "publish {i}: the floor is the highest folded seq");
+                let want: Vec<u64> = trimmed.iter().copied().filter(|s| *s as i64 > l.floor).collect();
+                assert_eq!(marks, want, "publish {i}: the marks kept are the highest-seq ones");
+            }
+            let l = ledger(&mut c).await;
+            assert!(l.floor > 0, "40 topics against a cap of 8 must have folded");
+            let t = &pg.event_transport;
+            // A folded topic: a cursor at its own event is below the floor, so it gaps.
+            let missed = t.replay("pgev/m0", seqs[0], 256, 1 << 20).1;
+            assert!(missed > 0, "a resume below the floor is told of a gap");
+            // A topic that never existed gaps below the floor too, and not at or above it.
+            assert!(t.replay("pgev/never", seqs[3], 256, 1 << 20).1 > 0);
+            assert_eq!(t.replay("pgev/never", l.floor as u64, 256, 1 << 20).1, 0);
+            // A topic still holding its mark: cursor at its trimmed event, no gap.
+            assert_eq!(t.replay("pgev/m30", seqs[30], 256, 1 << 20).1, 0);
+        })
+        .await;
+    }
+
+    /// A reset empties the log and the marks, keeps the seq rising, and tells a pre-reset cursor of a gap.
+    /// Kills: a wipe that leaves the ledger (a stale byte total would trim, or disagree with the rows).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_wipe_resets_the_ledger_and_gives_a_gap() {
+        with_scratch_db(bounds(100_000, 100), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            let a1 = t.publish("pgev/w", "a1", &"a".repeat(40_000));
+            let a2 = t.publish("pgev/w", "a2", &"a".repeat(40_000));
+            let a3 = t.publish("pgev/w", "a3", &"a".repeat(40_000));
+            assert!(!retained_seqs(&mut c).await.contains(&a1), "the fixture trimmed");
+            pg.store.wipe_all().expect("wipe");
+            assert_eq!(log_totals(&mut c).await, (0, 0));
+            assert!(mark_seqs(&mut c).await.is_empty(), "the marks are cleared");
+            let (rows, missed) = t.replay("pgev/w", a2, 256, 1 << 20);
+            assert!(rows.is_empty() && missed > 0, "a pre-reset cursor learns of the reset as a gap");
+            let (rows, missed) = t.replay("pgev/w", a3, 256, 1 << 20);
+            assert!(rows.is_empty() && missed > 0, "a cursor at the NEWEST pre-reset event is told of the reset too");
+            let l = ledger(&mut c).await;
+            assert_eq!((l.bytes, l.n_rows, l.n_marks), (0, 0, 0));
+            let fresh = t.publish("pgev/w", "fresh", &"f".repeat(50_000));
+            assert!(fresh > a3, "the seq survives a reset");
+            assert_eq!(retained_seqs(&mut c).await, vec![fresh], "the first publish after a reset trims nothing");
+            let l = ledger(&mut c).await;
+            assert_eq!((l.bytes, l.n_rows), (charge("pgev/w", "fresh", &"f".repeat(50_000)), 1));
+            let (rows, missed) = t.replay("pgev/w", a2, 256, 1 << 20);
+            assert_eq!(rows.len(), 1);
+            assert!(missed > 0, "still a gap for a cursor from before the reset");
+            assert_eq!(t.replay("pgev/w", fresh, 256, 1 << 20).1, 0, "a cursor from after the reset has none");
+        })
+        .await;
+    }
+
+    /// restact#669: a reset is a gap to a peer node as well, even one caught up to the newest event: its
+    /// drain cursor equals the newest pre-reset seq, and the reset must still raise `trimmed_to` above it.
+    /// Kills: `reset_at = max(seq)` (a peer at the newest seq sees `trimmed_to == last_seen`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_wipe_signals_a_gap_to_a_peer_caught_up_to_the_newest_event() {
+        with_scratch_db(bounds(1 << 30, 100), |pg, url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            let topic = "pgev/wp";
+            let (_r, mut rx, _) = bus.subscribe_with_gap(topic, 0);
+            let mut tap = bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            let newest = *(0..3).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, newest as i64, "the peer is caught up to the newest event");
+            let (gap, _) = drain(&mut rx, newest).await;
+            assert!(!gap, "nothing has been trimmed yet");
+            // A reset on another node.
+            let other = node(&url, bounds(1 << 30, 100));
+            other.store.wipe_all().expect("wipe");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let (gap, _) = drain(&mut rx, u64::MAX).await;
+            assert!(gap, "a peer caught up to the newest pre-reset event must be told of the reset");
+            let (gap, _) = drain(&mut tap, u64::MAX).await;
+            assert!(gap, "and so is the subscription tap");
+        })
+        .await;
+    }
+
+    /// restact#669: the publish takes the ledger lock BEFORE the INSERT allocates a seq, so seq order is
+    /// commit order. While another session holds the lock, a publish must not have touched the sequence.
+    /// Kills: lock-after-INSERT (the sequence moves while the publish waits); no `FOR UPDATE`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_publish_takes_the_ledger_lock_before_allocating_a_seq_681() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100_000));
+            let mut holder = conn(&url).await;
+            let mut probe = conn(&url).await;
+            let first = pg.event_transport.publish("pgev/lock", "first", "{}");
+            let before = seq_state(&mut probe).await;
+            assert_eq!(before.0, first as i64);
+            let mut tx = holder.begin().await.expect("begin");
+            sqlx::query("SELECT 1 FROM event_log_ledger WHERE id = 1 FOR UPDATE").execute(&mut *tx).await.expect("lock the ledger");
+            let t = pg.event_transport.clone();
+            let h = std::thread::spawn(move || t.publish("pgev/lock", "second", "{}"));
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!h.is_finished(), "the publish must wait for the ledger lock (the intercept)");
+            assert_eq!(seq_state(&mut probe).await, before, "the publish allocated a seq before it held the ledger lock");
+            tx.commit().await.expect("release");
+            let second = tokio::task::spawn_blocking(move || h.join().expect("publisher")).await.expect("join");
+            assert!(second > first);
+        })
+        .await;
+    }
+
+    /// restact#669: the function pins its `search_path`.
+    /// Kills: a function without `SET search_path`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_append_function_pins_search_path() {
+        scratch(|url| async move {
+            let _pg = node(&url, bounds(1 << 30, 100));
+            let mut c = conn(&url).await;
+            let cfg: Option<Vec<String>> =
+                sqlx::query_scalar("SELECT proconfig FROM pg_proc WHERE proname = 'restact_event_append'").fetch_one(&mut c).await.expect("pg_proc");
+            assert!(
+                cfg.unwrap_or_default().iter().any(|x| x.starts_with("search_path=")),
+                "restact_event_append must set its own search_path"
+            );
+        })
+        .await;
+    }
+
+    /// restact#669: a missing ledger row is an error, not a silent insert that skips every bound.
+    /// Kills: no `IF NOT FOUND THEN RAISE` after the ledger lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_append_function_refuses_a_missing_ledger_row() {
+        scratch(|url| async move {
+            let pg = node(&url, bounds(1 << 30, 100));
+            let mut c = conn(&url).await;
+            assert!(pg.event_transport.publish("pgev/nl", "ok", "{}") > 0);
+            sqlx::query("DELETE FROM event_log_ledger").execute(&mut c).await.expect("remove the ledger row");
+            let r = sqlx::query(
+                "SELECT restact_event_append('pgev/nl', 'x', '{}', 0, 70, sha256(convert_to('pgev/nl', 'UTF8')), 1073741824, 100)",
+            )
+            .execute(&mut c)
+            .await;
+            assert!(r.is_err(), "a missing ledger row must raise");
+            assert_eq!(log_totals(&mut c).await.1, 1, "and nothing was inserted");
+        })
+        .await;
+    }
+
+    /// The leader prune no longer deletes event_log, and drops `subscription_fires` markers at `trimmed_to`
+    /// exactly (the event is gone), keeping those above it.
+    /// Kills: `<` for `<=`; the old `max(seq) - cap` rule; the prune still trimming event_log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_tick_drops_fire_markers_at_trimmed_to() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/p", &format!("e{i}"), "{}")).collect();
+            let tt = ledger(&mut c).await.trimmed_to;
+            assert_eq!(tt as u64, seqs[2], "the fixture trimmed three events");
+            for ev in [tt - 1, tt, tt + 1, seqs[5] as i64] {
+                sqlx::query("INSERT INTO subscription_fires (sub_id, ev_seq, fired_at) VALUES ('s669', $1, 0)")
+                    .bind(ev)
+                    .execute(&mut c)
+                    .await
+                    .expect("marker");
+            }
+            let before = retained_seqs(&mut c).await;
+            crate::pg::prune_tick(&mut c, 0).await;
+            let left: Vec<i64> = sqlx::query_scalar("SELECT ev_seq FROM subscription_fires WHERE sub_id = 's669' ORDER BY ev_seq")
+                .fetch_all(&mut c)
+                .await
+                .expect("markers");
+            assert_eq!(left, vec![tt + 1, seqs[5] as i64], "markers at or below trimmed_to go, the rest stay");
+            assert_eq!(retained_seqs(&mut c).await, before, "the prune leaves event_log alone");
+        })
+        .await;
+    }
+
+    /// The leader prune leaves `event_log` alone whatever `RESTACT_PG_EVENT_LOG_CAP` says at tick time: the
+    /// log is bounded on insert only. Here the variable is set far below the rows held and the cutoff is the
+    /// far future, so a prune that still trimmed by the old max-minus-cap rule, by age, or by count would
+    /// delete rows and the ledger would no longer match.
+    /// Kills: a prune that deletes from `event_log` by the old cap rule or by age.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_prune_tick_never_deletes_from_the_event_log() {
+        with_scratch_db(bounds(1 << 30, 1000), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let seqs: Vec<u64> = (0..6).map(|i| pg.event_transport.publish("pgev/keep", &format!("e{i}"), "{}")).collect();
+            let saved = std::env::var_os("RESTACT_PG_EVENT_LOG_CAP");
+            {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", "2");
+            }
+            crate::pg::prune_tick(&mut c, i64::MAX).await;
+            {
+                let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                match saved {
+                    Some(v) => std::env::set_var("RESTACT_PG_EVENT_LOG_CAP", v),
+                    None => std::env::remove_var("RESTACT_PG_EVENT_LOG_CAP"),
+                }
+            }
+            assert_eq!(retained_seqs(&mut c).await, seqs, "the prune does not touch event_log");
+            let l = ledger(&mut c).await;
+            assert_eq!((l.n_rows, l.trimmed_to), (6, 0));
+        })
+        .await;
+    }
+
+    /// The Rust topic key and the migration's SQL agree, for a non-ASCII topic.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_topic_key_matches_sql() {
+        scratch(|url| async move {
+            let mut c = conn(&url).await;
+            for topic in ["pgev/h\u{e9}llo/\u{65e5}\u{672c}", "plain", ""] {
+                let sql: Vec<u8> = sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))").bind(topic).fetch_one(&mut c).await.expect("sha256");
+                assert_eq!(sql, crate::events::topic_key(topic).to_vec(), "{topic:?}");
+            }
+        })
+        .await;
+    }
+
+    /// Boot refuses a bad bound: `connect` returns an error naming the variable instead of starting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_connect_refuses_a_bad_event_log_bound() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            return;
+        };
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        for (var, val) in [
+            ("RESTACT_PG_EVENT_LOG_CAP", "0"),
+            ("RESTACT_PG_EVENT_LOG_CAP", "junk"),
+            ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000"),
+            ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "0"),
+        ] {
+            let saved = std::env::var_os(var);
+            std::env::set_var(var, val);
+            let r = crate::pg::connect(&url);
+            match saved {
+                Some(v) => std::env::set_var(var, v),
+                None => std::env::remove_var(var),
+            }
+            let e = r.err().unwrap_or_else(|| panic!("{var}={val} must be refused at connect"));
+            assert!(e.to_string().contains(var), "{var}={val}: {e}");
+        }
+    }
+
+    /// restact#682, deterministic: a catch-up whose cursor is below `trimmed_to` signals a gap to a topic's
+    /// live subscriber and to the tap, then delivers the retained rows; a catch-up at or above it signals
+    /// nothing, and neither does a node's first read (cursor 0). Calls the drain directly, so no reconnect
+    /// race decides whether the node lagged.
+    /// Kills: no signal; a signal on every drain; a signal on the first read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_catch_up_below_trimmed_to_signals_a_gap_682() {
+        with_scratch_db(bounds(1 << 30, 3), |pg, _url| async move {
+            let t = &pg.event_transport;
+            let bus = EventBus::new();
+            let topic = "pgev/catchup";
+            let (_r, mut rx, _) = bus.subscribe_with_gap(topic, 0);
+            let mut tap = bus.tap_subscribe();
+            let pool = pg.event_transport.backend.pool();
+            let mut last_seen = 0i64;
+            let first = t.publish(topic, "first", "{}");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, first as i64);
+            let (gap, seen) = drain(&mut rx, first).await;
+            assert!(!gap && seen == vec![first], "the first read of a log with nothing trimmed signals nothing");
+            let last = *(0..8).map(|i| t.publish(topic, &format!("e{i}"), "{}")).collect::<Vec<_>>().last().unwrap();
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            assert_eq!(last_seen, last as i64);
+            let (gap, seen) = drain(&mut rx, last).await;
+            assert!(gap && seen.len() == 3, "a lagging catch-up gaps, then delivers the 3 retained rows ({seen:?})");
+            let (gap, _) = drain(&mut tap, last).await;
+            assert!(gap, "the tap is told too");
+            // Caught up: the next drain is quiet.
+            let next = t.publish(topic, "next", "{}");
+            deliver_since(&pool, &bus, &mut last_seen).await;
+            let (gap, seen) = drain(&mut rx, next).await;
+            assert!(!gap && seen == vec![next], "a node that kept up gets no gap ({seen:?})");
+        })
+        .await;
+    }
+
+    /// restact#684: a replay whose query fails is a gap, not silence.
+    /// Kills: `(vec![], 0)` on a query error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_replay_error_fails_toward_a_gap_684() {
+        with_scratch_db(bounds(1 << 30, 100), |pg, url| async move {
+            let mut c = conn(&url).await;
+            let t = &pg.event_transport;
+            let e1 = t.publish("pgev/err", "e1", "{}");
+            let e2 = t.publish("pgev/err", "e2", "{}");
+            sqlx::query("ALTER TABLE event_log RENAME TO event_log_renamed").execute(&mut c).await.expect("break the table");
+            assert!(sqlx::query("SELECT 1 FROM event_log").execute(&mut c).await.is_err(), "the replay query will fail");
+            let (rows, missed) = t.replay("pgev/err", e1, 256, 1 << 20);
+            assert!(rows.is_empty());
+            assert!(missed > 0, "a failed replay with a cursor must report a gap, not silence");
+            sqlx::query("ALTER TABLE event_log_renamed RENAME TO event_log").execute(&mut c).await.expect("restore");
+            assert_eq!(t.replay("pgev/err", e1, 256, 1 << 20).0.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![e2]);
+        })
+        .await;
+    }
+
+    // ---- pure -------------------------------------------------------------------------------------------
+
+    /// The missed-count of a resume: its own topic's mark (bounded by the rows trimmed) plus the span below the
+    /// floor. Saturating.
+    /// Kills: `<` for `<=` on either term; `n` ignored; `min` for `max`; a bus-wide figure; unchecked adds.
+    #[test]
+    fn pruned_missed_counts_the_topics_own_trimmed_rows_and_the_floor() {
+        // No mark, no floor: nothing missed.
+        assert_eq!(pruned_missed(5, None, 0), 0);
+        // Mark (seq 10, 3 rows): below it the count is min(n, m - c); at or above it, none.
+        assert_eq!(pruned_missed(7, Some((10, 3)), 0), 3);
+        assert_eq!(pruned_missed(9, Some((10, 3)), 0), 1);
+        assert_eq!(pruned_missed(5, Some((10, 3)), 0), 3, "bounded by n, not the span");
+        assert_eq!(pruned_missed(10, Some((10, 3)), 0), 0, "a cursor at the mark");
+        assert_eq!(pruned_missed(11, Some((10, 3)), 0), 0);
+        // Floor: the span below it, none at or above.
+        assert_eq!(pruned_missed(15, None, 20), 5);
+        assert_eq!(pruned_missed(20, None, 20), 0);
+        assert_eq!(pruned_missed(21, None, 20), 0);
+        // Both terms add.
+        assert_eq!(pruned_missed(7, Some((10, 3)), 12), 3 + 5);
+        // Saturating, never a panic or a wrap.
+        assert_eq!(pruned_missed(1, Some((u64::MAX, u64::MAX)), u64::MAX), u64::MAX);
     }
 }

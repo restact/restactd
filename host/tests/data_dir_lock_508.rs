@@ -241,7 +241,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while http().get(&format!("{base}/healthz")).call().is_err() {
+            while !http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -910,7 +910,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     }
     let mut a = Host { child, base, stdout: Arc::new(Mutex::new(Vec::new())), stderr };
     let h = Instant::now() + Duration::from_secs(30);
-    while http().get(&format!("{}/healthz", a.base)).call().is_err() {
+    while !http().get(&format!("{}/healthz", a.base)).call().is_ok_and(|r| r.status().is_success()) {
         assert!(Instant::now() < h, "booted host never became healthy");
         std::thread::sleep(Duration::from_millis(30));
     }

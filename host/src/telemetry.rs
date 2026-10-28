@@ -849,6 +849,17 @@ pub(crate) fn decide_graft(header: Option<&str>, authenticated: bool) {
     }
 }
 
+/// The stderr sink every subscriber in this crate writes through: the server's, and the one
+/// `restactd reown` installs (ADR-0131 D6). Never stdout (ADR-0100 rule 6).
+pub(crate) fn stderr_layer<S>(json: bool) -> impl tracing_subscriber::Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    tracing_subscriber::fmt::layer()
+        .event_format(StderrFormat { json })
+        .with_writer(std::io::stderr)
+}
+
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
 /// then `try_init()`. Split out of [`init`] so [`init_with`]'s claim-ordering
 /// and race-serialization logic can be unit-tested against a fake `install`
@@ -867,11 +878,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
 
     let filter = EnvFilter::try_new(&config.log_filter)
         .map_err(|e| TelemetryError::Filter(e.to_string()))?;
-    let layer = tracing_subscriber::fmt::layer()
-        .event_format(StderrFormat {
-            json: config.format == LogFormat::Json,
-        })
-        .with_writer(std::io::stderr);
+    let layer = stderr_layer(config.format == LogFormat::Json);
 
     #[cfg(not(feature = "otel"))]
     {

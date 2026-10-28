@@ -1042,6 +1042,12 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
+                Ok(ev) if ev.name == "gap" && ev.seq == 0 => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                        "subscription delivery saw a gap in the event stream; some events may not have been delivered"
+                    );
+                }
                 Ok(ev) => {
                     deliver_event(&state, &ev).await;
                 }

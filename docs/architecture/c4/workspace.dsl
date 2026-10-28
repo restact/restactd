@@ -48,6 +48,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 group "Support" {
                     admin = component "admin" "The operator clean-reset endpoint." "Rust module" "Component"
                     admin_reown = component "admin_reown" "The operator ownership-recovery endpoint." "Rust module" "Component"
+                    ancestry_audit = component "ancestry_audit" "The read-only ancestry audit." "Rust module" "Component"
                     ancestry_guard = component "ancestry_guard" "The ancestor-creation guard's shared vocabulary: the switch, the origin of a creating write, the…" "Rust module" "Component"
                     bootstrap = component "bootstrap" "Startup bootstrap wiring (best-effort, idempotent)." "Rust module" "Component"
                     budget = component "budget" "The budget spend plane, over the /state totals envelope." "Rust module" "Component"
@@ -69,6 +70,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     preconditions = component "preconditions" "The If-Match and If-None-Match parser and value type shared by object GET, PUT and DELETE." "Rust module" "Component"
                     provenance = component "provenance" "The provenance record of an object (?meta=provenance, object-provenance)." "Rust module" "Component"
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
+                    reown = component "reown" "The ownership-recovery engine both doors share: POST /admin/reown ([crate::admin_reown])…" "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
                     secrets = component "secrets" "The seam for external secrets backends, and the mediation in front of them." "Rust module" "Component"
                     secrets_openbao = component "secrets_openbao" "The OpenBao adapter for the secrets backend." "Rust module" "Component"
@@ -150,6 +152,17 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_admin_reown_executors = restactd.host.admin_reown -> restactd.host.executors "uses" "" "Minor"
         r_admin_reown_http_util = restactd.host.admin_reown -> restactd.host.http_util "uses" "" "Minor"
         r_admin_reown_lib = restactd.host.admin_reown -> restactd.host.lib "uses" "" "Minor"
+        r_admin_reown_reown = restactd.host.admin_reown -> restactd.host.reown "uses" "" "Minor"
+        r_admin_reown_wasm_exec = restactd.host.admin_reown -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_ancestry_audit_ancestry_guard = restactd.host.ancestry_audit -> restactd.host.ancestry_guard "uses" "" "Minor"
+        r_ancestry_audit_auth = restactd.host.ancestry_audit -> restactd.host.auth "uses" "" "Minor"
+        r_ancestry_audit_bootstrap = restactd.host.ancestry_audit -> restactd.host.bootstrap "uses" "" "Minor"
+        r_ancestry_audit_egress = restactd.host.ancestry_audit -> restactd.host.egress "uses" "" "Minor"
+        r_ancestry_audit_policy = restactd.host.ancestry_audit -> restactd.host.policy "uses" "" "Minor"
+        r_ancestry_audit_provenance = restactd.host.ancestry_audit -> restactd.host.provenance "uses" "" "Minor"
+        r_ancestry_audit_registry = restactd.host.ancestry_audit -> restactd.host.registry "uses" "" "Minor"
+        r_ancestry_audit_store = restactd.host.ancestry_audit -> restactd.host.store "uses" "" "Minor"
+        r_ancestry_audit_wasm_exec = restactd.host.ancestry_audit -> restactd.host.wasm_exec "uses" "" "Minor"
         r_ancestry_guard_app_state = restactd.host.ancestry_guard -> restactd.host.app_state "uses" "" "Minor"
         r_ancestry_guard_auth = restactd.host.ancestry_guard -> restactd.host.auth "uses" "" "Minor"
         r_app_state_coordinator = restactd.host.app_state -> restactd.host.coordinator "uses" "" "Minor"
@@ -170,15 +183,23 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_checkpoint_lib = restactd.host.checkpoint -> restactd.host.lib "uses" "" "Minor"
         r_checkpoint_store = restactd.host.checkpoint -> restactd.host.store "uses" "" "Minor"
         r_cli_checkpoint = restactd.host.cli -> restactd.host.checkpoint "uses" "" "Minor"
+        r_cli_coordinator = restactd.host.cli -> restactd.host.coordinator "uses" "" "Minor"
         r_cli_datadir_lock = restactd.host.cli -> restactd.host.datadir_lock "uses"
+        r_cli_egress = restactd.host.cli -> restactd.host.egress "uses" "" "Minor"
+        r_cli_executors = restactd.host.cli -> restactd.host.executors "uses" "" "Minor"
+        r_cli_pg = restactd.host.cli -> restactd.host.pg "uses" "" "Minor"
+        r_cli_reown = restactd.host.cli -> restactd.host.reown "uses" "" "Minor"
         r_cli_store = restactd.host.cli -> restactd.host.store "uses"
+        r_cli_wasm_exec = restactd.host.cli -> restactd.host.wasm_exec "uses" "" "Minor"
         r_compile_cache_sync = restactd.host.compile_cache -> restactd.host.sync "uses" "" "Minor"
         r_compile_cache_telemetry = restactd.host.compile_cache -> restactd.host.telemetry "uses" "" "Minor"
         r_coordinator_store = restactd.host.coordinator -> restactd.host.store "uses" "" "Minor"
         r_coordinator_sync = restactd.host.coordinator -> restactd.host.sync "uses" "" "Minor"
         r_coordinator_wasm_exec = restactd.host.coordinator -> restactd.host.wasm_exec "uses" "" "Minor"
         r_data_plane_executors = restactd.host.data_plane -> restactd.host.executors "uses" "" "Minor"
+        r_data_plane_http_util = restactd.host.data_plane -> restactd.host.http_util "uses" "" "Minor"
         r_data_plane_lib = restactd.host.data_plane -> restactd.host.lib "uses" "" "Minor"
+        r_data_plane_preconditions = restactd.host.data_plane -> restactd.host.preconditions "uses" "" "Minor"
         r_datadir_lock_coordinator = restactd.host.datadir_lock -> restactd.host.coordinator "uses" "" "Minor"
         r_delegation_http_util = restactd.host.delegation -> restactd.host.http_util "uses" "" "Minor"
         r_discovery_lib = restactd.host.discovery -> restactd.host.lib "uses" "" "Minor"
@@ -273,6 +294,11 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_registry_policy = restactd.host.registry -> restactd.host.policy "uses" "" "Minor"
         r_registry_sync = restactd.host.registry -> restactd.host.sync "uses" "" "Minor"
         r_registry_wasm_exec = restactd.host.registry -> restactd.host.wasm_exec "uses" "" "Minor"
+        r_reown_coordinator = restactd.host.reown -> restactd.host.coordinator "uses" "" "Minor"
+        r_reown_egress = restactd.host.reown -> restactd.host.egress "uses" "" "Minor"
+        r_reown_executors = restactd.host.reown -> restactd.host.executors "uses" "" "Minor"
+        r_reown_store = restactd.host.reown -> restactd.host.store "uses" "" "Minor"
+        r_reown_wasm_exec = restactd.host.reown -> restactd.host.wasm_exec "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
         r_secrets_openbao_secrets = restactd.host.secrets_openbao -> restactd.host.secrets "uses" "" "Minor"
         r_secrets_store = restactd.host.secrets -> restactd.host.store "uses" "" "Minor"
@@ -297,6 +323,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses" "" "Minor"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses" "" "Minor"
+        r_wasm_exec_reown = restactd.host.wasm_exec -> restactd.host.reown "uses" "" "Minor"
         r_wasm_exec_store = restactd.host.wasm_exec -> restactd.host.store "uses"
         r_wasm_exec_sync = restactd.host.wasm_exec -> restactd.host.sync "uses" "" "Minor"
         r_wasm_exec_telemetry = restactd.host.wasm_exec -> restactd.host.telemetry "uses"
@@ -477,6 +504,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.policy
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_cli_pg
+            exclude r_cli_wasm_exec
             exclude r_grants_auth
             exclude r_pg_wasm_exec
             exclude r_wasm_exec_auth
@@ -507,6 +536,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         component restactd.host "HostSupport1" {
             include restactd.host.admin
             include restactd.host.admin_reown
+            include restactd.host.ancestry_audit
             include restactd.host.ancestry_guard
             include restactd.host.bootstrap
             include restactd.host.budget
@@ -515,18 +545,21 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.datadir_lock
             include restactd.host.delegation
-            include restactd.host.events
             include restactd.host.store
             include restactd.host.wasm_exec
+            exclude r_admin_reown_wasm_exec
+            exclude r_ancestry_audit_store
+            exclude r_ancestry_audit_wasm_exec
             exclude r_bootstrap_store
             exclude r_bootstrap_wasm_exec
             exclude r_budget_store
             exclude r_checkpoint_store
-            exclude r_events_store
+            exclude r_cli_wasm_exec
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.egress
+            include restactd.host.events
             include restactd.host.grants
             include restactd.host.guest_log
             include restactd.host.keyfile
@@ -537,9 +570,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.origin_guard
             include restactd.host.page_token
             include restactd.host.preconditions
-            include restactd.host.provenance
             include restactd.host.store
             exclude r_egress_store
+            exclude r_events_store
             exclude r_page_token_store
             autoLayout tb
         }
@@ -547,7 +580,9 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.lib
             include restactd.host.pg
             include restactd.host.process_exec
+            include restactd.host.provenance
             include restactd.host.quota
+            include restactd.host.reown
             include restactd.host.request
             include restactd.host.secrets
             include restactd.host.secrets_openbao
@@ -563,8 +598,10 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_pg_shared_state
             exclude r_pg_sync
             exclude r_pg_wasm_exec
+            exclude r_reown_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_quota
+            exclude r_wasm_exec_reown
             exclude r_wasm_exec_sync
             autoLayout tb
         }

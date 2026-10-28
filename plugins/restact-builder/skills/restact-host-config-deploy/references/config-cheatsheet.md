@@ -8,7 +8,7 @@ same set.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). |
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). Use an IP literal; a name that resolves to several addresses (`localhost` on dual-stack) is refused. |
 | `RESTACT_ALLOWED_HOSTS` | *(unset)* | `Host` names served beyond the always-allowed `localhost`/`127.0.0.1`/`[::1]` (comma list of names or IP literals, IPv6 bracketed, any port). Any other `Host` → `403 forbidden` on every route and `/mcp` (not `/healthz`/`/readyz`); the DNS-rebinding defense. Entries with a port/scheme/path/wildcard are a boot error; `*` alone disables the check (boot warning). **Required** when `RESTACT_BIND` is non-loopback. The image sets `localhost`. Behind a proxy that forwards the public `Host`, list that name. |
 | `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, a corrupt manifest, or a `page-token.key` that is not a 32-byte owner-only regular file owned by the server user) → **fatal boot refusal, exit 1** — never a silent fallback. The key file is hard-linked into place, so a data dir on a filesystem without hard links also refuses boot. One server per directory: an exclusive lock on `<data-dir>/locks/data-dir.lock`; a second host on it is a fatal boot refusal (exit 1), and a filesystem that cannot lock only warns (under `RESTACT_ISOLATION=process` it refuses boot). A `RESTORE-IN-PROGRESS.json` in the directory also refuses boot. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (a binary without it refuses to start). Bad URL is fatal. |
@@ -40,7 +40,7 @@ tokens `401`).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`.** |
+| `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`**; without one the host exits 1 at boot. |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Worker kill deadline. |
 | `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd`, else `$HOME/.cache/restactd`; `off` (any case) disables | Verified compile cache shared with isolation workers (ADR-0119); entries are HMAC-sealed, a bad one is recompiled. Must be owned by the server user and not group/world-writable, else the cache is off with a warning. |
 | `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, 0600) | Operator HMAC key, 32 to 4096 bytes; keep it off the cache's filesystem. A bad file refuses boot. |
@@ -54,7 +54,7 @@ tokens `401`).
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage is never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
 | `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. Counted per `$owner`, cluster-wide on PG. An over-cap creation → `429` `quota`, no `Retry-After`; updates, deletes and reowns are never refused. With no auth every caller is anonymous and shares one count. |
-| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream is exempt, its request body is not. |
+| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Ceiling each `?fuel=` is clamped to (M1). |
@@ -119,7 +119,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
-| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. The same subjects may send `X-Restact-Operator-Exempt: ancestor-claim` on a direct create to be exempt from the ancestor-creation guard; delegated and path-scoped tokens get no exemption even with the header, and verb, accessor and hook writes are never exempt. `restactd audit ancestry` (read-only, no lock, runs beside a live server) lists the claimed ancestors, changed same-level pattern pairs and orphan definitions a store holds (run it with the server's environment and working directory: claims and orphans are in scope only when the guard is on there, and the host's own bootstrap state shows as `host-bootstrap` and is not counted); the remedy is `POST /admin/reown`, or `restactd reown` when the server is stopped. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. `restactd checkpoint` calls it when a server runs, sending to one IP-literal `RESTACT_BIND` address (bearer on stdin: `restactd token mint ... \| restactd checkpoint --token-stdin`). |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root; `restactd restore --from <snapshot>` restores one into a stopped host). |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |
@@ -131,13 +131,14 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 |---|---|---|
 | `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
-| `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
+| `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
+| `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |
 | `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
 | `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. |
-| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data at startup. |
-| `RESTACT_RENDER_WASM` | *(built path)* | Markdown renderer for `docs:renderHTML`; absent → docs bootstrap skipped. |
+| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data with `RESTACT_EXAMPLES=1`. |
+| `RESTACT_RENDER_WASM` | `examples/render-html/target/wasm32-wasip1/release/render_html.wasm` | Markdown renderer for `docs:renderHTML` with `RESTACT_EXAMPLES=1`; absent → docs seeding skipped. |
 
 ## PostgreSQL cluster tunables (`--features postgres`)
 
@@ -151,9 +152,10 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | `10000` | Pool-acquire timeout. |
 | `RESTACT_PG_OP_TIMEOUT_MS` | *(stmt+5000)* | Sync-call park deadline; backstops `with_locks`. |
 | `RESTACT_PG_CONNECT_ATTEMPTS` / `_CONNECT_TIMEOUT_SECS` | `5` / `180` | Transient-connect retry / overall connect budget. |
-| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence (idempotency, operations, subscription markers) / settled-row age. |
 | `RESTACT_PG_RESYNC_INTERVAL_SECS` | `60` | Node reconciles its verb registry with the store this often (1 to 86400; `0` refuses boot). Bounds a stale verb/policy after a lost NOTIFY. Schedules and subscriptions reload on the same interval and on every LISTEN reconnect, and each firing re-reads its registration row, so one deleted on a peer node never fires after the `204`. |
-| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
+| `RESTACT_PG_EVENT_LOG_MAX_BYTES` | `67108864` | Most bytes the event_log holds; every insert trims the oldest. Refused at boot below the largest verb event, or if junk, `0` or above `i64::MAX`. Same value on every node. |
+| `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Hard global most-recent-N event_log row cap for SSE replay, enforced on every insert; same refusals. |
 
 ## Secrets (ADR-0087; OpenBao needs `--features openbao`)
 

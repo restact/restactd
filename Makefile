@@ -61,12 +61,12 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site
-	RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
+	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
 kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
@@ -199,6 +199,18 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	done
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
 
+.PHONY: sdk-abi-check
+sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI; restact#233)
+	./scripts/sdk-abi-check.sh
+
+.PHONY: sdk-package-check
+sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package (restact#497)
+	./scripts/sdk-package-check.sh
+
+.PHONY: sdk-doc
+sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds; restact#497)
+	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
+
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need Chris's approval); re-bless only a declaration change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
 	./scripts/check-wit-contract-selftest.sh
@@ -246,7 +258,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -380,7 +392,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/auth-test.sh
 	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
-	./scripts/accessor-test.sh
+	RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
 	./scripts/governed-creation-test.sh
 	./scripts/source-validate-test.sh
@@ -474,11 +486,11 @@ docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-00
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
 docker-run-d: ## Run the image detached, with the built-in site
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

@@ -458,6 +458,7 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     let env = [
         ("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap().to_string()),
         ("RESTACT_DEMO_WASM", demo.to_str().unwrap().to_string()),
+        ("RESTACT_EXAMPLES", "1".to_string()),
     ];
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
@@ -585,7 +586,7 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     let data = private_tempdir::private_tempdir();
     let stderr = serve_and_probe(
         data.path(),
-        &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()), ("RESTACT_DEMO_WASM", demo.to_str().unwrap())],
+        &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()), ("RESTACT_DEMO_WASM", demo.to_str().unwrap()), ("RESTACT_EXAMPLES", "1")],
         || {},
     )
     .unwrap_or_else(|e| panic!("a planted v1 link must not stop the host: {e}"));

@@ -41,6 +41,8 @@ pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVer
 
 mod admin;
 mod admin_reown;
+mod reown;
+mod ancestry_audit;
 mod ancestry_guard;
 mod strict_json;
 mod app_state;
@@ -153,6 +155,8 @@ mod hook_read_gate_tests;
 mod publish_integrity_tests;
 #[cfg(test)]
 mod admin_reown_tests;
+#[cfg(test)]
+mod reown_tests;
 #[cfg(test)]
 mod anchored_definitions_tests;
 #[cfg(test)]
@@ -623,6 +627,9 @@ impl RouteExecutor {
         self.inner.object_get_blob(path, principal)
     }
     /// Store an object's binary value (content-addressed blob + `$blob` ref), ACL-gated.
+    /// A non-empty `content_type` that is not exactly one media type (a comma list, no slash,
+    /// inner whitespace) or holds a control character is refused `invalid-input`; an empty one
+    /// is stored as `application/octet-stream`.
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -1290,6 +1297,26 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     result
 }
 
+/// The governed-creation boot interlock (ADR-0085 D2), shared by the server and the audit command:
+/// when `RESTACT_GOVERNED_CREATION=1` is set without `RESTACT_POLICY_INHERITANCE=1` it logs the
+/// refusal and returns true; the caller exits.
+pub(crate) fn governed_creation_refused() -> bool {
+    if !(wasm_exec::governed_creation_from_env() && !wasm_exec::policy_inheritance_from_env()) {
+        return false;
+    }
+    tracing::error!(target: telemetry::facade::TARGET_BOOT, r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#);
+    true
+}
+
+/// Sets the flag when dropped: the boot count watches it so a stop never waits for the count.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
 /// the router, and serve until shutdown. Driven by [`run`].
 async fn serve(
@@ -1304,7 +1331,7 @@ async fn serve(
     // every verb-driven create on the host would refuse. That is not a posture
     // anyone configures on purpose; it looks like protection and behaves like an
     // outage, so it never boots rather than run silently in that shape. This
-    // check runs ONLY here, in the parent's `serve()` — never on the
+    // check runs only in `serve()` and the audit command — never on the
     // `RESTACT_WORKER` re-exec path (`run` returns via `run_worker` before
     // `serve` is ever called), matching `open_backends`'s bad
     // `RESTACT_DATABASE_URL` fatal-exit precedent below, itself parent-only
@@ -1312,13 +1339,7 @@ async fn serve(
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
     // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
-    if crate::wasm_exec::governed_creation_from_env()
-        && !crate::wasm_exec::policy_inheritance_from_env()
-    {
-        tracing::error!(
-            target: telemetry::facade::TARGET_BOOT,
-            r#"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) — without it every create would be judged "ungoverned" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"#
-        );
+    if governed_creation_refused() {
         std::process::exit(1);
     }
     // A custom route under `/v1` would shadow the object plane: refuse to start.
@@ -1563,6 +1584,8 @@ async fn serve(
     // `AppState`, and `run_worker` never reaches this function at all).
     let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
+    // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
+    let precedence_registry = wexec.registry().clone();
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
     // same bus the in-process verbs publish to (and the host auto-publishes to).
@@ -1580,10 +1603,39 @@ async fn serve(
     // PostgreSQL database as the parent (the worker inherits RESTACT_DATABASE_URL and
     // shares the backend, so its capability writes serialize cluster-wide for free).
     let pg_active = cfg!(feature = "postgres") && pg_url.is_some();
-    let isolate = std::env::var("RESTACT_ISOLATION")
-        .map(|v| v == "process")
-        .unwrap_or(false);
-    let process_isolation = isolate && (data_dir.is_some() || pg_active);
+    let isolate = match std::env::var("RESTACT_ISOLATION") {
+        Ok(v) if v == "process" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        Ok(v) if v.is_empty() => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
+        Ok(v) => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"
+            );
+            std::process::exit(1);
+        }
+    };
+    if isolate && data_dir.is_none() && !pg_active {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"
+        );
+        std::process::exit(1);
+    }
+    let process_isolation = isolate;
     let exec: Arc<dyn Executor> = if process_isolation {
         println!(
             "isolation: per-request worker process (ADR-0019){}",
@@ -1597,12 +1649,6 @@ async fn serve(
             if pg_active { None } else { data_dir.clone() },
         )?)
     } else {
-        if isolate {
-            tracing::warn!(
-                target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"
-            );
-        }
         telemetry::facade::set_isolation_posture("in-process");
         Arc::new(wexec)
     };
@@ -1888,6 +1934,7 @@ async fn serve(
         checkpoint_policy,
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
         sse_limiter: Arc::new(tokio::sync::Semaphore::new(
@@ -1961,13 +2008,17 @@ async fn serve(
     }
     // Interval checkpoints (ADR-0048): inert unless
     // RESTACT_CHECKPOINT_INTERVAL_SECS is a positive integer.
-    checkpoint::spawn_checkpoint_loop(state.clone());
+    // Set right after the shutdown signal, so no interval tick starts a checkpoint once the host
+    // is stopping (ADR-0125 D5).
+    let (checkpoint_stop_tx, checkpoint_stop_rx) = tokio::sync::watch::channel(false);
+    checkpoint::spawn_checkpoint_loop(state.clone(), checkpoint_stop_rx);
 
     // Captured BEFORE `state` moves into `build_router` below — `cors_layer`
     // needs both to fully verify a sub-token bearer (H2), the same source
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
     let state_host_configured = state.host_allowlist.is_configured();
+    let admin_lock_for_shutdown = state.admin_lock.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -2030,7 +2081,11 @@ async fn serve(
                         )
                     }
                 });
-                let resp = if events_on && is_sse_subscribe(&req) {
+                // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
+                // should get the real result; the body deadline above still applies.
+                let exempt_checkpoint = req.method() == axum::http::Method::POST
+                    && req.uri().path() == "/admin/checkpoint";
+                let resp = if exempt_checkpoint || (events_on && is_sse_subscribe(&req)) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -2074,28 +2129,47 @@ async fn serve(
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
     let addr = bind_setting;
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // A host name that resolves to several addresses would bind only the first one that works and
+    // skip the rest silently (restact#555), so it is refused; an IP literal resolves to one address.
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr).await?.collect();
+    let bind_to = match single_bind_address(&addr, &resolved) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let listener = tokio::net::TcpListener::bind(bind_to).await?;
     // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
     // `localhost:8080`), before the boot line and before serving.
     if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
     }
-    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
-    // ACTUALLY bound, via `listener.local_addr()`, never the configured
-    // `addr` string verbatim — for a fixed, nonzero port given as a
-    // canonical IP literal (e.g. `127.0.0.1:8080`, `[::1]:8080`) the two
-    // print byte-identically (pinned by
-    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but that
-    // holds ONLY for an IP literal (hardening fix round 1, m-3,
-    // 2026-09-28): `RESTACT_BIND=localhost:8080` still prints
-    // `http://[::1]:8080` (the OS resolves the hostname before this line
-    // ever sees it — this line prints what was BOUND, not what was
-    // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
-    // port, so printing the literal `:0` back would be a port no caller
-    // could ever dial. An embedder that polls `/healthz` and discovery for
-    // readiness, and binds only IP literals, is unaffected either way.
+    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS ACTUALLY bound, via
+    // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
+    // literal with a fixed port (`127.0.0.1:8080`, `[::1]:8080`) the two print byte-identically
+    // (pinned by `f_port_fixed_bind_boot_line_is_byte_identical_to_today`). A host name that
+    // resolves to one address (`RESTACT_BIND=somehost:8080`) is bound as that address, and the line
+    // prints that address; a name with several addresses is refused above. `<host>:0` asks the OS
+    // for a port, so printing the literal `:0` back would be a port no caller could dial.
     let bound_addr = listener.local_addr()?;
+    // ADR-0118 D11: one boot line when same-level pairs resolve differently since D8. The count
+    // runs off the serving path, on a blocking thread, and prints when it finishes; the audit
+    // (`restactd audit ancestry`) lists the pairs.
+    // Dropped when `serve` returns, before the runtime is, so a stop never waits for the count.
+    let count_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_count = StopOnDrop(count_stop.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Some(flipped) = precedence_registry.precedence_change_count(&count_stop) {
+            if flipped > 0 {
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: {flipped} same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them"
+                );
+            }
+        }
+    });
     println!("REST:ACT host on http://{bound_addr}");
     if let Some(lock) = &data_dir_lock {
         lock.mark_serving();
@@ -2111,13 +2185,30 @@ async fn serve(
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        let _ = checkpoint_stop_tx.send(true);
         if let Some(lock) = &stopping_lock {
             lock.mark_stopping();
         }
     })
         .await?;
+    // ADR-0125 D5: a checkpoint task that is still copying finishes before the process exits. The
+    // wait has no cap: the copy is blocking work the runtime waits for anyway.
+    admin_lock_for_shutdown.wait_idle().await;
     println!("shutdown complete");
     Ok(())
+}
+
+/// The one address `RESTACT_BIND` resolves to, or the refusal text: none, or several (restact#555).
+fn single_bind_address(setting: &str, resolved: &[std::net::SocketAddr]) -> Result<std::net::SocketAddr, String> {
+    match resolved {
+        [one] => Ok(*one),
+        [] => Err(format!("RESTACT_BIND={setting} resolves to no address")),
+        many => Err(format!(
+            "RESTACT_BIND={setting} resolves to {} addresses ({}); use an IP literal such as 127.0.0.1:PORT or [::1]:PORT",
+            many.len(),
+            many.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// Build the application router and bind the shared state. Extracted from `main`
@@ -3091,6 +3182,39 @@ fn build_worker_executor(
     WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
 }
 
+/// The executor `restactd audit ancestry` reads through (ADR-0124): the store opened as a worker
+/// opens it, but with the in-process coordinator whatever isolation the environment names (so no
+/// `locks/` directory is created), an in-memory page-token key (the audit mints and checks no page
+/// token, so it never reads `page-token.key` or the `host_keys` row), and no store directory
+/// created. The caller has already checked a filesystem root.
+pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
+    let key = page_token::ephemeral_key()?;
+    let quotas = Arc::new(Quotas::for_worker(None));
+    #[cfg(feature = "postgres")]
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
+        let pg::PgWorkerBackends { store, .. } = pg::connect_audit(&url)?;
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key);
+    }
+    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| anyhow::anyhow!("the audit requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
+    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, None, key)
+}
+
+/// The auth switches the audit computes from its own environment, through the server's own
+/// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
+/// server would refuse to boot on.
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+    let secret = check_auth_env()?;
+    let oidc = build_oidc_config()?;
+    let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
+    let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
+    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
+    Ok((auth, guard))
+}
+
 /// Worker process (ADR-0019): read one request from stdin, run it in this
 /// process against the shared durable store, write the response to stdout
 /// (stdout carries ONLY the response — all diagnostics go to stderr). `builder`
@@ -3785,8 +3909,11 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 }
 
 /// The `gap` frame's data: the host's stamp and how many events the subscriber missed.
+/// An unknown count (`u64::MAX`, a failed replay read) leaves `missed` out: it is optional, and the
+/// value is past what most clients can hold exactly.
 fn gap_data(missed: u64) -> String {
-    crate::events::with_host_publisher(serde_json::json!({ "missed": missed })).to_string()
+    let payload = if missed == u64::MAX { serde_json::json!({}) } else { serde_json::json!({ "missed": missed }) };
+    crate::events::with_host_publisher(payload).to_string()
 }
 
 /// Render one bus event as an SSE frame (id = seq, event = name, data = payload).
@@ -3816,6 +3943,11 @@ fn event_to_sse(
         );
         return None;
     }
+    // A `gap` the bus signals itself (seq 0) is no part of the topic's history, so it carries no id and
+    // leaves the client's resume cursor where it was.
+    if ev.name == "gap" && ev.seq == 0 {
+        return event_to_sse_no_id(ev);
+    }
     let data = if ev.data.is_empty() {
         "{}".to_string()
     } else {
@@ -3842,7 +3974,12 @@ fn event_to_sse_no_id(
     ev: crate::events::Event,
 ) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
     if !crate::events::event_name_is_valid(&ev.name) {
-        tracing::warn!(topic = %ev.topic, seq = ev.seq, "skipping an SSE event with an unframeable name");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: skipping an SSE event with an unframeable name (topic {}, seq {})",
+            crate::egress::escape_field(&ev.topic),
+            ev.seq
+        );
         return None;
     }
     let data = if ev.data.is_empty() {
@@ -3874,6 +4011,38 @@ mod event_to_sse_frame_tests {
             .await
             .unwrap()
             .to_vec()
+    }
+
+    /// restact#669: the gap the bus signals itself (seq 0) is no part of any topic's history, so its frame
+    /// carries NO `id:`. An `id: 0` would make the client reconnect with `Last-Event-ID: 0`, which means
+    /// "no cursor", i.e. silence. A real event still carries its id (the control).
+    #[tokio::test]
+    async fn the_bus_signalled_gap_frame_carries_no_id() {
+        let gap = crate::events::Event {
+            seq: 0,
+            topic: "room/1".to_string(),
+            name: "gap".to_string(),
+            data: r#"{"missed":3}"#.to_string(),
+            ..Default::default()
+        };
+        let bytes = wire_bytes(gap).await;
+        let frame = String::from_utf8_lossy(&bytes);
+        assert!(frame.contains("event: gap"), "{frame:?}");
+        assert!(!frame.contains("id:"), "a seq-0 gap must not set the client's Last-Event-ID: {frame:?}");
+        let real = crate::events::Event { seq: 7, topic: "room/1".into(), name: "onChange".into(), data: "{}".into(), ..Default::default() };
+        let frame = String::from_utf8_lossy(&wire_bytes(real).await).to_string();
+        assert!(frame.contains("id: 7"), "control: an ordinary event carries its id: {frame:?}");
+    }
+
+    /// restact#669: a gap whose count is unknown (`u64::MAX`, a failed replay read) omits `missed` rather than
+    /// print 18446744073709551615, which is past 2^53 and so not a number most clients can hold. A known count
+    /// is carried as before.
+    #[test]
+    fn the_gap_data_omits_missed_when_it_is_unknown() {
+        let unknown: serde_json::Value = serde_json::from_str(&gap_data(u64::MAX)).expect("json");
+        assert!(unknown.get("missed").is_none(), "{unknown}");
+        let known: serde_json::Value = serde_json::from_str(&gap_data(3)).expect("json");
+        assert_eq!(known["missed"], 3);
     }
 
     /// The defect this pins: `event.publish(topic, "onChange", "")` (empty data —
@@ -3930,6 +4099,7 @@ fn sse_subscribe(
     principal: &crate::auth::Principal,
     after: u64,
     subtree_scope: bool,
+    has_precondition: bool,
 ) -> Response {
     use axum::response::sse::{KeepAlive, Sse};
     use axum::response::IntoResponse;
@@ -3956,6 +4126,16 @@ fn sse_subscribe(
             StatusCode::NOT_FOUND,
             "not-found",
             format!("no readable topic at '{topic}'"),
+            topic,
+        );
+    }
+    // A stream has no entity-tag to compare, so a precondition is refused, after the
+    // read gate above (a caller who can't read the topic is answered as without it).
+    if has_precondition {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            format!("an event subscription to /v1/{topic} does not accept If-Match or If-None-Match"),
             topic,
         );
     }
@@ -4000,6 +4180,8 @@ fn sse_subscribe(
     let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
     let sse_admits = move |ev: &crate::events::Event| -> bool {
         gate_host_topic
+            // The gap the bus signals itself says nothing about any object, so no read gate applies.
+            || (ev.name == "gap" && ev.seq == 0)
             || matches!(
                 crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
                 Ok(()) | Err("no-pre-delete-snapshot")
@@ -4070,8 +4252,8 @@ fn sse_subscribe(
                             // (`ev.topic`), never against the subscribed anchor —
                             // subscribe authority on `topic` does not imply read
                             // authority on everything under it.
-                            let allowed =
-                                crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
+                            let allowed = (ev.name == "gap" && ev.seq == 0)
+                                || crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
                                 event_to_sse_no_id(ev)
                             } else {
@@ -4262,7 +4444,7 @@ async fn handle_v1_inner(
                 // value (or absence) keeps today's exact-topic-only behavior —
                 // byte-identical for a client that never sends the parameter.
                 let subtree_scope = params.get("scope").map(String::as_str) == Some("subtree");
-                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope);
+                let resp = sse_subscribe(&state, &path, &principal, last_id, subtree_scope, Preconditions::any_header(&headers));
                 access_log(
                     "GET-SSE",
                     &format!("/v1/{path}"),
@@ -4306,6 +4488,7 @@ async fn handle_v1_inner(
                     // defect, confirmed under both subscriber shapes).
                     let span = tracing::Span::current();
                     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                    let pre = Preconditions::from_headers_deferred(&headers);
                     let resp = tokio::task::spawn_blocking(move || {
                         tracing::dispatcher::with_default(&dispatch, || {
                             let _entered = span.enter();
@@ -4321,6 +4504,26 @@ async fn handle_v1_inner(
                             &path,
                         )
                     });
+                    // The facet has no entity-tag, so a tag list never matches and `*`
+                    // sees it exist. Evaluated only on a served facet: the manage / read
+                    // gate inside `meta_op` has already answered anyone it refuses.
+                    let resp = if resp.status() == StatusCode::OK {
+                        match pre.evaluate_read(None) {
+                            Ok(()) => resp,
+                            Err(preconditions::ReadPrecondition::Invalid(m)) => {
+                                problem(StatusCode::BAD_REQUEST, "invalid-input", m, &path)
+                            }
+                            Err(preconditions::ReadPrecondition::Failed) => problem(
+                                StatusCode::PRECONDITION_FAILED,
+                                "precondition-failed",
+                                format!("If-Match did not match ?meta={facet} of /v1/{path}"),
+                                &path,
+                            ),
+                            Err(preconditions::ReadPrecondition::NotModified) => empty_response(StatusCode::NOT_MODIFIED),
+                        }
+                    } else {
+                        resp
+                    };
                     access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
                     return resp;
                 }
@@ -4349,6 +4552,16 @@ async fn handle_v1_inner(
                         state.exec.resolve_kind(&route).map(|_| route)
                     });
                     if let Some(route) = resolved {
+                        // A write an accessor serves can't honour a precondition (the
+                        // accessor, not the host, decides what is stored), and a request
+                        // that carries one must not be run as if it were unconditional:
+                        // refuse it before the accessor runs. No store is read, so every
+                        // backend and both executors agree.
+                        if kind == VerbKind::Action && Preconditions::any_header(&headers) {
+                            let resp = precondition_refused(&format!("/v1/{path}"), &route);
+                            access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                            return resp;
+                        }
                         let resp = match kind {
                             VerbKind::Function => {
                                 // Mirror the verb GET input rule: body, else `?input=`.
@@ -4359,8 +4572,8 @@ async fn handle_v1_inner(
                                 } else {
                                     body
                                 };
-                                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
+                                let pre = Preconditions::from_headers_deferred(&headers);
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
                                     .await
                             }
                             VerbKind::Action => {
@@ -4402,6 +4615,19 @@ async fn handle_v1_inner(
             } else {
                 Preconditions::default()
             };
+            // A repeated Content-Type is read first-wins by `HeaderMap::get`, so a filter
+            // keyed on the last or joined value would see a different type than the host
+            // acts on (#660). Refuse it here, after the same auth/M3/accessor steps.
+            if method == Method::PUT && headers.get_all(CONTENT_TYPE).iter().count() > 1 {
+                let resp = problem(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "invalid-input",
+                    "the request carries more than one Content-Type; send exactly one".into(),
+                    &path,
+                );
+                access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
+                return resp;
+            }
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
                 // ADR-0109 D9: the write's lifecycle events carry the actor.
@@ -4565,16 +4791,24 @@ async fn handle_v1_inner(
                 } else {
                     body
                 };
-                let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
+                let pre = Preconditions::from_headers_deferred(&headers);
                 // ADR-0100 D10: capture the subject before `principal` moves
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, pre, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
             Method::POST => {
+                // An action's writes are buffered and committed by the verb, not
+                // checked against a stored tag, so a precondition on it can't be
+                // honoured: refuse it rather than run the action unconditionally.
+                if Preconditions::any_header(&headers)
+                    && state.exec.resolve_kind(&route) == Some(VerbKind::Action)
+                {
+                    return precondition_refused(&format!("/v1/{route}"), &route);
+                }
                 // F-4: `Prefer: respond-async` → 202 + operation resource.
                 let want_async = headers
                     .get("prefer")
@@ -4611,6 +4845,19 @@ async fn handle_v1_inner(
         },
     };
     with_allow_on_405(&state, &route, allow_prop.as_deref(), resp)
+}
+
+/// `400 invalid-input` for an `If-Match` / `If-None-Match` on a request whose
+/// route can't evaluate it (an accessor-served write, a verb-route action).
+fn precondition_refused(route: &str, instance: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        format!(
+            "{route} does not accept If-Match or If-None-Match: the write is made by a verb, not checked against a stored ETag. Resend without the header"
+        ),
+        instance,
+    )
 }
 
 fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
@@ -5036,5 +5283,34 @@ mod sse_exemption_tests {
         assert!(!is_sse_subscribe(&req("GET", "/v1/topic", None)));
         assert!(!is_sse_subscribe(&req("GET", "/v1", sse)));
         assert!(!is_sse_subscribe(&req("GET", "/.well-known/restact", sse)));
+    }
+}
+
+#[cfg(test)]
+mod bind_address_tests {
+    use super::single_bind_address;
+    use std::net::SocketAddr;
+
+    fn a(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn no_address_is_an_error() {
+        let e = single_bind_address("nowhere.invalid:80", &[]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND") && e.contains("nowhere.invalid:80"), "{e}");
+    }
+
+    #[test]
+    fn one_address_is_bound() {
+        assert_eq!(single_bind_address("localhost:80", &[a("127.0.0.1:80")]).unwrap(), a("127.0.0.1:80"));
+    }
+
+    #[test]
+    fn two_addresses_are_refused_naming_both_and_asking_for_a_literal() {
+        let e = single_bind_address("localhost:80", &[a("127.0.0.1:80"), a("[::1]:80")]).unwrap_err();
+        assert!(e.contains("RESTACT_BIND=localhost:80") && e.contains("2 addresses"), "{e}");
+        assert!(e.contains("127.0.0.1:80") && e.contains("[::1]:80"), "{e}");
+        assert!(e.contains("IP literal"), "{e}");
     }
 }
