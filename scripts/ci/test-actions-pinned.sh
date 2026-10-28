@@ -71,7 +71,53 @@ fails  "multi-line single-quoted string hides the real uses" "evil/act@main" \
   "- { name: 'x" "    uses: actions/checkout@$SHA # v7.0.1', uses: evil/act@main }"
 fails  "quoted key \"uses\"" "evil/act@main" '- "uses": evil/act@main'
 fails  "space before the colon (uses :)" "evil/act@main" "- uses : evil/act@main"
-fails  "unparseable workflow file is refused, file named" "t.yml" "- run: [unclosed" "  - : :"
+fails  "unparseable workflow file is refused, file named" "not parseable" "- run: [unclosed" "  - : :"
+
+# Round 4. raw <printf-format>: a workflow whose whole text is the given printf format; sets D.
+raw() {
+  n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+  { printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n'; printf "$1"; } > "$D/.github/workflows/t.yml"
+}
+refused() { # label, needle, printf-format
+  raw "$3"; run "$D"
+  if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -qF "$2"; then ok "$1: refused, output names $2"
+  else bad "$1: wanted exit 1 naming '$2'; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+}
+# W1: a U+FEFF at the start of a line is a line break to one parser and nothing to another.
+refused "W1 BOM-led line hides a second uses" "evil/act@main" \
+  '      - uses: actions/checkout@'"$SHA"' # v7.0.1\n      - name: a\n\xef\xbb\xbf       uses: evil/act@main\n'
+# W2: the Unicode line separators are refused anywhere in a workflow.
+refused "W2 U+2028 in a workflow" "t.yml" '      - run: echo a # c\xe2\x80\xa8\n'
+refused "W2 U+2029 in a workflow" "t.yml" '      - run: echo a # c\xe2\x80\xa9\n'
+refused "W2 U+0085 in a workflow" "t.yml" '      - run: echo a # c\xc2\x85\n'
+# W3: a line that reads as a uses: key but that no parsed uses value accounts for is refused.
+refused "W3 unaccounted uses: line inside a block scalar" "evil/act@main" \
+  '      - run: |\n          echo a\n          uses: evil/act@main\n'
+
+# W4 is the "not parseable" needle above. W5: without PyYAML the guard exits 2 with its install message.
+n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows" "$tmp/stub$n"
+printf 'name: t\non: push\njobs: {}\n' > "$D/.github/workflows/t.yml"
+real_py="$(command -v python3)"
+printf '#!/bin/sh\ncase "$*" in *"import yaml"*) exit 1;; esac\nexec %s "$@"\n' "$real_py" > "$tmp/stub$n/python3"
+chmod +x "$tmp/stub$n/python3"
+OUT="$(PATH="$tmp/stub$n:$PATH" "$guard" "$D" 2>&1)"; RC=$?
+if [ "$RC" -eq 2 ] && printf '%s' "$OUT" | grep -q 'PyYAML is required'; then ok "W5 no PyYAML: exit 2 with the install message"
+else bad "W5 no PyYAML: wanted exit 2 + install message; rc=$RC out: $(printf '%s' "$OUT" | head -3 | tr '\n' '|')"; fi
+
+# W6: a file that cannot be read or parsed is refused cleanly (no traceback) and the loop goes on.
+w6() { # label, writer-cmd for a.yml
+  n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/workflows"
+  "$2" > "$D/.github/workflows/a.yml"
+  printf 'name: t\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/cache@main\n' > "$D/.github/workflows/b.yml"
+  run "$D"
+  if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'a\.yml: refused' && ! printf '%s' "$OUT" | grep -q Traceback \
+     && printf '%s' "$OUT" | grep -q 'b\.yml:7: actions/cache@main'; then ok "$1: refused cleanly, next file still scanned"
+  else bad "$1: wanted 'a.yml: refused', no Traceback, b.yml still reported; rc=$RC out: $(printf '%s' "$OUT" | head -4 | tr '\n' '|')"; fi
+}
+w6_bad_utf8() { printf 'name: \xff\xfe\xfd\n'; }
+w6_deep() { printf 'x: '; head -c 100000 /dev/zero | tr '\0' '['; }
+w6 "W6 non-UTF-8 file" w6_bad_utf8
+w6 "W6 deeply nested file" w6_deep
 
 # A composite action file is scanned too.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/actions/x"
