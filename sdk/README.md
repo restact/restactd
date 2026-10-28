@@ -103,7 +103,8 @@ the canonical `wit/` by `make check-sdk-wit`), so it builds independent of the r
 yet published to crates.io (the examples use a `path` dependency); that is a noted follow-up.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
-[`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature).
+[`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
+[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features).
 
 ## Editor types for JavaScript and Python verbs
 
