@@ -155,7 +155,7 @@ jobs:
       - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
         run: make check-toolchain-pin-selftest
       - name: install PyYAML for the actions pin guard
-        run: python -m pip install --quiet pyyaml
+        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: every third-party action is pinned to a commit SHA
         run: make check-actions-pinned-test
       - name: every external container image is pinned by tag and digest
@@ -201,7 +201,7 @@ jobs:
         run: make check-bindings
       - name: OpenAPI x-restact validation
         run: |
-          python -m pip install --quiet pyyaml jsonschema
+          python -m pip install --quiet -r scripts/ci/requirements.txt
           python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
         run: node --test site/play.test.mjs
@@ -350,7 +350,7 @@ jobs:
         with:
           tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet pyyaml jsonschema
+        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
       # with a clear message (the suites also build it, but RESTACT_REQUIRE_JS
       # would otherwise surface it as a test failure).
@@ -599,7 +599,7 @@ jobs:
         with:
           tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
-        run: python -m pip install --quiet jsonschema
+        run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       - name: plugins e2e (client scripts + installer semantics)

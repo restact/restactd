@@ -128,13 +128,13 @@ elif ! python3 -m pip --version >/dev/null 2>&1; then
   echo "    PyYAML + jsonschema: MISSING (pip not found for python3; install pip, or the distro packages python3-yaml python3-jsonschema)"
   missing="$missing pyyaml/jsonschema"
 else
-  python3 -m pip install --user --quiet --upgrade pyyaml jsonschema 2>/dev/null \
-    || python3 -m pip install --quiet --upgrade pyyaml jsonschema 2>/dev/null || true
+  python3 -m pip install --user --quiet -r scripts/ci/requirements.txt 2>/dev/null \
+    || python3 -m pip install --quiet -r scripts/ci/requirements.txt 2>/dev/null || true
   if py_ok; then
     echo "    PyYAML + jsonschema: installed"
   else
     echo "    PyYAML + jsonschema: MISSING (pip install failed or was refused, probably an externally managed Python)"
-    echo "    run: python3 -m venv .venv && .venv/bin/pip install pyyaml jsonschema, then put .venv/bin first on PATH"
+    echo "    run: python3 -m venv .venv && .venv/bin/pip install -r scripts/ci/requirements.txt, then put .venv/bin first on PATH"
     echo "    (or: pipx/uv/distro packages python3-yaml python3-jsonschema)"
     missing="$missing pyyaml/jsonschema"
   fi

@@ -180,3 +180,18 @@ updates:
       prefix: "build(deps)"
     cooldown:
       default-days: 3
+
+  # --- Python: the CI gate dependencies (scripts/ci/requirements.txt) -------
+  - package-ecosystem: "pip"
+    directory: "/scripts/ci"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    cooldown:
+      default-days: 3
+      semver-patch-days: 3
+      semver-minor-days: 5
+      semver-major-days: 7

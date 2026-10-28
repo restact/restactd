@@ -9,8 +9,8 @@ root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
 shopt -s nullglob
 files=("$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml \
        "$root"/.github/actions/*/action.yml "$root"/.github/actions/*/action.yaml)
-python3 -I -c 'import yaml' 2>/dev/null || { echo "check-actions-pinned: PyYAML is required (python3 -m pip install pyyaml)" >&2; exit 2; }
-if ! python3 -I "$here/check_actions_pinned.py" "$root/" "${files[@]}"; then
+python3 -E -c "import sys; sys.path.pop(0); import yaml" 2>/dev/null || { echo "check-actions-pinned: PyYAML is required (python3 -m pip install -r scripts/ci/requirements.txt)" >&2; exit 2; }
+if ! python3 -E "$here/check_actions_pinned.py" "$root/" "${files[@]}"; then
   echo "check-actions-pinned: pin each third-party action to a 40-hex commit SHA with a '# vX.Y.Z' comment." >&2
   exit 1
 fi

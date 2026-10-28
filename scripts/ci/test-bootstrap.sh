@@ -34,12 +34,12 @@ for t in $want; do
   grep -qE "^$t = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates: a real pip install line that names both packages.
+# Python gates: every real pip install line installs the pinned requirements file, which names both packages.
+R=scripts/ci/requirements.txt
 pipn=$(code "$B" | grep -c 'pip install')
-pipbad=$(code "$B" | grep 'pip install' | grep -vc -e pyyaml)
-pipbad2=$(code "$B" | grep 'pip install' | grep -vc -e jsonschema)
-{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && [ "$pipbad2" -eq 0 ]; } \
-  && ok "bootstrap.sh pip-installs pyyaml and jsonschema" || bad "bootstrap.sh has no real 'pip install … pyyaml jsonschema' (or one omits a package)"
+pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirements.txt')
+{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
+  && ok "bootstrap.sh pip-installs the pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh has no real 'pip install -r $R' (or the file lacks a pin)"
 
 # The script must not need root. Only lines that start with echo are ignored.
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
