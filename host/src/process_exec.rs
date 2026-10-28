@@ -142,9 +142,10 @@ pub struct WireResponse {
     pub consumed_fuel: u64,
     /// Events the worker published during the invocation, forwarded so the PARENT
     /// can republish them to the real SSE bus (the worker's bus is ephemeral;
-    /// ADR-0030). Each is `(topic, name, data)`; the parent assigns the seq.
+    /// ADR-0030). Each is `(topic, name, data, by_verb)`; the parent assigns the seq. `by_verb` is set by
+    /// the worker's own host code for events a verb published, never read from the guest.
     #[serde(default)]
-    pub events: Vec<(String, String, String)>,
+    pub events: Vec<(String, String, String, bool)>,
     /// The worker's OWN `restact.invoke.outcome` classification of
     /// `code`/`detail` above — computed in-process, on the fully-typed
     /// `InvokeError`, via the SAME `facade::invoke_outcome` the parent uses,
@@ -242,6 +243,22 @@ pub struct ProcessExecutor {
     data_dir: Option<String>,
     exe: PathBuf,
     worker_timeout_ms: u64,
+    /// The most worker stdout the parent reads (see [`worker_stdout_limit`]).
+    stdout_limit: usize,
+    /// The most lifecycle-event bytes one reply may carry.
+    lifecycle_limit: usize,
+}
+
+/// The most a legitimate worker reply can hold: the output (at most the verb memory ceiling, base64
+/// encoded), the events (at most one invocation's total, each byte JSON-escaped at worst six-fold), the
+/// bounded error code and detail, and a fixed allowance for the rest of the envelope.
+fn worker_stdout_limit(max_verb_memory_bytes: usize, event_total_bytes: usize) -> usize {
+    (max_verb_memory_bytes / 3)
+        .saturating_add(1)
+        .saturating_mul(4)
+        .saturating_add(event_total_bytes.saturating_mul(6))
+        .saturating_add((WORKER_CODE_MAX_BYTES + WORKER_DETAIL_MAX_BYTES).saturating_mul(6))
+        .saturating_add(1024 * 1024)
 }
 
 impl ProcessExecutor {
@@ -251,7 +268,16 @@ impl ProcessExecutor {
             .and_then(|s| s.parse().ok())
             .filter(|&ms| ms > 0)
             .unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
-        Ok(Self { inner, data_dir, exe: std::env::current_exe()?, worker_timeout_ms })
+        let stdout_limit =
+            worker_stdout_limit(crate::wasm_exec::max_verb_memory_bytes(), crate::events::ring_max_bytes());
+        Ok(Self {
+            inner,
+            data_dir,
+            exe: std::env::current_exe()?,
+            worker_timeout_ms,
+            stdout_limit,
+            lifecycle_limit: crate::events::total_max_bytes(),
+        })
     }
 
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
@@ -260,6 +286,16 @@ impl ProcessExecutor {
     #[cfg(test)]
     pub(crate) fn set_exe(&mut self, exe: PathBuf) {
         self.exe = exe;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stdout_limit(&mut self, limit: usize) {
+        self.stdout_limit = limit;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lifecycle_limit(&mut self, limit: usize) {
+        self.lifecycle_limit = limit;
     }
 
     /// Override the worker kill deadline (test-only), so a timeout can be forced.
@@ -312,6 +348,9 @@ impl ProcessExecutor {
             // The ancestor-creation guard (restact#292): the same explicit hand-over, because the
             // worker has neither the signing secret nor the resolved binding mode to derive it.
             .env("RESTACT_ANCESTRY_GUARD", self.inner.ancestry_guard().as_env())
+            // The object cap (restact#391): the same explicit hand-over of the resolved value
+            // (`off` or a number), because the worker's own environment is not read for it.
+            .env("RESTACT_QUOTA_OBJECTS", crate::quota::object_cap_as_env(self.inner.store().object_cap()))
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -503,9 +542,13 @@ impl ProcessExecutor {
                 );
             }
         };
+        // Read at most what a legitimate reply can hold. Dropping the pipe at the limit ends a worker
+        // that keeps writing.
+        let limit = self.stdout_limit;
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
+            let _ = (&mut stdout).take(limit as u64 + 1).read_to_end(&mut buf);
+            drop(stdout);
             buf
         });
 
@@ -570,6 +613,17 @@ impl ProcessExecutor {
                 )
             }
         };
+        // The reply is cut at the limit, so it cannot be parsed and the hook usage in it is lost: the
+        // registrants of hooks it ran are not charged for them. The root verb is charged its whole fuel
+        // limit (see `charged_fuel`).
+        if out.len() > limit {
+            return (
+                Err(host_err(format!("{OVER_LIMIT_DETAIL}{limit} bytes the host accepts"))),
+                0,
+                WorkerExit::DecodeFailed,
+                None,
+            );
+        }
         // A worker killed at the deadline may already have written its whole response; that
         // response, with its fuel and hook usage, is used. Only a kill with nothing complete
         // to decode is a timeout.
@@ -628,12 +682,72 @@ impl ProcessExecutor {
         // Republish the worker's events to the PARENT's bus so SSE subscribers see
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
-        for (topic, name, data) in &resp.events {
+        let mut forwarded = 0usize;
+        let mut lifecycle = 0usize;
+        for (topic, name, data, by_verb) in &resp.events {
             // ADR-0120 D2: a worker is not trusted to have validated the name.
             if !crate::events::event_name_is_valid(name) {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_EVENTS,
                     "warning: dropping a worker event with an invalid name (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
+            // The host's own events (the lifecycle announcements of an object write) are not what the
+            // caps and the total bound: the in-process path never charges them either. The flag is set
+            // by the worker's host code from the call that published, so a guest cannot claim it.
+            if !*by_verb {
+                // The only unmarked publishes a worker makes are the object write's `onCreate` and
+                // `onChange`, built by the host: the payload carries the path once, and a reply's
+                // lifecycle events together stay within the across-topic budget.
+                lifecycle = lifecycle.saturating_add(topic.len() + name.len() + data.len());
+                let ok = matches!(name.as_str(), "onCreate" | "onChange")
+                    && data.len() <= crate::events::max_event_data_bytes().saturating_add(topic.len())
+                    && lifecycle <= self.lifecycle_limit;
+                if !ok {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_EVENTS,
+                        "warning: dropping an unmarked worker event that is not a bounded lifecycle event (topic {})",
+                        crate::egress::escape_field(topic)
+                    );
+                    continue;
+                }
+                bus.publish(topic, name, data);
+                continue;
+            }
+            // A verb cannot publish the server's own names; the worker refuses them, the parent re-checks.
+            if crate::events::RESERVED_EVENT_NAMES.contains(&name.as_str()) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event with a reserved name (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
+            // Nor on its topic-length check.
+            if topic.len() > crate::events::MAX_TOPIC_BYTES {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event on a topic over the length cap"
+                );
+                continue;
+            }
+            // The worker checked the per-event cap already; the parent does not rely on it.
+            if data.len() > crate::events::max_event_data_bytes() {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event over the event data cap (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
+            // Nor does it rely on the worker's per-invocation total.
+            forwarded = forwarded.saturating_add(topic.len() + name.len() + data.len());
+            if forwarded > crate::events::ring_max_bytes() {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event past the per-invocation event total (topic {})",
                     crate::egress::escape_field(topic)
                 );
                 continue;
@@ -682,6 +796,39 @@ impl ProcessExecutor {
             )
         }
     }
+}
+
+/// What a worker run is charged: what it measured, or the root verb's whole fuel limit when the parent
+/// had to kill it or refused its reply, since neither reports usage.
+fn charged_fuel(result: &Result<Vec<u8>, InvokeError>, measured: u64, limit: Option<u64>) -> u64 {
+    match (result, limit) {
+        (Err(InvokeError::Timeout), Some(l)) => l,
+        (Err(InvokeError::Remote { code, detail, .. }), Some(l))
+            if code == "host-error" && detail.starts_with(OVER_LIMIT_DETAIL) =>
+        {
+            l
+        }
+        _ => measured,
+    }
+}
+
+/// The start of the failure detail for a worker reply the parent refused to read in full.
+const OVER_LIMIT_DETAIL: &str = "worker reply is over the ";
+
+/// The most of an error's `code` and `detail` a worker puts on the wire.
+pub(crate) const WORKER_CODE_MAX_BYTES: usize = 256;
+pub(crate) const WORKER_DETAIL_MAX_BYTES: usize = 4096;
+
+/// Cut `s` to at most `max` bytes at a character boundary.
+pub(crate) fn truncate_to(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
 }
 
 fn host_err(detail: String) -> InvokeError {
@@ -1175,10 +1322,7 @@ impl Executor for ProcessExecutor {
         // verb's whole fuel limit: a run cut off outside wasm is never free.
         // The span and the fuel metric keep reporting what the worker measured (nothing, here):
         // the limit is a charge, not consumption.
-        let charged_fuel = match (&result, &info) {
-            (Err(InvokeError::Timeout), Some(i)) => i.limits.fuel,
-            _ => consumed_fuel,
-        };
+        let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit(&label, charged_fuel);
         if let Some(span) = &span {
             // Record the WORKER's own native
@@ -3258,6 +3402,241 @@ mod tests {
             pe.quota_exceeded("mallory").is_none(),
             "usage naming a principal who registered no hook must debit nothing"
         );
+    }
+
+    // ---- restact#645: what the parent accepts from a worker's reply is bounded ----
+
+    /// A stub worker that ignores stdin and prints the canned `reply`, wired to a fresh executor.
+    #[cfg(unix)]
+    fn stub_worker(reply: &str) -> (ProcessExecutor, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let body = dir.path().join("reply.json");
+        std::fs::write(&body, reply).unwrap();
+        stub_worker_sh(dir, &format!("cat '{}'", body.display()))
+    }
+
+    /// A stub worker that ignores stdin and runs the shell `script` as its output.
+    #[cfg(unix)]
+    fn stub_worker_sh(dir: tempfile::TempDir, script_body: &str) -> (ProcessExecutor, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("stub-worker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\n{script_body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(script);
+        (pe, dir)
+    }
+
+    #[cfg(unix)]
+    fn replay_names(pe: &ProcessExecutor, topic: &str) -> Vec<String> {
+        pe.inner.event_bus().subscribe(topic, 0).0.into_iter().map(|e| e.name).collect()
+    }
+
+    /// The parent does not rely on the worker having checked the per-event cap: an over-cap event in a
+    /// reply is dropped with a warn line and never forwarded; a within-cap event in the same reply is.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+        let reply = serde_json::json!({
+            "ok": true, "output_b64": "", "consumed_fuel": 0,
+            "events": [["wk/t", "over", big, true], ["wk/t", "fine", "{}", true]]
+        })
+        .to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, "wk/t"), vec!["fine"]);
+        let warned = layer
+            .events()
+            .into_iter()
+            .any(|e| e.level == "WARN" && e.fields.get("message").map(|m| m.contains("over the event data cap")).unwrap_or(false));
+        assert!(warned, "a warn line records the dropped event");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap() {
+        let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
+        let reply = serde_json::json!({
+            "ok": true, "output_b64": "", "consumed_fuel": 0,
+            "events": [[long, "over", "{}", true], ["wk/short", "fine", "{}", true]]
+        })
+        .to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert!(replay_names(&pe, &long).is_empty());
+        assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
+    }
+
+    /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
+    /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_forwards_lifecycle_events_past_the_verb_caps() {
+        let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
+        let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
+        let mut events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/lc/{i}"), "e", data, true])).collect();
+        events.push(serde_json::json!(["wk/lc/obj", "onChange", "{}", false]));
+        events.push(serde_json::json!([long, "onChange", "{}", false]));
+        events.push(serde_json::json!(["wk/lc/forged", "onChange", "{}", true]));
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, "wk/lc/obj"), vec!["onChange"]);
+        assert_eq!(replay_names(&pe, &long), vec!["onChange"]);
+        assert!(replay_names(&pe, "wk/lc/forged").is_empty(), "an event marked as the verb's is held to the total");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unmarked_worker_events_must_be_bounded_lifecycle_events() {
+        let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+        let events = serde_json::json!([
+            ["wk/u/other", "say", "{}", false],
+            ["wk/u/gap", "gap", "{}", false],
+            ["wk/u/big", "onChange", big, false],
+            ["wk/u/ok", "onChange", "{}", false],
+            ["wk/u/reserved", "onDelete", "{}", true],
+            ["wk/u/reserved2", "gap", "{}", true],
+            ["wk/u/verb", "say", "{}", true]
+        ]);
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        for t in ["wk/u/other", "wk/u/gap", "wk/u/big", "wk/u/reserved", "wk/u/reserved2"] {
+            assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
+        }
+        assert_eq!(replay_names(&pe, "wk/u/ok"), vec!["onChange"]);
+        assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
+    }
+
+    /// The host-built lifecycle payload carries the object path, so a long path makes the payload longer than
+    /// the data cap without being oversized: it is forwarded.
+    #[test]
+    #[cfg(unix)]
+    fn an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic() {
+        let topic = format!("wk/{}", "t".repeat(70 * 1024));
+        let data = format!(r#"{{"object":"{}"}}"#, "t".repeat(66_000));
+        assert!(data.len() > crate::events::max_event_data_bytes() && data.len() <= crate::events::max_event_data_bytes() + topic.len());
+        let events = serde_json::json!([[topic, "onChange", data, false]]);
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        assert_eq!(replay_names(&pe, &topic), vec!["onChange"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unmarked_worker_events_past_the_lifecycle_total_are_dropped() {
+        // 30 lifecycle events of ~60 KiB against a 256 KiB reply budget: only the first few fit.
+        let data = format!(r#"{{"p":"{}"}}"#, "l".repeat(60 * 1024));
+        let events: Vec<_> = (0..30).map(|i| serde_json::json!([format!("wk/lt/{i}"), "onChange", data, false])).collect();
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (mut pe, _dir) = stub_worker(&reply);
+        pe.set_lifecycle_limit(262144);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let n: usize = (0..30).map(|i| replay_names(&pe, &format!("wk/lt/{i}")).len()).sum();
+        assert!(n > 0 && n < 30, "{n} lifecycle events forwarded");
+    }
+
+    /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics
+    /// the events name (so the per-topic ring cannot be what holds the line).
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_drops_worker_events_past_the_invocation_total() {
+        let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
+        let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data, true])).collect();
+        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+        let (pe, _dir) = stub_worker(&reply);
+        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+        let forwarded: usize = (0..80).map(|i| replay_names(&pe, &format!("wk/inv/{i}")).len()).sum();
+        assert!(forwarded > 0 && forwarded < 80, "{forwarded} events forwarded");
+        assert!(forwarded * 60 * 1024 <= 4 * 1024 * 1024, "{forwarded} events forwarded");
+    }
+
+    /// A reply longer than the parent will read is a failed worker, and nothing in it is recorded.
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing() {
+        let reply = serde_json::json!({
+            "ok": true, "output_b64": "", "consumed_fuel": 0,
+            "events": [["wk/lim", "e", format!(r#"{{"p":"{}"}}"#, "l".repeat(8 * 1024)), true]]
+        })
+        .to_string();
+        let (mut pe, _dir) = stub_worker(&reply);
+        pe.set_stdout_limit(4 * 1024);
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("an over-long reply is a worker failure");
+        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"), "got {err:?}");
+        assert!(replay_names(&pe, "wk/lim").is_empty(), "nothing from the over-long reply is recorded");
+    }
+
+    /// A worker that never stops writing is cut at the limit: the parent stops reading and fails the
+    /// worker, instead of waiting out the deadline holding everything the worker wrote.
+    #[test]
+    #[cfg(unix)]
+    fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
+        let pad = "x".repeat(1024);
+        let (mut pe, _dir) = stub_worker_sh(
+            tempfile::tempdir().unwrap(),
+            &format!("while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done"),
+        );
+        pe.set_stdout_limit(4 * 1024);
+        pe.set_worker_timeout_ms(4000);
+        let start = Instant::now();
+        let err = pe
+            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+            .expect_err("an endless reply is a worker failure");
+        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "host-error"), "got {err:?}");
+        assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_refused_worker_reply_is_charged_the_fuel_limit_like_a_kill() {
+        let over = Err(host_err(format!("{OVER_LIMIT_DETAIL}10 bytes the host accepts")));
+        assert_eq!(charged_fuel(&over, 0, Some(777)), 777);
+        assert_eq!(charged_fuel(&Err(InvokeError::Timeout), 0, Some(777)), 777);
+        assert_eq!(charged_fuel(&Err(host_err("worker wait: x".into())), 5, Some(777)), 5, "other failures keep what was measured");
+        assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
+    }
+
+    #[test]
+    fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
+        let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);
+        assert!(cut.len() <= WORKER_DETAIL_MAX_BYTES && cut.len() > WORKER_DETAIL_MAX_BYTES - 2);
+        assert_eq!(truncate_to("short".into(), 4096), "short");
+    }
+
+    /// The code and detail are inside the stdout limit: a worker's largest legitimate error reply fits.
+    #[test]
+    fn the_stdout_limit_covers_a_maximal_error_reply() {
+        let resp = WireResponse {
+            ok: false,
+            output_b64: None,
+            status: Some(500),
+            code: Some("\u{1}".repeat(WORKER_CODE_MAX_BYTES)),
+            detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
+            consumed_fuel: u64::MAX,
+            events: Vec::new(),
+            outcome: None,
+            hook_usage: Vec::new(),
+            unlinkable: Vec::new(),
+        };
+        let wire = serde_json::to_vec(&resp).unwrap().len();
+        assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+    }
+
+    #[test]
+    fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
+        let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
+        assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
+        assert!(l < 1024 * 1024 * 1024, "{l}");
     }
 
     /// The registrants a worker may charge come from the STORE: a hook a peer node stored, absent

@@ -1,6 +1,6 @@
 ---
 name: restact-auth-tokens
-description: Authenticate to a REST:ACT (restact) server. Use when a restact request returns 401/403, when you need a bearer token, when minting HS256 JWTs with roles/groups/scope claims (openssl, no dependencies), or when reasoning about restact policy matchers (public, owner, sub:, role:, group:, scope:, claim:) and OIDC-verified servers.
+description: Authenticate to a REST:ACT (restact) server. Use when a restact request returns 401/403, when you need a bearer token, when minting HS256 JWTs with roles/groups/scope claims (`restactd token mint`), or when reasoning about restact policy matchers (public, owner, sub:, role:, group:, scope:, claim:) and OIDC-verified servers.
 ---
 
 # REST:ACT auth & tokens
@@ -38,18 +38,23 @@ description: Authenticate to a REST:ACT (restact) server. Use when a restact req
 - Once auth is configured, **reads and public action invokes stay open**, but
   any *mutation* (deploying verbs, `:verb/code|policy|props` writes, data-plane
   `PUT`/`PATCH`/`DELETE`) is `401` for anonymous callers.
-- Pass tokens as `Authorization: Bearer <jwt>`. The companion scripts all take
-  `--token` or the `RESTACT_TOKEN` env var.
+- Pass tokens as `Authorization: Bearer <jwt>`. The `restact` CLI reads the token from
+  the `RESTACT_TOKEN` env var (never from an argument).
 
 ## Minting an HS256 token (dev / self-hosted servers)
 
-Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`):
+Only possible when you know the server's shared secret (`RESTACT_JWT_SECRET`).
+`restactd token mint` reads it from that environment variable (never from an
+argument) and prints the token alone. It ships with the `restactd` host; install
+it with `cargo install --git https://github.com/stackumi/restactd restactd`.
 
 ```sh
-scripts/mint-hs256-token.sh --sub alice --secret replace-with-at-least-32-random-bytes   # plain user
-scripts/mint-hs256-token.sh --sub wizard --role admin --secret replace-with-at-least-32-random-bytes  # role:admin
-scripts/mint-hs256-token.sh --sub b1 --group builders --scope write:docs \
-    --claim dept=eng --ttl 86400                                           # uses $RESTACT_JWT_SECRET
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
+restactd token mint --sub alice                       # plain user
+restactd token mint --sub wizard --role admin         # role:admin
+restactd token mint --sub b1 --group builders --scope write:docs \
+    --claim dept=eng --ttl 1d                         # --ttl: a number and s, m, h or d (default 1h, max 30d)
+export RESTACT_TOKEN="$(restactd token mint --sub alice)"   # the restact CLI sends it
 ```
 
 Claim → matcher mapping (details in `references/policy-matchers.md`):

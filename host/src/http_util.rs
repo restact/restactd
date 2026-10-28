@@ -34,6 +34,14 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // all (lifetime caps, the storage dimension) — ADR-0057.
     let quota_retry = match &e {
         InvokeError::Quota(hit) => Some(hit.retry_after_secs),
+        // The object-count refusal as a verb frame carries it (a guest that let the call's
+        // `quota` error through, or a worker's relayed answer): it keeps its meaning, so it
+        // keeps the absence of a retry time too.
+        InvokeError::Guest { code, message: text } | InvokeError::Remote { code, detail: text, .. }
+            if code == "quota" && *text == crate::quota::QuotaHit::objects().detail() =>
+        {
+            Some(None)
+        }
         _ => None,
     };
     let (status, code, detail) = invoke_error_parts(e);
@@ -125,6 +133,7 @@ fn restact_status(code: &str) -> StatusCode {
         // fixes by redeploying or deleting it.
         "verb-unlinkable" => StatusCode::INTERNAL_SERVER_ERROR,       // 500
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401
+        "object-too-large" => StatusCode::PAYLOAD_TOO_LARGE,          // 413
         "unsupported-feature" => StatusCode::NOT_IMPLEMENTED,         // 501
         // `set-at-if` refused under the `atomic-invocation` level (ADR-0046's
         // amendment, 2026-08-08): the level/feature is not admitted, same

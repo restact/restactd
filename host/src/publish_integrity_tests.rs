@@ -195,3 +195,79 @@ fn event_object_validation_streams_and_accepts_any_valid_json_values() {
     }
     assert_eq!(crate::events::stamp_publisher("{}", &json!(1)).unwrap(), r#"{"$publisher":1}"#);
 }
+
+/// restact#645: a native verb's publish is bounded in bytes like a script verb's, with the code the
+/// object capability gives an over-cap write.
+#[test]
+fn native_publish_refuses_event_data_over_the_byte_cap() {
+    let exec = exec();
+    register_publisher(&exec, "pubn/{id}:go");
+    let under = format!(r#"{{"p":"{}"}}"#, "u".repeat(60 * 1024));
+    let over = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+    // Control: just under the cap is accepted, so the refusal below is the cap and not a dead harness.
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "under", &under), "");
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/big", "over", &over), "object-too-large");
+    let (replay, _rx) = exec.event_bus().subscribe("pubn/big", 0);
+    let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["under"], "the refused event reached no ring");
+}
+
+/// restact#645: in a worker's capture mode a verb's publish is recorded as the verb's, which is what the
+/// parent holds to the invocation total and caps; the parent cannot tell it from a lifecycle event otherwise.
+#[test]
+fn a_verbs_publish_is_captured_marked_as_the_verbs() {
+    let exec = exec();
+    register_publisher(&exec, "pubn/{id}:go");
+    exec.event_bus().start_capture();
+    assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/cap", "say", "{}"), "");
+    let captured = exec.event_bus().drain_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].3, "the captured publish carries the by-verb mark");
+}
+
+/// restact#645: a verb-published topic is bounded, so a topic string cannot carry the ring's memory.
+#[test]
+fn native_publish_refuses_a_topic_over_the_length_cap() {
+    let exec = exec();
+    register_publisher(&exec, "pubn/{id}:go");
+    let at_cap = format!("pubn/{}", "t".repeat(1024 - "pubn/".len()));
+    let over = format!("{at_cap}t");
+    assert_eq!(native_publish(&exec, "pubn/1:go", &at_cap, "ok", "{}"), "", "a 1024-byte topic is accepted");
+    assert_eq!(native_publish(&exec, "pubn/1:go", &over, "no", "{}"), "invalid-input");
+    let (replay, _rx) = exec.event_bus().subscribe(&over, 0);
+    assert!(replay.is_empty(), "the refused event reached no ring");
+}
+
+/// restact#645: what ONE invocation may publish in total is bounded; the next invocation starts afresh.
+#[test]
+fn native_publish_refuses_once_the_invocation_total_is_crossed() {
+    let exec = exec();
+    let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        let a: Value = serde_json::from_slice(ctx.input()).expect("json input");
+        let data = format!(r#"{{"p":"{}"}}"#, "i".repeat(60 * 1024));
+        let mut sent = 0u32;
+        for _ in 0..a["k"].as_u64().unwrap() {
+            if let Err(e) = ctx.publish("pubn/inv", "e", &data) {
+                return Ok(format!("{}:{sent}", e.code).into_bytes());
+            }
+            sent += 1;
+        }
+        Ok(format!("ok:{sent}").into_bytes())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    spec.granted_event = true;
+    exec.register_native_verb("pubn/{id}:many", spec, handler);
+    let run = |k: u32| -> String {
+        let out = exec
+            .invoke("pubn/1:many", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), json!({ "k": k }).to_string().into_bytes())
+            .expect("the native verb itself runs");
+        String::from_utf8(out).unwrap()
+    };
+    let first = run(200);
+    let (code, sent) = first.split_once(':').unwrap();
+    assert_eq!(code, "object-too-large", "{first}");
+    let sent: usize = sent.parse().unwrap();
+    assert!(sent * 60 * 1024 <= 4 * 1024 * 1024, "{sent} events of 60 KiB went through one invocation");
+    assert!(sent > 30, "the cap is the ring budget, not a handful of events ({sent})");
+    assert_eq!(run(2), "ok:2", "a new invocation has its own total");
+}

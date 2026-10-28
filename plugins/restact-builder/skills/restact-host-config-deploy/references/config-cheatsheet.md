@@ -53,6 +53,7 @@ tokens `401`).
 | `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant compute (fuel) / invocation caps. Enforced on both backends. Every deploy-time validation is charged, success or refusal, for the fuel it consumed (flat floor); a request refused before validation runs is free. Lifetime cumulative unless windowed (below). |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting window for fuel/calls (ADR-0057): the tally expires N seconds after each tenant's window opened (rolling, per tenant — not a global reset). Unset/`0` → lifetime. The 429 then carries a window-aware `Retry-After` + the tripped dimension. Storage is never windowed. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant binary-blob storage cap (`429` over cap). Per-node tally (N× on a PG cluster). |
+| `RESTACT_QUOTA_OBJECTS` | *(unset)* | Per-owner cap on stored objects. Unset/empty/`off` → no cap; a whole number is the cap (`0` caps at zero); anything else refuses boot. Counted per `$owner`, cluster-wide on PG. An over-cap creation → `429` `quota`, no `Retry-After`; updates, deletes and reowns are never refused. With no auth every caller is anonymous and shares one count. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout. `0` disables. Also a hard deadline on the request-body transfer (`408`). The SSE stream and `POST /admin/checkpoint` are exempt, their request bodies are not. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-executing wasm invocations. `0` unbounded. |
@@ -67,6 +68,9 @@ tokens `401`).
 |---|---|---|
 | `RESTACT_DISABLE_EVENTS` | off | `1`/`true`/`on`/`yes` = complete eventing kill-switch (SSE + subscriptions inert; `event.publish` publishes nothing, its input checks still apply); `0`/`false`/`off`/`no` leave it on, anything else refuses to start. |
 | `RESTACT_DURABLE_EVENTS` | off | Persist the SSE replay ring to `RESTACT_DATA_DIR`. Ignored under Postgres (always durable). |
+| `RESTACT_EVENT_MAX_DATA_BYTES` | `65536` | Cap on one event's data including the `$publisher` stamp; over → `413` `object-too-large`. Zero or non-numeric refuses boot. |
+| `RESTACT_EVENT_RING_MAX_BYTES` | `4194304` | Per-topic replay-ring (and global durable-log) byte budget, oldest first; also the most one invocation, hooks it fires included, may publish in total (`413`). A resume behind it (or behind a dropped topic or pruned PostgreSQL rows) gets a `gap` event with `missed` on every backend. |
+| `RESTACT_EVENT_TOTAL_MAX_BYTES` | `67108864` | Byte budget across all topics' rings; the globally oldest events go first. Each topic entry also costs a fixed amount; subscriber channel memory is bounded by `RESTACT_MAX_SSE_STREAMS`, not by this. Zero or non-numeric refuses boot. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Concurrent SSE cap (past → `503`). `0` unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max SSE stream lifetime; client reconnects with `Last-Event-ID`. |
 | `RESTACT_DISABLE_SCHEDULES` | *(on)* | Kill the schedule timer (registration → `501`). |
@@ -173,6 +177,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 - [ ] `RESTACT_ISOLATION=process`.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a
       long-running host (lifetime caps eventually trip every active tenant permanently).
+- [ ] `RESTACT_QUOTA_OBJECTS` (for example `10000`) when untrusted principals can write; needs auth to be per-user.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
 - [ ] `RESTACT_BIND` deliberate, behind TLS termination.
 - [ ] Management plane reachable only by trusted principals.

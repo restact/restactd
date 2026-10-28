@@ -368,6 +368,17 @@ an objects leg on both backends, including a restart on the same data directory.
 Each step is reviewed before the next. The secrets-mount ordering in D4 lands with or after
 restact#592.
 
+## Implementation notes (2026-10-27)
+
+The code settled four points the decisions left open.
+
+- The count is judged before the ancestor probe, so a refused creation costs no ancestry reads.
+- A lifecycle hook's write at the registrant's cap gets the guest `quota` code, while the write that
+  triggered the hook stands.
+- Non-atomic and atomic invocation frames both count their staged creations against the cap.
+- The cap is carried by the store (`Store::object_cap`), so every path that reaches the store,
+  including isolation workers, sees the same value.
+
 ## References
 
 - restact#391 (this ADR), restact#183 (byte ledger), restact#230 (filesystem index), restact#592
