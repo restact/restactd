@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+# M12 (restact#268) — `subscriptions/listen` on a 2026-07-28 session. The bridge advertises
+# `tools.listChanged`, and its guide tells agents to wait for notifications/tools/list_changed after
+# deploy_verb; on a 2026-07-28 connection that notification is only delivered on a
+# `subscriptions/listen` stream, which the bridge must therefore accept. A 2025-11-25 session keeps
+# receiving the plain notification.
+#
+# A 2026-07-28 request is stateless: every request carries `_meta` with the protocol version and the
+# client capabilities, with no initialize handshake. lib.sh's mcp_req/mcp_wait_notification are reused;
+# only the session start and the request metadata are local to this file.
+set -u
+cd "$(dirname "$0")" || exit 1
+# shellcheck source=SCRIPTDIR/lib.sh
+. ./lib.sh
+
+require_jq
+require_host_bin
+require_js_runner
+
+test_host_kill_port
+test_host_preflight
+
+META26='{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}'
+
+SHOUT_JS='function invoke(input) { return { shout: "A!" }; }'
+SHOUT_JS_V2='function invoke(input) { return { shout: "B!" }; }'
+
+# mcp26_start [ENV=VAL ...] -> a bridge session with no initialize handshake.
+mcp26_start() {
+  MCP_STDERR_LOG=$(mktemp)
+  MCP_ID=0
+  NOTIFS=()
+  coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }
+}
+
+# mcp26_req <method> <params-json> -> mcp_req with the 2026-07-28 request metadata merged in.
+mcp26_req() {
+  mcp_req "$1" "$(jq -nc --argjson p "$2" --argjson m "$META26" '$p + {_meta: ($m + ($p._meta // {}))}')"
+}
+
+# mcp26_listen <filter-json> -> sends a subscriptions/listen request and does NOT wait for a response
+# (the stream stays open). Sets LISTEN_ID. The caller observes the acknowledgement and the
+# notifications through mcp_wait_notification.
+LISTEN_ID=""
+mcp26_listen() {
+  MCP_ID=$((MCP_ID + 1))
+  LISTEN_ID="$MCP_ID"
+  jq -nc --argjson id "$MCP_ID" --argjson f "$1" --argjson m "$META26" \
+    '{jsonrpc:"2.0",id:$id,method:"subscriptions/listen",params:{_meta:$m,notifications:$f}}' >&"${MCP[1]}"
+}
+
+# notif_for <method> -> the first queued notification with that method, tagged for the listen id.
+listen_notif_count() {
+  local n=0 line
+  for line in "${NOTIFS[@]}"; do
+    printf '%s' "$line" | jq -e --arg m "$1" --argjson id "$LISTEN_ID" '
+      .method == $m and (.params._meta["io.modelcontextprotocol/subscriptionId"] == $id)' >/dev/null 2>&1 && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+# drain [secs] -> read whatever else arrives into NOTIFS for a short window (to prove an ABSENCE).
+drain() {
+  local deadline=$((SECONDS + ${1:-2})) line
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if read -r -t 1 -u "${MCP[0]}" line; then NOTIFS+=("$line"); fi
+  done
+}
+
+run_listen_round() {
+  say "M12 / restact#268 — 2026-07-28: subscriptions/listen is accepted and carries tools/list_changed"
+  start_host || exit 1
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+
+  mcp26_req server/discover '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.capabilities.tools.listChanged == true' >/dev/null 2>&1; then
+    ok "server/discover on a 2026-07-28 request advertises tools.listChanged"
+  else
+    bad "server/discover should advertise tools.listChanged ($BODY; stderr: $(head -c 200 "$MCP_STDERR_LOG"))"
+  fi
+
+  # The stream is accepted: an acknowledgement naming toolsListChanged arrives, tagged with the
+  # listen request id, and no error response (-32601) is sent for it.
+  mcp26_listen '{"toolsListChanged":true}'
+  if mcp_wait_notification notifications/subscriptions/acknowledged 5; then
+    if [ "$(listen_notif_count notifications/subscriptions/acknowledged)" -ge 1 ] \
+       && printf '%s\n' "${NOTIFS[@]}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+      ok "subscriptions/listen {toolsListChanged:true}: acknowledged with toolsListChanged true, tagged with the request id"
+    else
+      bad "acknowledgement should grant toolsListChanged and carry the subscriptionId (${NOTIFS[*]})"
+    fi
+  else
+    bad "subscriptions/listen was not acknowledged (no notifications/subscriptions/acknowledged) (${NOTIFS[*]-none}); stderr: $(head -c 200 "$MCP_STDERR_LOG")"
+  fi
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.id == '"$LISTEN_ID"' and has("error"))' >/dev/null 2>&1; then
+    bad "subscriptions/listen answered with an error: ${NOTIFS[*]}"
+  else
+    ok "subscriptions/listen was not refused with an error response"
+  fi
+
+  # deploy_verb -> the stream gets tools/list_changed, tagged with the listen id.
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "deploy_verb demo:shout on the 2026-07-28 session: success"
+  else
+    bad "deploy_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after deploy_verb the listening subscription received notifications/tools/list_changed (subscriptionId = listen id)"
+  else
+    bad "no tools/list_changed on the listen stream after deploy_verb (${NOTIFS[*]-none})"
+  fi
+
+  # A redeploy of the same route, then rollback_verb: the stream hears about the rollback too.
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  local HIST SHA SSHA SMT CODE_ETAG
+  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  # History lists superseded versions only: entry 0 is the first deploy.
+  SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
+  SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
+  SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
+  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  if [ -z "$SHA" ]; then bad "setup: the host kept no earlier history entry for demo:shout ($HIST)"; fi
+  NOTIFS=()   # the redeploy's own notification must not satisfy the rollback cell
+  mcp26_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
+    '{name:"rollback_verb", arguments:{object:"demo",verb:"shout",sha256:$s,sourceSha256:$ss,sourceMediaType:$m,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "rollback_verb demo:shout: success"
+  else
+    bad "rollback_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after rollback_verb the listening subscription received notifications/tools/list_changed"
+  else
+    bad "no tools/list_changed on the listen stream after rollback_verb (${NOTIFS[*]-none})"
+  fi
+
+  # delete_verb -> the stream hears about it.
+  NOTIFS=()
+  mcp26_req tools/call '{"name":"delete_verb","arguments":{"object":"demo","verb":"shout"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "delete_verb demo:shout: success"
+  else
+    bad "delete_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after delete_verb the listening subscription received notifications/tools/list_changed"
+  else
+    bad "no tools/list_changed on the listen stream after delete_verb (${NOTIFS[*]-none})"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_filter_round() {
+  say "M12 / restact#268 — a listen stream that did not ask for tools changes gets none; an unsupported category is not granted"
+  start_host || exit 1
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+  mcp26_req server/discover '{}'
+
+  # Only resources changes requested: the bridge must not deliver tools/list_changed on this stream.
+  mcp26_listen '{"resourcesListChanged":true}'
+  mcp_wait_notification notifications/subscriptions/acknowledged 5 \
+    && ok "listen {resourcesListChanged:true}: acknowledged" \
+    || bad "listen {resourcesListChanged:true} was not acknowledged (${NOTIFS[*]-none})"
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+    bad "an acknowledgement granted toolsListChanged to a stream that did not ask for it"
+  else
+    ok "the acknowledgement does not grant toolsListChanged to a stream that did not ask"
+  fi
+  # Categories the bridge does not offer (it advertises no prompts) are not granted either.
+  mcp26_listen '{"toolsListChanged":true,"promptsListChanged":true}'
+  mcp_wait_notification notifications/subscriptions/acknowledged 5 >/dev/null
+  drain 1
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == '"$LISTEN_ID"') | .params.notifications | (.toolsListChanged == true) and (.promptsListChanged != true)' >/dev/null 2>&1; then
+    ok "listen {tools,prompts}: tools granted, prompts (not advertised) not granted"
+  else
+    bad "ack for {tools,prompts} should grant tools only (${NOTIFS[*]-none})"
+  fi
+
+  NOTIFS=()
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  drain 2
+  # The first stream (resources only) must have heard nothing about tools; the second (id LISTEN_ID) did.
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/tools/list_changed") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == '"$((LISTEN_ID - 1))"')' >/dev/null 2>&1; then
+    bad "tools/list_changed leaked onto a stream that asked only for resources changes"
+  else
+    ok "no tools/list_changed on the resources-only stream"
+  fi
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "the stream that asked for tools changes got tools/list_changed"
+  else
+    bad "the tools stream should have received tools/list_changed (${NOTIFS[*]-none})"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_legacy_round() {
+  say "M12 / restact#268 — a 2025-11-25 session keeps receiving the plain notification"
+  start_host || exit 1
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"   # lib.sh's handshake: initialize + notifications/initialized
+  mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  if mcp_wait_notification notifications/tools/list_changed 5; then
+    ok "initialize-based session: plain notifications/tools/list_changed after deploy_verb"
+  else
+    bad "the initialize-based session lost its tools/list_changed notification"
+  fi
+  # The plain notification is not a subscription notification.
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/tools/list_changed") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] != null)' >/dev/null 2>&1; then
+    bad "the plain notification should carry no subscriptionId"
+  else
+    ok "the plain notification carries no subscriptionId"
+  fi
+  mcp_stop
+  stop_host
+}
+
+run_listen_round
+run_filter_round
+run_legacy_round
+
+summary
