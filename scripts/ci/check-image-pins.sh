@@ -2,11 +2,15 @@
 # Guard: every external container image reference is `name:tag@sha256:<64 hex>` (tag for the
 # reader, digest for immutability; Dependabot's docker ecosystem bumps both).
 #
-# Scans, under ROOT: Dockerfile* (FROM), docker-compose*.yml / compose*.yml (image:),
-# .github/workflows/*.yml (image:), scripts/**/*.sh and the Makefile (the image argument of
-# `docker run`/`docker pull`, and `*_IMAGE ?=`/`:=`/`=` assignments).
-# Exempt: `scratch`, a FROM naming an earlier stage, a ref containing `$` (a variable), and a
-# line carrying `# image-pin: local` (an image built earlier in the same job).
+# Scans, under ROOT: Dockerfile* (FROM, with the default of any ARG a FROM uses, and the image of
+# `COPY|ADD --from=` or `--mount ...from=` unless it names a stage), docker-compose*.yml /
+# compose*.yml (image:), .github/workflows/*.yml and .github/actions/*/action.yml (image:,
+# container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
+# image argument of `docker run`/`docker pull`, and `*_IMAGE ?=`/`:=`/`=` assignments). A
+# `${VAR:-default}` ref is checked by its default. One name:tag must carry one digest everywhere.
+# Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
+# resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
+# scripts/ci/test-image-pins.sh (the self-test's own probes).
 # Usage: check-image-pins.sh [ROOT]. Exit 1 with `file:line: <ref>` per violation.
 set -u
 root="${1:-$(cd "$(dirname "$0")/../.." && pwd)}"
@@ -24,13 +28,21 @@ ARG_OPTS = {"-p", "-v", "-e", "-u", "-w", "-l", "-h", "-m", "-a", "--name", "--n
             "--pull", "--publish", "--volume", "--device", "--dns", "--group-add", "--ulimit", "--shm-size",
             "--security-opt", "--pid", "--ipc", "--cidfile", "--health-cmd", "--stop-signal"}
 bad = []
+digests = {}  # name:tag -> {digest: first "file:line"}
+DEFAULT = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}")
 
 def check(rel, n, ref):
     ref = ref.strip().strip("\"'")
+    if ref.startswith("docker://"):
+        ref = ref[len("docker://"):]
+    ref = DEFAULT.sub(lambda m: m.group(1), ref)
     if not ref or "$" in ref or ref == "scratch":
         return
     if not PIN.match(ref):
         bad.append(f"{rel}:{n}: {ref}")
+        return
+    nametag, dg = ref.split("@", 1)
+    digests.setdefault(nametag, {}).setdefault(dg, f"{rel}:{n}")
 
 def logical_lines(text):
     """(first physical line number, joined text) with backslash continuations folded."""
@@ -47,24 +59,42 @@ def logical_lines(text):
     return out
 
 def dockerfile(rel, text):
-    stages = set()
+    stages, args = set(), {}
     for n, line in logical_lines(text):
+        if MARK in line:
+            continue
+        a = re.match(r"\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S*)", line, re.I)
+        if a:
+            args.setdefault(a.group(1), (n, a.group(2)))
+            continue
+        for fm in re.finditer(r"(?:--from=|\bfrom=)([^\s,]+)", line):
+            src = fm.group(1)
+            if re.match(r"\s*(?:COPY|ADD|RUN)\b", line, re.I) and src.lower() not in stages and not src.isdigit():
+                check(rel, n, src)
         m = re.match(r"\s*FROM\s+(.*)$", line, re.I)
-        if not m or MARK in line:
+        if not m:
             continue
         toks = [t for t in m.group(1).split() if not t.startswith("--")]
         if not toks:
             continue
         ref = toks[0]
-        if ref not in stages:
+        v = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", ref)
+        if v and v.group(1) in args:
+            an, ref = args[v.group(1)]
+            n = an
+        if ref.lower() not in stages:
             check(rel, n, ref)
         if len(toks) >= 3 and toks[1].upper() == "AS":
-            stages.add(toks[2])
+            stages.add(toks[2].lower())
 
 def compose(rel, text):
     for n, line in enumerate(text.splitlines(), 1):
-        m = re.match(r"\s*(?:-\s*)?image:\s*(\S+)", line)
-        if m and MARK not in line:
+        if MARK in line:
+            continue
+        m = re.match(r"\s*(?:-\s*)?(?:image|container):\s*(\$\{[^}]*\}|[^\s{#][^\s,}#]*)", line)
+        if m:
+            check(rel, n, m.group(1))
+        for m in re.finditer(r"[{,]\s*image:\s*([^\s,}]+)", line):
             check(rel, n, m.group(1))
 
 def shellish(rel, text):
@@ -88,6 +118,7 @@ def shellish(rel, text):
                 check(rel, n, t.rstrip(")"))
                 break
 
+SELFTEST = os.path.join("scripts", "ci", "test-image-pins.sh")
 for d, dirs, files in os.walk(root):
     dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
     relroot = os.path.relpath(d, root)
@@ -98,17 +129,24 @@ for d, dirs, files in os.walk(root):
             text = open(path, encoding="utf-8").read()
         except (UnicodeDecodeError, OSError):
             continue
+        if rel == SELFTEST:
+            continue
         if f.startswith("Dockerfile"):
             dockerfile(rel, text)
         elif re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f):
             compose(rel, text)
-        elif rel.startswith(".github/workflows/") and f.endswith((".yml", ".yaml")):
+        elif (rel.startswith(os.path.join(".github", "workflows") + os.sep)
+              or re.match(r"\.github/actions/[^/]+/action\.ya?ml$", rel)) and f.endswith((".yml", ".yaml")):
             compose(rel, text)
+            shellish(rel, text)
         elif f == "Makefile":
             shellish(rel, text)
-        elif f.endswith(".sh") and (rel.startswith("scripts" + os.sep) or rel.startswith("plugins" + os.sep)) \
-                and not os.path.basename(rel).startswith("test-"):
+        elif f.endswith(".sh") and (rel.startswith("scripts" + os.sep) or rel.startswith("plugins" + os.sep)):
             shellish(rel, text)
+
+for nametag, ds in sorted(digests.items()):
+    if len(ds) > 1:
+        bad.append(f"{nametag}: {len(ds)} different digests (" + ", ".join(f"{w} {d[:19]}" for d, w in ds.items()) + ")")
 
 if bad:
     print("\n".join(bad))

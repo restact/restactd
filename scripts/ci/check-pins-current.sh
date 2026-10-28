@@ -10,7 +10,7 @@
 # DIR/.github/workflows/*.yml. Prints `BEHIND <tool> <pin> -> <version>`; with --align it also
 # prints `DIFF <tool> <root-version> <align-version>` for a tool pinned in both checkouts at
 # different versions. Informational: exits 0 whether or not anything is behind (2 on a bad
-# argument). It opens no issues or PRs; the nightly workflow does the reporting.
+# argument). A failed registry lookup prints `SKIPPED <tool> <reason>` on stdout. It opens no issues or PRs; the nightly workflow does the reporting.
 #
 # Offline mode for the self-test: RESTACT_PINS_FIXTURES=<dir> replaces every network call with
 # recorded registry responses (crates.io/<crate>.json, npm/<pkg>.json, github/<owner>__<repo>.json);
@@ -152,7 +152,8 @@ for tool in sorted(mine):
     try:
         rel = releases(tool)
     except Exception as e:  # a registry outage or an unknown tool must not fail the report
-        print(f"check-pins-current: skipped {tool}: {e}", file=sys.stderr)
+        reason = " ".join(str(e).split()) or type(e).__name__
+        print(f"SKIPPED {tool} {reason}")
         continue
     ok = [v for v, t in rel if key(v) > key(pin) and now - t >= cooldown(pin, v)]
     if ok:

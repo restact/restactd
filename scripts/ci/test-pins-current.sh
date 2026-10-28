@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline self-test for scripts/ci/check-pins-current.sh (restact P1, workstream 0d).
+# Offline self-test for scripts/ci/check-pins-current.sh.
 #
 # Contract of the script under test:
 #   check-pins-current.sh [--root DIR] [--align DIR]

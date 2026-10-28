@@ -4,6 +4,9 @@
 # and CI) and Cargo.toml's workspace `rust-version` (the pinned version's major.minor).
 # The Dockerfile's builder stage (`FROM rust:<X.Y.Z>-... AS builder`) must carry exactly the
 # same version; a floating tag such as `rust:1-bookworm` is drift too.
+# The cargo-component version the Dockerfile installs (`cargo install cargo-component --version X`)
+# must equal every `tool: cargo-component@X` install in .github/workflows/ci.yml; a floating
+# install there is drift too.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,6 +39,14 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
   elif [ "${df_v%%-*}" != "$mise_v" ]; then
     err "Dockerfile builder 'rust:$df_v' != mise.toml rust '$mise_v' (the tag must start with the exact pinned version)"
   fi
+fi
+if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; then
+  cc_df="$(sed -nE 's/^[[:space:]]*RUN[[:space:]].*cargo install[[:space:]].*cargo-component.*--version[[:space:]]+([^[:space:]]+).*/\1/p' Dockerfile | head -1)"
+  [ -n "$cc_df" ] || err "Dockerfile has no 'cargo install cargo-component --version X' line"
+  while IFS= read -r item; do
+    cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
+    [ "$cc_ci" = "$cc_df" ] || err "cargo-component in ci.yml '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
+  done < <(sed -nE 's/^[[:space:]]*tool:[[:space:]]*(.*)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -E '^cargo-component(@|$)' || true)
 fi
 if [ "$fail" -ne 0 ]; then
   echo "check-toolchain-pin: bump mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder together." >&2

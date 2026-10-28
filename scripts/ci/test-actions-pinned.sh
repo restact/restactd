@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test for scripts/ci/check-actions-pinned.sh (restact P1, workstream 0a).
+# Self-test for scripts/ci/check-actions-pinned.sh.
 #
 # Contract of the guard under test:
 #   check-actions-pinned.sh [ROOT]      ROOT defaults to the repo root.

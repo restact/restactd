@@ -186,11 +186,11 @@ jobs:
       # The guard regenerates into a throwaway tree and diffs; it compiles nothing and
       # runs in under a second.
       #
-      # cargo-component is PINNED here and NOWHERE ELSE in this file. This is the one
-      # step whose output is diffed byte-for-byte against a committed file, so a tool
-      # release must not be able to turn it red; the suites / plugins-e2e / postgres
-      # jobs keep installing the latest, deliberately. A deliberate cargo-component
-      # bump moves this pin and regenerates the bindings in the same change.
+      # cargo-component is pinned to ONE version in every install in this file and in the
+      # Dockerfile (`make check-toolchain-pin` fails on any disagreement). This step's output
+      # is diffed byte-for-byte against a committed file, so a tool release must not be able
+      # to turn it red. A deliberate cargo-component bump moves every pin and regenerates the
+      # bindings in the same change.
       - name: Install cargo-component (pinned — this step's output is diffed)
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
@@ -346,7 +346,7 @@ jobs:
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
-          tool: cargo-component
+          tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet pyyaml jsonschema
       # Build the TCB explicitly so a broken WASI-SDK fetch / C build fails here
@@ -595,7 +595,7 @@ jobs:
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
-          tool: cargo-component
+          tool: cargo-component@0.21.1
       - name: Python deps (live discovery schema check)
         run: python -m pip install --quiet jsonschema
       - name: Build JS runner (TCB) — required
@@ -697,7 +697,7 @@ jobs:
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
-          tool: cargo-component
+          tool: cargo-component@0.21.1
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
@@ -760,7 +760,7 @@ jobs:
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
-          tool: cargo-component
+          tool: cargo-component@0.21.1
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       - name: host tests (--features otel, JS required)

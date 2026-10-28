@@ -8,8 +8,8 @@ How to build, run, test and extend restactd. If you are new to the code, read
 Rust is pinned to an exact version (currently 1.99.1). [`mise.toml`](../mise.toml) is the source
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
-in `Cargo.toml` is its major.minor. `make check-toolchain-pin` fails if the three disagree.
-To bump Rust, edit all three together and fix what the new clippy reports. CI installs the
+in `Cargo.toml` is its major.minor; the Dockerfile builder stage's `rust:` tag and digest is the fourth site.
+`make check-toolchain-pin` fails if they disagree. To bump Rust, edit all four together and fix what the new clippy reports. CI installs the
 pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
 ```sh

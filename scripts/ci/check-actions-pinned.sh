@@ -13,16 +13,19 @@ for f in "${files[@]}"; do
   rel="${f#"$root"/}"
   while IFS= read -r hit; do
     n="${hit%%:*}"; line="${hit#*:}"
-    ref="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*//; s/^["'\'']//')"
+    ref="$(printf '%s' "$line" | sed -E 's/^.*(^|[[:space:]{,-])uses:[[:space:]]*//; s/^["'\'']//')"
+    # a flow mapping (`- { uses: x/y@v4 }`) ends at the next `,` or `}`
+    case "$line" in *"{"*uses:*) ref="$(printf '%s' "$ref" | sed -E 's/[[:space:]]*[,}].*$//')" ;; esac
     case "$ref" in
       ./*|../*) continue ;;
       docker://*)
-        printf '%s' "$ref" | grep -qE '@sha256:[0-9a-f]{64}' && continue ;;
+        # the digest must be part of the ref itself, not of a trailing comment
+        printf '%s' "${ref%%#*}" | grep -qE '@sha256:[0-9a-f]{64}([[:space:]]|$)' && continue ;;
       *)
         printf '%s' "$ref" | grep -qE '^[^@[:space:]]+@[0-9a-f]{40}[[:space:]]+#[[:space:]]*v?[0-9]' && continue ;;
     esac
     echo "$rel:$n: $ref"; bad=1
-  done < <(grep -nE '^[[:space:]]*(-[[:space:]]+)?uses:' "$f")
+  done < <(grep -nE '(^|[[:space:]{,-])uses:' "$f" | grep -vE '^[0-9]+:[[:space:]]*#')
 done
 if [ "$bad" -ne 0 ]; then
   echo "check-actions-pinned: pin each third-party action to a 40-hex commit SHA with a '# vX.Y.Z' comment." >&2

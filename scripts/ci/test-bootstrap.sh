@@ -57,14 +57,16 @@ ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 [ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
   && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"
 
-# cargo-component has one source of truth, the CI step. A format change in ci.yml is reported apart from
+# cargo-component has one version, pinned at every ci.yml install; bootstrap reads the first. A format change in ci.yml is reported apart from
 # a bootstrap failure; then bootstrap.sh's own extraction (--print-ci-pins) must return that same value.
 ci_cc_n=$(grep -cE '^ *tool: cargo-component@' "$CI")
+ci_cc_all=$(grep -cE '^ *tool: cargo-component' "$CI")
+ci_cc_d=$(sed -n 's/^ *tool: cargo-component@\([0-9.]*\).*/\1/p' "$CI" | sort -u | wc -l)
 ci_cc=$(ci_pin cargo-component)
-if [ "$ci_cc_n" -ne 1 ] || [ -z "$ci_cc" ]; then
-  bad "ci.yml format: want exactly one 'tool: cargo-component@X.Y.Z' line, found $ci_cc_n (the other 'tool: cargo-component' steps stay unpinned)"
+if [ "$ci_cc_n" -lt 1 ] || [ "$ci_cc_n" -ne "$ci_cc_all" ] || [ "$ci_cc_d" -ne 1 ] || [ -z "$ci_cc" ]; then
+  bad "ci.yml format: want every 'tool: cargo-component' line pinned to one X.Y.Z (found $ci_cc_n pinned of $ci_cc_all, $ci_cc_d distinct)"
 else
-  ok "ci.yml has one cargo-component pin ($ci_cc)"
+  ok "every ci.yml cargo-component install carries one pin ($ci_cc)"
   boot_cc=$(RESTACT_BOOTSTRAP_CI_YML=$(realpath "$CI") bash "$B" --print-ci-pins 2>/dev/null | sed -n 's/^cargo-component=//p')
   [ "$boot_cc" = "$ci_cc" ] && ok "bootstrap.sh reads the cargo-component pin from ci.yml ($boot_cc)" \
     || bad "bootstrap.sh reads cargo-component '$boot_cc' from ci.yml, the test reads '$ci_cc'"

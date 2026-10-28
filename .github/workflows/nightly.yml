@@ -24,11 +24,23 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: check pins
-        run: bash scripts/ci/check-pins-current.sh | tee "$RUNNER_TEMP/pins-report.txt"
+        id: check
+        shell: bash
+        run: |
+          set +e
+          bash scripts/ci/check-pins-current.sh > "$RUNNER_TEMP/pins-report.txt"
+          rc=$?
+          cat "$RUNNER_TEMP/pins-report.txt"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: update the tracking issue
-        run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt"
+        if: always()
+        shell: bash
+        run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt" "${CHECK_RC:-1}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_RC: ${{ steps.check.outputs.rc }}

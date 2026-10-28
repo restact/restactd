@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Self-test for scripts/check-toolchain-pin.sh (restact P1, workstream 0b).
+# Self-test for scripts/check-toolchain-pin.sh.
 #
 # The guard derives its root from its own location, so each row copies it into a throwaway tree
 # next to synthetic mise.toml / rust-toolchain.toml / Cargo.toml / Dockerfile files.
 # New rule under test: the Dockerfile builder stage `FROM rust:<X.Y.Z>-... AS builder` must carry
-# exactly mise.toml's Rust version (a floating `rust:1-bookworm` or any other version is drift).
+# exactly mise.toml's Rust version (a floating `rust:1-bookworm` or any other version is drift), and the
+# Dockerfile's cargo-component version must equal every cargo-component install in ci.yml.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 real="$(cd "$here/.." && pwd)"

@@ -1459,18 +1459,17 @@ mod tests {
     fn yaml_12_octal_and_leading_zero_integers() {
         let v = yaml_value("a: 0o17\nb: 017\n");
         assert_eq!(v["a"], serde_json::json!(15));
-        // serde-saphyr 1.3 reads a leading-zero decimal through the YAML 1.2 float rule, so it
+        // the parser reads a leading-zero decimal through the YAML 1.2 float rule, so it
         // arrives as 17.0. The value is what is pinned, not the int/float type.
         assert!(v["b"].is_number());
         assert_eq!(v["b"].as_f64(), Some(17.0));
     }
 
-    // ---- serde-saphyr effective parse limits (restact P1) ------------------------------------
-    // These pin the limits THIS crate gets from `serde_saphyr::Options::default()` (1.3.x), so a
+    // ---- serde-saphyr effective parse limits ------------------------------------
+    // These pin the limits THIS crate gets from `serde_saphyr::Options::default()` (its default `Budget`), so a
     // dependency bump that loosens any default fails here instead of silently widening what an
-    // operator-supplied or remote YAML document may cost. They pass on 1.3 and must keep passing on 2.x
-    // (a bump that loosens a limit must also set it back explicitly). Pinned values (serde-saphyr 1.3.0
-    // `Budget::default()`): max_depth 64, max_nodes 250_000, max_total_scalar_bytes 64 MiB,
+    // operator-supplied or remote YAML document may cost. A bump that loosens a limit must also set it back
+    // explicitly. Pinned values (the parser's default `Budget`): max_depth 64, max_nodes 250_000, max_total_scalar_bytes 64 MiB,
     // alias/anchor ratio 10x once there are >= 100 aliases, max_events 1_000_000.
     mod yaml_limits {
         use super::*;

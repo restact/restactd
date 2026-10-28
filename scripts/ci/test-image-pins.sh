@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-test for scripts/ci/check-image-pins.sh (restact P1, workstream 0b).
+# Self-test for scripts/ci/check-image-pins.sh.
 #
 # Contract of the guard under test:
 #   check-image-pins.sh [ROOT]     ROOT defaults to the repo root.
