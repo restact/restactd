@@ -392,6 +392,35 @@ cas_matrix() {
   esac
 }
 
+# The runner's refusals and bounds (monty 1.4 surface): a verb cannot read the host filesystem or
+# reach a module that is not built in, and a hostile hashlib cost ends in the host's budget error.
+sandbox_matrix() {
+  local p="$1" out c i
+  say "[$p] filesystem and import refusals, and a hostile hashlib cost"
+  dep "[$p] deploy sbx:ok (positive control)" 'sbx:ok' action 'def invoke(i):
+    return "ok"' '&exec=public'
+  exact "[$p] the control verb answers" 'ok' -X POST --data x "$B/v1/sbx:ok"
+  i=0
+  for src in "return open('/etc/passwd').read()" "import os
+    return str(os.listdir('/'))" "import socket
+    return 'x'"; do
+    i=$((i+1))
+    dep "[$p] deploy sbx:r$i" "sbx:r$i" action "def invoke(i):
+    $src" '&exec=public'
+    out="$(curl -gs -w '\n%{http_code}' -X POST --data x "$B/v1/sbx:r$i")"; c="${out##*$'\n'}"
+    [ "$c" = 422 ] && ok "[$p] sbx:r$i is the script-error status (HTTP 422)" || bad "[$p] sbx:r$i wanted 422, got HTTP $c: '$out'"
+    case "$out" in *root:*) bad "[$p] sbx:r$i leaked the host's /etc/passwd: '$out'";; *) ok "[$p] sbx:r$i body carries no passwd content";; esac
+    case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
+  done
+  # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
+  code "[$p] deploy sbx:burn" 201 "${AUTH[@]}" -X POST -H "$PY" --data-binary 'import hashlib
+def invoke(i):
+    return hashlib.pbkdf2_hmac("sha256", b"p", b"s", 10**12).hex()' "$B/v1/modules?verb=sbx:burn&kind=action&lang=text/x-python&exec=public"
+  c="$(curl -gs -o /dev/null -m 60 -w '%{http_code}' -X POST --data x "$B/v1/sbx:burn")"
+  case "$c" in 429|408) ok "[$p] pbkdf2 with 10**12 rounds ends in the host budget error (HTTP $c)";; *) bad "[$p] pbkdf2 burn wanted 429 or 408, got HTTP $c";; esac
+  code "[$p] the host is still healthy" 200 "$B/healthz"
+}
+
 identity_matrix() {
   local p="$1"
   say "[$p] caller.actor() / caller.invoker() on an unauthenticated host"
@@ -417,6 +446,7 @@ path_matrix "inproc"
 query_matrix "inproc"
 cap_leg
 identity_matrix "inproc"
+sandbox_matrix "inproc"
 
 say "runs_as=owner, invoker and ACL parity under HS256 auth"
 if ! command -v openssl >/dev/null 2>&1; then
@@ -476,6 +506,7 @@ validation_matrix "isolation"
 path_matrix "isolation"
 query_matrix "isolation"
 identity_matrix "isolation"
+sandbox_matrix "isolation"
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
