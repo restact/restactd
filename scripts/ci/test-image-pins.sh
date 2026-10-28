@@ -72,6 +72,45 @@ mk; printf 'STRUCTURIZR_IMAGE ?= structurizr/structurizr:2025.11.09@%s\n' "$DG" 
 # workflow service image
 mk; mkdir -p "$D/.github/workflows"; printf 'jobs:\n  j:\n    services:\n      pg:\n        image: postgres:16\n' > "$D/.github/workflows/ci.yml"; run "$D"; verdict fail "workflow service image, tag only" "postgres:16"
 
+# Image refs reached indirectly: an ARG default a FROM uses, COPY --from, a ${VAR:-default} default.
+DG2="sha256:$(printf 'c%.0s' $(seq 64))"
+docker_ fail "FROM \${ARG} whose default is floating"   "rust:1-bookworm"  "$(printf 'ARG B=rust:1-bookworm\nFROM ${B} AS builder')"
+docker_ pass "FROM \${ARG} whose default is pinned"     ""                 "$(printf 'ARG B=rust:1.99.1-bookworm@%s\nFROM ${B} AS builder' "$DG")"
+docker_ pass "ARG default no FROM uses"                  ""                 "$(printf 'ARG GREETING=hello:world\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG")"
+docker_ fail "COPY --from= an external image, tag only"  "alpine:3"         "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=alpine:3 /bin/sh /sh' "$DG")"
+docker_ pass "COPY --from= a pinned image"               ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nCOPY --from=alpine:3.20@%s /bin/sh /sh' "$DG" "$DG")"
+docker_ pass "COPY --from= a stage name"                 ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM scratch\nCOPY --from=builder /a /a' "$DG")"
+docker_ pass "COPY --from= a stage index"                ""                 "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM scratch\nCOPY --from=0 /a /a' "$DG")"
+compose_ fail "compose image \${X:-default}, floating"   "postgres:16"      'image: ${X:-postgres:16}'
+compose_ pass "compose image \${X:-default}, pinned"     ""                 "image: \${X:-postgres:16@$DG}"
+
+# Workflows and composite actions: container:, run: lines, action.yml, and the test-* exemption.
+wf_() { # want label needle workflow-body
+  mk; mkdir -p "$D/.github/workflows"; printf '%s\n' "$4" > "$D/.github/workflows/ci.yml"; run "$D"; verdict "$1" "$2" "$3"; }
+wf_ fail "workflow container: scalar, tag only"        "node:20"        "$(printf 'jobs:\n  j:\n    container: node:20\n    steps: []')"
+wf_ pass "workflow container: scalar, pinned"          ""               "$(printf 'jobs:\n  j:\n    container: node:20@%s\n    steps: []' "$DG")"
+wf_ fail "workflow container: image: block, tag only"  "node:20"        "$(printf 'jobs:\n  j:\n    container:\n      image: node:20\n    steps: []')"
+wf_ fail "workflow container: { image: } flow form"    "node:20"        "$(printf 'jobs:\n  j:\n    container: { image: node:20 }\n    steps: []')"
+wf_ fail "workflow run: docker run, tag only"          "postgres:16"    "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm postgres:16 true')"
+wf_ fail "workflow run: | block, docker run tag only"  "postgres:16"    "$(printf 'jobs:\n  j:\n    steps:\n      - run: |\n          echo hi\n          docker run --rm postgres:16 true')"
+wf_ pass "workflow run: docker run, pinned"            ""               "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm postgres:16@%s true' "$DG")"
+wf_ pass "workflow run: docker run, local marker"      ""               "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm restactd:ci true # image-pin: local')"
+wf_ fail "workflow run: same line WITHOUT the marker"  "restactd:ci"     "$(printf 'jobs:\n  j:\n    steps:\n      - run: docker run --rm restactd:ci true')"
+act_() { mk; mkdir -p "$D/.github/actions/x"; printf '%s\n' "$4" > "$D/.github/actions/x/action.yml"; run "$D"; verdict "$1" "$2" "$3"; }
+act_ fail "action.yml run: docker run, tag only"       "postgres:16"    "$(printf 'name: x\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: docker run --rm postgres:16 true')"
+act_ fail "action.yml docker image, tag only"          "alpine:3"       "$(printf 'name: x\nruns:\n  using: docker\n  image: docker://alpine:3')"
+act_ fail "action.yml image: key, tag only"            "node:20"        "$(printf 'name: x\nruns:\n  using: composite\n  steps: []\nimage: node:20')"
+mk; mkdir -p "$D/scripts/lib"; printf '#!/usr/bin/env bash\ndocker run --rm postgres:16 true\n' > "$D/scripts/lib/test-host.sh"; run "$D"
+verdict fail "scripts/lib/test-host.sh is scanned (test-* exemption is narrow)" "postgres:16"
+mk; mkdir -p "$D/scripts/ci"; printf '#!/usr/bin/env bash\ndocker run --rm postgres:16 true\n' > "$D/scripts/ci/test-image-pins.sh"; run "$D"
+verdict pass "scripts/ci/test-image-pins.sh (the self-test's own probes) is exempt" ""
+
+# One name:tag, one digest across the tree.
+mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"
+verdict fail "same name:tag, two digests in two files" "postgres:16"
+mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG" > "$D/Dockerfile"; run "$D"
+verdict pass "same name:tag, same digest in two files" ""
+
 # The real tree.
 run "$root"
 [ "$RC" -eq 0 ] && ok "this repository: every external image ref is tag+digest" \

@@ -21,7 +21,10 @@ tree() {
   printf '[tools]\nrust = { version = "1.99.1", components = "rustfmt,clippy" }\n' > "$D/mise.toml"
   printf '[toolchain]\nchannel = "1.99.1"\n' > "$D/rust-toolchain.toml"
   printf '[workspace.package]\nrust-version = "1.99"\n' > "$D/Cargo.toml"
-  printf '%s\nRUN true\nFROM debian:bookworm-slim@%s AS runtime\n' "$1" "$DG" > "$D/Dockerfile"
+  printf '%s\nRUN cargo install cargo-component --locked --version %s\nFROM debian:bookworm-slim@%s AS runtime\n' "$1" "${CC_DF:-0.21.1}" "$DG" > "$D/Dockerfile"
+  mkdir -p "$D/.github/workflows"
+  printf 'jobs:\n  a:\n    steps:\n      - with:\n          tool: cargo-component@%s\n  b:\n    steps:\n      - with:\n          tool: %s\n' \
+    "${CC_CI:-0.21.1}" "${CC_CI2:-cargo-component@0.21.1}" > "$D/.github/workflows/ci.yml"
 }
 run() { OUT="$("$D/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?; }
 
@@ -39,6 +42,23 @@ else bad "floating builder must fail naming the Dockerfile; rc=$RC out: $OUT"; f
 tree "FROM --platform=\$BUILDPLATFORM rust:1.99.1-bookworm@$DG AS builder"; run
 [ "$RC" -eq 0 ] && ok "builder with --platform and matching version: accepted" || bad "--platform builder refused: $OUT"
 
+# cargo-component: the Dockerfile's `cargo install --version` must equal ci.yml's pinned version, and every
+# other cargo-component install in ci.yml (floating or otherwise) must equal it too.
+cc_case() { # want label  (CC_DF / CC_CI / CC_CI2 set by the caller)
+  tree "FROM rust:1.99.1-bookworm@$DG AS builder"; run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qi 'cargo-component'; then ok "$2: refused, names cargo-component"
+    else bad "$2: wanted non-zero naming cargo-component; rc=$RC out: $OUT"; fi
+  fi
+}
+cc_case pass "cargo-component: Dockerfile == every ci.yml install"
+CC_DF=0.21.0 cc_case fail "cargo-component: Dockerfile 0.21.0 vs ci.yml 0.21.1"
+CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml 0.21.2 vs Dockerfile 0.21.1"
+CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
+CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
+
 # The real tree: mise.toml says 1.99.0 and the Dockerfile says rust:1-bookworm today.
 OUT="$("$real/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
 if [ "$RC" -ne 0 ] || ! printf '%s' "$OUT" | grep -q 'ok'; then
@@ -49,5 +69,12 @@ else
   grep -qE "^FROM .*rust:${mv_//./\\.}-" "$real/Dockerfile" && ok "this repository passes with a pinned builder" \
     || bad "guard passes the real tree although the Dockerfile builder is not rust:$mv_ (guard does not read the Dockerfile)"
 fi
+
+# Real tree, asserted directly: every cargo-component install in ci.yml carries the Dockerfile's version.
+dfv="$(sed -nE 's/.*cargo install cargo-component .*--version ([0-9.]+).*/\1/p' "$real/Dockerfile" | head -1)"
+ccs="$(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?tool:[[:space:]]*(.*cargo-component[^,#[:space:]]*).*/\2/p' "$real/.github/workflows/ci.yml" | sed -E 's/.*(cargo-component(@[0-9.]+)?).*/\1/')"
+offenders="$(printf '%s\n' "$ccs" | grep -vFx "cargo-component@$dfv" | grep . | wc -l)"
+[ -n "$dfv" ] && [ "$offenders" -eq 0 ] && ok "this repository: every ci.yml cargo-component install is @$dfv, the Dockerfile's" \
+  || bad "this repository: $offenders ci.yml cargo-component install(s) are not cargo-component@$dfv (the Dockerfile's version)"
 
 exit "$fail"

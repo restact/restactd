@@ -53,6 +53,8 @@ fails  "uppercase hex"                   "actions/cache@1E29709C"     "- uses: a
 fails  "SHA without a version comment"   "actions/cache@$SHA"         "- uses: actions/cache@$SHA"
 fails  "docker ref without digest"       "docker://alpine:3.20"       "- uses: docker://alpine:3.20"
 fails  "mixed: one good, one bad"        "actions/checkout@v7"        "- uses: taiki-e/install-action@$SHA # v2.87.31" "- uses: actions/checkout@v7"
+fails  "docker digest only inside a comment"   "docker://alpine:3"    "- uses: docker://alpine:3 # @sha256:$(printf 'a%.0s' $(seq 64))"
+fails  "flow mapping, tag ref"                 "x/y@v4"                "- { uses: x/y@v4 }"
 
 # A composite action file is scanned too.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/actions/x"

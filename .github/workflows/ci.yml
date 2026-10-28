@@ -160,6 +160,8 @@ jobs:
         run: make check-image-pins-test
       - name: pins-behind-cooldown report self-test (offline)
         run: make check-pins-current-test
+      - name: pins issue updater self-test (stubbed gh)
+        run: make update-pins-issue-test
       - name: workspace version, locks and changelogs agree (restact#523)
         run: make check-version
       - name: every Cargo.toml survives `cargo install --git` (restactd#520)
