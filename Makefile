@@ -138,9 +138,9 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
-	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
-	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
-	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(PY_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
