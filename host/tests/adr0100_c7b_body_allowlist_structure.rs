@@ -1,5 +1,5 @@
 //! ADR-0100 C.7b pins 4 and 5 — the structure of `facade::EXPORT_BODY_TARGETS`
-//! (P-2 option A, ruling 9; the D6 amendment's "What a test pins" items 5).
+//! (P-2 option A, ADR-0100 D6; the D6 text's "What a test pins" items 5).
 //!
 //! Source-text pins (the list is `pub(crate)`, so an integration test reads
 //! `host/src/telemetry/facade.rs` rather than the compiled value — the same
@@ -227,7 +227,7 @@ fn c7b_pin5_export_body_targets_are_declared_target_consts() {
     let entries = list_entries(&facade).unwrap_or_else(|| {
         panic!(
             "pin 5: `{LIST_DECL} … ];` is not declared in host/src/telemetry/facade.rs — the P-2 option A \
-             body allowlist (ADR-0100 D6 amendment 2026-09-24) must exist, as a `&[&str]` of `TARGET_*` consts"
+             body allowlist (ADR-0100 D6) must exist, as a `&[&str]` of `TARGET_*` consts"
         )
     });
     let mut failures = Vec::new();

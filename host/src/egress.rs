@@ -1586,7 +1586,7 @@ fn audit(
 /// only the NEWLINE vector, for a line's own trailing, free-form field,
 /// where nothing follows to be shadowed. A field that precedes another
 /// field in a space-delimited `key=value …` grammar needs the stricter
-/// [`escape_field`] below instead (fix round 2, review B4 / ruling R8),
+/// [`escape_field`] below instead (fix round 2, review B4),
 /// which also closes the space and `=`-shadowing vector.
 ///
 /// review-B6-c7b-sec.md m-6 (2026-09-24): a C1 control (U+0080-U+009F, e.g.
@@ -2236,7 +2236,7 @@ fn validate(
     // are BORN — enforced on the creating write (`connector_birth_refusal`) —
     // NOT a call-time allowlist. "Connectors outside a declared prefix remain
     // admissible and are governed by D1 rules 1 and 3 at call time only"
-    // (amendment item 6, as corrected 2026-09-02). An earlier draft of this
+    // (ADR-0094 amendment item 6). An earlier draft of this
     // module had that backwards and refused them here.
     if !valid_object_path(&req.connector) {
         return Err(EgressError::new(
@@ -7062,7 +7062,7 @@ mod tests {
 
     #[test]
     fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
-        // ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual):
+        // ADR-0100 D10:
         // the CONTROL for `wasm_exec.rs::fire_hook` and
         // `registrations.rs::fire` routing a guest invocation error's `{e}`
         // through `escape_for_audit` — this must be a true no-op (and,

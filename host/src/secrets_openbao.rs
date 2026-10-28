@@ -310,7 +310,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
 /// a distinct thing entirely — the mediated object-path pattern (D4, tranche c) —
 /// and is not consulted here.
 fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
-    // ADR-0100 ruling 9 (2026-09-24, P-4): every error path below quotes the
+    // ADR-0100 D10: every error path below quotes the
     // operator's URL back at them; `redacted` is a display-only copy so a
     // `RESTACT_SECRETS_URL` with an embedded `user:password@` never reaches
     // an error message (and, transitively, `open_openbao_backend`'s "cannot
@@ -318,7 +318,7 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     // real `url` is left untouched for the actual scheme/host/mount split —
     // this is a logging fix, not a change to what gets parsed or connected.
     //
-    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` (not
+    // ADR-0100 D10: `redact_secrets_url` (not
     // plain `redact_url`) so a query string riding along `url` (e.g. a
     // mount-less `http://host:8200?tok=...`) never rides into one of this
     // function's own error messages either.
@@ -384,7 +384,7 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
 
 /// Map a `ureq` error from a live OpenBao call to an `io::Error` fit to reach
 /// stderr AND, via `InvokeError::Unavailable`, an HTTP 503 `detail` seen by
-/// any caller. ADR-0100 ruling 9 (2026-09-24, P-4):
+/// any caller. ADR-0100 D10:
 /// - a `Status` error's response BODY is operator/OpenBao-controlled content
 ///   (e.g. a policy-engine error naming an internal path) that this adapter
 ///   has no business echoing to an arbitrary invoker; replaced with the HTTP
@@ -416,7 +416,7 @@ fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
 }
 
 /// Map a `serde_json::Error` from parsing a 200-body OpenBao response
-/// (review-B6-c7b-sec.md m-1, orchestrator ruling 9, 2026-09-24) to an
+/// (review-B6-c7b-sec.md m-1) to an
 /// `io::Error` fit to reach the same two destinations `map_ureq_err`'s
 /// errors reach (stderr, and an anonymous caller's HTTP 503 `detail`). A
 /// `Category::Data` error (a wrong-typed field, e.g. `current_version` sent
@@ -504,7 +504,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// `SecretMeta` timestamps are second-resolution, matching the file backend's
 /// `store::now_unix()`).
 fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
-    // review-B6-c7b-sec.md m-1 (orchestrator ruling 9, 2026-09-24): `s` is a
+    // review-B6-c7b-sec.md m-1 (ADR-0100 D10): `s` is a
     // 200-body scalar a non-conformant server or proxy controls -- never
     // echoed, matching `map_openbao_parse_err`'s shape-only sibling.
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "openbao: not a valid RFC3339 UTC timestamp");

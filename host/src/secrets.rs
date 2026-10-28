@@ -492,11 +492,11 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             std::process::exit(1);
         }
         Selection::FatalUnknownScheme(u) => {
-            // ADR-0100 ruling 9 (2026-09-24, P-4): defence in depth — an
+            // ADR-0100 D10: defence in depth — an
             // operator-chosen `RESTACT_SECRETS_URL` can carry a userinfo even
             // on a scheme this host doesn't recognize.
             //
-            // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+            // ADR-0100 D10: `redact_secrets_url`
             // (not plain `redact_url`) so a query string riding along an
             // unrecognized-scheme URL (e.g. `ftp://host/secret?tok=...`)
             // never reaches this fatal line either.
@@ -521,7 +521,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// looser-than-0600 token file is FATAL (D3's dedicated row), exactly like a
 /// bad/unreachable OpenBao endpoint.
 ///
-/// ADR-0100 hardening rulings A1/A2 (2026-09-25) plus hardening fix round 1's
+/// ADR-0100 D2 plus hardening fix round 1's
 /// I-1 addendum (2026-09-28), checked here BEFORE any parsing/network call
 /// `OpenBaoSecretsBackend::open` would otherwise attempt, and on the RAW
 /// string (never gated on a successful `url::Url::parse` — review m-1):
@@ -620,12 +620,12 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     let backend =
         crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
             |e| {
-                // ADR-0100 ruling 9 (2026-09-24, P-4): `url` may carry a
+                // ADR-0100 D10: `url` may carry a
                 // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
                 // own error (already redacted at its source) once that fix
                 // lands. Redact this line's own copy of `url` too.
                 //
-                // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+                // ADR-0100 D10: `redact_secrets_url`
                 // so a query string never rides along either.
                 //
                 // CORRECTION (hardening fix round 1, 2026-09-28,
@@ -659,12 +659,12 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
         );
         std::process::exit(1);
     }
-    // ADR-0100 ruling 9 (2026-09-24, P-4/B-1-style stdout fix): shadow with the
+    // ADR-0100 D10: shadow with the
     // redacted form so this boot banner's userinfo never reaches stdout, while
     // keeping the named-capture format string's literal source text (and this
     // site's `STDOUT_RESIDUAL_D3` allowlist fragment) unchanged.
     //
-    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` so a
+    // ADR-0100 D10: `redact_secrets_url` so a
     // query string never reaches this success banner either.
     let url = crate::telemetry::redact_secrets_url(&url);
     println!("secrets: openbao backend at {url}");
@@ -828,8 +828,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// ADR-0087 D8: a metadata-only audit record for a mediated-mount operation —
 /// who, which secret NAME, which operation, outcome, when. **Never a value,
-/// never a value length.** ADR-0100 B.6 cluster 7a (ruling 2026-09-23,
-/// `brief-B6-c7a-impl.md`): `path`/`object_path` is the concrete object path
+/// never a value length.** ADR-0100 D4 (rule 8): `path`/`object_path` is the concrete object path
 /// the caller asked to mount, so this event rides
 /// [`crate::telemetry::facade::TARGET_GUEST_AUDIT_SECRETS`]
 /// (`restact.guest.audit.secrets`) — `export_filter`'s wholesale

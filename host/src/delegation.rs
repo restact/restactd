@@ -79,7 +79,7 @@ pub(crate) fn withheld_header(name: &str) -> bool {
 /// shares. Read from the durable store on every call -- there is no cache, so a
 /// revocation or a `read_only` flip is seen by the very next check, in the
 /// parent and in a process-isolation worker alike (which has its own handle on
-/// the same store). The liveness predicate is the one Task 4 uses for a
+/// the same store). The liveness predicate is the one used for a
 /// delegated request (`GrantRecord::binds_its_actor`), never a second one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GrantState {

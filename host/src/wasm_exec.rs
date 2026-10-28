@@ -325,7 +325,7 @@ impl ExecCtx {
     /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
     /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
-    /// reads a budget root's own `$owner` for D2 amendment item 1's owner-
+    /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
     /// equality check (B1), and only ever holds an `ExecCtx` (the same
     /// `host::llm::complete` seam this accessor block exists for).
     ///
@@ -664,7 +664,7 @@ pub(crate) fn fire_hook(
             return;
         }
     }
-    // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
+    // ADR-0100 D10: `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
     // second, attacker-authored stderr line (or shadow a following field) on
     // every line below. Escaped, SCOPED to each early-return branch (a
@@ -716,12 +716,12 @@ pub(crate) fn fire_hook(
     // for a hook verb that logs — mirroring the quota debit just above).
     ctx.guest_log_limiter.flush_drops();
     if let Err(e) = result {
-        // ADR-0100 ruling 9 (2026-09-24, P-1): `route` (dispatch already
+        // ADR-0100 D10: `route` (dispatch already
         // happened above, so shadowing it here is safe) carries the same
         // caller-chosen `object_path` -- escaped via `escape_field`, in
         // place, so the log line below keeps its literal source text.
         let route = crate::egress::escape_field(&route);
-        // ADR-0100 ruling 9 (2026-09-24, P-1 guest-error-text residual): a
+        // ADR-0100 D10: a
         // guest's own thrown error text can itself carry a raw newline (a
         // multi-line stack trace is the common case, but `throw new
         // Error("x\nfatal: y")` is an ordinary guest choice too) -- escaped
@@ -1027,7 +1027,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
-                    // ADR-0100 ruling 9 (2026-09-24, P-1): `key` is
+                    // ADR-0100 D10: `key` is
                     // `@shared/{def_path}` -- the DEPLOYED route's object
                     // pattern (deployer-chosen; F-1 shows it can hold a raw
                     // newline).
@@ -1068,7 +1068,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 op_start.elapsed().as_secs_f64(),
             );
             if let Err(e) = put_result {
-                // ADR-0100 ruling 9 (2026-09-24, P-1): see the reload arm above.
+                // ADR-0100 D10: see the reload arm above.
                 let key = crate::egress::escape_field(key);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
@@ -1120,7 +1120,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // plane; a no-op without a governing anchor.
                     if !fresh.contains_key("$owner") {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                            // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
                             // B-2(b)): `d.object_path` is the CALLER's written
                             // path (directly, or via a guest-composed route)
                             // -- can carry a raw newline, and it appears
@@ -1203,7 +1203,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                         let final_already_set =
                             fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
                         if final_already_set {
-                            // ADR-0100 ruling 9 (2026-09-24, P-1): `name` (a
+                            // ADR-0100 D10: `name` (a
                             // guest-chosen property name) and `d.object_path`
                             // (the caller's written path) can both carry a raw
                             // newline. `name` is shadowed in place so the
@@ -1247,7 +1247,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             // write-protected (own `$policy` or a governing anchor) or
                             // acquired a different owner mid-invocation, drop the racing
                             // write.
-                            // ADR-0100 ruling 9 (2026-09-24, P-1): as above,
+                            // ADR-0100 D10: as above,
                             // `name` shadowed in place.
                             let name = crate::egress::escape_field(name);
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
@@ -1324,7 +1324,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     op_start.elapsed().as_secs_f64(),
                 );
                 if let Err(e) = put_result {
-                    // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
+                    // ADR-0100 D10: `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
                     if crate::store::object_quota_refusal(&e).is_some() {
                         // The store's count check is the authoritative one: a creation that
@@ -1348,7 +1348,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                 }
             }
             Err(e) => {
-                // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
+                // ADR-0100 D10: `d.object_path`.
                 let object_path_esc = crate::egress::escape_field(&d.object_path);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -1406,7 +1406,7 @@ fn log_ancestry_discard(path: &str) {
 /// An atomic commit that would leave an object past its size limits: log it once and refuse
 /// the whole write set. Shared by the bound/foreign arm and the `@shared/<def>` arm.
 fn atomic_over_caps(key: &str, e: &dyn std::fmt::Display) -> InvokeError {
-    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key`.
+    // ADR-0100 D10: `p.key`.
     let key_esc = crate::egress::escape_field(key);
     tracing::warn!(
         target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -1473,7 +1473,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
             let fresh = match ctx.store.get_attrs(&p.key) {
                 Ok(m) => m,
                 Err(e) => {
-                    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key` is a
+                    // ADR-0100 D10: `p.key` is a
                     // caller-chosen object path (bound instance or a foreign
                     // `set-at` target).
                     let key_esc = crate::egress::escape_field(&p.key);
@@ -1560,7 +1560,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                         log_object_cap_discard(&format!("creating {}", p.key));
                         return Err(e);
                     }
-                    // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                    // ADR-0100 D10 (2026-09-24, P-1, round-1 fix
                     // B-2(b)): `p.key` echoes TWICE here (once quoted, once
                     // inside `e`'s own Display), but `e` can ALSO be
                     // `check_object_write`'s error, which can carry a
@@ -2882,7 +2882,7 @@ struct TreeRefusals {
     unlinkable: Option<String>,
 }
 
-/// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266, ruling 61).
+/// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266).
 /// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
 /// proves nothing about who said it. Honoured only when the host really refused in this tree,
 /// and then with the HOST's recorded detail, never the guest's text; otherwise an ordinary

@@ -33,7 +33,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// The HS256 secret every C.8 host is started with (`RESTACT_JWT_SECRET`).
 pub const JWT_SECRET: &str = "c8-traceparent-pins-jwt-secret-do-not-reuse";
-/// The subject every valid bearer carries — raw on `enduser.id` (ruling 3).
+/// The subject every valid bearer carries — raw on `enduser.id`.
 pub const SUBJECT: &str = "c8-alice";
 
 /// OTLP `SpanFlags`: bit 8 says whether bit 9 is meaningful, bit 9 says the

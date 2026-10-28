@@ -13,8 +13,7 @@
 //!
 //! Also pins a related finding, since FIXED: `parse_openbao_url`
 //! (`secrets_openbao.rs`) and `open_openbao_backend` (`secrets.rs`) route
-//! every error/fatal line through `redact_secrets_url` (ADR-0100 hardening
-//! ruling A3, 2026-09-25), which strips userinfo AND (since hardening fix
+//! every error/fatal line through `redact_secrets_url` (ADR-0100 D10), which strips userinfo AND (since hardening fix
 //! round 1's I-1, 2026-09-28) a query string or fragment — none of those
 //! sites, nor the warning line this file pins, ever echo either. Userinfo
 //! and a query/fragment in `RESTACT_SECRETS_URL` are both REFUSED at boot

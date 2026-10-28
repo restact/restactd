@@ -917,7 +917,7 @@ fn adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec() {
 }
 
 /// T6(iii) — `process_exec.rs`'s `env_remove` chain gains all NINE OTEL
-/// spellings (orchestrator ruling 2026-09-22, the union of ADR-0100 D9's
+/// spellings(the union of ADR-0100 D9's
 /// text and the B.4 brief): the base endpoint and its three per-signal
 /// spellings, `OTEL_EXPORTER_OTLP_HEADERS` and ITS three per-signal
 /// spellings (headers may carry credentials, so they matter most), and

@@ -2154,7 +2154,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         }
         Ok(())
     });
-    // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
+    // ADR-0108: born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
     // these SKIP until the implementation lands; they then run on both backends.
     let born = Level::Optional("verb-private-default");
@@ -2202,8 +2202,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let b = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
     });
-    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
-    // advertised by Task 7c); reported SKIP until then.
+    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12); reported SKIP
+    // on a host that does not advertise it.
     r.run("AUTHZ/CREATE-ONLY", "§Verb declaration", Level::Optional("verb-conditional-requests"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO")?;
         let h = [
@@ -2343,7 +2343,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
     // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
-    // `readers-matchers`). Parse and validation only; evaluation is Task 10. Accepted
+    // `readers-matchers`). Parse and validation only; evaluation is checked elsewhere. Accepted
     // in a verb's policy (bare string and list, every action, round-tripped as
     // written), 400 for a malformed path, and 400 in object `$policy` and in a
     // per-property ACL.
@@ -2394,7 +2394,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             400,
         )
     });
-    // ADR-0108 D7 (Task 10): `readers:<path>` is EVALUATED, live, at every enforcement
+    // ADR-0108 D7: `readers:<path>` is EVALUATED, live, at every enforcement
     // site. RED against a host that parses it but treats it as deny-all. These run on
     // both executor backends (the process backend enforces inside the worker).
     let rdput = |c: &Client, path: &str, who: &str, read: &str| -> Result<(), String> {
@@ -2567,7 +2567,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
-    // restact#284 (ruling 124): a declared property's ACL may only NARROW the
+    // restact#284: a declared property's ACL may only NARROW the
     // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
     // declaring `pub` public-read/public-write, then creates `cnar/1` with the
     // default policy (owner-only write). bob's PUT of `pub` is refused (403) and
@@ -3380,11 +3380,10 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     });
 }
 
-// ---- ADR-0109 D1/D2: delegation grants API (U1) -----------------------------
+// ---- ADR-0109 D1/D2: delegation grants API -------------------------------
 //
-// Every case is `Level::Optional("delegated-tokens")`: nothing advertises it
-// until U2, so these SKIP on every host today and are written first so U2's
-// advertisement turns them on. They run on both executor backends via
+// Every case is `Level::Optional("delegated-tokens")`: a host that does not advertise it
+// SKIPs them, and advertising it turns them on. They run on both executor backends via
 // `./scripts/conformance-test.sh`. Principals: alice = the subject, bob = a
 // principal actor, gina (`RESTACT_TOKEN_GROUPS`) = the stranger. Subjects are
 // the harness's own mint names (`alice`, `bob`, `gina`).
@@ -3552,7 +3551,7 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
 
 // ---- ADR-0109 delegated tokens: exchange, bind-on-first-use, client actors, D6 c -------
 //
-// Task 6 (U2 part 3). Every case is `Level::Optional("delegated-tokens")` (or the
+// Every case is `Level::Optional("delegated-tokens")` (or the
 // stricter pair named at the case), so each SKIPs on a host that does not advertise;
 // run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=delegated-tokens` to make "not
 // advertised" a FAIL. Principals as above: alice = the subject, bob = the actor,
@@ -3841,7 +3840,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         res
     });
 
-    // bind-on-first-use (ruling 32): naming bob does not bind him; his first
+    // bind-on-first-use: naming bob does not bind him; his first
     // exchange does; revocation unbinds. `probe` = (create, renew, sub-token mint).
     let probe = |c: &Client, bg: &str, reap: &Reap| -> Result<[u16; 3], String> {
         let make = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
@@ -4427,13 +4426,13 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     }
 }
 
-// ---- ADR-0109 §Conformance, the remaining U2 cases (Task 6 follow-up) ---------------------
+// ---- ADR-0109 §Conformance, the remaining cases ----------------------
 //
 // REVOKE, EXPIRE, CEILING, READONLY, REFUSED-SURFACES, REGISTRATION, TRACES, SECRET-VALUE
-// and the schedule leg of the elevated door. Deferred to later PRs (they need `identity-actor`
-// or `object-provenance`, which U2 does not advertise): AUTHZ/DELEG-ACTOR (now in `deleg_actor_checks`) and
-// AUTHZ/DELEG-EVENT-ACTOR-FRAMES (U3, identity.actor()), AUTHZ/DELEG-PROVENANCE (U3,
-// ?meta=provenance).
+// and the schedule leg of the elevated door. Not here (they need `identity-actor`
+// or `object-provenance`): AUTHZ/DELEG-ACTOR (in `deleg_actor_checks`) and
+// AUTHZ/DELEG-EVENT-ACTOR-FRAMES (identity.actor()), AUTHZ/DELEG-PROVENANCE
+// (?meta=provenance).
 
 const COUNT_SRC: &[u8] = br#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
 
@@ -4946,7 +4945,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 const PLAIN_SRC_RO: &[u8] = br#"function invoke(i){ return "plain"; }"#;
 const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
 
-// ---- ADR-0109 D9/D10 (U3 Task 7): the provenance facet and the event actor in frames ---------
+// ---- ADR-0109 D9/D10: the provenance facet and the event actor in frames ---------
 //
 // AUTHZ/DELEG-PROVENANCE is gated on `object-provenance` (the facet's own token, D10 "Why a
 // separate token"). AUTHZ/DELEG-EVENT-ACTOR-FRAMES is gated on `identity-actor` (D9: writes in
@@ -5108,7 +5107,7 @@ fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
     }
 }
 
-// ---- ADR-0109 D11 (U3 Task 8): identity.actor() ------------------------------------------------
+// ---- ADR-0109 D11: identity.actor() ------------------------------------------------
 //
 // AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
 // `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:

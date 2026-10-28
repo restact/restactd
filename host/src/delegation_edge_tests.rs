@@ -1,8 +1,7 @@
 //! ADR-0109 D4/D5/D7/D13 — the delegated PRINCIPAL and every edge that enforces
-//! it (U2 / PR 2, Task 4). Written FIRST (TDD by dispatch order): each test here
-//! fails against the U1 tree, where a delegated token is refused `401` always.
+//! it.
 //!
-//! **How a delegated token is obtained.** Always through U1's REAL exchange
+//! **How a delegated token is obtained.** Always through the REAL exchange
 //! (`grants_exchange_tests::xchg`), never hand-built, except where the test is
 //! about a token that must NOT work (a grant with no recorded exchange, a claim
 //! mismatch, a malformed `aud`): those forge a signed token with
@@ -10,9 +9,8 @@
 //!
 //! **Which router.** Every request goes through [`crate::grants::test_router`],
 //! i.e. `build_router_assembled(.., grants_live = true)`. Pinned seam: delegated
-//! RECOGNITION is on exactly when that switch is on (Task 6 moves it for the
-//! stock host). The ordinary `crate::build_router` keeps answering `401` to every
-//! delegated token until then; `grants_tests::pr1_*` pin that and stay green.
+//! RECOGNITION is on exactly when that switch is on (the stock host turns it on when delegation is live). The ordinary
+//! `crate::build_router` answers `401` to every delegated token while it is off; `grants_tests::pr1_*` pin that and stay green.
 //!
 //! **One test per enforcement site.** Each site in the ADR's Sites table gets a
 //! test whose request is one that SUCCEEDS if only that site's guard is removed
@@ -334,7 +332,7 @@ async fn deleg_expire_makes_the_next_request_401() {
     }
 }
 
-/// D4 step 2 / amendment 2026-10-07: a grant with NO recorded exchange is not
+/// D4 step 2: a grant with NO recorded exchange is not
 /// live for authentication. A signed token naming it gets `401`, whatever else
 /// matches (subject, actor, id, `exp`). Kills: removing the `exchanged_at` check.
 #[tokio::test(flavor = "multi_thread")]
@@ -359,7 +357,7 @@ async fn d4_a_grant_with_no_recorded_exchange_is_401() {
     }
 }
 
-/// The restore case (amendment 2026-10-07): a grant that WAS exchanged, then
+/// The restore case: a grant that WAS exchanged, then
 /// restored from a backup that does not show the exchange, serves no delegated
 /// request: the real, previously good token is `401`. Kills: a check that trusts
 /// an earlier exchange (or a cached copy), "removing D4's refusal fails a restore
@@ -1201,7 +1199,7 @@ fn d4_principal_carries_no_delegation_field() {
 /// A deployment (`POST /v1/modules`, management.rs `upload_module_inner`) is a
 /// change (D5): `403` `delegation-bound` under a read-only grant, before the body
 /// or the verb name is looked at. A write grant is not refused with the code (the
-/// ordinary validation answers). Added by the implementer: the Task 4 list had no
+/// ordinary validation answers). Added later: the original list had no
 /// test for this one site.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_readonly_deployment_is_a_change() {

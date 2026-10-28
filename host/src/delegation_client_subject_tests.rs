@@ -1,4 +1,4 @@
-//! ADR-0109 D8's `client:` subject reservation (U4 follow-up, review finding B1).
+//! ADR-0109 D8's `client:` subject reservation.
 //! Written FIRST (TDD): every refusal test fails against the tree where no
 //! authentication path refuses the prefix.
 //!
@@ -317,7 +317,7 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
         let alice = token(&uniq("alice"));
         let actor = "client:abc123";
         let g = req(&st, "POST", "/v1/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true}))).await;
-        // Ruling 79 (m-1): naming a `client:` principal actor stays accepted (it is
+        // naming a `client:` principal actor stays accepted (it is
         // unusable, since its bearer is refused). Assert that, so the loop body can
         // never pass vacuously by skipping every iteration.
         assert_eq!(g.status, StatusCode::CREATED, "[{n}] a grant naming a client: principal actor is still created: {}", g.text);

@@ -2612,11 +2612,11 @@ async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
         s,
         StatusCode::NO_CONTENT,
         "bob is write-granted on the verb; the object gate's ancestor-ownership requirement is \
-         exempt for rollback in every binding mode (ADR-0089 amendment 2026-08-12): {b}"
+         exempt for rollback in every binding mode (ADR-0089 rollback exemption): {b}"
     );
 }
 
-/// The exemption above (ADR-0089 amendment 2026-08-12) is scoped to exactly
+/// The exemption above (ADR-0089 rollback exemption) is scoped to exactly
 /// ONE branch of `object_binding_gate` — the ancestor-OWNERSHIP mismatch.
 /// Every other branch is unaffected for rollback: the Strict-mode
 /// missing-ancestor refusal and the wildcard-rooted (SEC-1) refusal both
@@ -2734,7 +2734,7 @@ async fn strict_binding_exempts_rollback_but_not_code_deploy_for_write_grantee()
         s,
         StatusCode::NO_CONTENT,
         "bob holds a write grant on the verb; strict object-binding's ancestor-ownership \
-         requirement is exempt for rollback (ADR-0089 amendment 2026-08-12): {b}"
+         requirement is exempt for rollback (ADR-0089 rollback exemption): {b}"
     );
 
     // The exemption must NOT leak to a real deploy on the same object/verb/caller.
@@ -15681,7 +15681,7 @@ async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
 }
 
 // =========================================================================
-// ADR-0108 (Task 7) — verbs born private, keep-on-replace, create-only
+// ADR-0108 — verbs born private, keep-on-replace, create-only
 // ==================================================================//
 // RED-BEFORE-GREEN: written before the implementation. Each test fails on
 // today's code because a verb created through `POST /v1/modules` is born with
@@ -16192,7 +16192,7 @@ async fn create_only_matches_canonical_key_and_native_defaults() {
     // A differently NAMED wildcard still reaches the registry and matches.
     let (s, _, b) = upload_hdr_as(&st, "verb=cs/{other}:go", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
-    // restact#279 (ruling 110): the empty-segment spelling is refused at the edge,
+    // restact#279: the empty-segment spelling is refused at the edge,
     // so no second spelling of the key can exist; no spelling remains to match on.
     let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
@@ -16278,7 +16278,7 @@ async fn other_preconditions_on_post_modules_are_400() {
 
 // =========================================================================
 // ADR-0108 D8-D12 — conditional verb management (feature token
-// `verb-conditional-requests`, Task 7c)
+// `verb-conditional-requests`)
 // =========================================================================
 
 /// Any request as a bearer principal with extra headers. Returns
@@ -16428,7 +16428,7 @@ async fn if_match_on_policy_and_props_puts() {
     }
 }
 
-/// Ruling 15 / D14 — a partial `PUT …/policy` under `If-Match` keeps the
+/// D14 — a partial `PUT …/policy` under `If-Match` keeps the
 /// actions it omits (and the owner), exactly as without the header.
 #[tokio::test]
 async fn partial_policy_put_with_if_match_keeps_omitted_actions() {
@@ -16625,7 +16625,7 @@ async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
     (both_ok, lost)
 }
 
-/// R1 (Task 7 review) — a concurrent `PUT …/policy` against an owner re-upload
+/// A concurrent `PUT …/policy` against an owner re-upload
 /// must never lose the narrowing: whenever both calls succeed, `execute` ends
 /// `["owner"]`, whichever order they serialized in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -16648,7 +16648,7 @@ async fn r1_policy_put_survives_concurrent_grantee_reupload() {
 }
 
 // =========================================================================
-// Task 7c fix round 1 (review F1, M2, M3, M5)
+// ADR-0108 D8-D12: review follow-ups
 // =========================================================================
 
 /// A bearer request carrying raw header BYTES (so a non-visible-ASCII value can
@@ -16725,7 +16725,7 @@ async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_ke
 /// now refused at the edge (restact#279), so this pins the 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lock_key_is_canonical_across_spellings() {
-    // restact#279 (ruling 110): the empty-segment spelling can no longer reach the
+    // restact#279: the empty-segment spelling can no longer reach the
     // lock -- it is refused at the edge. A differently named wildcard segment still
     // reaches the registry and maps to the same lock key (`canonical_verb_key`'s
     // `{name}` -> `{}`); that mapping is not pinned here.
@@ -16777,7 +16777,7 @@ async fn undecodable_precondition_headers_are_400_and_change_nothing() {
     }
 }
 
-/// Task 7c N2 — D11: authorization precedes the precondition's syntax check. A
+/// D11: authorization precedes the precondition's syntax check. A
 /// non-owner who sends an undecodable `If-Match` on a gated verb-property write gets
 /// the authorization refusal (403), never the 400, and nothing changes. (Hoisting the
 /// 400 above `deny()` kept every other filter test green; this pins the order.)
@@ -17683,8 +17683,7 @@ async fn verb_subscriptions_read_gate_token_advertised_with_verb_subscriptions()
 
 // =========================================================================
 // ADR-0108 D7 — the `readers:<path>` verb-policy matcher: parse, validation,
-// discovery token (Task 9). Evaluation at enforcement sites is Task 10.
-// Red against the current host: `readers:` is an unknown matcher there.
+// discovery token. Evaluation at enforcement sites is covered below.
 // =========================================================================
 
 /// Deploy `verb` (no imports) as `alice` and return the auth state.
@@ -17846,9 +17845,9 @@ async fn readers_matcher_refused_in_property_acl() {
 
 // =========================================================================
 // ADR-0108 D7 — `readers:<path>` EVALUATION at every verb-policy enforcement
-// site (Task 10). Task 9 made the subject parse; until Task 10 it is deny-all
-// everywhere, so every positive assertion below is red against the current
-// host and every negative one is a guard that must stay green after it.
+// site. The subject parses and is evaluated at each site; the positive
+// assertions below pin that evaluation and every negative one is a guard that must
+// stay green.
 //
 // Sites covered (the verified inventory is pinned by
 // `tests/adr0108_d7_readers_sites.rs`):
@@ -17876,7 +17875,7 @@ async fn rd_put_object(st: &Arc<AppState>, path: &str, token: &str, read: &[&str
 }
 
 /// Deploy `verb` (demo component) as `token` and set a FULL explicit verb policy,
-/// so the test does not depend on the born-private default of Task 7.
+/// so the test does not depend on the born-private default (ADR-0108 D1).
 async fn rd_deploy_with_policy(
     st: &Arc<AppState>,
     demo: &[u8],
@@ -18893,7 +18892,7 @@ async fn root_reserved_accessor_replace_and_rollback_are_refused_for_a_non_opera
 }
 
 // =========================================================================
-// restact#279 scope extension (RULING 102) -- root SCOPE, not only the literal
+// restact#279 scope extension -- root SCOPE, not only the literal
 // empty object path:
 //   (i)  a reserved accessor on a route whose FIRST segment is a wildcard
 //        (`{id}:get`, `{id}/x:get`) matches every top-level object, so it is
@@ -19162,7 +19161,7 @@ async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
 }
 
 // =========================================================================
-// restact#279 fix round 1 (security review, RULING 107)
+// restact#279 fix round 1 (security review, )
 //
 // (a) C1: root scope is decided by the registry's own parse, and a
 //     NON-CANONICAL object path (empty segment, leading or trailing '/', also
@@ -19755,7 +19754,7 @@ async fn root_accessor_rollback_onto_a_real_prior_version_is_refused_for_a_non_o
     }
 }
 
-// restact#279 fix round 2 (re-review I-A, m-A; RULING 116): the operator's
+// restact#279 fix round 2: the operator's
 // clean-up of a record planted under a NON-canonical spelling must survive a
 // restart. Records are stored under the raw route string; boot reload used to
 // re-insert them through the lossy registry key, so a deleted alias came back.
@@ -19792,7 +19791,7 @@ fn rv3_plant(st: &Arc<AppState>, store: &Arc<dyn crate::store::Store>, route: &s
             },
         )
         .unwrap_or_else(|e| panic!("plant '{route}': {e}"));
-    // `deploy_source` stores canonically (RULING 119), so it can no longer plant a
+    // `deploy_source` stores canonically, so it can no longer plant a
     // pre-#279 row. Re-key the freshly deployed record to the RAW spelling with a raw
     // store write (record route field raw too), restore any canonical row it displaced,
     // and assert the raw key is really in the store: a plant that silently collapsed
@@ -19907,7 +19906,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                     rv3_plant(&st, &store, "/:rootprops", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "x"; }"#);
                     let recs: Vec<crate::store::PropertyDefRecord> =
                         serde_json::from_str(r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#).unwrap();
-                    // Raw write: `set_properties` canonicalises its route now (RULING 119).
+                    // Raw write: `set_properties` canonicalises its route now.
                     let mut rec = store.deployments().unwrap().into_iter().find(|r| r.route == "/:rootprops").expect("raw row");
                     rec.data_properties = recs;
                     store.put_deployment(&rec).unwrap();
@@ -19932,7 +19931,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
 }
 
 /// 2. A legitimate pre-fix aliased verb with no canonical twin keeps answering
-/// at its canonical route after a restart (RULING 116 (2): no silent loss).
+/// at its canonical route after a restart(no silent loss).
 #[tokio::test]
 async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
     if !artifact(JS_RUNNER).exists() {
@@ -19958,7 +19957,7 @@ async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
 
 /// 3. A stored canonical `:get` (operator's) and a stored alias `/:get`
 /// (carol's) planted RAW: after a restart the most recently written record
-/// answers (RULING 119: newest `created_at_unix`; tie -> smallest raw route),
+/// answers(newest `created_at_unix`; tie -> smallest raw route),
 /// whatever the insertion order and the manifest's iteration order.
 #[tokio::test]
 async fn newest_record_beats_stored_alias_deterministically() {
@@ -20044,7 +20043,7 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
     }
 }
 
-// restact#279 fix round 3 (re-review RV3-B..G; RULING 119): ONE canonical key
+// restact#279 fix round 3: ONE canonical key
 // for every store write and lookup, the legacy-collision winner is the most
 // recently written record, and only the server process writes the store at
 // boot (isolation workers canonicalise in memory). The cases below were found
@@ -20292,7 +20291,7 @@ async fn legacy_collision_newest_record_wins_and_owner_can_delete() {
 /// RV3-F. The operator's DELETE of the canonical route removes EVERY stored
 /// spelling, in the same process (no restart between plant and delete).
 /// Green at a4ec65d; red under mutation M1 (restore d8fcf9f's `remove()`,
-/// which deletes only the exact stored key) -- RULING 116 (1) was unpinned.
+/// which deletes only the exact stored key) -- was unpinned.
 #[tokio::test]
 async fn delete_of_canonical_route_removes_every_stored_spelling() {
     if !artifact(JS_RUNNER).exists() {
@@ -20415,7 +20414,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
     assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
 }
 
-// restact#279 fix round 5 (fix4 re-review m1, m2; RULING 128).
+// restact#279 fix round 5).
 
 const R5_ACL: &[u8] = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
 
@@ -20628,7 +20627,7 @@ async fn server_boot_refuses_when_rekey_put_fails() {
 }
 
 // ======================================================================
-// Hardening batch (restact#284 / ruling 124): a declared property's ACL may
+// Hardening batch (restact#284): a declared property's ACL may
 // only NARROW the object's own grant. Tests written FIRST; each fails on the
 // unfixed host because the declared-member arm consults the ACL alone.
 // ======================================================================
@@ -21311,7 +21310,7 @@ async fn object_caps_apply_to_set_at_atomic_invocation() {
 }
 
 // ======================================================================
-// Hardening fix round 1, C1 (ruling 124 / ADR-0112 D5): a verb's OWN creating
+// Hardening fix round 1, C1 (ADR-0112 D5): a verb's OWN creating
 // write must not lock it out of declared members of the object it is creating.
 // `$owner` is stamped only at commit, so every buffered check inside the
 // invocation has to treat the PENDING CREATOR (the invocation's effective

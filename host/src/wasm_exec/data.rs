@@ -1479,7 +1479,7 @@ impl ExecCtx {
         // verbs, each with its own owner for the `owner` matcher.
         let mut readable: BTreeMap<String, String> = BTreeMap::new();
         let mut holders: Vec<String> = Vec::new();
-        // F1 (ruling 130): the `owner` matcher in a property ACL is the OBJECT's
+        // F1: the `owner` matcher in a property ACL is the OBJECT's
         // `$owner` (ownerless objects are owned by `anonymous`, ADR-0111), never the
         // declaring verb's owner.
         let acl_owner = acl_owner_of(attrs, None);
@@ -2251,7 +2251,7 @@ impl ExecCtx {
                 if p.scope == PropScope::Shared {
                     // `shared` state is single-valued component-private state on the
                     // DEFINITION object, not part of the concrete object's data; it is
-                    // gated by its own per-property ACL. Ruling 124 / F2: a read
+                    // gated by its own per-property ACL. restact#284 F2: a read
                     // THROUGH an object path also needs that object's own read
                     // grant — the ACL only narrows, so it cannot be a way around a
                     // read-denied object.
@@ -2624,7 +2624,7 @@ impl ExecCtx {
                         "property '{name}' is shared state of another verb and may not be written here"
                     )));
                 }
-                // Ruling 124: for an instance-scope member the object's own write
+                // restact#284: for an instance-scope member the object's own write
                 // grant comes FIRST (a declared ACL only narrows it), with the same
                 // denial message as the undeclared arm. Shared state writes no object,
                 // so nothing narrows it (F2).
@@ -3346,7 +3346,7 @@ impl ExecCtx {
     }
 
     /// Manage-authority decision for writing `$policy` on a GOVERNED descendant
-    /// (ADR-0062 Q3 / ruling 2): when a marked anchor governs `object_path`,
+    /// (ADR-0062 Q3): when a marked anchor governs `object_path`,
     /// rewriting the descendant's own `$policy` (including the `{}` opt-out) is a
     /// MANAGE act that requires the **anchor's owner**, not mere write access — so
     /// an editor the anchor merely admits to `write` cannot un-private a child.
@@ -3583,7 +3583,7 @@ fn cached_object_write_allowed(
     })
 }
 
-/// The ONE object-grant decision for a data member write (ruling 124, restact#284),
+/// The ONE object-grant decision for a data member write (restact#284),
 /// shared by the declared and undeclared arms of both write cores so they cannot
 /// drift. An object with a recorded `$owner` admits only what its EFFECTIVE
 /// `$policy.write` admits; an unowned object admits HERE (first-writer-owns, and the
@@ -3603,7 +3603,7 @@ fn data_member_object_grant(
     }
 }
 
-/// F1 (ruling 130): the identity an `owner` matcher in a property ACL resolves
+/// F1: the identity an `owner` matcher in a property ACL resolves
 /// against — the OBJECT's `$owner`, never the declaring verb's owner. An existing
 /// ownerless object is owned by `anonymous` (ADR-0111); on a CREATING write — empty
 /// attrs, or a buffered object the invocation is still creating (`$owner` is stamped
@@ -3837,7 +3837,7 @@ pub(crate) fn check_object_write(
                 // not part of a concrete object's representation; it must be
                 // written through a verb's `object::set` (review H-sec1).
                 // (a shared-scoped member is refused up front by `write_stateless_refusal`)
-                // Ruling 124 (restact#284): the object's own write grant first — a
+                // restact#284: the object's own write grant first — a
                 // declared ACL only NARROWS it — then the ACL, then `final`, so a
                 // caller without the grant never learns whether a member is set.
                 // The same helper (and denial message) as the undeclared arm.
@@ -7291,7 +7291,7 @@ mod tests {
         assert_ne!(before, after);
     }
 
-    // ---- restact#284 / ruling 124: a declared property's ACL may only NARROW the
+    // ---- restact#284: a declared property's ACL may only NARROW the
     // object's own grant (hardening batch, test-first). Each test below fails on the
     // unfixed host for the reason in its doc comment. ----
 
@@ -7602,7 +7602,7 @@ mod tests {
     }
 
     /// #284 (e) + F2: `get-at`'s SHARED arm must also apply the addressed object's
-    /// read gate (ruling 124's read half). RED today: the shared arm checks the ACL
+    /// read gate (the read half). RED today: the shared arm checks the ACL
     /// only, so bob reads shared state through alice's read-denied object path.
     #[test]
     fn narrow_get_at_shared_arm_requires_object_read() {
@@ -7680,7 +7680,7 @@ mod tests {
         assert!(exec.object_put("doc/1", &bob(), inc, None).is_ok());
     }
 
-    /// F1 (ruling 130): `owner` in a property ACL is the OBJECT's `$owner`, not the
+    /// F1: `owner` in a property ACL is the OBJECT's `$owner`, not the
     /// declaring verb's owner. Declared by carol, `write:[owner]`, object owned by
     /// alice with `$policy.write:["public"]` so only the ACL discriminates: alice is
     /// admitted and carol refused. RED today (the matcher resolves to carol).
@@ -7748,7 +7748,7 @@ mod tests {
         assert!(!c.contains_key("pub"), "GET: carol must not see it: {c:?}");
     }
 
-    /// F10 (ruling 130): an inherited value needs the caller's READ on the ancestor
+    /// F10: an inherited value needs the caller's READ on the ancestor
     /// that holds it. `a` (owner-only read) stores `x`; `a/b` carries its own public
     /// read policy and declares `x` as inheritable. carol reads `a/b` and must NOT see
     /// `a`'s `x`. RED today (`inherited_value` never checks the ancestor).

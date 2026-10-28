@@ -1277,7 +1277,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// review-B6-c7b-sec.md) -- B-1:
 // `redact_url_in`'s raw-string replace only matches the userinfo's UNENCODED
 // spelling; `ureq`'s `Transport` `Display` always reproduces `url::Url`'s
 // serialization, which percent-encodes the WHATWG userinfo set
@@ -1289,7 +1289,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 // changes only the special byte, never the leading ASCII letters, so the
 // stem is present under every encoding a fix could produce.
 //
-// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+// ADR-0100 D2 (`.superpowers/sdd/observability-
 // 2026-09/brief-hardening-impl.md`) SUPERSEDES this test's original
 // mechanism: userinfo in `RESTACT_SECRETS_URL` is now refused at BOOT,
 // before `parse_openbao_url` even returns a `base_url` and before any
@@ -1466,7 +1466,7 @@ fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (
 /// `wasm_exec/data.rs`'s `"secrets backend unreachable for '{object_path}':
 /// {e}"` is what carried `e` into the HTTP `problem+json` `detail`.
 ///
-/// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+/// ADR-0100 D2 (`.superpowers/sdd/observability-
 /// 2026-09/brief-hardening-impl.md`) SUPERSEDES this mechanism: userinfo in
 /// `RESTACT_SECRETS_URL` now refuses at BOOT, before
 /// `OpenBaoSecretsBackend::open` even returns a backend -- so the host never

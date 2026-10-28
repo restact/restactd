@@ -1146,7 +1146,7 @@ async fn upload_module_inner(
                 Ok(false) => {}
                 Err(err) => {
                     let e = &err;
-                    // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
+                    // ADR-0100 D10:
                     // `obj` is the DEPLOYER's own route's object path
                     // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
                     // newline (F-1 class). It is escaped for the outer `'{obj}'`
@@ -2148,7 +2148,7 @@ fn property_op_locked(
 /// output" text `TARGET_MGMT`'s doc comment already carries elsewhere in this
 /// file, rule 8), and the body stays generic, write-worded, and path-free.
 /// `route`/`detail` are escaped the same way that sibling site is (raw
-/// control bytes, ADR-0100 ruling 9's F-1 class) before they reach the log
+/// control bytes, ADR-0100 D10's F-1 class) before they reach the log
 /// line. `context` is a short verb phrase ("update the policy", "remove the
 /// verb", …) for that log line only — the caller-facing body is the SAME
 /// fixed string on every call site, so no context text can leak into it by

@@ -11,7 +11,7 @@ use super::*;
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
 
-/// Who is building the executor (restact#279 RULING 119). Only the `Server` process,
+/// Who is building the executor (restact#279 ). Only the `Server` process,
 /// once at boot before it serves, may write canonicalised deployment records back to
 /// the store; a `Worker` (process-isolation re-exec, `build_worker_executor`) holds a
 /// possibly stale snapshot and canonicalises IN MEMORY only. Passed explicitly, never
@@ -303,7 +303,7 @@ impl WasmtimeExecutor {
         Ok(())
     }
 
-    /// restact#279 (fix rounds 2-3, RULING 119): collapse stored records onto their
+    /// restact#279: collapse stored records onto their
     /// CANONICAL route (the registry key; discovery spelling), IN MEMORY: every
     /// returned record carries its canonical route. When several records share one
     /// canonical route the MOST RECENTLY WRITTEN wins (newest `created_at_unix`, which a
@@ -395,7 +395,7 @@ impl WasmtimeExecutor {
         let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
             Ok(rec) => rec,
             Err(e) => {
-                // ADR-0100 ruling 9 (2026-09-24, P-1, m-2/review-B6-c7b.md):
+                // ADR-0100 D10:
                 // `route` is a PEER's `pg_notify` payload -- a deployer's own
                 // route, verbatim (`pg/events.rs`'s listener), so it carries
                 // the same forgery risk F-1 proved for the durable record.
@@ -496,7 +496,7 @@ impl WasmtimeExecutor {
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
     /// verb was indexed (for the startup count).
     fn index_one(&self, rec: &DeploymentRecord, blobs: &mut BlobMemo) -> bool {
-        // ADR-0100 ruling 9 (2026-09-24, P-1/F-1): `rec.route` is the
+        // ADR-0100 D10: `rec.route` is the
         // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
         // 201) -- escaped once for all three rehydration warnings below.
         let route_esc = crate::egress::escape_field(&rec.route);

@@ -205,7 +205,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ),
     // -- secrets.rs (2) --
     ("src/secrets.rs", r#"println!("secrets: file backend at {path}")"#, "D3 residual: secrets backend posture (file)"),
-    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 ruling 9/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
+    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 D10/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
     ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable)")"#, "D3 residual: store posture (pg)"),
     ("src/lib.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
@@ -265,7 +265,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
             cfg.header,
             crate::telemetry::redact_url(&cfg.jwks_url)
         )"#,
-        "D3 residual: OIDC auth posture (ADR-0100 ruling 9/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
+        "D3 residual: OIDC auth posture (ADR-0100 D10/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
     ),
     (
         "src/lib.rs",

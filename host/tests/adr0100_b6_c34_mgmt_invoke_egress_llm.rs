@@ -716,7 +716,7 @@ fn b6c34_every_non_audit_site_has_pinned_level_target_and_args() {
     );
 }
 
-/// Rule 8 (ruling 2026-09-23): the two audit lines' targets —
+/// ADR-0100 D4's never-list: the two audit lines' targets —
 /// `restact.guest.audit.egress`/`restact.guest.audit.llm` — carry
 /// caller/guest-authored text (a caller's raw `connector` string; a verb's
 /// chosen `requested_model`) and so must live under the `restact.guest.`

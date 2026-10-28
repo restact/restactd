@@ -1,8 +1,5 @@
 //! ADR-0109 D6 a, D9 (frames) and D10 -- the delegation record on frames, the event
-//! `actor` for writes inside frames, and the provenance facet (U3 / PR 3, Task 7).
-//! Written FIRST (TDD by dispatch order): every test here fails against the U2 tree,
-//! where `?meta=provenance` is an unknown facet (`400`) and only the delegated request's
-//! OWN writes publish an `actor`.
+//! `actor` for writes inside frames, and the provenance facet.
 //!
 //! Compiled as a child of [`super`] (`delegation_stamp_tests`) so it reuses that
 //! module's world (`W`, the verb sources, `pair`, `finish`, `bk`) without widening any
@@ -658,9 +655,6 @@ async fn prov_frames_under_process_isolation() {
 /// `q`) writes `rec`. Both writes publish `subject` = alice (the registrant) and
 /// `actor` = bob, and both objects record the actor. Control: alice's own PUT does the
 /// same with no actor anywhere.
-/// (This SUPERSEDES U2's interim `deleg_a_hooks_own_writes_publish_no_actor`, which the
-/// same commit rewrites: the frame-carried record replaces the thread-local scope that
-/// cleared the actor around `fire_hook`.)
 /// Kills: clearing the record around `fire_hook`; the chain's second hop dropping it.
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_hooks_and_hook_chains_carry_the_actor() {
@@ -747,7 +741,7 @@ async fn prov_a_registration_firing_carries_the_actor() {
 }
 
 // =========================================================================
-// D6 a, last bullet -- asynchronous operations (follow-up commit, ruling 48 Q6)
+// D6 a, last bullet -- asynchronous operations (follow-up commit)
 // =========================================================================
 
 /// `POST` an action with `Prefer: respond-async`; returns the operation's id.
@@ -831,7 +825,7 @@ async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
 }
 
 // =========================================================================
-// Gaps found by mutation (Task 7): paths no test above reached
+// Gaps found by mutation: paths no test above reached
 // =========================================================================
 
 /// D10: the bound instance's OWN write -- the buffered `object.set` commit

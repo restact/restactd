@@ -9,7 +9,7 @@
 //! headers and body. A body that parses as JSON is kept parsed too, because
 //! D12 pins the codec to `http/json` so the pins can read it.
 //!
-//! TLS (ADR-0100 D12 amendment 2026-09-30, optional `https://` exporter):
+//! TLS (ADR-0100 D12, optional `https://` exporter):
 //! [`OtlpStub::start_tls`] serves the same recorder behind rustls, with a
 //! fresh self-signed certificate for `127.0.0.1`/`localhost` whose PEM the
 //! stub writes to a file ([`OtlpStub::ca_file`]) so a test can hand it to the

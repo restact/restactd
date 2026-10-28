@@ -512,7 +512,7 @@ impl WasmtimeExecutor {
         // declarations set out-of-band through `set_properties`, AND is the
         // input `apply_history` below compares this deploy's effective hash
         // triple against to decide whether to push a history entry.
-        // restact#279 fix round 3 (RULING 119): ONE canonical store key -- lookup, write and
+        // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
@@ -815,7 +815,7 @@ impl WasmtimeExecutor {
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
         // data-property declarations AND feeds `apply_history`'s effective-hash-
         // triple comparison below.
-        // restact#279 fix round 3 (RULING 119): ONE canonical store key -- lookup, write and
+        // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();

@@ -101,7 +101,7 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 }
 
 /// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
-/// whether authentication is configured (restact#282, ruling 125):
+/// whether authentication is configured (restact#282):
 /// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
 /// `implicit` is honored (the caller warns when authenticated); `auto-create` and
 /// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
@@ -954,7 +954,7 @@ mod tests {
         assert!(!acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
     }
 
-    // ---- readers: verb-policy matcher (ADR-0108 D7, Task 9) ----------------
+    // ---- readers: verb-policy matcher (ADR-0108 D7) ----------------
 
     /// D7 "never evaluated outside verb policy": the shared lenient parser stays
     /// ignorant of `readers:`, so a token that reaches an object `$policy` or a

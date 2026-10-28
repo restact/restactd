@@ -15,7 +15,7 @@
 //! whose raw text carries the inbound trace id AND a different valid 32-hex
 //! id (the local one).
 //!
-//! Half (1), hardened (orchestrator ruling 5, 2026-09-28): ordering alone
+//! Half (1), hardened : ordering alone
 //! is not enough. The pin requires a line written BEFORE the correlation
 //! event (i.e. before the auth decision) whose `trace_id` VALUE is the local
 //! id, and requires that same local id to appear in the correlation event —
@@ -238,7 +238,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     assert!(failures.is_empty(), "pin 11 failures:\n{}", failures.join("\n"));
 }
 
-/// Fix round 2 (ruling 1, review-C8-r2.md): every correlation-line text is
+/// Fix round 2: every correlation-line text is
 /// pinned directly against the pure helper (`telemetry.rs`'s
 /// `correlation_text_tests`); this is the ONE live-process check that the
 /// "not grafted" wording actually reaches stderr for a real host — the exact

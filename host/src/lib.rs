@@ -1681,7 +1681,7 @@ async fn serve(
     // mandatory). A partial or unusable OIDC config refuses boot (fail closed,
     // restact#415): never a host with OIDC silently off.
     let oidc = oidc_cfg.map(|cfg| {
-        // ADR-0100 ruling 9 (2026-09-24, B-1): this boot banner printed the
+        // ADR-0100 D10: this boot banner printed the
         // configured issuer and JWKS URL verbatim on every successful OIDC
         // boot -- either can carry a `user:password@` userinfo (a loopback
         // `http://` JWKS URL is permitted for dev/test). Redact both before
@@ -2146,7 +2146,7 @@ async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
     }
-    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS ACTUALLY bound, via
+    // ADR-0100 hardening: report the address the OS ACTUALLY bound, via
     // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
     // literal with a fixed port (`127.0.0.1:8080`, `[::1]:8080`) the two print byte-identically
     // (pinned by `f_port_fixed_bind_boot_line_is_byte_identical_to_today`). A host name that
@@ -2956,7 +2956,7 @@ fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     // on-path attacker substitutes signing keys and forges any token). Require
     // HTTPS, except explicit loopback for the dev/test harness.
     let Some(jwks_url) = secure_jwks_url(&jwks_url) else {
-        // ADR-0100 ruling 9 (2026-09-24, P-3): redact the URL (it may carry userinfo).
+        // ADR-0100 D10: redact the URL (it may carry userinfo).
         let shown = crate::telemetry::redact_url(&jwks_url);
         return Err(format!(
             "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
@@ -3093,7 +3093,7 @@ fn jwks_url_is_secure(url: &str) -> bool {
 
 /// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
 /// the ADR-0100 hardening OpenBao plaintext-to-non-loopback WARN
-/// (`secrets.rs`'s `open_openbao_backend`, 2026-09-25 ruling A1) shares the
+/// (`secrets.rs`'s `open_openbao_backend`, ADR-0100 D2) shares the
 /// SAME `url::Url`-parsed definition rather than a second hand-rolled scan —
 /// exactly the class of bug (a naive `/`-splitting check reading a smuggled
 /// `#@127.0.0.1` fragment as the host) `jwks_url_is_secure`'s own doc comment
@@ -3832,7 +3832,7 @@ pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: Status
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
         let status_code = status.as_u16();
-        // ADR-0100 B.4 pilot conversion (orchestrator ruling 2026-09-22): the
+        // ADR-0100 B.4 pilot conversion : the
         // FIRST `eprintln!` site in this file converted to a `tracing` event
         // — `message` is byte-identical to the pre-conversion line (T3(i)
         // pins this in `adr0100_telemetry_boot.rs`, and is the reason this

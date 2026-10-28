@@ -1,7 +1,7 @@
 //! ADR-0100 C.8 — the C.7b carry (review-C7b m-2 / R2-5, ruled "carried to
 //! C.8, which owns the authenticate call sites"): an AUTHENTICATED MCP
 //! `tools/call` exports its telemetry with `enduser.id` = the raw subject
-//! (ruling 3), like every `/v1` request already does.
+//!, like every `/v1` request already does.
 //!
 //! Today the MCP facet authenticates directly on `restact.mcp.call_tool`
 //! (`mcp_facet.rs:408`), which declares no `enduser.id` field, and no
@@ -18,14 +18,14 @@
 //! today). Negative control: an ANONYMOUS MCP `tools/call`'s trace carries
 //! no `enduser.id` at all (D4: no id for a caller with no identity).
 //!
-//! Log half, non-vacuous (orchestrator ruling 5, 2026-09-28): at least one
+//! Log half, non-vacuous : at least one
 //! exported log record must exist in the authenticated MCP call's trace
 //! before its `enduser.id` is checked. None exists today (the facet emits no
 //! access line and no `restact.*` event fires inside a tool call), so this
 //! half REQUIRES C.8 to emit one; the host runs with `RESTACT_ACCESS_LOG=1`
 //! so an MCP access line satisfies it.
 //!
-//! Second test (ruling 6): an authenticated CUSTOM ROUTE request's records
+//! Second test: an authenticated CUSTOM ROUTE request's records
 //! carry `enduser.id` — see `c8_custom_route_authenticated_request_exports_enduser_id`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -132,7 +132,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
             if !ids.iter().any(|v| v == SUBJECT) {
                 failures.push(format!(
                     "an authenticated MCP tools/call's trace must carry enduser.id={SUBJECT:?} on at \
-                     least one exported span (ruling 3; C.7b carry m-2); its spans:\n{}",
+                     least one exported span; its spans:\n{}",
                     dump(&all.iter().filter(|s| trace_id(s) == *a).cloned().collect::<Vec<_>>())
                 ));
             }
@@ -140,7 +140,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
             if recs.is_empty() {
                 failures.push(
                     "non-vacuity: the authenticated MCP call's trace must hold at least ONE exported log \
-                     record (ruling 5) before its enduser.id can be checked; it holds none"
+                     record before its enduser.id can be checked; it holds none"
                         .into(),
                 );
             }
@@ -167,7 +167,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     assert!(failures.is_empty(), "MCP enduser.id failures:\n{}", failures.join("\n"));
 }
 
-/// Ruling 6: an authenticated CUSTOM ROUTE request (`GET
+/// an authenticated CUSTOM ROUTE request (`GET
 /// /.well-known/demo-webfinger`, `RESTACT_DEMO_NATIVE=1`) exports
 /// `enduser.id` = the raw subject on its records: on at least one span of its
 /// trace, and on every exported log record of its trace. Negative controls on

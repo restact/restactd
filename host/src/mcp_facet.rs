@@ -477,7 +477,7 @@ impl RestactMcpServer {
         }
 
         let name = params.name.as_ref();
-        // ADR-0100 C.8 (ruling 5): at least one exported LOG record must
+        // ADR-0100 D8: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
         // tool call). Reuses the SAME `restact.access` target/gate
