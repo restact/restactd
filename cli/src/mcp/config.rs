@@ -473,8 +473,26 @@ mod tests {
 
     #[test]
     fn bearer_set_when_present() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "secret-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "https://host.example:9090"),
+            ("RESTACT_MCP_BEARER", "secret-token"),
+        ]))
+        .unwrap();
         assert_eq!(config.bearer, Some("secret-token".to_string()));
+    }
+
+    // restact#713: with no host chosen at all (no explicit target variable, no context default)
+    // the host is the built-in 127.0.0.1:8080, which RESTACT_MCP_BEARER must not reach.
+    #[test]
+    fn no_host_chosen_takes_no_mcp_bearer() {
+        let config = Config::from_vars_with_default(
+            &vars(&[("RESTACT_MCP_BEARER", "secret-token")]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.hosts[0].url, DEFAULT_HOST_URL);
+        assert_eq!(config.bearer, None);
+        assert_eq!(config.hosts[0].bearer, None);
     }
 
     #[test]

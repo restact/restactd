@@ -16,7 +16,9 @@
 # error on the MCP wire (stdout).
 #
 # Ports: RESTACT_TEST_PORT (restactd), +1 (the recording sink), +2 (nothing listens), +3 (the
-# bridge's own HTTP listener, RESTACT_MCP_LISTEN rows).
+# bridge's own HTTP listener, RESTACT_MCP_LISTEN rows), and 127.0.0.1:8080 (the built-in fallback's
+# recording sink, section 9b, bound after m11's host has stopped; held by another process it SKIPs,
+# or fails when CI is set).
 set -u
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -306,52 +308,6 @@ mcp_stop; sink_rows
 if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "RESTACT_TOKEN was sent although RESTACT_MCP_HOST_URL names the target: $(grep -i authorization "$SINK_LOG" | head -2)"
 else ok "RESTACT_TOKEN is NOT sent when RESTACT_MCP_HOST_URL is set"; fi
 
-# -- 9b. the built-in fallback (restact#713): an environment token goes only to a host someone chose --------
-# With no --url, RESTACT_URL, context, RESTACT_MCP_HOST_URL or RESTACT_MCP_HOSTS the bridge falls back to
-# http://127.0.0.1:8080, which another local process may hold. Neither RESTACT_TOKEN nor
-# RESTACT_MCP_BEARER may be sent there; one hint line goes to stderr (never stdout, the stdio transport).
-# The fallback address is fixed, so a recording sink binds 127.0.0.1:8080 for these rows and they skip
-# when something else holds it. Controls: a chosen host still receives each token.
-if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", 8080)) == 0 else 1)'; then
-  echo "m11: SKIP section 9b: 127.0.0.1:8080 is held by another process; the fallback cannot be observed"
-else
-  kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; SINK_PID=""
-  start_sink 8080 && ok "fallback sink listening on :8080" || bad "fallback sink did not start on :8080"
-  for v in RESTACT_TOKEN RESTACT_MCP_BEARER; do
-    : >"$SINK_LOG"
-    mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" "$v=$BOB"
-    init_body="$BODY"; init_err="$MCP_ERR"
-    [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
-    held_err=$(cat "$MCP_STDERR_LOG" 2>/dev/null)
-    mcp_stop; sink_rows
-    [ "${SINK_HITS:-0}" -ge 1 ] && ok "fallback + $v: the bridge contacted the :8080 sink ($SINK_HITS request(s)); the intercept fired" || bad "fallback + $v: the :8080 sink was never contacted"
-    if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "fallback + $v: the token was sent to the built-in fallback: $(grep -i authorization "$SINK_LOG" | head -2)"
-    else ok "fallback + $v: no Authorization reaches the built-in fallback"; fi
-    if printf '%s' "$held_err" | grep -q "$v" && printf '%s' "$held_err" | grep -q 'RESTACT_URL'; then ok "fallback + $v: the stderr hint names $v and RESTACT_URL"
-    else bad "fallback + $v: no stderr hint naming $v and RESTACT_URL: $(printf '%s' "$held_err" | head -c 300)"; fi
-    if printf '%s' "$init_body" | jq -e 'type == "object" and .jsonrpc == "2.0"' >/dev/null 2>&1 && [ -z "$init_err" ]; then ok "fallback + $v: stdout carried a clean JSON-RPC initialize response (the run is anonymous, not a failure)"
-    else bad "fallback + $v: stdout is not a clean initialize response: '$(printf '%s' "$init_body" | head -c 200)' $init_err"; fi
-  done
-  # Control: the user wrote 127.0.0.1:8080 out (RESTACT_MCP_HOST_URL), so RESTACT_MCP_BEARER is sent.
-  : >"$SINK_LOG"
-  mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" RESTACT_MCP_HOST_URL="http://127.0.0.1:8080" RESTACT_MCP_BEARER="$BOB"
-  [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
-  mcp_stop; sink_rows
-  [ "${SINK_HITS:-0}" -ge 1 ] && ok "control: RESTACT_MCP_HOST_URL=:8080 reached the sink ($SINK_HITS request(s))" || bad "control: RESTACT_MCP_HOST_URL=:8080 never contacted the sink"
-  if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "control: a spelled-out :8080 host still receives RESTACT_MCP_BEARER"
-  else bad "control: RESTACT_MCP_BEARER did not reach the chosen :8080 host: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
-  # Control: --url spelled out as :8080 receives RESTACT_TOKEN.
-  : >"$SINK_LOG"
-  MCP_ARGS=(--url "http://127.0.0.1:8080")
-  mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" RESTACT_TOKEN="$BOB"
-  [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
-  mcp_stop; sink_rows
-  if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "control: --url http://127.0.0.1:8080 still receives RESTACT_TOKEN"
-  else bad "control: RESTACT_TOKEN did not reach the chosen --url :8080 host: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
-  kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; SINK_PID=""
-  start_sink && ok "sink restarted on :$SINK_PORT" || bad "sink did not restart on :$SINK_PORT"
-fi
-
 # -- 10. RESTACT_TOKEN to a context URL needs a trusted config (B2) --------------------------------
 # A group-writable config can name any URL: any token sent to it, RESTACT_TOKEN included, is refused.
 chmod 664 "$CFG"
@@ -523,4 +479,63 @@ start_listener RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" -- \
 stop_listener
 
 stop_host
+
+# -- 9b. the built-in fallback (restact#713): an environment token goes only to a host someone chose --------
+# With no --url, RESTACT_URL, context, RESTACT_MCP_HOST_URL or RESTACT_MCP_HOSTS the bridge falls back to
+# http://127.0.0.1:8080, which another local process may hold. Neither RESTACT_TOKEN nor
+# RESTACT_MCP_BEARER may be sent there; one hint line goes to stderr (never stdout, the stdio transport).
+# The fallback address is fixed, so a recording sink binds 127.0.0.1:8080 for these rows. The rows run
+# after m11's own host has stopped (a plain `make mcp-black-box` starts that host on :8080). A port held
+# by another process is a SKIP locally and a failure when CI is set. Controls: a chosen host still
+# receives each token.
+if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", 8080)) == 0 else 1)'; then
+  holder="another process"
+  [ "$RESTACT_TEST_PORT" = 8080 ] && holder="m11's own host (it did not release the port)"
+  if [ -n "${CI:-}" ]; then
+    bad "section 9b: 127.0.0.1:8080 is held by $holder; in CI the fallback must be observable"
+  else
+    echo "m11: SKIP section 9b: 127.0.0.1:8080 is held by $holder; the fallback cannot be observed"
+  fi
+else
+  MCP_ARGS=()
+  kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; SINK_PID=""
+  start_sink 8080 && ok "fallback sink listening on :8080" || bad "fallback sink did not start on :8080"
+  for v in RESTACT_TOKEN RESTACT_MCP_BEARER; do
+    : >"$SINK_LOG"
+    mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" "$v=$BOB"
+    init_body="$BODY"; init_err="$MCP_ERR"
+    [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
+    held_err=$(cat "$MCP_STDERR_LOG" 2>/dev/null)
+    mcp_stop; sink_rows
+    [ "${SINK_HITS:-0}" -ge 1 ] && ok "fallback + $v: the bridge contacted the :8080 sink ($SINK_HITS request(s)); the intercept fired" || bad "fallback + $v: the :8080 sink was never contacted"
+    if printf '%s' "$held_err" | grep -qF "$BOB"; then bad "fallback + $v: the token value leaked into stderr"
+    else ok "fallback + $v: stderr does not carry the token value"; fi
+    if printf '%s' "$held_err" | grep -q '^restact mcp: .*RESTACT_URL'; then ok "fallback + $v: the hint line starts with 'restact mcp: '"
+    else bad "fallback + $v: no 'restact mcp: ' hint line naming RESTACT_URL: $(printf '%s' "$held_err" | head -c 300)"; fi
+    if grep -qiE "authorization|$BOB" "$SINK_LOG"; then bad "fallback + $v: the token was sent to the built-in fallback: $(grep -i authorization "$SINK_LOG" | head -2)"
+    else ok "fallback + $v: no Authorization reaches the built-in fallback"; fi
+    if printf '%s' "$held_err" | grep -q "$v" && printf '%s' "$held_err" | grep -q 'RESTACT_URL'; then ok "fallback + $v: the stderr hint names $v and RESTACT_URL"
+    else bad "fallback + $v: no stderr hint naming $v and RESTACT_URL: $(printf '%s' "$held_err" | head -c 300)"; fi
+    if printf '%s' "$init_body" | jq -e 'type == "object" and .jsonrpc == "2.0"' >/dev/null 2>&1 && [ -z "$init_err" ]; then ok "fallback + $v: stdout carried a clean JSON-RPC initialize response (the run is anonymous, not a failure)"
+    else bad "fallback + $v: stdout is not a clean initialize response: '$(printf '%s' "$init_body" | head -c 200)' $init_err"; fi
+  done
+  # Control: the user wrote 127.0.0.1:8080 out (RESTACT_MCP_HOST_URL), so RESTACT_MCP_BEARER is sent.
+  : >"$SINK_LOG"
+  mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" RESTACT_MCP_HOST_URL="http://127.0.0.1:8080" RESTACT_MCP_BEARER="$BOB"
+  [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
+  mcp_stop; sink_rows
+  [ "${SINK_HITS:-0}" -ge 1 ] && ok "control: RESTACT_MCP_HOST_URL=:8080 reached the sink ($SINK_HITS request(s))" || bad "control: RESTACT_MCP_HOST_URL=:8080 never contacted the sink"
+  if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "control: a spelled-out :8080 host still receives RESTACT_MCP_BEARER"
+  else bad "control: RESTACT_MCP_BEARER did not reach the chosen :8080 host: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
+  # Control: --url spelled out as :8080 receives RESTACT_TOKEN.
+  : >"$SINK_LOG"
+  MCP_ARGS=(--url "http://127.0.0.1:8080")
+  mcp_start "${CLEAN[@]}" HOME="$HOMED" RESTACT_CONFIG="$WORK/no-such-config.toml" RESTACT_TOKEN="$BOB"
+  [ -n "${MCP_PID:-}" ] && mcp_req tools/list '{}'
+  mcp_stop; sink_rows
+  if grep -qi "^  authorization: Bearer $BOB\$" "$SINK_LOG"; then ok "control: --url http://127.0.0.1:8080 still receives RESTACT_TOKEN"
+  else bad "control: RESTACT_TOKEN did not reach the chosen --url :8080 host: $(grep -i authorization "$SINK_LOG" | head -2)"; fi
+  kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; SINK_PID=""
+fi
+
 summary
