@@ -1,6 +1,6 @@
 # Spec gaps — what the MCP bridge wants from REST:ACT
 
-Gaps in the REST:ACT standard surfaced while building restact-mcp: things the bridge needs that
+Gaps in the REST:ACT standard surfaced while building restact mcp: things the bridge needs that
 the draft doesn't specify, ambiguities, or places where MCP semantics and REST:ACT semantics
 don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
 needed, the recommended spec/host change and why, and the interim workaround the bridge uses;

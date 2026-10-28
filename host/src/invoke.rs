@@ -118,7 +118,9 @@ pub(crate) async fn invoke_op(
     required: VerbKind,
     principal: Principal,
     body: Bytes,
-    if_none_match: Option<String>,
+    // A function evaluates both headers against its output tag; an action is never
+    // handed any (the handler refuses them first).
+    pre: Preconditions,
     headers: Vec<(String, String)>,
     // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
     actor: Option<String>,
@@ -151,16 +153,40 @@ pub(crate) async fn invoke_op(
     let override_ct = reqctx.response_content_type();
     match result {
         Ok(Ok(bytes)) => {
-            // A function (GET) is safe + cacheable: emit a weak `ETag` over the
-            // output and honor `If-None-Match` with a `304` (review M-perf3).
+            // A function (GET) is safe + cacheable: emit a strong `ETag` over the
+            // output and evaluate `If-Match` / `If-None-Match` against it: `412`,
+            // `304` or `400` (review M-perf3, restact#659).
             if required == VerbKind::Function {
                 let etag = format!("\"{}\"", store::sha256_hex(&bytes));
-                if if_none_match.as_deref() == Some(etag.as_str()) {
-                    let mut r = empty_response(StatusCode::NOT_MODIFIED);
-                    if let Ok(hv) = HeaderValue::from_str(&etag) {
-                        r.headers_mut().insert(ETAG, hv);
+                match pre.evaluate_read(Some(&etag)) {
+                    Ok(()) => {}
+                    Err(crate::preconditions::ReadPrecondition::Invalid(m)) => {
+                        return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route);
                     }
-                    return r;
+                    Err(crate::preconditions::ReadPrecondition::Failed) => {
+                        return problem(
+                            StatusCode::PRECONDITION_FAILED,
+                            "precondition-failed",
+                            format!("If-Match did not match the output of /v1/{route}"),
+                            route,
+                        );
+                    }
+                    Err(crate::preconditions::ReadPrecondition::NotModified) => {
+                        let mut r = empty_response(StatusCode::NOT_MODIFIED);
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            r.headers_mut().insert(ETAG, hv);
+                        }
+                        // The same cache marking as the 200 below.
+                        r.headers_mut().insert(
+                            axum::http::header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, no-cache"),
+                        );
+                        r.headers_mut().insert(
+                            axum::http::header::VARY,
+                            HeaderValue::from_static("Authorization"),
+                        );
+                        return r;
+                    }
                 }
                 let mut resp = produced_response_with_read_set(
                     state,
@@ -247,7 +273,7 @@ pub(crate) async fn invoke_action(
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers, actor).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, Preconditions::default(), headers, actor).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
     // key): a key reused against a *different* route then re-executes instead of

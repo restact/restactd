@@ -155,6 +155,21 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are strings, so `{"a":1}` is refused with `400` and `property 'a' must be a string value`.
 
+### Recovering from `ancestor-claim`
+
+```json
+{"detail":"cannot create 'area/x': objects or verb definitions at or below it might belong to another principal, …","restact_code":"ancestor-claim",…}
+```
+
+With the ancestor-creation guard on, nobody may create an object above something another principal owns. The refusal is not retryable. The host's operator log names the first foreign object or definition that blocked it (`ancestor-claim: refused create of …`). A store written before the guard can already hold such claims.
+
+1. List them with `restactd audit ancestry` (see [Audit a store for ancestor claims](storage.md#audit-a-store-for-ancestor-claims)). It runs beside a live server and changes nothing. Run it with the server's environment and working directory, so it applies the same guard settings and finds the same bootstrap files; bootstrap state shows as `host-bootstrap` and is not counted (the host seeds example content only with `RESTACT_EXAMPLES=1`, and the audit follows the same variable).
+2. For a refused create, pick one remedy: use a different path; have the descendants' owners delete first; or have the operator create the object directly (an `RESTACT_ADMIN_REOWN` subject sends `X-Restact-Operator-Exempt: ancestor-claim`), then reown it, without `subtree`, to the intended owner.
+3. For a claimed ancestor or an orphan definition in the audit, `POST /admin/reown` the ancestor to its rightful owner. With the server stopped, or no `RESTACT_ADMIN_REOWN` subject, run `restactd reown` instead (see [Move ownership offline](storage.md#move-ownership-offline)). An orphan definition is reowned with `subtree: true`, or by reowning its anchor path, which also selects the deployments anchored there. Reown pauses the object's lifecycle hooks and withdraws runs-as-owner.
+4. If a same-level pattern pair is listed, accept the new winner (the leftmost literal) or delete one of the two verbs.
+
+A deleted root has to be re-created before its owner's descendants can be reached again. The only exemption source is `RESTACT_ADMIN_REOWN`. A writer who owns 10,000 or more objects or verb definitions at or below an absent path is always refused at that path, and the operator log says `check limit reached`; the operator creates the path, then reowns it (not `subtree`) to the writer.
+
 ### `500 verb-unlinkable` when invoking a verb
 
 ```json
@@ -177,7 +192,7 @@ A `function` verb is invoked with `GET`, an `action` with `POST`. Match the meth
 {"detail":"no runtime for source language 'text/javascript'","restact_code":"unsupported-language","status":415,…}
 ```
 
-The host started without the scripting tier because the runner component was not found. At startup you will see warnings like `could not bootstrap JS example 'hello:greet': unsupported source language: text/javascript`. Build the runner and point the host at it:
+The host started without the scripting tier because the runner component was not found. With `RESTACT_EXAMPLES=1` you will also see warnings like `could not bootstrap JS example 'hello:greet': unsupported source language: text/javascript`. Build the runner and point the host at it:
 
 ```sh
 ./scripts/build-js-runner.sh      # QuickJS runner, needs cargo-component

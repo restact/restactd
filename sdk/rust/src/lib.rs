@@ -4,12 +4,12 @@
 //! `rest-act:plugin@0.1.0` contract. Writing one by hand means a per-crate
 //! `bindings` module (cargo-component) and the raw generated `Guest` trait. This
 //! crate generates the `wit-bindgen` bindings ONCE, exposes the host capabilities
-//! as plain functions (`log`, and — under features — `compose`), and reduces a
+//! as plain functions (`log`, and, under features, `compose`, `object`, `identity` and `event`), and reduces a
 //! verb to a `Verb` impl plus one `export_verb!` line.
 //!
 //! ## World selection is by feature (keeps the capability manifest exact)
 //!
-//! A verb's world IS its deny-by-default capability manifest (ADR-0009), so the
+//! A verb's world IS its deny-by-default capability manifest, so the
 //! SDK never silently widens it. Pick the world with a Cargo feature:
 //!
 //! | features | world | reachable host capabilities |
@@ -26,13 +26,26 @@
 //! features unify across a dependency graph, so a *transitive* dependency that
 //! enabled `compose` would widen this crate's world too. That is not a security
 //! hole: the host re-derives a component's capabilities from its **actual imports**
-//! (not from any guest claim) and still grant-gates `compose`/`object`, so a
-//! widened build is accurately reported and gated — never a silent escalation
-//! (ADR-0009). Keep verb crates leaf to keep the manifest minimal.
+//! (not from any guest claim) and still grant-gates `compose`/`object`/`event`, so a
+//! widened build is accurately reported and gated, never a silent escalation.
+//! Keep verb crates leaf to keep the manifest minimal.
 //!
 //! ## Authoring a verb
 //!
+//! A verb crate is a `cdylib` that depends on `restact-sdk` and builds with plain
+//! `cargo build --release --target wasm32-wasip2`; no `cargo-component` is needed.
+//!
+//! ```toml
+//! [dependencies]
+//! restact-sdk = "0.1"                          # add features = ["compose"] etc. to widen the world
+//!
+//! [lib]
+//! crate-type = ["cdylib"]
+//! ```
+//!
 //! ```ignore
+//! // Not run as a doctest: the crate only builds for wasm32-wasip2, and rustdoc runs
+//! // doctests on the host target.
 //! use restact_sdk::{export_verb, log, ErrorExt, LogLevel, Verb, Error, Payload};
 //!
 //! struct WordCount;
@@ -45,83 +58,60 @@
 //! }
 //! export_verb!(WordCount);
 //! ```
+//!
+//! The resulting `target/wasm32-wasip2/release/<crate>.wasm` is the component you upload to a
+//! REST:ACT host (`POST /v1/modules?verb=docs:wordCount&kind=function`).
 
-/// The raw `wit-bindgen` bindings for the selected world. Generated ONCE here so
-/// downstream verb crates never touch wit-bindgen directly.
-///
-/// `generate!` is wrapped in this module deliberately: with `pub_export_macro` it
-/// emits `#[macro_export] macro_rules! __export_world_*_cabi` (which lands at the
-/// crate root) *and* a sibling `pub use __export_world_*_cabi;`. At the crate root
-/// those two collide ("defined multiple times" — the wit-bindgen 0.44 snag); inside
-/// a module the `pub use` lands at `bindings::…` while `#[macro_export]` stays at
-/// the root, so they no longer clash. The world is chosen by feature so a verb
-/// imports EXACTLY the capabilities it declares; each arm emits the same `invoke`
-/// export, so exactly one is ever compiled.
+/// The raw `wit-bindgen` bindings for the selected world, generated in `build.rs`
+/// so downstream verb crates never touch wit-bindgen directly. The world is chosen
+/// by feature so a verb imports EXACTLY the capabilities it declares.
 ///
 /// The WIT is **vendored** under `sdk/rust/wit/` (a verbatim copy of the
-/// `rest-act:plugin@0.1.0` contract) and referenced by the crate-relative `path:
-/// "wit"`, so the crate builds standalone — independent of the repo layout, and
-/// publishable. `make check-sdk-wit` guards it against drift from the canonical
-/// top-level `wit/`.
+/// `rest-act:plugin@0.1.0` contract) and read from the crate-relative `wit`
+/// directory, so the crate builds standalone, independent of the repo layout.
+/// `make check-sdk-wit` guards it against drift from the canonical top-level `wit/`.
+///
+/// The `include!` must stay inside this module: the generated code has a `#[macro_export]`
+/// macro and a sibling `pub use` of the same name, which collide (E0255) at the crate root.
 pub mod bindings {
     #![allow(clippy::all)]
+    // The WIT comments the generator copies into rustdoc carry bare URLs.
+    #![allow(rustdoc::bare_urls)]
 
-    #[cfg(not(any(feature = "compose", feature = "object")))]
-    wit_bindgen::generate!({
-        world: "plugin",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "compose", not(feature = "object")))]
-    wit_bindgen::generate!({
-        world: "plugin-compose",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
-    wit_bindgen::generate!({
-        world: "plugin-object",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
-    wit_bindgen::generate!({
-        world: "plugin-object-compose",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    // `event` implies `object` (Cargo feature), so these two worlds cover the
-    // object-event and object-compose-event combinations.
-    #[cfg(all(feature = "event", not(feature = "compose")))]
-    wit_bindgen::generate!({
-        world: "plugin-object-event",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
-
-    #[cfg(all(feature = "event", feature = "compose"))]
-    wit_bindgen::generate!({
-        world: "plugin-object-compose-event",
-        path: "wit",
-        pub_export_macro: true,
-        export_macro_name: "__export_verb_impl",
-        default_bindings_module: "restact_sdk::bindings",
-    });
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
+
+// Compile-time check that build.rs picked the world this feature set names, so a wrong
+// mapping fails the build instead of silently widening a verb's capabilities.
+const _: () = {
+    const WORLD: &str = env!("RESTACT_SDK_WORLD");
+    const fn eq(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg(not(any(feature = "compose", feature = "object")))]
+    assert!(eq(WORLD, "plugin"));
+    #[cfg(all(feature = "compose", not(feature = "object")))]
+    assert!(eq(WORLD, "plugin-compose"));
+    #[cfg(all(feature = "object", not(feature = "compose"), not(feature = "event")))]
+    assert!(eq(WORLD, "plugin-object"));
+    #[cfg(all(feature = "object", feature = "compose", not(feature = "event")))]
+    assert!(eq(WORLD, "plugin-object-compose"));
+    #[cfg(all(feature = "event", not(feature = "compose")))]
+    assert!(eq(WORLD, "plugin-object-event"));
+    #[cfg(all(feature = "event", feature = "compose"))]
+    assert!(eq(WORLD, "plugin-object-compose-event"));
+};
 
 // Surface the generated WIT types under stable, ergonomic names. The world-level
 // exported `invoke` becomes a `Guest` trait; the world-used `Payload`/
@@ -354,11 +344,6 @@ pub trait Verb {
     /// the verb's kind is declared at deploy, not in code.
     fn invoke(input: Payload) -> Result<Payload, Error>;
 }
-
-// The gated `object` data capability + the ambient `identity` capability are
-// reachable under the `object` feature via the raw `bindings` module
-// (`restact_sdk::bindings::rest_act::plugin::{object, identity}`); first-class
-// ergonomic wrappers for them are a planned follow-up (see sdk/README.md).
 
 /// Wire a [`Verb`] implementation up as the component's exported `invoke`. Call
 /// this EXACTLY once, at the crate root of a verb crate:

@@ -60,8 +60,9 @@ one.
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
   verbs build with **plain `cargo build --target wasm32-wasip2`** (the SDK carries the wit-bindgen
   export — no cargo-component); their artifacts land under `wasm32-wasip2/release/`, not the cargo-
-  component examples' `wasm32-wasip1/`. The wit-bindgen 0.44 `pub_export_macro` snag is dodged by
-  wrapping `generate!` in a `bindings` module.
+  component examples' `wasm32-wasip1/`. The bindings are generated in the
+  SDK's `build.rs` (`wit-bindgen-rust` 0.63 as a build dependency, `generate_to_out_dir`) and
+  included from `OUT_DIR`.
 - **The JavaScript tier** (ADR-0024) is *interpreted*, not compiled: the trusted QuickJS runner
   component (`examples/js-runner/`) is built once by the maintainer with `scripts/build-js-runner.sh`
   (needs `cargo-component`; the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C). A
@@ -78,7 +79,7 @@ one.
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
   global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
-  `%7Bid%7D`, else curl's glob expansion mangles it.
+  `%7Bid%7D`, else curl's glob expansion mangles it. `restact` (docs/cli.md) sends it as written.
 
 ## Build / run / test
 
@@ -88,8 +89,8 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restactd                              # make build
-RESTACT_BUILTIN_SITE=1 cargo run -p restactd          # serves :8080 (site + API) — make run
+cargo build -p restactd -p restact                   # make build; restact is the client CLI (docs/cli.md, ADR-0128)
+RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves :8080 (site + API + example content) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
@@ -110,7 +111,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/egress-test.sh        # mediated outbound call (RouteContext::mediated_call, feature mediated-egress): the D8 boot interlock's fatal cells + asymmetry, the creating-write rule, a credentialed round trip, the D7 scrub/floor planes live (origin received the value; the caller's response, stdout+stderr and every stored object did not), both backends (ADR-0094)
 ./scripts/transport-test.sh     # Host allowlist (forged Host refused, /healthz exempt), cross-origin (CSRF) refusal incl. /mcp and the identity-header case, non-loopback bind interlock; both backends (ADR-0117)
 ./scripts/body-deadline-test.sh  # total request-body deadline: a trickled body is cut with 408 (SSE-shaped GET and POST), permits return, a bodyless SSE subscribe stays exempt; both backends (restact#215)
-./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
+./scripts/plugins-e2e.sh        # `restact`, `restactd token mint` and the remaining plugin scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
@@ -206,7 +207,7 @@ features and runs against any compliant server.
   canonical source and run `make plugins-sync`. `make plugins-check` (in `make ci`) lints skills and
   fails when a canonical doc behind a distilled cheat-sheet changes (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock` after reviewing); `make plugins-e2e` drives the
-  client-plugin scripts against a live local host, plus (M5) an MCP phase that builds `restact` and
+  project's `restact` and `restactd token mint` commands, plus the plugins' `verify-discovery.sh`, preflight and installer scripts, against a live local host, plus (M5) an MCP phase that builds `restact` and
   drives `restact-client`'s bundled bridge (`plugins/restact-client/mcp/restact-bootstrap.sh mcp`) as an
   MCP client over stdio. That bootstrap script `exec`s a resolved `restact` binary (a
   `RESTACT_MCP_BOOTSTRAP_BIN` override, else a pinned-release download, else a `cargo install --git`

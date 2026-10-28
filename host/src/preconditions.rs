@@ -132,6 +132,17 @@ impl EntityTags {
     }
 }
 
+/// How a read's preconditions came out when they did not pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPrecondition {
+    /// A header failed to parse: `400 invalid-input`.
+    Invalid(String),
+    /// `If-Match` did not hold: `412`.
+    Failed,
+    /// `If-None-Match` matched: `304`.
+    NotModified,
+}
+
 /// The write preconditions of one request, parsed once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preconditions {
@@ -183,6 +194,41 @@ impl Preconditions {
     #[cfg(test)]
     pub(crate) fn create_only() -> Preconditions {
         Preconditions { if_match: None, if_none_match: Some(EntityTags::Star), invalid: None }
+    }
+
+    /// True when either header is present, whatever its value.
+    pub fn any_header(headers: &HeaderMap) -> bool {
+        headers.contains_key(axum::http::header::IF_MATCH) || headers.contains_key(axum::http::header::IF_NONE_MATCH)
+    }
+
+    /// Evaluate both headers against the representation a read just produced.
+    /// `etag` is its strong tag, or `None` when the representation has none (a
+    /// tag list then never matches; `*` still sees the representation exist).
+    /// `If-Match` is checked first (RFC 9110 13.2.2), so a failed one is `412`
+    /// even when `If-None-Match` would have answered `304`.
+    pub(crate) fn evaluate_read(&self, etag: Option<&str>) -> Result<(), ReadPrecondition> {
+        if let Some(m) = &self.invalid {
+            return Err(ReadPrecondition::Invalid(m.clone()));
+        }
+        if let Some(want) = &self.if_match {
+            let ok = match want {
+                EntityTags::Star => true,
+                tags => etag.is_some_and(|t| tags.admits_strong(t)),
+            };
+            if !ok {
+                return Err(ReadPrecondition::Failed);
+            }
+        }
+        if let Some(want) = &self.if_none_match {
+            let hit = match want {
+                EntityTags::Star => true,
+                tags => etag.is_some_and(|t| tags.matches_weak(t)),
+            };
+            if hit {
+                return Err(ReadPrecondition::NotModified);
+            }
+        }
+        Ok(())
     }
 
     /// True when `If-None-Match: *` is the only condition.

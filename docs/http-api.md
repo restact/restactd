@@ -62,6 +62,7 @@ curl -X GET 'localhost:8080/v1/text:wc?input=count%20a%20b'                   # 
 
 ```sh
 POST /v1/<obj>:<action>
+# with the demo verb seeded (RESTACT_EXAMPLES=1, or `make run`)
 curl -X POST --data-binary 'echo hello' localhost:8080/v1/demo:run
 ```
 
@@ -84,8 +85,8 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, honoring
-per-property write ACL and `final`. `GET` of an object with no stored data is `404`. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
+`GET` returns the properties the caller may read; `PUT` merges its string-valued fields (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
 
@@ -113,7 +114,7 @@ Boundaries:
     (after the usual trim), which is a no-op, so a GET-then-PUT keeps working. Any other value, or any
     other caller, is `403` and the write changes nothing; an empty or non-string `$owner` is `400`.
     There is no transfer: *grant* access with `$policy` instead (sharing lends access without moving
-    the owner), and copy an object to give someone their own. The one recovery path is the operator's
+    the owner), and copy an object to give someone their own. An operator can recover ownership with
     [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
@@ -384,8 +385,8 @@ A verb's owner is fixed. The `owner` member of a `PUT …/policy` body is read l
 | a string that differs | `403` `forbidden`; nothing in the body is applied |
 | present but not a string | `400` `invalid-input` |
 
-Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. Ownership never changes
-hands except through the operator's [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
+Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. An operator can recover
+ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
 
 **History and rollback (feature `verb-history`).** `GET …:verb/history` returns the verb's current
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
@@ -573,6 +574,21 @@ verb bound to it gets `403`. `DELETE` of a secrets-mount value takes the mount's
 is checked after the authority gates and before the backend is purged, and the purge and the reference
 removal run in the same critical section, so a refused request leaves the secret in place.
 
+Where a verb makes the write, the host has no stored tag to compare. A `PUT`, `PATCH`, `POST` or `DELETE`
+that an accessor verb serves (`:update`, `:set`, `:create`, `:delete`), and a verb-route action
+(`POST /v1/<obj>:<action>`, including `Prefer: respond-async`), is refused with `400 invalid-input` when it
+carries any `If-Match` or `If-None-Match`, well-formed or not. The verb does not run and no idempotency record
+is written. The authentication, delegation and anonymous-mutation checks answer first, so a caller they
+refuse gets their `401` or `403`. To guard such a write, put a version field in the body, or use `set-at-if`
+from a verb. A read that a verb serves evaluates both headers against the sha256 `ETag` of its output: `GET`
+on an accessor-served object (`:get`, `:list`) and `GET /v1/<obj>:<function>` answer `412` for an `If-Match`
+that does not match, `304` for an `If-None-Match` that does (a `W/` form, a list or `*`), and `400` for a
+malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj>?meta=<facet>` evaluates them
+after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
+`If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
+once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
+plane described above.
+
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
 that is not deployed is `404`, the same answer `OPTIONS` gives.
@@ -646,7 +662,7 @@ Returns a running host to its **post-bootstrap state** — equivalent to stoppin
 deleting the data dir, and starting again, without restarting. Wipes all tenant state:
 deployed verbs + blobs, object data + listing, schedules/subscriptions, event replay rings + the
 durable event log, quota tallies, the idempotency cache and operations table — then re-runs the
-same idempotent startup bootstrap. The SSE event-id counter deliberately survives, so a client
+same idempotent startup bootstrap (which seeds the example content only with `RESTACT_EXAMPLES=1`, and always registers the script runners). The SSE event-id counter deliberately survives, so a client
 reconnecting with its old `Last-Event-ID` replays exactly the post-reset events; live SSE streams
 end and `EventSource` clients auto-reconnect.
 
@@ -657,7 +673,7 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 `POST` is `401` (the anonymous-mutation rule) and a non-matching principal `403`.
 
 ```sh
-POST /admin/reset              # → 200 {"reset":true}
+POST /admin/reset              # → 200 {"reset":true}; 409 `conflict` while a checkpoint or another reset runs
 ```
 
 Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
@@ -669,7 +685,7 @@ Only delegated and path-scoped tokens are refused.
 
 Ownership is fixed, so
 nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
-roots would freeze; this route is the one recovery. It moves the verbs and objects that one subject
+roots would freeze; this route recovers them. It moves the verbs and objects that one subject
 owns, under one path, to another subject.
 
 **OFF by default.** Enable with `RESTACT_ADMIN_REOWN=<sub:…,sub:…>`: `sub:` matchers only, none of
@@ -696,7 +712,11 @@ after trimming, has leading or trailing whitespace, or contains a control charac
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
 data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
-boolean. `from: "anonymous"` is allowed. The request body is limited to about 64 KiB: a larger one is
+boolean. `from: "anonymous"` is allowed.
+
+When the server is down or the route is off, [`restactd reown`](operate/storage.md#move-ownership-offline) runs the same move offline and prints this `200` body with `--json`.
+
+The request body is limited to about 64 KiB: a larger one is
 `413` (and with the route off, `404`).
 
 What moves, and what does not:
@@ -735,7 +755,10 @@ reset: unconfigured → `404` + no `admin-checkpoint` token; anonymous under aut
 non-matching → `403`). `RESTACT_CHECKPOINT_INTERVAL_SECS=<n>` additionally runs an interval loop
 (floored at 30 s) — that alone also advertises the token. Retention:
 `RESTACT_CHECKPOINT_KEEP` newest snapshots (default 8). Snapshots survive `POST /admin/reset`.
+A checkpoint and a reset never overlap: one that finds the other running (or another checkpoint) is
+refused `409` and never queued, and an interval tick that finds the lock held is skipped. The
+checkpoint request is exempt from `RESTACT_REQUEST_TIMEOUT_MS`.
 
 ```sh
-POST /admin/checkpoint         # → 200 {"checkpoint":true,"snapshot":"checkpoint-…","durationMs":…}
+POST /admin/checkpoint         # → 200 {"checkpoint":true,"snapshot":"checkpoint-…","durationMs":…}; 409 `conflict` while a reset or another checkpoint runs
 ```

@@ -45,6 +45,11 @@ GIT_INDEX_FILE="$tmpidx" git read-tree HEAD
 OUT="$(GIT_INDEX_FILE="$tmpidx" make --no-print-directory check-old-name 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] && ok "baseline: the unmodified tree passes" || bad "baseline: the unmodified tree fails: $(printf '%s' "$OUT" | tail -3 | tr '\n' '|' | head -c 300)"
 
+# The rebrand tool's own unit self-test runs inside the gate, so it cannot drift unnoticed (restact#535).
+if make --no-print-directory -n check-old-name 2>/dev/null | grep -q 'scripts/rebrand/test_rebrand.py'; then
+  ok "check-old-name runs scripts/rebrand/test_rebrand.py"
+else bad "check-old-name does not run scripts/rebrand/test_rebrand.py (restact#535)"; fi
+
 # Forbidden: the old binary name in a shell file or a JSON file.
 fails "shell: exec of the old binary"        old-name-fixture-1.sh '#!/usr/bin/env bash
 exec restact-mcp "$@"'

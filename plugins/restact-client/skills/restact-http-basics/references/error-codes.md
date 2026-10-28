@@ -9,12 +9,12 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 
 | Status | Typical `restact_code` | Meaning | Do this |
 |---|---|---|---|
-| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb` | fix the request; don't retry as-is |
+| `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb`, an `If-Match`/`If-None-Match` on an action or an accessor-served write (`invalid-input`) | fix the request; don't retry as-is |
 | `401` | — | unauthenticated. Once ANY auth is configured, anonymous callers may not MUTATE (deploy, `:verb` writes, data-plane PUT/PATCH/DELETE) | obtain/pass a bearer token (restact-auth-tokens skill) |
 | `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch (or a subscription topic only a role/group matcher lets you read), not the owner, a wasm upload importing outside the allow-list or something the host does not provide, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
 | `403` | `delegation-bound` | the credential is bound by delegation: a sub-token or delegated token calling the grants API, the exchange or sub-token minting, or the actor of a live grant it has exchanged creating/renewing a grant or minting a sub-token; or a delegated request outside its grant (read-only grant + write) | use the subject's own ordinary credential; or widen the grant (`PATCH /v1/tokens/grants/{id}`) |
 | `403` | `forbidden` | the `Host` is not one the server serves (`RESTACT_ALLOWED_HOSTS`), or a browser cross-origin unsafe request / `/mcp` request from an unlisted origin (ADR-0117); the detail names the variable | call by a listed name; non-browser clients send no `Origin` and are unaffected |
-| `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `discover.sh`; check whose token you're using |
+| `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `restact discover`; check whose token you're using |
 | `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, POST on a plain data object, or PATCH on one without an accessor | switch method (the `Allow` header lists the valid ones); functions=GET, actions=POST |
 | `408` | — | wall-clock limit hit mid-invocation | optimize the verb or raise `?wall_ms=` (server-clamped) |
 | `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |
@@ -22,6 +22,7 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 | `412` | — | `If-Match` precondition failed (someone else wrote), or `If-None-Match: *` on an object that already exists | re-GET, re-apply, retry with the fresh ETag |
 | `413` | — | module/input/blob/object over a size cap | shrink it; blob cap and per-object caps are server-configured |
 | `415` | `unsupported-language` | the host has no runner for that source language | check `service.acceptedSourceLanguages`; a host without the JS/Python runner rejects `text/javascript`/`text/x-python` |
+| `415` | `invalid-input` | a non-empty data-plane `PUT` body, on a path no `:update` accessor serves, has no `Content-Type`, a blank or malformed one (a comma anywhere in it, or not `type/subtype`), or any `PUT` has more than one `Content-Type` line | send `application/json` (or a `+json` type) to merge properties, or the value's own media type for a binary value |
 | `422` | `invalid-source` | the uploaded JS/Python source failed the deploy-time parse | read `detail` — it names the syntax error; fix and re-upload |
 | `429` | — | fuel budget or per-tenant quota (calls/fuel/storage) exhausted | back off; quotas are cumulative per tenant |
 | `500` | `verb-unlinkable` | a stored verb no longer links against this host (an interface it imports was removed or changed); it still shows in discovery and never ran | redeploy the verb against this host, or delete it |
@@ -38,7 +39,7 @@ caller-visible by design — treat it as the debugging channel.
 
 ## Decoding quickly
 
-`scripts/invoke.sh` already prints `title`/`detail`/`restact_code` on failure.
+On a server error, `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
 Raw curl equivalent:
 
 ```sh

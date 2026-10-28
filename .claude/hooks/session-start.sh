@@ -1,8 +1,13 @@
 #!/bin/bash
 # SessionStart hook (compact|clear|resume): put the session's state back in front of it. Prints
-# the shared pointer index, then THIS session's own handoff (handoff-lib.sh), so a session never
-# resumes from another program's file or has to chase a pointer to find its own.
+# THIS session's own handoff first (handoff-lib.sh), then a short pointer to the shared index.
+# Claude Code replaces hook output over 10,000 chars with a file path and a preview of only the
+# first 2,000 chars (restact#504), so the WHOLE output is kept under 10,000: the own handoff is
+# capped (head + its "Next" section, middle trimmed at line boundaries), the index is a few
+# lines, and every line is length-bounded. The caps are constants on purpose; do not make them
+# overridable, since a larger value pushes the output past the limit.
 set -u
+export LC_ALL=C.UTF-8   # cut -c counts characters, never splitting a multi-byte sequence
 INPUT=$(cat)
 SRC=$(echo "$INPUT" | jq -r '.source // "unknown"')
 SID=$(echo "$INPUT" | jq -r '.session_id // empty')
@@ -10,20 +15,53 @@ ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 . "$(dirname "$0")/handoff-lib.sh"
 INDEX="$ROOT/.claude/HANDOFF.md"
 OWN=$(handoff_for_session "$ROOT" "$SID")
+LINE_MAX=800    # characters kept per own-handoff line; a longer line is cut and marked
+WHOLE_MAX=5800  # an own handoff up to this many characters is printed whole
+HEAD_MAX=1800   # characters of the head kept when trimming
+TAIL_MAX=4800   # characters of the Next section (or file tail) kept when trimming
+INDEX_LINES=8
+
+# budget MAX: copy whole lines from stdin while the running character count stays within MAX.
+budget() { awk -v max="$1" '{ n += length($0) + 1; if (n > max) exit; print }'; }
+
+# print_own FILE REL: the capped own-handoff body.
+print_own() {
+  local f=$1 r=$2 tmp total hend anchor start
+  tmp=$(mktemp) || return
+  sed -E "s/^(.{$LINE_MAX}).+\$/\\1 […line cut]/" "$f" > "$tmp"
+  total=$(wc -l < "$tmp")
+  if [ "$(wc -m < "$tmp")" -le "$WHOLE_MAX" ]; then cat "$tmp"; rm -f "$tmp"; return; fi
+  hend=$(budget "$HEAD_MAX" < "$tmp" | wc -l); [ "$hend" -ge 1 ] || hend=1
+  head -n "$hend" "$tmp"
+  # The real Next section: the FIRST heading or bold label; else the last bare "Next" line.
+  anchor=$(grep -niE '^(#+[[:space:]]*|\*\*)next\b' "$tmp" | head -1 | cut -d: -f1)
+  [ -n "$anchor" ] || anchor=$(grep -niE '^[#*[:space:]-]*next\b' "$tmp" | tail -1 | cut -d: -f1)
+  if [ -n "$anchor" ]; then
+    start=$anchor; [ "$start" -gt "$hend" ] || start=$((hend + 1))
+    [ "$start" -le $((hend + 1)) ] || echo "[... handoff trimmed: lines $((hend + 1))-$((start - 1)) of $total omitted; the whole file is $r ...]"
+    tail -n +"$start" "$tmp" | budget "$TAIL_MAX"
+    [ "$(tail -n +"$start" "$tmp" | wc -m)" -le "$TAIL_MAX" ] || echo "[... handoff trimmed: the rest is in $r ...]"
+  else
+    echo "[... handoff trimmed: no Next section found; last lines shown, the whole file is $r ...]"
+    tac "$tmp" | budget "$TAIL_MAX" | tac
+  fi
+  rm -f "$tmp"
+}
 
 echo "Context was reset (source: $SRC). This session: ${SID:0:8}."
-if [ -f "$INDEX" ]; then
-  echo "--- .claude/HANDOFF.md (shared index) ---"
-  cat "$INDEX"
-  echo "--- end .claude/HANDOFF.md ---"
-fi
-if [ -n "$OWN" ] && [ "$OWN" != "$INDEX" ]; then
-  echo "--- YOUR handoff: $(rel "$ROOT" "$OWN") ($(handoff_age "$OWN")s old) — resume from this ---"
-  cat "$OWN"
-  echo "--- end $(rel "$ROOT" "$OWN") ---"
-elif [ -z "$OWN" ]; then
+if [ -n "$OWN" ]; then
+  R=$(rel "$ROOT" "$OWN")
+  echo "--- YOUR handoff: $R ($(handoff_age "$OWN")s old) — resume from this ---"
+  print_own "$OWN" "$R"
+  echo "--- end $R ---"
+else
   echo "No handoff names this session. If you own a program's handoff, make one of its first 3 lines say \"session ${SID:0:8}\" so the compaction gate and this re-read find it."
 fi
+if [ -f "$INDEX" ] && [ "$OWN" != "$INDEX" ]; then
+  echo "--- .claude/HANDOFF.md (shared index; first $INDEX_LINES lines, read the file for the rest) ---"
+  head -n "$INDEX_LINES" "$INDEX" | cut -c1-160
+  echo "--- end shared index ---"
+fi
 echo "Recent commits:"
-git -C "$ROOT" log --oneline -5 2>/dev/null
+git -C "$ROOT" log --oneline -5 2>/dev/null | cut -c1-160
 exit 0

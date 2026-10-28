@@ -1,5 +1,5 @@
 //! The `restact` config and credentials files, target and token resolution, and the local
-//! checks that run before any request leaves the machine (design: oss-readiness cli.md 3.2, 3.3).
+//! checks that run before any request leaves the machine (ADR-0128 D3, D5).
 //!
 //! Two files live in one directory. `config.toml` holds the contexts (name, URL, whether
 //! plaintext HTTP is allowed). `credentials.toml` holds one token per context and must be
@@ -499,15 +499,27 @@ pub fn origin_of(url: &str) -> Option<(String, String, Option<u16>)> {
 
 /// Refuse to send a token over plain `http://` to a host that is not the local machine, unless
 /// the context sets `allow-plaintext`. Nothing is refused when there is no token to protect.
-pub fn check_plaintext(url: &str, has_token: bool, allow_plaintext: bool) -> Result<()> {
+/// `has_context` says whether the target is a stored context; an ad hoc `--url` has none to
+/// set the flag on, so its hint names the way to add one.
+pub fn check_plaintext(
+    url: &str,
+    has_token: bool,
+    allow_plaintext: bool,
+    has_context: bool,
+) -> Result<()> {
     if !has_token || allow_plaintext {
         return Ok(());
     }
     let u = parse_server_url(url)?;
     if u.scheme() == "http" && !is_loopback(&u) {
+        let host = u.host_str().unwrap_or("");
+        if has_context {
+            bail!(
+                "refusing to send a token over plain http:// to {host}; use https://, or set `allow-plaintext = true` on the context to accept the risk"
+            );
+        }
         bail!(
-            "refusing to send a token over plain http:// to {}; use https://, or set `allow-plaintext = true` on the context to accept the risk",
-            u.host_str().unwrap_or("")
+            "refusing to send a token over plain http:// to {host}; use https://, or add a context with `--allow-plaintext` to accept the risk"
         );
     }
     Ok(())

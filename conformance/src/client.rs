@@ -79,6 +79,13 @@ impl Client {
         Client { setup_skipped: self.setup_skipped.clone(), ..Client::new(self.base.clone(), None) }
     }
 
+    /// A clone of this client with its own connection pool and the same base, token and
+    /// setup state. Concurrent writers that must each open a connection of their own (a race
+    /// over a shared keep-alive connection serializes on it) take one each.
+    pub fn fresh(&self) -> Client {
+        Client { setup_skipped: self.setup_skipped.clone(), ..Client::new(self.base.clone(), self.token.clone()) }
+    }
+
     /// Send a request. `path` is either a path (`/v1/x`) or an absolute URL (for
     /// a `Location` header returned by the server).
     pub fn send(

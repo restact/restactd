@@ -23,6 +23,12 @@ export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/fixtures/docs}"
 export RESTACT_DOCS_DIR
 
+# Example content (demo verbs, JS/Python example verbs, docs objects, docs:renderHTML) is off by default
+# (restact#677); the suites assert on it, so their hosts opt in. A suite that tests the default
+# unsets it explicitly AFTER sourcing this file. An explicit RESTACT_EXAMPLES wins.
+RESTACT_EXAMPLES="${RESTACT_EXAMPLES:-1}"
+export RESTACT_EXAMPLES
+
 # test_host_listeners PORT -> PIDs listening on PORT (may be empty even if the port is held, when
 # the holder belongs to another user, e.g. a docker-proxy).
 test_host_listeners() { lsof -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }

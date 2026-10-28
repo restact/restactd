@@ -85,8 +85,8 @@ requires authentication, or creates through a runs-as-owner verb.
 
 **No operator exemption.** No quota exempts the operator today, and the ancestor-claim operator
 signal (ADR-0118) does not extend to the count. Bulk seeding raises the cap or turns it off. An
-operator's `POST /admin/reown` is never refused by the count (D2): it moves objects, it doesn't
-create them.
+operator's reown, over HTTP or `restactd reown`, is never refused by the count (D2): it moves
+objects, it doesn't create them.
 
 ### D2. The store keeps an exact count, derived from each write
 
@@ -388,4 +388,5 @@ The code settled four points the decisions left open.
 - The draft's Errors section (`quota`, 429) and its rule that a server may apply per-tenant quotas.
 - `host/src/quota.rs`, `host/src/store.rs`, `host/src/pg/store.rs`,
   `host/src/wasm_exec/ancestry.rs`, `host/src/wasm_exec/data.rs`, `host/src/wasm_exec.rs`,
-  `host/src/process_exec.rs`, `host/src/admin_reown.rs`.
+  `host/src/process_exec.rs`, `host/src/reown.rs` (`move_object_owner`, the one owner write both
+  reown doors share), `host/src/admin_reown.rs`.

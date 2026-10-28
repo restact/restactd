@@ -633,9 +633,9 @@ pub(crate) fn merge_reserved_prefixes(builder: &[String], env: Vec<String>) -> R
     Ok(out)
 }
 
-/// Is `c` a Unicode format character (general category Cf)? The table has 170 code points,
-/// matches Unicode 15.1 and 17.0 (170 code points in both); a pinned test counts them, so a change to the
-/// table is deliberate.
+/// Is `c` a Unicode format character (general category Cf)? The table matches Unicode 17.0
+/// exactly: 21 ranges, 170 code points. A pinned test counts them, so a change to the table is
+/// deliberate. The log escapers in `egress.rs` use it too.
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E

@@ -61,12 +61,12 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site
-	RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
+	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
 kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
@@ -178,6 +178,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 .PHONY: check-old-name
 check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --set bridge --check
+	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
 	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
 	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
@@ -197,6 +198,18 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 	  diff -u "$$p" "sdk/rust/wit/$$f" || { echo "ERROR: sdk/rust/wit/$$f drifted from (or is missing vs) wit/$$f — re-copy it"; exit 1; }; \
 	done
 	@echo "restact-sdk vendored WIT matches the canonical wit/ ($$(ls wit/*.wit | wc -l | tr -d ' ') files)"
+
+.PHONY: sdk-abi-check
+sdk-abi-check: ## Diff every SDK and cargo-component example's built component imports/exports against sdk/rust/abi-golden/ (needs wasm-tools, cargo-component; not in CI; restact#233)
+	./scripts/sdk-abi-check.sh
+
+.PHONY: sdk-package-check
+sdk-package-check: ## cargo publish --dry-run on sdk/rust, then build word-count-sdk and summarize-sdk against the unpacked package (restact#497)
+	./scripts/sdk-package-check.sh
+
+.PHONY: sdk-doc
+sdk-doc: ## cargo doc for restact-sdk on wasm32-wasip2 with every feature, warnings are errors (what docs.rs builds; restact#497)
+	RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --target wasm32-wasip2 --manifest-path $(SDK_MANIFEST)
 
 .PHONY: check-wit-contract
 check-wit-contract: ## Fail on any wit/ declaration change (the gate checks declarations; comment edits pass it but still need Chris's approval); re-bless only a declaration change Chris approved with scripts/check-wit-contract.sh --update (restact#374)
@@ -218,6 +231,10 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
+.PHONY: release-yml-version-test
+release-yml-version-test: ## Static check that release.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#638)
+	bash scripts/ci/test-release-yml-version.sh
+
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
 	bash scripts/ci/test-bootstrap.sh
@@ -228,7 +245,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -241,7 +258,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -255,6 +272,14 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 .PHONY: cli-test
 cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
 	./scripts/cli-test.sh
+
+.PHONY: check-env-namespaces
+check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_* (restact#589)
+	python3 scripts/check-env-namespaces.py
+
+.PHONY: check-env-namespaces-selftest
+check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
+	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-cli-buildinfo
 check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
@@ -367,7 +392,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/auth-test.sh
 	./scripts/oidc-test.sh
 	./scripts/object-binding-test.sh
-	./scripts/accessor-test.sh
+	RESTACT_REQUIRE_JS=1 ./scripts/accessor-test.sh
 	./scripts/policy-inheritance-test.sh
 	./scripts/governed-creation-test.sh
 	./scripts/source-validate-test.sh
@@ -422,7 +447,7 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python
 	./plugins/tools/lint-skills.sh
 
 .PHONY: plugins-e2e
-plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
+plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
@@ -469,11 +494,11 @@ docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-00
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
 docker-run-d: ## Run the image detached, with the built-in site
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

@@ -2,6 +2,27 @@
 //! (see cli/CLAUDE.md "Configuration surface"). No server-side config lives here: host knobs
 //! keep their `RESTACT_*` names and live in the host, not in `restact mcp`.
 
+/// Parse a boolean switch the way the host parses `RESTACT_PG_ALLOW_PLAINTEXT`
+/// (`host/src/lib.rs` `parse_switch`): `1/true/on/yes` and `0/false/off/no`, anything else an
+/// error that names the variable and never the value.
+pub(crate) fn parse_switch(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(format!("{key} is not a boolean; use 1/true/on/yes or 0/false/off/no")),
+    }
+}
+
+/// Parse an acknowledgement switch: only `1` or `true` (any case, trimmed) turns it on. Every other
+/// value, an empty one included, is an error that names the variable and never the value. Unset is
+/// the caller's `false`.
+pub(crate) fn parse_ack(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        _ => Err(format!("{key} is not an acknowledgement; use 1 or true, or leave it unset")),
+    }
+}
+
 /// The host URL and bearer of the selected `restact` context (or `--url`), used only when
 /// neither `RESTACT_MCP_HOSTS` nor `RESTACT_MCP_HOST_URL` is set. `bearer` is the token the
 /// target is entitled to (a context's own stored token, or `RESTACT_TOKEN`); `RESTACT_MCP_BEARER`,
@@ -36,18 +57,36 @@ pub struct HostConfig {
     // JSON vs. YAML, schema extraction) all happens in `openapi.rs`; this field is
     // just the resolved string.
     pub openapi: Option<String>,
+    /// The variable `openapi` was read from (`RESTACT_MCP_OPENAPI`, or
+    /// `RESTACT_MCP_OPENAPI_<NAME>` in multi-host mode), for messages that name it.
+    pub openapi_var: String,
+}
+
+/// The variable that names the bridge's target explicitly, if one does: a non-blank
+/// `RESTACT_MCP_HOSTS` first, else `RESTACT_MCP_HOST_URL`. Without either the target comes from the
+/// selected context.
+pub fn explicit_target_var(get: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    if get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty()) {
+        Some("RESTACT_MCP_HOSTS")
+    } else if get("RESTACT_MCP_HOST_URL").is_some() {
+        Some("RESTACT_MCP_HOST_URL")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// True when `RESTACT_MCP_HOSTS` or `RESTACT_MCP_HOST_URL` named the target, so `hosts` came
+    /// from the environment and not from the selected context (see [`explicit_target_var`]).
+    pub explicit_target: bool,
     pub hosts: Vec<HostConfig>,
     pub bearer: Option<String>,
     pub allow_deploy: bool,
     // M7: gates the two data-plane WRITE built-in tools (`put_object`/`delete_object`)
     // out of the catalog when `false` — `list_objects`/`get_object` (reads) are never
-    // gated by this flag. Parsed exactly like `allow_deploy` (permissive boolean:
-    // "false"/"0" disables, anything else — including unset — leaves the default
-    // (allowed) in place); independent knob, so an operator can disable deploy without
+    // gated by this flag. Parsed exactly like `allow_deploy` (strict boolean, default
+    // allowed); independent knob, so an operator can disable deploy without
     // disabling data writes or vice versa.
     pub allow_data_writes: bool,
     // MCP's `resources/list` request carries no page-size parameter (only an opaque
@@ -66,7 +105,7 @@ pub struct Config {
     // still "multi-host mode" per the M4 brief, even though there's only one host.
     pub multi_host: bool,
     // M9 (DESIGN.md D22): the opt-in flags. Unlike `allow_deploy`/`allow_data_writes`
-    // (default ON), these are default OFF: only `1`/`true` (case-insensitive) open them.
+    // (default ON), these are default OFF: only a true spelling (`1/true/on/yes`) opens them.
     // `allow_verb_admin` gates `set_verb_policy`/`set_verb_props` and `deploy_verb`'s
     // `runs_as`/`invoker`/`exec` arguments; `allow_registrations` gates
     // `create_schedule`/`create_subscription`/`delete_registration`.
@@ -93,7 +132,7 @@ pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
-/// The `RESTACT_MCP_LISTEN` acknowledgement variable (a presence flag).
+/// The `RESTACT_MCP_LISTEN` acknowledgement variable (a strict switch: `1` or `true`).
 pub const ALLOW_NONLOOPBACK_VAR: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
@@ -124,17 +163,16 @@ impl Config {
         default: Option<ContextDefault>,
     ) -> anyhow::Result<Config> {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
-        let explicit_target = get("RESTACT_MCP_HOST_URL").is_some()
-            || get("RESTACT_MCP_HOSTS").is_some_and(|raw| !raw.trim().is_empty());
+        let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
         let bearer = get("RESTACT_MCP_BEARER")
             .or_else(|| default.as_ref().and_then(|d| d.bearer.clone()));
 
-        let (hosts, multi_host) = match get("RESTACT_MCP_HOSTS") {
+        let (hosts, multi_host) = match (explicit_target_var(get), get("RESTACT_MCP_HOSTS")) {
             // `RESTACT_MCP_HOSTS` REPLACES `RESTACT_MCP_HOST_URL` entirely when set to a
             // non-empty value — single-host configs (the common case) never even look
             // at this branch, so their behavior can't drift from M0–M3.
-            Some(raw) if !raw.trim().is_empty() => (parse_hosts(&raw, get, &bearer)?, true),
+            (Some("RESTACT_MCP_HOSTS"), Some(raw)) => (parse_hosts(&raw, get, &bearer)?, true),
             _ => {
                 let url = get("RESTACT_MCP_HOST_URL")
                     .or_else(|| default.map(|d| d.url))
@@ -145,32 +183,27 @@ impl Config {
                         url,
                         bearer: bearer.clone(),
                         openapi: get("RESTACT_MCP_OPENAPI"),
+                        openapi_var: "RESTACT_MCP_OPENAPI".to_string(),
                     }],
                     false,
                 )
             }
         };
 
-        // Only "false"/"0" (case-insensitive) turn deploy off; anything else — including
-        // unset, "true", "TRUE", or garbage — leaves the default (allowed) in place. This
-        // matches the host's own boolean-env convention (permissive parse, not strict).
-        let allow_deploy = match get("RESTACT_MCP_ALLOW_DEPLOY") {
-            None => true,
-            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
+        // The four ALLOW_* switches parse strictly (`1/true/on/yes`, `0/false/off/no`, any case):
+        // any other value, an empty one included, is a configuration error naming the variable.
+        // Unset keeps the default (deploy and data writes allowed; verb admin and registrations
+        // closed). An empty value is never read as a default: it would leave a write gate open.
+        let switch = |key: &str, default: bool| -> anyhow::Result<bool> {
+            match get(key) {
+                None => Ok(default),
+                Some(raw) => parse_switch(key, &raw).map_err(anyhow::Error::msg),
+            }
         };
-        // M7: same permissive-boolean parse as `allow_deploy` above, on its own
-        // independent env var.
-        let allow_data_writes = match get("RESTACT_MCP_ALLOW_DATA_WRITES") {
-            None => true,
-            Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
-        };
-        // M9: default-OFF opt-in flags — only "1"/"true" open them.
-        let opt_in = |key: &str| {
-            get(key)
-                .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        };
-        let allow_verb_admin = opt_in("RESTACT_MCP_ALLOW_VERB_ADMIN");
-        let allow_registrations = opt_in("RESTACT_MCP_ALLOW_REGISTRATIONS");
+        let allow_deploy = switch("RESTACT_MCP_ALLOW_DEPLOY", true)?;
+        let allow_data_writes = switch("RESTACT_MCP_ALLOW_DATA_WRITES", true)?;
+        let allow_verb_admin = switch("RESTACT_MCP_ALLOW_VERB_ADMIN", false)?;
+        let allow_registrations = switch("RESTACT_MCP_ALLOW_REGISTRATIONS", false)?;
         let file_root = get("RESTACT_MCP_FILE_ROOT")
             .filter(|raw| !raw.trim().is_empty())
             .map(std::path::PathBuf::from);
@@ -220,21 +253,26 @@ impl Config {
                 Some(size)
             }
         };
+        // Parsed whether or not the listen address needs it, like the other `ALLOW_*` switches.
+        let allow_nonloopback = match get(ALLOW_NONLOOPBACK_VAR) {
+            None => false,
+            Some(raw) => parse_ack(ALLOW_NONLOOPBACK_VAR, &raw).map_err(anyhow::Error::msg)?,
+        };
         let listen = match get("RESTACT_MCP_LISTEN") {
             None => None,
             Some(raw) if raw.trim().is_empty() => None,
             Some(raw) => {
                 let addr: std::net::SocketAddr = raw.parse().map_err(|_| {
                     anyhow::anyhow!(
-                        "RESTACT_MCP_LISTEN must be a host:port socket address, got '{raw}'"
+                        "RESTACT_MCP_LISTEN must be a host:port socket address"
                     )
                 })?;
-                if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
+                if !is_loopback(&addr) && !allow_nonloopback {
                     anyhow::bail!(
                         "RESTACT_MCP_LISTEN '{raw}' is off loopback: the bridge has no \
                          authentication of its own, so RESTACT_MCP_BEARER becomes the identity \
                          of anyone who can reach the port; set {ALLOW_NONLOOPBACK_VAR} \
-                         (any value) to acknowledge serving beyond this machine"
+                         to 1 or true to acknowledge serving beyond this machine"
                     );
                 }
                 Some(addr)
@@ -242,6 +280,7 @@ impl Config {
         };
 
         Ok(Config {
+            explicit_target,
             hosts,
             bearer,
             allow_deploy,
@@ -270,29 +309,36 @@ fn parse_hosts(
     let mut hosts = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
 
-    for entry in raw.split(',') {
+    for (index, entry) in raw.split(',').enumerate() {
+        // An entry is named by position, and by its name only once the name passed the rule:
+        // the raw text may hold a credential (`https://user:pw@host`).
+        let position = index + 1;
         let entry = entry.trim();
-        let (name, url) = entry.split_once('=').ok_or_else(|| {
-            anyhow::anyhow!("RESTACT_MCP_HOSTS entry '{entry}' must be in 'name=url' form")
-        })?;
+        let Some((name, url)) = entry.split_once('=') else {
+            anyhow::bail!("RESTACT_MCP_HOSTS entry {position} must be in 'name=url' form");
+        };
         let name = name.trim();
         let url = url.trim();
 
         if name.is_empty() {
-            anyhow::bail!("RESTACT_MCP_HOSTS entry '{entry}' has an empty host name");
+            anyhow::bail!("RESTACT_MCP_HOSTS entry {position} has an empty host name");
         }
         if !is_valid_host_name(name) {
-            anyhow::bail!("RESTACT_MCP_HOSTS host name '{name}' must match ^[a-zA-Z0-9_-]{{1,32}}$");
+            anyhow::bail!(
+                "RESTACT_MCP_HOSTS entry {position} has an invalid host name; it must match ^[a-zA-Z0-9_-]{{1,32}}$"
+            );
         }
         if url.is_empty() {
-            anyhow::bail!("RESTACT_MCP_HOSTS host '{name}' has an empty url");
+            anyhow::bail!("RESTACT_MCP_HOSTS host '{name}' (entry {position}) has an empty url");
         }
         // Case-insensitive: names feed `RESTACT_MCP_BEARER_<NAME>` via `to_ascii_uppercase`
         // below, so "alpha" and "Alpha" would silently share one `RESTACT_MCP_BEARER_ALPHA`
         // override — a clash worth failing startup over even though the two names are
         // technically distinct strings.
         if !seen_names.insert(name.to_ascii_lowercase()) {
-            anyhow::bail!("RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'");
+            anyhow::bail!(
+                "RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'"
+            );
         }
 
         let bearer_key = format!("RESTACT_MCP_BEARER_{}", name.to_ascii_uppercase());
@@ -306,6 +352,7 @@ fn parse_hosts(
             url: url.to_string(),
             bearer,
             openapi,
+            openapi_var: openapi_key,
         });
     }
 
@@ -439,6 +486,64 @@ mod tests {
     fn allow_deploy_uppercase_true_stays_true() {
         let config = Config::from_vars(&vars(&[("RESTACT_MCP_ALLOW_DEPLOY", "TRUE")])).unwrap();
         assert!(config.allow_deploy);
+    }
+
+    // --- the four ALLOW_* switches parse strictly (restact#650) -------------------------
+
+    const SWITCHES: [&str; 4] = [
+        "RESTACT_MCP_ALLOW_DEPLOY",
+        "RESTACT_MCP_ALLOW_DATA_WRITES",
+        "RESTACT_MCP_ALLOW_VERB_ADMIN",
+        "RESTACT_MCP_ALLOW_REGISTRATIONS",
+    ];
+
+    fn switch_value(cfg: &Config, key: &str) -> bool {
+        match key {
+            "RESTACT_MCP_ALLOW_DEPLOY" => cfg.allow_deploy,
+            "RESTACT_MCP_ALLOW_DATA_WRITES" => cfg.allow_data_writes,
+            "RESTACT_MCP_ALLOW_VERB_ADMIN" => cfg.allow_verb_admin,
+            _ => cfg.allow_registrations,
+        }
+    }
+
+    #[test]
+    fn every_switch_accepts_the_full_boolean_spellings() {
+        for key in SWITCHES {
+            for raw in ["1", "true", "on", "yes", "YES", " On "] {
+                let cfg = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())])).unwrap();
+                assert!(switch_value(&cfg, key), "{key}={raw:?} must be on");
+            }
+            for raw in ["0", "false", "off", "no", "NO", " Off "] {
+                let cfg = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())])).unwrap();
+                assert!(!switch_value(&cfg, key), "{key}={raw:?} must be off");
+            }
+        }
+    }
+
+    #[test]
+    fn every_switch_refuses_an_empty_value() {
+        for key in SWITCHES {
+            for raw in ["", "  "] {
+                let err = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())]))
+                    .expect_err("an empty switch value must be a configuration error");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(key), "message must name {key} for {raw:?}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_switch_rejects_other_values_naming_the_variable_not_the_value() {
+        for key in SWITCHES {
+            for raw in ["maybe", "2", "enabled", "ja"] {
+                let err = Config::from_vars(&vars_owned(vec![(key.into(), raw.into())]))
+                    .expect_err("an unrecognised switch value must be a configuration error");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(key), "message must name {key}: {msg}");
+                assert!(msg.contains("1/true/on/yes"), "message must list the spellings: {msg}");
+                assert!(!msg.contains(raw), "message must not echo the value {raw:?}: {msg}");
+            }
+        }
     }
 
     // --- M7: RESTACT_MCP_ALLOW_DATA_WRITES ----------------------------------------------
@@ -663,8 +768,8 @@ mod tests {
     //
     // Hardening item 1 (Chris, 2026-09-23). Loopback = 127.0.0.0/8 and ::1, decided by
     // PARSING the address (never a "localhost" string match). Everything else refuses
-    // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
-    // `STACKUMI_ALLOW_NONLOOPBACK`). The `warning:` line on boot is pinned at process
+    // unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1` or `true` (a strict switch; any other value
+    // is a configuration error). The `warning:` line on boot is pinned at process
     // level in `cli/tests/mcp_listen_guard.rs`.
 
     const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
@@ -699,6 +804,48 @@ mod tests {
                 "{addr}: refusal must name the ack var: {msg}"
             );
         }
+    }
+
+    fn listen_with_ack(addr: &str, value: &str) -> anyhow::Result<Option<std::net::SocketAddr>> {
+        Config::from_vars(&vars_owned(vec![
+            ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
+            (ACK.to_string(), value.to_string()),
+        ]))
+        .map(|c| c.listen)
+    }
+
+    // restact#640: the acknowledgement is a strict switch, `1` or `true` (any case, trimmed).
+    #[test]
+    fn nonloopback_ack_accepts_only_one_or_true() {
+        for value in ["1", "true", "TRUE", "True", " true ", " 1 "] {
+            assert!(listen_with_ack("0.0.0.0:9310", value).is_ok(), "{value:?} must open it");
+        }
+    }
+
+    #[test]
+    fn nonloopback_ack_refuses_every_other_value_naming_the_variable() {
+        for value in ["", "  ", "0", "false", "no", "yes", "on", "off", "garbage", "2"] {
+            let err = listen_with_ack("0.0.0.0:9310", value)
+                .expect_err(&format!("{value:?} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains(ACK), "{value:?}: {msg}");
+            assert!(msg.contains("1") && msg.contains("true"), "{value:?}: {msg}");
+            assert!(!msg.contains("garbage"), "never echo the value: {msg}");
+        }
+    }
+
+    #[test]
+    fn nonloopback_ack_bad_value_is_refused_on_loopback_too() {
+        // Like every other `RESTACT_MCP_ALLOW_*` switch, a bad value is a configuration error
+        // whether or not its gate is in play.
+        for value in ["", "0", "false", "yes", "garbage"] {
+            assert!(listen_with_ack("127.0.0.1:9310", value).is_err(), "{value:?}");
+            assert!(
+                Config::from_vars(&vars_owned(vec![(ACK.to_string(), value.to_string())])).is_err(),
+                "{value:?} with no listen"
+            );
+        }
+        assert!(listen_with_ack("127.0.0.1:9310", "1").is_ok());
     }
 
     #[test]
@@ -814,7 +961,7 @@ mod tests {
     // --- M9: opt-in flags, file root, request timeout (DESIGN.md D22) ------------------
     //
     // Unlike `allow_deploy`/`allow_data_writes` (default ON), every M9 gate is OPT-IN:
-    // unset means closed. Only `1`/`true` (case-insensitive) open a boolean flag.
+    // unset means closed. Only a true spelling opens a boolean flag.
 
     #[test]
     fn m9_flags_are_closed_when_unset() {
@@ -826,8 +973,8 @@ mod tests {
     }
 
     #[test]
-    fn m9_flags_stay_closed_for_zero_false_and_empty() {
-        for raw in ["0", "false", "FALSE", ""] {
+    fn m9_flags_stay_closed_for_false_spellings() {
+        for raw in ["0", "false", "FALSE", "off", "no"] {
             let config = Config::from_vars(&vars_owned(vec![
                 ("RESTACT_MCP_ALLOW_VERB_ADMIN".into(), raw.into()),
                 ("RESTACT_MCP_ALLOW_REGISTRATIONS".into(), raw.into()),

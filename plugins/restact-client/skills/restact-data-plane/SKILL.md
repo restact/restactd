@@ -35,15 +35,15 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 ## The four operations
 
 ```sh
-curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"title":"Hello"}' "$BASE/v1/docs/page"   # write (MERGES fields)
-curl -gsS "$BASE/v1/docs/page"                             # read (404 if no data)
-curl -gsS "$BASE/v1"                                       # list readable objects
-curl -gsS -X DELETE "$BASE/v1/docs/page"                   # delete (policy-gated)
+echo '{"title":"Hello"}' | restact put docs/page --content-type application/json  # write (MERGES fields)
+restact get docs/page                                      # read (404 if no data)
+restact ls objects                                         # list readable objects
+restact rm docs/page --yes                                 # delete (policy-gated)
 ```
 
-Add `-H "Authorization: Bearer $TOKEN"` on servers with auth — anonymous
-writes are `401` once auth is configured.
+The raw requests are `PUT`, `GET`, `GET /v1` and `DELETE` on `$BASE/v1/docs/page`
+(`curl -g`, with `-H "Authorization: Bearer $TOKEN"` on servers with auth).
+Anonymous writes are `401` once auth is configured.
 
 ## Rules that bite (full semantics: references/objects.md)
 
@@ -56,7 +56,7 @@ writes are `401` once auth is configured.
   `$`/`@`-prefixed is reserved (`400`). A `$policy` dimension write REPLACES
   its matcher list — include `owner` again on purpose.
 - **`$owner` is fixed.** No write changes it: only the owner may send it, and
-  only restating the current owner works (a no-op); anything else is `403`. Only an
+  only restating the current owner works (a no-op); anything else is `403`. An
   operator can recover it, via `POST /admin/reown` (feature `admin-reown`, `RESTACT_ADMIN_REOWN`).
   Share with `$policy` instead. (Recovering a departed owner's objects is an
   operator act, not something an agent does.)
@@ -68,7 +68,7 @@ writes are `401` once auth is configured.
 ## Binary values
 
 `PUT` with a non-JSON `Content-Type` stores raw bytes (avatar, media); `GET`
-serves them back byte-identical with the stored type and a content-hash ETag.
+serves them back byte-identical with the stored type and a content-hash ETag. On a path no `:update` accessor serves, a non-empty body with no, a blank, or a malformed `Content-Type` (a comma anywhere in it, or not `type/subtype`) is `415` and writes nothing; more than one `Content-Type` line is refused whatever the body.
 Server-capped size (`413`); HTML/SVG downloads instead of rendering
 (anti-XSS). Details: `references/objects.md`.
 
@@ -84,7 +84,8 @@ list may just mean *your token* can't read anything. Details + SSE:
 ## Live updates (SSE)
 
 ```sh
-curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"
+restact events tail rooms/lobby          # reconnects with Last-Event-ID
+curl -N -gsS -H 'Accept: text/event-stream' "$BASE/v1/rooms/lobby"   # raw
 ```
 
 Monotonic event ids; resume with `Last-Event-ID`; browser clients must be

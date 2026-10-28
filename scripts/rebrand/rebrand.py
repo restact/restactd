@@ -54,12 +54,15 @@ def bucket(path, line):
         return "comment"
     return f"risky:{ext}"
 
+# Parsed diffs must not depend on the user's diff.* config (prefixes, external, textconv, hunk context) (restact#535).
+DIFF_FLAGS = ("--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--inter-hunk-context=0")
+
 def git(root, *args, check=True):
     return subprocess.run(["git", "-C", root, *args], check=check, capture_output=True, text=True).stdout
 
 def changed_lines(root):
     path, n = None, 0
-    for l in git(root, "diff", "HEAD", "-U0", "--no-color").splitlines():
+    for l in git(root, "diff", "HEAD", *DIFF_FLAGS, "-U0", "--no-color").splitlines():
         if l.startswith("+++ "):
             path = l[6:] if l.startswith("+++ b/") else None
         elif l.startswith("@@"):
@@ -69,7 +72,7 @@ def changed_lines(root):
             n += 1
 
 def census(root):
-    out = git(root, "diff", "HEAD", "--no-color", "--word-diff=porcelain",
+    out = git(root, "diff", "HEAD", *DIFF_FLAGS, "--no-color", "--word-diff=porcelain",
               "--word-diff-regex=[A-Za-z0-9_:/-]+|[^[:space:]]")
     c = {}
     for l in out.splitlines():

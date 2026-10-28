@@ -2,7 +2,7 @@
 //! runs the real `restactd` binary, as a server (the `support/bound_port.rs` way,
 //! `RESTACT_BIND=127.0.0.1:0`, port read off the boot line) or as the one-shot command.
 //!
-//! Cases are numbered as in the design's 4.12 (`.superpowers/sdd/oss-readiness/designs/cli.md`):
+//! Cases 9 to 17 continue data_dir_lock_508.rs's 1 to 8:
 //! 9 offline round trip, 10 live checkpoint, 11 restore against a running host, 12 corrupt
 //! snapshots, 13 usage refusals, 14 interrupted restore, 15 PostgreSQL. Case 16 (store.rs unit
 //! tests) is `src/store_checkpoint_tests.rs`; case 17 (print allowlist) is
@@ -334,6 +334,12 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
     boot_as(dir, env, None)
 }
 
+/// `env` (the leg's executor setting) plus the JWT secret, so a restored directory is booted under
+/// the leg's own isolation.
+fn with_jwt<'a>(env: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    env.iter().copied().chain([("RESTACT_JWT_SECRET", SECRET)]).collect()
+}
+
 fn boot_as(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Host {
     match spawn(dir, env, token) {
         Outcome::Booted(h) => h,
@@ -470,7 +476,7 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     let changed_page_key;
     {
         let tok = mint("alice");
-        let h = boot_as(d.path(), &[("RESTACT_JWT_SECRET", SECRET)], Some(tok));
+        let h = boot_as(d.path(), &with_jwt(env), Some(tok));
         assert_eq!(h.put_json("/v1/things/a", r#"{"v":"new"}"#) / 100, 2);
         assert_eq!(h.put_json("/v1/extra/1", r#"{"o":"1"}"#) / 100, 2);
         assert_eq!(h.deploy_js("extra/1:hello", JS_TICK), 201);
@@ -510,7 +516,7 @@ fn offline_round_trip(env: &[(&str, &str)]) {
     // Boot the restored directory under this executor.
     {
         let tok = mint("alice");
-        let h = boot_as(d.path(), &[("RESTACT_JWT_SECRET", SECRET)], Some(tok));
+        let h = boot_as(d.path(), &with_jwt(env), Some(tok));
         let (c, b) = h.call("GET", "/v1/tally:wordCount", "text/plain", b"the quick brown fox jumps");
         assert_eq!((c, b.as_str()), (200, "5"), "the Wasm verb invokes after restore");
         let (c, b) = h.call("POST", "/v1/ctr/1:bump", "text/plain", b"x");
@@ -549,7 +555,7 @@ fn offline_round_trip(env: &[(&str, &str)]) {
         assert_eq!(key(&before_restore), key(&after_undo), "artifact {a} is back to the pre-restore state");
     }
     let tok = mint("alice");
-    let h = boot_as(d.path(), &[("RESTACT_JWT_SECRET", SECRET)], Some(tok));
+    let h = boot_as(d.path(), &with_jwt(env), Some(tok));
     let (c, b) = h.get("/v1/things/a");
     assert!(c == 200 && b.contains("new"), "undo brought the changed object back: {b}");
     assert_eq!(h.call("POST", "/v1/extra/1:hello", "text/plain", b"x").0, 200, "and the extra verb");

@@ -3,7 +3,7 @@
 //! The pure address classification is unit-tested in `src/config.rs`; this file pins
 //! what an operator actually sees: refusal at boot (non-zero exit, names the
 //! acknowledgement variable, never starts serving), silence on loopback, and exactly
-//! one `warning:` line on stderr when the acknowledgement is set.
+//! one `restact mcp: warning:` line on stderr when the acknowledgement is set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,6 +23,10 @@ struct Run {
 }
 
 fn run(listen: &str, ack: bool) -> Run {
+    run_with(listen, ack.then_some("1"))
+}
+
+fn run_with(listen: &str, ack: Option<&str>) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact"));
     cmd.arg("mcp");
     cmd.env_clear()
@@ -34,10 +38,10 @@ fn run(listen: &str, ack: bool) -> Run {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if ack {
-        cmd.env(ACK, "1");
+    if let Some(value) = ack {
+        cmd.env(ACK, value);
     }
-    let mut child = cmd.spawn().expect("spawn restact-mcp");
+    let mut child = cmd.spawn().expect("spawn restact mcp");
     let stderr = child.stderr.take().expect("stderr piped");
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -75,7 +79,7 @@ fn run(listen: &str, ack: bool) -> Run {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "restact-mcp neither served nor exited: {lines:?}"
+                    "restact mcp neither served nor exited: {lines:?}"
                 );
             }
         }
@@ -90,7 +94,7 @@ fn run(listen: &str, ack: bool) -> Run {
 fn warnings(run: &Run) -> Vec<&String> {
     run.lines
         .iter()
-        .filter(|l| l.starts_with("warning:"))
+        .filter(|l| l.starts_with("restact mcp: warning:"))
         .collect()
 }
 
@@ -124,7 +128,7 @@ fn non_loopback_listen_with_ack_boots_with_exactly_one_warning_line() {
     assert_eq!(
         w.len(),
         1,
-        "exactly one `warning:` line expected: {:?}",
+        "exactly one `restact mcp: warning:` line expected: {:?}",
         r.lines
     );
     assert!(
@@ -157,4 +161,40 @@ fn loopback_listen_with_ack_set_stays_silent() {
     let r = run("127.0.0.1:0", true);
     assert_eq!(r.exited, None, "{:?}", r.lines);
     assert!(warnings(&r).is_empty(), "{:?}", r.lines);
+}
+
+#[test]
+fn ack_true_boots_with_the_warning() {
+    let r = run_with("0.0.0.0:0", Some("true"));
+    assert_eq!(r.exited, None, "{:?}", r.lines);
+    assert_eq!(warnings(&r).len(), 1, "{:?}", r.lines);
+}
+
+#[test]
+fn ack_with_any_other_value_exits_2_naming_the_variable() {
+    for listen in ["0.0.0.0:0", "127.0.0.1:0"] {
+        for value in ["", "0", "false", "yes", "garbage"] {
+            let r = run_with(listen, Some(value));
+            assert_eq!(r.exited, Some(false), "{listen} {value:?}: {:?}", r.lines);
+            let all = r.lines.join("\n");
+            assert!(all.contains(ACK), "{listen} {value:?}: {all}");
+            assert!(all.contains("1") && all.contains("true"), "{all}");
+            assert!(!all.contains(SERVING), "{listen} {value:?}: {all}");
+        }
+    }
+}
+
+#[test]
+fn ack_bad_value_exit_code_is_2() {
+    let out = Command::new(env!("CARGO_BIN_EXE_restact"))
+        .arg("mcp")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("RESTACT_MCP_HOST_URL", "http://127.0.0.1:1")
+        .env("RESTACT_MCP_LISTEN", "0.0.0.0:0")
+        .env(ACK, "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
 }

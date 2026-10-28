@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-# The `restact` client CLI skeleton (restact#486, design: oss-readiness cli.md section 3, task T6).
+# The `restact` client CLI skeleton (restact#486, ADR-0128 and docs/cli.md).
 #
 # Black-box. Starts its own restactd per executor backend (in-process, then RESTACT_ISOLATION=process)
 # with HS256 auth on and strict object binding, and a small hostile-server fixture (Python

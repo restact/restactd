@@ -111,6 +111,7 @@ fi
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/summarize && cargo component build --release >/dev/null 2>&1 ) || { echo "summarize build failed"; exit 2; }
 ( cd examples/obj-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "obj-probe build failed"; exit 2; }
+( cd examples/obj-probe-sdk && cargo build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "obj-probe-sdk build failed"; exit 2; }
 ( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || { echo "render-html build failed"; exit 2; }
 ( cd examples/render-pdf && cargo component build --release >/dev/null 2>&1 ) || { echo "render-pdf build failed"; exit 2; }
@@ -287,6 +288,14 @@ check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary
 check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
 check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
 check_code "non-reader refused on the next call (live)" 401 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
+
+say "Data plane: a non-empty write with no Content-Type is refused (restact#660)"
+# '-H "Content-Type:"' removes the header curl would add for -d, so the body goes out unlabelled.
+check_code "unlabelled JSON PUT -> 415" 415 -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_body "unlabelled PUT is an invalid-input problem" "invalid-input" -X PUT -H 'Content-Type:' --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
+check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
+check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
 
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
@@ -710,6 +719,23 @@ check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
+
+say "restact-sdk object + event worlds (obj-probe-sdk: plugin-object-event; ADR-0036, restact#233)"
+OPS=examples/obj-probe-sdk/target/wasm32-wasip2/release/obj_probe_sdk.wasm
+check_code "deploy ops/{id}:probe (SDK, object+event)" 201 -X POST --data-binary @"$OPS" "$B/v1/modules?verb=ops/{id}:probe&kind=action&$WALL"
+check_body "SDK world is plugin-object-event"  'plugin-object-event' -X GET "$B/v1/ops/{id}:probe/meta"
+check_body "SDK set this -> ok"                'ok'      -X POST --data-binary 'set greeting hello' "$B/v1/ops/1:probe"
+check_body "SDK get this"                      'hello'   -X POST --data-binary 'get greeting' "$B/v1/ops/1:probe"
+check_body "SDK get-at another object"         'hello'   -X POST --data-binary 'getat ops/1 greeting' "$B/v1/ops/2:probe"
+check_body "SDK set-at another object"         'ok'      -X POST --data-binary 'setat ops/2 note n' "$B/v1/ops/1:probe"
+check_body "SDK set-at is visible via get-at"  'n'       -X POST --data-binary 'getat ops/2 note' "$B/v1/ops/1:probe"
+check_body "SDK self path is the concrete one" 'ops/1'   -X POST --data-binary 'path' "$B/v1/ops/1:probe"
+check_body "SDK shape lists the property"      'greeting' -X POST --data-binary 'shape' "$B/v1/ops/1:probe"
+check_body "SDK query lists a sibling"         'ops/2'   -X POST --data-binary 'query ops/' "$B/v1/ops/1:probe"
+check_body "SDK caller is anonymous here"      'true'    -X POST --data-binary 'anon' "$B/v1/ops/1:probe"
+check_code "SDK publish -> 200"                200       -X POST --data-binary 'publish ops/1 pinged {"sdk":1}' "$B/v1/ops/1:probe"
+check_body "SDK publish reached the replay ring (event name)" 'event: pinged' -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
+check_body "SDK publish reached the replay ring (payload)"    '"verb":"ops/{id}:probe"},"sdk":1}' -H 'Accept: text/event-stream' -H 'Last-Event-ID: 0' -m 2 "$B/v1/ops/1"
 
 say "Object policy + inheritance + accessor dispatch (ADR-0031)"
 # --- Object-level read gate via $policy (the one client-writable $-field) ------

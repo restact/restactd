@@ -1,4 +1,4 @@
-//! restact#505: `restactd healthcheck [--ready] [--timeout D]` (design: oss-readiness cli.md 4.1).
+//! restact#505: `restactd healthcheck [--ready] [--timeout D]` (see docs/operate/docker.md).
 //! Black-box against the built binary. The target is read from `RESTACT_BIND`, the host and port it names;
 //! exit 0 on a 200, 1 on anything else, 2 on a usage or address error; silent on success and
 //! one stderr line on failure.

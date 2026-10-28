@@ -3,7 +3,7 @@ name = "summarize-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 # A side-effecting ACTION that COMPOSES another verb, authored with `restact-sdk`.
