@@ -1,5 +1,5 @@
 //! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (Chris's
-//! ADR-0100 D10 ruling: "yes, I'm happy with those as recommended"). Tests
+//! ruling, now ADR-0100 D10: "yes, I'm happy with those as recommended"). Tests
 //! only; written BEFORE the fix (TDD), so the pins marked RED below fail
 //! against the current binary FOR THE DEFECT, and every presence control is
 //! GREEN now and must stay GREEN (ordinary bytes stay identical -- the
@@ -780,7 +780,7 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md) -- B-2:
+// review-B6-c7b-sec.md -- B-2 (ADR-0100 D10):
 // the P-1 fix at these two sites (`management.rs:668`, `wasm_exec.rs:807-
 // 808`/`:1048-1049`) scrubs only a NAMED value via a targeted
 // `.replace(known_value, esc)` -- but `{e}`'s own `Display` can carry a
@@ -1987,7 +1987,7 @@ fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md) -- B-1:
+// review-B6-c7b-sec.md -- B-1 (ADR-0100 D10):
 // `redact_url_in`'s raw-string replace only matches the userinfo's
 // UNENCODED spelling. `ureq`'s `Transport` error `Display` always
 // reproduces `url::Url`'s serialization of the request URL, which

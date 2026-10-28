@@ -9,8 +9,10 @@
 //!
 //! **Which router.** Every request goes through [`crate::grants::test_router`],
 //! i.e. `build_router_assembled(.., grants_live = true)`. Pinned seam: delegated
-//! RECOGNITION is on exactly when that switch is on (the stock host turns it on when delegation is live). The ordinary
-//! `crate::build_router` answers `401` to every delegated token while it is off; `grants_tests::pr1_*` pin that and stay green.
+//! RECOGNITION is on exactly when that switch is on (the stock host turns it on
+//! when delegation is live). The ordinary `crate::build_router` answers `401` to
+//! every delegated token while it is off; `grants_tests::pr1_*` pin that and stay
+//! green.
 //!
 //! **One test per enforcement site.** Each site in the ADR's Sites table gets a
 //! test whose request is one that SUCCEEDS if only that site's guard is removed

@@ -11,7 +11,7 @@ use super::*;
 #[cfg(test)]
 use crate::coordinator::InProcessCoordinator;
 
-/// Who is building the executor (restact#279 ). Only the `Server` process,
+/// Who is building the executor (restact#279). Only the `Server` process,
 /// once at boot before it serves, may write canonicalised deployment records back to
 /// the store; a `Worker` (process-isolation re-exec, `build_worker_executor`) holds a
 /// possibly stale snapshot and canonicalises IN MEMORY only. Passed explicitly, never

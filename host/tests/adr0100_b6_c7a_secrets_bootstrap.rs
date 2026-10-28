@@ -64,7 +64,7 @@
 //! message, for example) would reach stderr, and, once this cluster lands,
 //! the exportable `restact.secrets` target. Pre-existing (this conversion
 //! changes nothing about WHAT text `{e}` carries, only how it is emitted --
-//! rule 1).
+//! rule 1). ADR-0100 D10 closed this finding: openbao error text is escaped and URLs redacted.
 //!
 //! **Finding 2 -- a `RESTACT_SECRETS_URL` an operator embeds with userinfo
 //! credentials (`https://user:pass@host/mount`, unusual but legal syntax)
@@ -1275,7 +1275,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md) -- B-1:
+// review-B6-c7b-sec.md -- B-1 (ADR-0100 D10):
 // `redact_url_in`'s raw-string replace only matches the userinfo's UNENCODED
 // spelling; `ureq`'s `Transport` `Display` always reproduces `url::Url`'s
 // serialization, which percent-encodes the WHATWG userinfo set

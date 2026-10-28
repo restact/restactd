@@ -2,9 +2,10 @@
 //!
 //! A **grant** is a durable, server-held record: one principal (the subject)
 //! lets one actor act for them, within bounds. This module is the subject's
-//! management surface (create, list, read, renew/edit, revoke). It does not
-//! mint a token or authenticate one: the exchange, the delegated token and the
-//! bounds are specified by ADR-0109 D3 to D5 and live elsewhere.
+//! management surface (create, list, read, renew/edit, revoke). It also serves the
+//! RFC 8693 exchange and the client-actor code redemption (D3, D8), which mint the
+//! delegated token; recognising that token (D4) and enforcing its bounds (D5)
+//! live in `auth.rs` and `delegation.rs`.
 //!
 //! **Unadvertised.** While a server does not advertise `delegated-tokens` (D12), the
 //! router mounts [`dark_routes`]: every method on the grants paths and

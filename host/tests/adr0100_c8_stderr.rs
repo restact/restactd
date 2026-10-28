@@ -15,7 +15,7 @@
 //! whose raw text carries the inbound trace id AND a different valid 32-hex
 //! id (the local one).
 //!
-//! Half (1), hardened : ordering alone
+//! Half (1), hardened: ordering alone
 //! is not enough. The pin requires a line written BEFORE the correlation
 //! event (i.e. before the auth decision) whose `trace_id` VALUE is the local
 //! id, and requires that same local id to appear in the correlation event —

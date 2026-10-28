@@ -1,5 +1,5 @@
 //! ADR-0100 C.7b pins 4 and 5 — the structure of `facade::EXPORT_BODY_TARGETS`
-//! (P-2 option A, ADR-0100 D6; the D6 text's "What a test pins" items 5).
+//! (P-2 option A, ADR-0100 D6).
 //!
 //! Source-text pins (the list is `pub(crate)`, so an integration test reads
 //! `host/src/telemetry/facade.rs` rather than the compiled value — the same

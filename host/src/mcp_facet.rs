@@ -359,7 +359,7 @@ fn tool_catalog() -> Vec<Tool> {
 /// interior mutable state to reason about at all.
 struct RestactMcpServer {
     state: Arc<AppState>,
-    /// ADR-0109 M8: whether the router this facet is mounted on recognises
+    /// ADR-0109 D4: recognition is per router; whether the router this facet is mounted on recognises
     /// delegated tokens. The rmcp session runs the tool call on its own task, so
     /// the router's per-request flag does not reach it; the mount carries it.
     recognises_delegation: bool,
@@ -477,7 +477,7 @@ impl RestactMcpServer {
         }
 
         let name = params.name.as_ref();
-        // ADR-0100 D8: at least one exported LOG record must
+        // ADR-0100 D10: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
         // tool call). Reuses the SAME `restact.access` target/gate

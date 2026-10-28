@@ -1,7 +1,7 @@
 //! ADR-0100 C.8 — the C.7b carry (review-C7b m-2 / R2-5, ruled "carried to
 //! C.8, which owns the authenticate call sites"): an AUTHENTICATED MCP
-//! `tools/call` exports its telemetry with `enduser.id` = the raw subject
-//!, like every `/v1` request already does.
+//! `tools/call` exports its telemetry with `enduser.id` = the raw subject,
+//! like every `/v1` request already does.
 //!
 //! Today the MCP facet authenticates directly on `restact.mcp.call_tool`
 //! (`mcp_facet.rs:408`), which declares no `enduser.id` field, and no
@@ -18,7 +18,7 @@
 //! today). Negative control: an ANONYMOUS MCP `tools/call`'s trace carries
 //! no `enduser.id` at all (D4: no id for a caller with no identity).
 //!
-//! Log half, non-vacuous : at least one
+//! Log half, non-vacuous: at least one
 //! exported log record must exist in the authenticated MCP call's trace
 //! before its `enduser.id` is checked. None exists today (the facet emits no
 //! access line and no `restact.*` event fires inside a tool call), so this

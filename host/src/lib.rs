@@ -2146,7 +2146,7 @@ async fn serve(
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
         std::process::exit(1);
     }
-    // ADR-0100 hardening: report the address the OS ACTUALLY bound, via
+    // Report the address the OS ACTUALLY bound, via
     // `listener.local_addr()`, never the configured `addr` string verbatim. For a canonical IP
     // literal with a fixed port (`127.0.0.1:8080`, `[::1]:8080`) the two print byte-identically
     // (pinned by `f_port_fixed_bind_boot_line_is_byte_identical_to_today`). A host name that
@@ -3832,7 +3832,7 @@ pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: Status
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
         let status_code = status.as_u16();
-        // ADR-0100 B.4 pilot conversion : the
+        // ADR-0100 B.4 pilot conversion: the
         // FIRST `eprintln!` site in this file converted to a `tracing` event
         // — `message` is byte-identical to the pre-conversion line (T3(i)
         // pins this in `adr0100_telemetry_boot.rs`, and is the reason this

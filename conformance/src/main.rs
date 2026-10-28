@@ -2343,7 +2343,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
     // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
-    // `readers-matchers`). Parse and validation only; evaluation is checked elsewhere. Accepted
+    // `readers-matchers`). Parse and validation only; evaluation is checked below (the ADR-0108 D7 block). Accepted
     // in a verb's policy (bare string and list, every action, round-tripped as
     // written), 400 for a malformed path, and 400 in object `$policy` and in a
     // per-property ACL.

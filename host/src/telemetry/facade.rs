@@ -1681,7 +1681,8 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// not "host/library text only" either; see review-B6-c6.md m-2's full
 /// per-variant trace, and n-7 for the pre-existing
 /// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
-/// exportable.
+/// exportable. ADR-0100 D10 closed that exposure (URLs
+/// are redacted and errors escaped).
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).

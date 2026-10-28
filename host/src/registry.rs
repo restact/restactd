@@ -1139,7 +1139,7 @@ mod tests {
         assert!(r.effective_properties("widgets/9").is_empty());
     }
 
-    /// ADR-0111 F5 / `$`-prefixed names are host-reserved, so
+    /// ADR-0111 F5: `$`-prefixed names are host-reserved, so
     /// `resolve_property` returns None for them even when a verb in the registry
     /// declares one (a legacy record re-inserted by a redeploy). A non-reserved
     /// declaration on the same verb still resolves.

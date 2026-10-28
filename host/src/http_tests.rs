@@ -19161,7 +19161,7 @@ async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
 }
 
 // =========================================================================
-// restact#279 fix round 1 (security review, )
+// restact#279 fix round 1 (security review)
 //
 // (a) C1: root scope is decided by the registry's own parse, and a
 //     NON-CANONICAL object path (empty segment, leading or trailing '/', also
@@ -19931,7 +19931,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
 }
 
 /// 2. A legitimate pre-fix aliased verb with no canonical twin keeps answering
-/// at its canonical route after a restart(no silent loss).
+/// at its canonical route after a restart (no silent loss).
 #[tokio::test]
 async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
     if !artifact(JS_RUNNER).exists() {
@@ -19957,7 +19957,7 @@ async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
 
 /// 3. A stored canonical `:get` (operator's) and a stored alias `/:get`
 /// (carol's) planted RAW: after a restart the most recently written record
-/// answers(newest `created_at_unix`; tie -> smallest raw route),
+/// answers (newest `created_at_unix`; tie -> smallest raw route),
 /// whatever the insertion order and the manifest's iteration order.
 #[tokio::test]
 async fn newest_record_beats_stored_alias_deterministically() {
@@ -20291,7 +20291,7 @@ async fn legacy_collision_newest_record_wins_and_owner_can_delete() {
 /// RV3-F. The operator's DELETE of the canonical route removes EVERY stored
 /// spelling, in the same process (no restart between plant and delete).
 /// Green at a4ec65d; red under mutation M1 (restore d8fcf9f's `remove()`,
-/// which deletes only the exact stored key) -- was unpinned.
+/// which deletes only the exact stored key) -- this was unpinned.
 #[tokio::test]
 async fn delete_of_canonical_route_removes_every_stored_spelling() {
     if !artifact(JS_RUNNER).exists() {
@@ -20414,7 +20414,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
     assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
 }
 
-// restact#279 fix round 5).
+// restact#279 fix round 5.
 
 const R5_ACL: &[u8] = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
 

@@ -29,7 +29,7 @@
 //! `AlwaysOn` (today's C.7a sampler, F5) records 2,000 — which is why this pin
 //! is RED before C.8.
 //!
-//! **The sampler set .** ACCEPTED:
+//! **The sampler set (ADR-0100 D8).** ACCEPTED:
 //! `always_on` (ratio 1), `always_off` (ratio 0), `traceidratio` + ARG, and
 //! unset (ratio 1.0). REFUSED with a `fatal:` line naming
 //! `OTEL_TRACES_SAMPLER`: every `parentbased_*`, `jaeger_remote`, `xray`, and

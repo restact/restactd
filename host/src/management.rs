@@ -2148,7 +2148,7 @@ fn property_op_locked(
 /// output" text `TARGET_MGMT`'s doc comment already carries elsewhere in this
 /// file, rule 8), and the body stays generic, write-worded, and path-free.
 /// `route`/`detail` are escaped the same way that sibling site is (raw
-/// control bytes, ADR-0100 D10's F-1 class) before they reach the log
+/// control bytes, ADR-0100 D10: escape every deployer-chosen value) before they reach the log
 /// line. `context` is a short verb phrase ("update the policy", "remove the
 /// verb", …) for that log line only — the caller-facing body is the SAME
 /// fixed string on every call site, so no context text can leak into it by

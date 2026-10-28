@@ -1,10 +1,11 @@
-//! ADR-0109 D9 (edge traces) and D12 (advertising, mounting).//!
+//! ADR-0109 D9 (edge traces) and D12 (advertising, mounting).
+//!
 //! **The delegation switch.** Recognition (ADR-0109 D4), mounting (carry d) and
 //! the `delegated-tokens` advertisement move together: they are all on exactly
 //! when the host can sign (`state.jwt_secret` is set) AND the operator has not
 //! switched delegation off. The operator's switch is `AppState.delegation_enabled`
-//! (a `// T6 stub` field added with these tests; nothing in production reads it
-//! yet; `serve()` is to set it from `grants::boot_delegation_switch_from_env`).
+//! (set at boot from `grants::boot_delegation_switch_from_env`, read by
+//! `grants::delegation_live`).
 //! The stock `crate::build_router` is the router under test for everything that
 //! is about the STOCK host; the traces and telemetry tests drive
 //! `grants::test_router` (recognition on) so they fail for their own reason and
