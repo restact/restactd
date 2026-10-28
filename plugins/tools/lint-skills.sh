@@ -8,7 +8,8 @@
 #   - every references/, scripts/ and ../restact-* path mentioned in the body
 #     actually existing on disk
 #   - every scripts/*.sh being executable
-# plus: plugin.json / marketplace.json parse and their versions agree, a
+# plus: no retired helper script (invoke/discover/deploy-verb/mint-hs256-token) exists or is named
+# under plugins/, plugin.json / marketplace.json parse and their versions agree, a
 # single canonical marketplace.json (the repo-root .claude-plugin/ one — a
 # second marketplace.json anywhere under plugins/ would shadow it), the
 # vendored sources.lock is current, (if shellcheck is installed) every
@@ -205,6 +206,19 @@ PY
 else
   echo "warn: python3 not found — skipping the .mcp.json check" >&2
 fi
+
+# --- retired helper scripts (restact#486) --------------------------------------
+# The agent calls the `restact` CLI and `restactd token mint`; the four client-plugin helper scripts
+# are gone, and nothing under plugins/ (skills, cheat-sheets, README, vendored copies) names them.
+RETIRED_SCRIPTS=(invoke.sh discover.sh deploy-verb.sh mint-hs256-token.sh)
+for retired in "${RETIRED_SCRIPTS[@]}"; do
+  while IFS= read -r f; do
+    fail "retired helper script still present: ${f#"$REPO_ROOT"/}"
+  done < <(find "$REPO_ROOT/plugins" -name "$retired" -not -path '*/node_modules/*')
+  while IFS= read -r f; do
+    fail "$f names the retired helper script $retired (use the restact CLI)"
+  done < <(cd "$REPO_ROOT" && grep -rIlE -- "(^|[^A-Za-z0-9_-])${retired//./\\.}" plugins .claude-plugin docs README.md scripts/README.md 2>/dev/null | grep -v '^plugins/tools/lint-skills\.sh$')
+done
 
 # --- shellcheck ----------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

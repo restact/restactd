@@ -2,10 +2,8 @@
 //! real `restactd` binary (the `support/bound_port.rs` way, `RESTACT_BIND=127.0.0.1:0`, port read
 //! off the boot line) and watches `<data-dir>/locks/data-dir.lock`.
 //!
-//! Cases are numbered as in the design's 4.12 (`.superpowers/sdd/oss-readiness/designs/cli.md`).
-//! Case 4 is written with what exists in this PR (no `restactd restore` yet): a process-isolation
-//! worker outlives a SIGKILLed parent and keeps the directory locked. Case 8 (the injected lock
-//! probe) lives in `data_dir_lock_508_probe.rs`, because it needs a seam the implementer adds.
+//! Cases are numbered 1 to 8. Case 4: a process-isolation worker outlives a SIGKILLed parent
+//! and keeps the directory locked. Case 8 (the injected lock probe) is `src/datadir_lock/tests.rs`.
 //!
 //! Needs the JS runner for cases 3 and 4 (`RESTACT_REQUIRE_JS=1` turns a missing runner into a
 //! failure). Run: `cargo test -p restactd --test data_dir_lock_508`.
@@ -243,7 +241,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while http().get(&format!("{base}/healthz")).call().is_err() {
+            while !http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -912,7 +910,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     }
     let mut a = Host { child, base, stdout: Arc::new(Mutex::new(Vec::new())), stderr };
     let h = Instant::now() + Duration::from_secs(30);
-    while http().get(&format!("{}/healthz", a.base)).call().is_err() {
+    while !http().get(&format!("{}/healthz", a.base)).call().is_ok_and(|r| r.status().is_success()) {
         assert!(Instant::now() < h, "booted host never became healthy");
         std::thread::sleep(Duration::from_millis(30));
     }

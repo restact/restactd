@@ -1580,8 +1580,9 @@ fn audit(
 /// of which can spell a fake operator-facing record of its own. Every byte a
 /// caller could plausibly control goes through this before it reaches the
 /// `format!` that builds the line: newline, carriage return, and every
-/// other C0 control byte become a `\xNN` escape; everything else — a tab
-/// and every non-control byte, INCLUDING a literal space or backslash —
+/// other C0 control byte become a `\xNN` escape, as do C1 controls, U+2028/9
+/// and Unicode format characters (Cf, restact#674); everything else — a tab
+/// and every other byte, INCLUDING a literal space or backslash —
 /// passes through unchanged. That is deliberate here: this function closes
 /// only the NEWLINE vector, for a line's own trailing, free-form field,
 /// where nothing follows to be shadowed. A field that precedes another
@@ -1619,6 +1620,7 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
             || ('\u{80}'..='\u{9f}').contains(&c)
             || c == LINE_SEPARATOR
             || c == PARAGRAPH_SEPARATOR
+            || crate::auth::is_format_char(c)
     }
     if !s.chars().any(needs_escape) {
         return std::borrow::Cow::Borrowed(s);
@@ -1648,7 +1650,8 @@ const PARAGRAPH_SEPARATOR: char = '\u{2029}';
 /// everything either escaper's own `needs_escape` admits below `u+0100`),
 /// or as `\u{XXXX}` (the four-hex-digit Rust-char-literal spelling,
 /// unambiguous against `\x`'s fixed two digits) for a wider code point —
-/// today, only [`LINE_SEPARATOR`]/[`PARAGRAPH_SEPARATOR`].
+/// [`LINE_SEPARATOR`]/[`PARAGRAPH_SEPARATOR`] and the Unicode format
+/// characters (Cf) above U+00FF.
 fn push_hex_escape(out: &mut String, c: char) {
     let cp = c as u32;
     if cp <= 0xff {
@@ -1677,11 +1680,13 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// (review-B6-c7b-sec.md n-5 item 2, orchestrator addendum 2026-09-24: each
 /// is a line break to a Unicode-aware line-oriented reader, not just a
 /// byte-oriented one) — ordinary multibyte UTF-8 outside those ranges
-/// (e.g. an accented letter) still passes through unchanged. Iterates
+/// (e.g. an accented letter) still passes through unchanged, and so do
+/// combining marks and single-code-point emoji; the Unicode format characters (Cf,
+/// restact#674: bidi controls, zero-width characters, the soft hyphen) are escaped. Iterates
 /// `chars()`, not bytes, so it survives non-ASCII input intact (the same
 /// char-based approach `escape_for_audit` also uses since its own m-6
 /// fix). The result: a value that used this escaper contains no space,
-/// tab, backslash, control byte, or Unicode line-break character, so it
+/// tab, backslash, control byte, Unicode line-break character or format character, so it
 /// is exactly ONE token, and a parser may split a line on single ASCII
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
@@ -1701,6 +1706,7 @@ pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
         }) || ('\u{80}'..='\u{9f}').contains(&c)
             || c == LINE_SEPARATOR
             || c == PARAGRAPH_SEPARATOR
+            || crate::auth::is_format_char(c)
     }
     if !s.chars().any(needs_escape) {
         return std::borrow::Cow::Borrowed(s);
@@ -7016,6 +7022,44 @@ mod tests {
             "caf\u{00e9}",
             "ordinary non-ASCII stays byte-identical"
         );
+    }
+
+    /// restact#674: bidi and other format (Unicode Cf) characters render invisibly or reorder
+    /// the text around them in an operator's log viewer, so a field carrying one is escaped like
+    /// a control character: `\xNN` when it fits a byte, `\u{XXXX}` above.
+    #[test]
+    fn escape_field_escapes_bidi_and_format_characters() {
+        for c in [
+            '\u{00ad}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2066}',
+            '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+        ] {
+            let input = format!("a{c}b");
+            let escaped = escape_field(&input);
+            assert!(
+                !escaped.contains(c),
+                "format character U+{:04X} must not pass through raw: {escaped:?}",
+                c as u32
+            );
+            assert!(escaped.starts_with('a') && escaped.ends_with('b'), "{escaped:?}");
+            assert!(escaped.contains('\\'), "U+{:04X} is escaped, not dropped: {escaped:?}", c as u32);
+        }
+        assert_eq!(escape_field("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
+        assert_eq!(escape_field("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
+        // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
+        assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
+    }
+
+    /// restact#674: `escape_for_audit` escapes format (Cf) characters like `escape_field` does.
+    #[test]
+    fn escape_for_audit_escapes_bidi_and_format_characters() {
+        assert_eq!(escape_for_audit("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
+        assert_eq!(escape_for_audit("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
+        assert_eq!(escape_for_audit("a\u{200b}b").as_ref(), "a\\u{200b}b");
+        // A single-code-point emoji, an accented letter and a combining mark are unchanged.
+        let plain = "caf\u{e9} \u{1f600}\u{301}";
+        assert!(matches!(escape_for_audit(plain), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(escape_for_audit(plain).as_ref(), plain);
     }
 
     #[test]

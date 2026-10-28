@@ -38,9 +38,8 @@ inheritance chain.
 ## `…/policy` — authorization
 
 ```sh
-curl -gsS -X PUT -H 'Content-Type: application/json' \
-  --data-binary '{"execute":["role:editor","role:admin"]}' \
-  "$BASE/v1/docs:summarize/policy"        # → 204
+echo '{"execute":["role:editor","role:admin"]}' |
+  restact put docs:summarize/policy --content-type application/json   # → 204
 ```
 
 `{owner?, read, execute, write}`; each action a matcher or OR-list

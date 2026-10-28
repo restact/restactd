@@ -32,9 +32,9 @@ in Claude Code's environment before launching.
 
 | Skill | Covers |
 |---|---|
-| `restact-http-basics` | **Start here.** Discovery (`/.well-known/restact`), addressing, invoking functions/actions, RFC 9457 error triage. Scripts: `discover.sh`, `invoke.sh`, `verify-discovery.sh` |
-| `restact-auth-tokens` | Bearer auth, minting HS256 JWTs (`mint-hs256-token.sh`), 401/403 triage, policy matchers |
-| `restact-publish-verbs` | Deploying JS/Python/wasm verbs (`deploy-verb.sh`), the script-verb contract, verb code/policy/meta management, templates |
+| `restact-http-basics` | **Start here.** Discovery (`/.well-known/restact`), addressing, invoking functions/actions, RFC 9457 error triage. `restact discover` / `restact call`; script: `verify-discovery.sh` |
+| `restact-auth-tokens` | Bearer auth, minting HS256 JWTs (`restactd token mint`), 401/403 triage, policy matchers |
+| `restact-publish-verbs` | Deploying JS/Python/wasm verbs (`restact deploy`), the script-verb contract, verb code/policy/meta management, templates |
 | `restact-data-plane` | Object data CRUD, `$policy`/`$owner`, binary values, listing/query, SSE streams |
 | `restact-schedules-events` | Async operations (`watch-operation.sh`), Idempotency-Key, schedules, subscriptions |
 

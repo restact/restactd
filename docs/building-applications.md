@@ -133,7 +133,7 @@ identical capability cores so native and wasm behavior match:
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)) |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
-| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route |
+| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 object-too-large` |
 | `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
@@ -183,7 +183,8 @@ maps to an `application/problem+json` response, so `?` works for failures.
 read/query/invoke handle (`object_get`/`object_put`/`object_get_blob`/`object_put_blob`/`query_objects`/
 `invoke`/`resolve_kind`, each taking an explicit `&Principal`). It deliberately does not expose the
 control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can't reach them by
-construction. The host authenticates the request before your handler runs: a request that
+construction. `object_put_blob` refuses a content type that is not exactly one media type with
+`invalid-input`; an empty one is stored as `application/octet-stream`. The host authenticates the request before your handler runs: a request that
 presents a bearer or identity header which fails verification gets the same `401` as `/v1` and never
 reaches the handler, and a request with no credential runs as anonymous. The host owns
 `Authorization: Bearer` on custom routes, including on a host with no auth configured (any bearer

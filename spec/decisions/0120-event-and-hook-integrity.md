@@ -561,6 +561,33 @@ Each brief is test-engineer first, then the implementer, then code-reviewer, on 
 5. **Docs and the standard** (docs-keeper). Channel reach edits; the restact-specs PR merges with
    or before brief 2.
 
+## Implementation notes (2026-10-27)
+
+The byte bounds on published events (restact#645) settled these points in D3's list of limits:
+
+- **Per event.** The stored data, `$publisher` stamp included, is at most `RESTACT_EVENT_MAX_DATA_BYTES`
+  (64 KiB); the topic is at most 1024 bytes. Over either, nothing is stored or broadcast: `413
+  object-too-large` for the data, `invalid-input` for the topic.
+- **Per invocation.** One verb call and every lifecycle hook its writes fire share one published total,
+  capped at `RESTACT_EVENT_RING_MAX_BYTES`, on both executor backends.
+- **Memory.** Each topic's ring holds at most 256 events and `RESTACT_EVENT_RING_MAX_BYTES`. A global
+  budget, `RESTACT_EVENT_TOTAL_MAX_BYTES` (64 MiB), covers every ring and charges each topic a fixed
+  amount besides its events, so the number of topics is bounded too. A topic's broadcast channels are
+  created on first subscribe; their memory is counted but never evicted, and is bounded by
+  `RESTACT_MAX_SSE_STREAMS`.
+- **Eviction** runs in arrival order across topics, not by seq. A topic left empty with no subscriber is
+  dropped. The bus keeps a watermark of the highest seq lost with a dropped topic, and a topic created
+  later inherits it, so a resume behind it gets a `gap` on every backend. On PostgreSQL the event log is
+  bounded by rows (`RESTACT_PG_EVENT_LOG_CAP`), not bytes; a subscribe replays at most the newest 256
+  events within the ring budget.
+- **Process isolation.** The parent does not trust the worker's checks. It holds a verb's events to the
+  verb caps (name, reserved names, topic length, data cap, invocation total). The events a worker
+  publishes unmarked are the host's lifecycle events; the parent forwards only `onCreate` and `onChange`
+  among them, each within the data cap plus its topic, and all together within the across-topic budget.
+  The worker's error detail is cut to a fixed size, and its stdout is read up to a limit derived from the
+  verb memory ceiling and these caps. A reply over the limit is a failed worker, and the root verb is
+  charged its whole fuel limit, as for a kill.
+
 ## References
 
 restact#311, restact#307, restact#310, restact#408, restact#308, restact#292, restact#221,

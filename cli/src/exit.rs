@@ -1,4 +1,4 @@
-//! The exit codes of the `restact` command line (design: oss-readiness cli.md 3.5).
+//! The exit codes of the `restact` command line (ADR-0128 D4).
 
 /// Success.
 pub const OK: u8 = 0;

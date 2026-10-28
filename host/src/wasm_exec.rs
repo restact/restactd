@@ -2617,6 +2617,12 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("function '{}' may not publish events", self.verb),
             ));
         }
+        if topic.len() > crate::events::MAX_TOPIC_BYTES {
+            return Err(ie(
+                "invalid-input",
+                format!("event topic is {} bytes; limit is {}", topic.len(), crate::events::MAX_TOPIC_BYTES),
+            ));
+        }
         if !is_addressable_object_path(&topic) {
             return Err(ie(
                 "invalid-input",
@@ -2635,8 +2641,16 @@ impl rest_act::plugin::event::Host for HostState {
                 "this event name is reserved for the server".to_string(),
             ));
         }
-        let data = crate::events::stamp_publisher(&data, &crate::events::verb_publisher(&self.route_pattern))
+        let publisher = crate::events::verb_publisher(&self.route_pattern);
+        // The payload plus the stamp it will carry is already a floor on the stored size, so an
+        // oversized payload is refused before it is parsed or copied.
+        crate::events::check_event_data_floor(data.len(), &publisher).map_err(|m| ie("object-too-large", m))?;
+        let data = crate::events::stamp_publisher(&data, &publisher)
             .map_err(|m| ie("invalid-input", m.to_string()))?;
+        // The cap counts the data as stored, `$publisher` included.
+        crate::events::check_event_data_len(&data).map_err(|m| ie("object-too-large", m))?;
+        // What one invocation publishes in total is bounded too.
+        crate::events::charge_invocation_event(&topic, &name, &data).map_err(|m| ie("object-too-large", m))?;
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call
@@ -2645,7 +2659,7 @@ impl rest_act::plugin::event::Host for HostState {
         if !self.ctx.events_enabled {
             return Ok(());
         }
-        self.ctx.event_bus.publish(&topic, &name, &data);
+        self.ctx.event_bus.publish_by_verb(&topic, &name, &data);
         Ok(())
     }
 }
@@ -4012,6 +4026,8 @@ fn run_tree(
     actor: Option<String>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
+    // The bytes this tree publishes are totalled from zero; a hook tree fired inside an invocation shares that invocation's total.
+    let _event_scope = crate::events::InvocationEventScope::enter();
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
     let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(TreeRefusals::default()));
@@ -4687,5 +4703,45 @@ mod script_blob_read_tests {
         }
         // An ordinary parameterised type still stores.
         exec.object_put_blob("media/ok", &alice, "image/svg+xml; charset=utf-8", vec![1], None).expect("ok");
+    }
+
+    /// restact#673: the blob funnel enforces the data plane's single type/subtype rule, so an
+    /// embedder cannot store a type a list-reading filter or a browser would read as another
+    /// (a comma anywhere, even inside a parameter, is a second type). Same error kind as the
+    /// control-character refusal.
+    #[test]
+    fn a_content_type_that_is_not_one_media_type_is_refused_at_write() {
+        let (_s, exec) = setup();
+        let alice = principal("alice");
+        for ct in [
+            "image/png; a=1, text/html",
+            "image/png, text/html",
+            "text/html,image/png",
+            "image/png; a=\"x,y\"",
+            "image",
+            "/png",
+            "image/",
+            "image/png/extra",
+            ";charset=utf-8",
+            "image /png",
+            "image/p ng",
+        ] {
+            match exec.object_put_blob("media/bad", &alice, ct, vec![1, 2, 3], None) {
+                Err(InvokeError::Refused { code, .. }) => assert_eq!(code, "invalid-input", "{ct:?}"),
+                other => panic!("{ct:?} must be refused invalid-input, got {other:?}"),
+            }
+            assert!(exec.object_get_blob("media/bad", &alice).is_none(), "{ct:?}: nothing stored");
+        }
+        // Accepted: a plain type, a parameterised one, a structured suffix, and the empty type
+        // (which defaults to application/octet-stream).
+        for (i, ct) in ["image/png", "image/svg+xml; charset=utf-8", "application/vnd.api+json", "Text/Plain;Charset=UTF-8"]
+            .into_iter()
+            .enumerate()
+        {
+            let p = format!("media/ok{i}");
+            exec.object_put_blob(&p, &alice, ct, vec![1], None).unwrap_or_else(|e| panic!("{ct:?} must store: {e:?}"));
+            assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
+        }
+        exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
     }
 }

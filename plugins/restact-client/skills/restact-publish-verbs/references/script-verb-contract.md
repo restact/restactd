@@ -69,7 +69,8 @@ invoker's rights.
 
 There is no `import`/`require`. Shared helpers live in a lib file that you
 **concatenate ahead of each verb's source at deploy time** —
-`deploy-verb.sh --lib _lib.js verbs/look.js` does exactly this (the pattern
+`restact deploy --verb 'rooms/{id}:look' --lib _lib.js verbs/look.js` does exactly this
+(each `--lib`, in the order given, is followed by one newline, then the source) (the pattern
 scales to dozens of verbs sharing one helper file).
 
 ## Errors

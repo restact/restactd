@@ -94,7 +94,7 @@ Policy matchers (OR-list per action): `public`, `owner`, `sub:<id>`,
 | List own operations | `GET /operations` (feature `operations-listing`; owner-scoped) |
 | Cancel | `DELETE /operations/{id}` |
 | Retry-safe action | send `Idempotency-Key: <key>`; replay returns the original result; conflicting reuse → `409` |
-| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`) |
+| Caching / concurrency | `ETag` + `If-None-Match` (→ `304`) / `If-Match` (failed → `412`); `PUT` + `If-None-Match: *` = create-only (exists → `412`); an action (`POST …:action`) or an accessor-served write with either header is `400 invalid-input`, never ignored |
 
 ## Schedules & subscriptions (features `schedules`, `verb-subscriptions`)
 
@@ -116,5 +116,5 @@ Owner-scoped, per-tenant-capped. Registration with the feature disabled → `501
 | Methods + accepted languages for a verb | `OPTIONS /v1/<obj>:<verb>` |
 | Allow set for a property | `OPTIONS /v1/<obj>:<verb>/<prop>` |
 | Liveness | `GET /healthz` |
-| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it) |
-| Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; an operator uses this to move it |
+| Admin clean-reset | `POST /admin/reset` (feature `admin-reset`; `404` unless the operator enabled it; `409 conflict` while a checkpoint runs, so retry) |
+| Operator ownership recovery | `POST /admin/reown` (feature `admin-reown`; `404` unless `RESTACT_ADMIN_REOWN=sub:<id>` is set). Ownership is otherwise fixed; this is the only way an owner changes |

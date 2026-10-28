@@ -157,6 +157,7 @@ pub(crate) fn mk_state_bound(
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         // Operator OpenAPI base (ADR-0055): off by default; tests that need a
         // merged document override via `with_openapi_base` before any router/
         // request holds a second `Arc` reference.
@@ -605,6 +606,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -11103,6 +11105,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
         checkpoint_seq: AtomicU64::new(0),
+        admin_lock: crate::app_state::AdminLock::default(),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled: true,
@@ -13467,6 +13470,23 @@ async fn host_topic_sse_admits_authenticated_and_rejects_anonymous_under_auth() 
         .body(Body::empty())
         .unwrap();
     assert_eq!(status_only(&open, shared).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn checkpoint_is_refused_while_the_admin_lock_is_held() {
+    // ADR-0125 D5: the interval loop and the endpoint both go through run_checkpoint, so a
+    // held lock turns either into `Busy` naming the operation in progress.
+    let snaps = tempfile::tempdir().unwrap();
+    let st = with_checkpoint_policy(fresh_state(), &["public"], snaps.path());
+    let held = st.admin_lock.try_acquire("reset").unwrap();
+    match crate::checkpoint::run_checkpoint(&st, "interval").await {
+        Err(crate::checkpoint::CheckpointError::Busy("reset")) => {}
+        other => panic!("expected Busy(reset), got {other:?}"),
+    }
+    assert!(st.admin_lock.try_acquire("checkpoint").is_err(), "two operations never overlap");
+    drop(held);
+    crate::checkpoint::run_checkpoint(&st, "interval").await.unwrap();
+    assert!(st.admin_lock.try_acquire("reset").is_ok(), "the lock is released after a checkpoint");
 }
 
 #[tokio::test]
@@ -21073,9 +21093,8 @@ async fn hb_key_cap(atomic: bool, foreign: bool) {
     let put = put_json_as(&st, "/v1/capobj", &tok("alice"), br#"{"newkey":"v"}"#).await;
     assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
     assert!(
-        s != StatusCode::OK && b.contains("object-too-large"),
-        "the verb's write must be refused with the cap error (the PUT's 413 surfaces from a verb as \
-         422 object-too-large, as a foreign set-at already does), got {s}: {b}"
+        s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+        "the verb's write must be refused with the PUT's 413 object-too-large, got {s}: {b}"
     );
     use crate::store::Store as _;
     assert!(
@@ -21098,8 +21117,8 @@ async fn hb_byte_cap(atomic: bool, foreign: bool) {
     let put = put_json_as(&st, "/v1/capobj", &tok("alice"), big.as_bytes()).await;
     assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
     assert!(
-        s != StatusCode::OK && b.contains("object-too-large"),
-        "one byte over the cap must be refused with the cap error (422 object-too-large from a verb), got {s}: {b}"
+        s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+        "one byte over the cap must be refused with 413 object-too-large from a verb, got {s}: {b}"
     );
     use crate::store::Store as _;
     assert!(
@@ -21128,7 +21147,7 @@ fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
 /// restact#450: a verb's `set` of a SHARED-scope declared property skips the per-object
 /// size caps that the bound object's own `set` runs. The shared state is a stored object
 /// like any other, so over either cap the write is refused in the bound object's shape
-/// (422 `object-too-large`) and nothing is stored.
+/// (413 `object-too-large`) and nothing is stored.
 async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key: &str, refused: bool) {
     let obj = read_artifact(OBJ).expect("obj_probe.wasm");
     let (st, store) = hb_state_with_store(atomic);
@@ -21143,8 +21162,8 @@ async fn s450_shared_cap(atomic: bool, keys: usize, bytes: usize, cmd: &str, key
     let stored = store.get_attrs("@shared/capobj").unwrap();
     if refused {
         assert!(
-            s != StatusCode::OK && b.contains("object-too-large"),
-            "a shared-scope write over the cap must be refused with the cap error, got {s}: {b}"
+            s == StatusCode::PAYLOAD_TOO_LARGE && b.contains("object-too-large"),
+            "a shared-scope write over the cap must be refused with 413 object-too-large, got {s}: {b}"
         );
         assert!(!stored.contains_key(key), "the refused shared write stored nothing");
     } else {
@@ -25595,5 +25614,835 @@ async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the
             }
         }
         assert_eq!(get_as(&fx.st, &meta, &fx.alice).await, meta_before, "[{n}] the verb is unchanged");
+    }
+}
+
+// =========================================================================
+// restact#576 / restact#659 -- a precondition the host can't evaluate honestly is refused,
+// never ignored (Chris, 2026-10-27; design: .superpowers/sdd/oss-readiness/design-576.md).
+//
+//  * An accessor-dispatched PUT/PATCH/POST/DELETE carrying any `If-Match` / `If-None-Match`
+//    is `400 invalid-input`, well-formed or not. The accessor never runs, no idempotency
+//    record is written, and the auth / delegation / M3 gates still answer first.
+//  * `:get` / `:list` evaluate both headers against the output ETag (412 / 304 / 400);
+//    `?meta=` parses after its manage gate; an SSE subscribe with any precondition is 400
+//    after its read gate.
+//  * A verb-route ACTION carrying either header is 400 and never runs; a verb-route
+//    FUNCTION evaluates both against its output ETag.
+//  * The plain data-plane path (no accessor, or dispatch off) is unchanged.
+//
+// Every test runs on each store backend `grants_tests::backends()` yields (the PostgreSQL leg
+// joins under `--features postgres` + `RESTACT_DATABASE_URL`). A missing JS runner skips, or
+// fails under `RESTACT_REQUIRE_JS=1`. "The accessor never ran" means the marker the accessor
+// writes (`ran`) is absent from the object afterwards.
+// =========================================================================
+
+const PC_RAN: &str = r#"function invoke(i){ obj.set("ran","1"); return "ok"; }"#;
+const PC_STABLE: &str = r#"function invoke(i){ return "stable-output"; }"#;
+
+struct Pc {
+    st: Arc<AppState>,
+    n: &'static str,
+    u: String,
+    alice: String,
+    bob: String,
+}
+
+impl Pc {
+    /// A path under this fixture's private top-level namespace.
+    fn p(&self, rest: &str) -> String {
+        format!("{}/{}", self.u, rest)
+    }
+    async fn hreq(
+        &self,
+        method: &str,
+        path: &str,
+        tok: Option<&str>,
+        hdrs: &[(&str, &str)],
+        body: &[u8],
+    ) -> (StatusCode, HeaderMap, String) {
+        let h: Vec<(&str, &[u8])> = hdrs.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+        let (s, hm, b) = send(&self.st, raw_req(method, &format!("/v1/{path}"), tok, "application/json", body, &h)).await;
+        (s, hm, String::from_utf8_lossy(&b).to_string())
+    }
+    async fn seed(&self, path: &str) {
+        let (s, _, b) = self.hreq("PUT", path, Some(&self.alice), &[], br#"{"v":"0"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{}] seed {path}: {b}", self.n);
+    }
+    async fn deploy(&self, verb: &str, kind: &str, src: &str) {
+        let (s, b) = upload_src_as(
+            &self.st,
+            &format!("verb={verb}&kind={kind}&exec=public&lang=text/javascript"),
+            &self.alice,
+            "text/javascript",
+            src,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "[{}] deploy {verb}: {b}", self.n);
+    }
+    /// Did an accessor/verb write its marker to the object at `path`?
+    async fn ran(&self, path: &str) -> bool {
+        let (s, _, b) = self.hreq("GET", path, Some(&self.alice), &[], b"").await;
+        assert_eq!(s, StatusCode::OK, "[{}] read {path}: {b}", self.n);
+        b.contains("\"ran\"")
+    }
+    async fn etag(&self, path: &str) -> String {
+        etag182(&self.st, &format!("/v1/{path}"), Some(&self.alice)).await
+    }
+}
+
+/// A JS-runner state over `store` with HS256 auth; `None` when the runner is absent.
+fn pc_fx(store: Arc<dyn Store>, n: &'static str, atomic: bool, dispatch: bool) -> Option<Pc> {
+    let mut st = r3_state(
+        store,
+        R3 { inherit: false, governed: false, atomic, js: true },
+        crate::policy::ObjectBinding::Implicit,
+    )?;
+    Arc::get_mut(&mut st).expect("sole owner").accessor_dispatch = dispatch;
+    Some(Pc { st, n, u: crate::grants_tests::uniq("pc"), alice: tok("alice"), bob: tok("bob") })
+}
+
+// ---- #576 case 1: accessor-dispatched writes ----------------------------------------------
+
+async fn pc_write_refusals(atomic: bool) {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, atomic, true) else { return };
+        // Seed every target with a plain PUT BEFORE any accessor exists.
+        let ids = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "ok_put", "ok_patch", "ok_post", "ok_del"];
+        for id in ids {
+            fx.seed(&fx.p(&format!("acc/{id}"))).await;
+        }
+        for id in ["d1", "ok_fall"] {
+            fx.seed(&fx.p(&format!("upd/{id}"))).await;
+        }
+        let current = fx.etag(&fx.p("acc/c1")).await;
+        for (name, kind) in [("update", "action"), ("set", "action"), ("create", "action"), ("delete", "action")] {
+            fx.deploy(&fx.p(&format!("acc/{{id}}:{name}")), kind, PC_RAN).await;
+        }
+        fx.deploy(&fx.p("upd/{id}:update"), "action", PC_RAN).await;
+
+        // Controls: the same methods WITHOUT a precondition header reach the accessor.
+        for (what, method, path) in [
+            ("PUT", "PUT", "acc/ok_put"),
+            ("PATCH :set", "PATCH", "acc/ok_patch"),
+            ("POST :create", "POST", "acc/ok_post"),
+            ("DELETE :delete", "DELETE", "acc/ok_del"),
+            ("PATCH :update fallthrough", "PATCH", "upd/ok_fall"),
+        ] {
+            let path = fx.p(path);
+            let (s, _, body) = fx.hreq(method, &path, Some(&fx.alice), &[], br#"{"a":"1"}"#).await;
+            assert!(s.is_success(), "[{n}] control {what}: {s} {body}");
+            assert!(fx.ran(&path).await, "[{n}] control {what}: the accessor must have run");
+        }
+
+        // Every one of these is refused 400 invalid-input and leaves `ran` absent.
+        let cases: Vec<(&str, &str, String, &str, String)> = vec![
+            ("PUT If-Match current tag", "PUT", fx.p("acc/c1"), "If-Match", current.clone()),
+            ("PUT If-Match stale tag", "PUT", fx.p("acc/c2"), "If-Match", "\"nope\"".into()),
+            ("PUT If-Match malformed", "PUT", fx.p("acc/c3"), "If-Match", "abc".into()),
+            ("PUT If-None-Match *", "PUT", fx.p("acc/c4"), "If-None-Match", "*".into()),
+            ("PATCH :set If-Match", "PATCH", fx.p("acc/c5"), "If-Match", "\"nope\"".into()),
+            ("POST :create If-None-Match *", "POST", fx.p("acc/c6"), "If-None-Match", "*".into()),
+            ("DELETE :delete If-Match", "DELETE", fx.p("acc/c7"), "If-Match", "\"nope\"".into()),
+            ("PATCH :update fallthrough If-Match", "PATCH", fx.p("upd/d1"), "If-Match", "\"nope\"".into()),
+        ];
+        for (what, method, path, hname, hval) in cases {
+            let (s, _, body) = fx.hreq(method, &path, Some(&fx.alice), &[(hname, &hval)], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {what}: an accessor-served write with a precondition is refused: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {what}: problem type invalid-input: {body}");
+            assert!(body.contains(&path), "[{n}] {what}: the detail names the route: {body}");
+            assert!(!fx.ran(&path).await, "[{n}] {what}: the accessor must never have run");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pc576_accessor_write_with_a_precondition_is_refused_400_and_never_runs() {
+    pc_write_refusals(false).await;
+}
+
+#[tokio::test]
+async fn pc576_accessor_write_refusal_is_unchanged_under_atomic_invocation() {
+    pc_write_refusals(true).await;
+}
+
+/// A refused request writes no idempotency record: the same key, resent without the header,
+/// runs the accessor for the first time.
+#[tokio::test]
+async fn pc576_refused_accessor_post_writes_no_idempotency_record() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let path = fx.p("idem/1");
+        fx.seed(&path).await;
+        fx.deploy(&fx.p("idem/{id}:create"), "action", PC_RAN).await;
+        let key = crate::grants_tests::uniq("k");
+        let (s, _, body) = fx
+            .hreq("POST", &path, Some(&fx.alice), &[("Idempotency-Key", &key), ("If-None-Match", "*")], b"x")
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(!fx.ran(&path).await, "[{n}] the refused POST must not have run the accessor");
+        let (s, _, body) = fx.hreq("POST", &path, Some(&fx.alice), &[("Idempotency-Key", &key)], b"x").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] the key was not consumed by the refusal: {body}");
+        assert!(fx.ran(&path).await, "[{n}] the retry without the header runs the accessor");
+    }
+}
+
+// ---- #576 case 2: the gates still answer first (green pins) -------------------------------
+
+/// Anonymous is 401 (M3) and a read-only delegated grant is 403 `delegation-bound`, both ahead
+/// of the precondition 400, malformed or not; the accessor does not run.
+#[tokio::test]
+async fn pc576_auth_and_delegation_gates_answer_before_the_precondition_refusal() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let path = fx.p("gate/1");
+        fx.seed(&path).await;
+        fx.deploy(&fx.p("gate/{id}:update"), "action", PC_RAN).await;
+        for hv in ["\"nope\"", "abc", "*"] {
+            let (s, _, body) = fx.hreq("PUT", &path, None, &[("If-Match", hv)], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] anonymous with If-Match {hv}: {body}");
+        }
+        let g = crate::grants_tests::create(&fx.st, &fx.alice, "bob", serde_json::json!({})).await;
+        let id = g["id"].as_str().expect("grant id").to_string();
+        let x = crate::grants_exchange_tests::xchg(&fx.st, &id, &fx.bob, crate::grants_exchange_tests::ACCESS_TYPE).await;
+        assert_eq!(x.status, StatusCode::OK, "[{n}] exchange: {}", x.text);
+        let dt = x.json["access_token"].as_str().expect("access_token").to_string();
+        for hv in ["\"nope\"", "abc"] {
+            let (s, _, body) = fx.hreq("PUT", &path, Some(&dt), &[("If-Match", hv)], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] read-only grant with If-Match {hv}: {body}");
+            assert!(body.contains("delegation-bound"), "[{n}] {body}");
+        }
+        assert!(!fx.ran(&path).await, "[{n}] no refused request ran the accessor");
+    }
+}
+
+// ---- #576 case 3: the plain data-plane path is unchanged (green pins) --------------------
+
+#[tokio::test]
+async fn pc576_plain_data_plane_preconditions_are_unchanged() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        // Two configurations: no accessor at all, and an accessor present with dispatch off.
+        for dispatch in [true, false] {
+            let Some(fx) = pc_fx(b.store.clone(), n, false, dispatch) else { return };
+            let path = fx.p(if dispatch { "plain/1" } else { "off/1" });
+            fx.seed(&path).await;
+            if !dispatch {
+                fx.deploy(&fx.p("off/{id}:update"), "action", PC_RAN).await;
+            }
+            let tag = fx.etag(&path).await;
+            let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-Match", "\"stale\"")], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n} dispatch={dispatch}] stale tag: {body}");
+            let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-None-Match", "*")], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n} dispatch={dispatch}] If-None-Match * on an existing object: {body}");
+            let (s, _, body) = fx.hreq("PUT", &path, Some(&fx.alice), &[("If-Match", &tag)], br#"{"a":"1"}"#).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n} dispatch={dispatch}] current tag: {body}");
+            assert!(!fx.ran(&path).await, "[{n} dispatch={dispatch}] no accessor serves the plain path");
+        }
+    }
+}
+
+// ---- #576 case 4: reads --------------------------------------------------------------------
+
+/// `rd/1` served by a `:get` accessor and `ls/1` by a `:list` accessor, both with a stable
+/// output, plus each output's ETag.
+async fn pc_read_fx(b: &crate::grants_tests::Backend) -> Option<(Pc, String, String, String, String)> {
+    let fx = pc_fx(b.store.clone(), b.name, false, true)?;
+    let (g, l) = (fx.p("rd/1"), fx.p("ls/1"));
+    fx.seed(&g).await;
+    fx.seed(&l).await;
+    fx.deploy(&fx.p("rd/{id}:get"), "function", PC_STABLE).await;
+    fx.deploy(&fx.p("ls/{id}:list"), "function", PC_STABLE).await;
+    let (ge, le) = (fx.etag(&g).await, fx.etag(&l).await);
+    Some((fx, g, ge, l, le))
+}
+
+#[tokio::test]
+async fn pc576_accessor_read_failed_if_match_is_412() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, g, _, l, _)) = pc_read_fx(&b).await else { return };
+        for (acc, p) in [(":get", &g), (":list", &l)] {
+            let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-Match", "\"nope\"")], b"").await;
+            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] {acc} + stale If-Match: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pc576_accessor_read_current_if_match_and_exact_if_none_match_keep_their_answers() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, g, ge, l, le)) = pc_read_fx(&b).await else { return };
+        for (acc, p, tag) in [(":get", &g, &ge), (":list", &l, &le)] {
+            let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-Match", tag)], b"").await;
+            assert_eq!(s, StatusCode::OK, "[{n}] {acc} + current If-Match: {body}");
+            let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-None-Match", tag)], b"").await;
+            assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {acc} + matching If-None-Match: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pc576_accessor_read_weak_and_listed_if_none_match_are_304() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, g, ge, l, le)) = pc_read_fx(&b).await else { return };
+        for (acc, p, tag) in [(":get", &g, &ge), (":list", &l, &le)] {
+            let weak = format!("W/{tag}");
+            let listed = format!("\"other\", {tag}");
+            for hv in [weak, listed] {
+                let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[("If-None-Match", &hv)], b"").await;
+                assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {acc} + If-None-Match {hv}: {body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pc576_accessor_read_malformed_precondition_is_400() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, g, _, l, _)) = pc_read_fx(&b).await else { return };
+        for (acc, p) in [(":get", &g), (":list", &l)] {
+            for hname in ["If-Match", "If-None-Match"] {
+                let (s, _, body) = fx.hreq("GET", p, Some(&fx.alice), &[(hname, "abc")], b"").await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {acc} + malformed {hname}: {body}");
+                assert!(body.contains("invalid-input"), "[{n}] {body}");
+            }
+        }
+    }
+}
+
+/// `?meta=policy`: after its manage gate a tag-list `If-Match` that holds no current tag is
+/// 412 and a malformed value 400; a stranger is answered as without the header (no oracle).
+#[tokio::test]
+async fn pc576_meta_policy_evaluates_preconditions_after_its_manage_gate() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let path = fx.p("mt/1");
+        fx.seed(&path).await;
+        let meta = format!("{path}?meta=policy");
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[], b"").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] control: owner reads the policy: {body}");
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-Match", "\"x\"")], b"").await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] owner + If-Match \"x\": {body}");
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-Match", "abc")], b"").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] owner + malformed If-Match: {body}");
+        // `If-None-Match` sees no tag on a facet: `*` finds the representation, a tag list never matches.
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] owner + If-None-Match *: {body}");
+        let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.alice), &[("If-None-Match", "\"x\"")], b"").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] owner + If-None-Match \"x\": {body}");
+        let (s0, _, b0) = fx.hreq("GET", &meta, Some(&fx.bob), &[("If-None-Match", "*")], b"").await;
+        let (sb, _, bb) = fx.hreq("GET", &meta, Some(&fx.bob), &[], b"").await;
+        assert_eq!((s0, &b0), (sb, &bb), "[{n}] stranger + If-None-Match * answers as without the header");
+        // The manage gate comes first: a stranger learns nothing from the header.
+        let (s0, _, b0) = fx.hreq("GET", &meta, Some(&fx.bob), &[], b"").await;
+        for hv in ["\"x\"", "abc"] {
+            let (s, _, body) = fx.hreq("GET", &meta, Some(&fx.bob), &[("If-Match", hv)], b"").await;
+            assert_eq!(s, s0, "[{n}] stranger + If-Match {hv} answers as without the header: {body} vs {b0}");
+        }
+    }
+}
+
+/// Status + headers only: an SSE response never ends, so its body must not be awaited.
+async fn pc_head(fx: &Pc, path: &str, tok: &str, hdrs: &[(&str, &str)]) -> (StatusCode, HeaderMap) {
+    let h: Vec<(&str, &[u8])> = hdrs.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+    let resp = router(&fx.st)
+        .oneshot(raw_req("GET", &format!("/v1/{path}"), Some(tok), "", b"", &h))
+        .await
+        .unwrap();
+    (resp.status(), resp.headers().clone())
+}
+
+/// An SSE subscribe with any precondition is 400, after its read gate: a caller who may not
+/// read the object is answered as without the header.
+#[tokio::test]
+async fn pc576_sse_subscribe_with_a_precondition_is_400_after_the_read_gate() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let path = fx.p("sse/1");
+        let (s, _, body) = fx
+            .hreq(
+                "PUT",
+                &path,
+                Some(&fx.alice),
+                &[],
+                br#"{"v":"0","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+            )
+            .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        let sse = [("Accept", "text/event-stream")];
+        let (s, h) = pc_head(&fx, &path, &fx.alice, &sse).await;
+        assert_eq!(s, StatusCode::OK, "[{n}] control: the owner subscribes");
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("text/event-stream"), "[{n}] control is a real SSE stream: {ct}");
+        let (s0, _) = pc_head(&fx, &path, &fx.bob, &sse).await;
+        assert_ne!(s0, StatusCode::OK, "[{n}] control: a non-reader is refused the stream");
+        for (hname, hv) in [("If-None-Match", "*"), ("If-Match", "\"x\""), ("If-None-Match", "abc")] {
+            let hdrs = [("Accept", "text/event-stream"), (hname, hv)];
+            let (s, _) = pc_head(&fx, &path, &fx.alice, &hdrs).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] owner SSE + {hname}: {hv}");
+            let (s, _) = pc_head(&fx, &path, &fx.bob, &hdrs).await;
+            assert_eq!(s, s0, "[{n}] non-reader SSE + {hname}: {hv} answers as without it");
+        }
+    }
+}
+
+// ---- #659: verb routes ----------------------------------------------------------------------
+
+/// An ACTION carrying `If-Match` / `If-None-Match` is 400 invalid-input and the verb never runs.
+#[tokio::test]
+async fn pc659_verb_route_action_with_a_precondition_is_refused_400_and_never_runs() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        for id in ["a1", "a2", "a3", "a4", "ok"] {
+            fx.seed(&fx.p(&format!("va/{id}"))).await;
+        }
+        fx.deploy(&fx.p("va/{id}:act"), "action", PC_RAN).await;
+        let tag = fx.etag(&fx.p("va/a1")).await;
+        // Control: no header, the verb runs.
+        let ok = fx.p("va/ok");
+        let (s, _, body) = fx.hreq("POST", &format!("{ok}:act"), Some(&fx.alice), &[], b"x").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] control: {body}");
+        assert!(fx.ran(&ok).await, "[{n}] control: the verb ran");
+        for (what, id, hname, hv) in [
+            ("If-Match current tag", "a1", "If-Match", tag.as_str()),
+            ("If-Match stale tag", "a2", "If-Match", "\"nope\""),
+            ("If-None-Match *", "a3", "If-None-Match", "*"),
+            ("If-Match malformed", "a4", "If-Match", "abc"),
+        ] {
+            let obj = fx.p(&format!("va/{id}"));
+            let route = format!("{obj}:act");
+            let (s, _, body) = fx.hreq("POST", &route, Some(&fx.alice), &[(hname, hv)], b"x").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] action + {what}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {what}: {body}");
+            assert!(!fx.ran(&obj).await, "[{n}] {what}: the verb must never have run");
+        }
+    }
+}
+
+/// `Prefer: respond-async` does not get an action past the refusal: 400, the verb never runs and
+/// no operation is created.
+#[tokio::test]
+async fn pc659_async_action_with_a_precondition_is_refused_and_creates_no_operation() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vs/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vs/{id}:act"), "action", PC_RAN).await;
+        let (_, _, ops0) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
+        let (s, h, body) = fx
+            .hreq("POST", &format!("{obj}:act"), Some(&fx.alice), &[("Prefer", "respond-async"), ("If-Match", "\"nope\"")], b"x")
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] {body}");
+        assert!(h.get(header::LOCATION).is_none(), "[{n}] no operation resource was offered");
+        assert!(!fx.ran(&obj).await, "[{n}] the verb must never have run");
+        let (_, _, ops1) = send(&fx.st, raw_req("GET", "/operations", Some(&fx.alice), "", b"", &[])).await;
+        assert_eq!(ops0, ops1, "[{n}] no operation was created");
+    }
+}
+
+/// The action refusal applies only to a deployed action: an undeployed verb stays 404 and a POST
+/// to a function stays 405 with its `Allow` header, whatever the precondition headers say.
+#[tokio::test]
+async fn pc659_route_answers_keep_their_status_when_a_precondition_is_present() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vr/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vr/{id}:fn"), "function", PC_STABLE).await;
+        let (s, _, body) = fx.hreq("POST", &format!("{obj}:nothere"), Some(&fx.alice), &[("If-Match", "\"x\"")], b"x").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "[{n}] undeployed verb: {body}");
+        let (s0, h0, _) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[], b"x").await;
+        assert_eq!(s0, StatusCode::METHOD_NOT_ALLOWED, "[{n}] control: POST to a function");
+        let (s, h, body) = fx.hreq("POST", &format!("{obj}:fn"), Some(&fx.alice), &[("If-None-Match", "*")], b"x").await;
+        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "[{n}] POST to a function + precondition: {body}");
+        assert_eq!(h.get(header::ALLOW), h0.get(header::ALLOW), "[{n}] Allow header kept");
+        assert!(h.get(header::ALLOW).is_some(), "[{n}] Allow present");
+    }
+}
+
+/// The refusal names the route as `/v1/<route>`.
+#[tokio::test]
+async fn pc659_action_refusal_names_the_v1_route() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some(fx) = pc_fx(b.store.clone(), n, false, true) else { return };
+        let obj = fx.p("vn/1");
+        fx.seed(&obj).await;
+        fx.deploy(&fx.p("vn/{id}:act"), "action", PC_RAN).await;
+        let route = format!("{obj}:act");
+        let (s, _, body) = fx.hreq("POST", &route, Some(&fx.alice), &[("If-Match", "*")], b"x").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains(&format!("/v1/{route}")), "[{n}] detail names /v1/<route>: {body}");
+    }
+}
+
+/// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first
+/// and strongly; `If-None-Match: *` matches any output.
+#[tokio::test]
+async fn pc659_verb_route_function_304_headers_precedence_and_strong_if_match() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
+        let (s, h, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &tag)], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {body}");
+        assert_eq!(h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("private, no-cache"), "[{n}] 304 Cache-Control");
+        assert_eq!(h.get(header::VARY).and_then(|v| v.to_str().ok()), Some("Authorization"), "[{n}] 304 Vary");
+        assert_eq!(h.get(header::ETAG).and_then(|v| v.to_str().ok()), Some(tag.as_str()), "[{n}] 304 ETag");
+        let (s, _, body) = fx
+            .hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\""), ("If-None-Match", &tag)], b"")
+            .await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a failed If-Match wins over a matching If-None-Match: {body}");
+        let weak = format!("W/{tag}");
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &weak)], b"").await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] a weak validator never satisfies If-Match: {body}");
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", "*")], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match * on a function: {body}");
+    }
+}
+
+async fn pc_fn_fx(b: &crate::grants_tests::Backend) -> Option<(Pc, String, String)> {
+    let fx = pc_fx(b.store.clone(), b.name, false, true)?;
+    fx.seed(&fx.p("vf/1")).await;
+    fx.deploy(&fx.p("vf/{id}:fn"), "function", PC_STABLE).await;
+    let route = fx.p("vf/1:fn");
+    let (s, h, body) = fx.hreq("GET", &route, Some(&fx.alice), &[], b"").await;
+    assert_eq!(s, StatusCode::OK, "[{}] control: {body}", b.name);
+    let tag = h.get(header::ETAG).and_then(|v| v.to_str().ok()).expect("a function emits an ETag").to_string();
+    Some((fx, route, tag))
+}
+
+/// Already right today: the exact output tag in `If-None-Match` is 304, the current tag in
+/// `If-Match` is 200.
+#[tokio::test]
+async fn pc659_verb_route_function_exact_if_none_match_and_current_if_match_keep_their_answers() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &tag)], b"").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] {body}");
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", &tag)], b"").await;
+        assert_eq!(s, StatusCode::OK, "[{n}] {body}");
+    }
+}
+
+#[tokio::test]
+async fn pc659_verb_route_function_failed_if_match_is_412() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, _)) = pc_fn_fx(&b).await else { return };
+        let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-Match", "\"nope\"")], b"").await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "[{n}] {body}");
+    }
+}
+
+#[tokio::test]
+async fn pc659_verb_route_function_weak_and_listed_if_none_match_are_304() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, tag)) = pc_fn_fx(&b).await else { return };
+        for hv in [format!("W/{tag}"), format!("\"other\", {tag}")] {
+            let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[("If-None-Match", &hv)], b"").await;
+            assert_eq!(s, StatusCode::NOT_MODIFIED, "[{n}] If-None-Match {hv}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pc659_verb_route_function_malformed_precondition_is_400() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let Some((fx, route, _)) = pc_fn_fx(&b).await else { return };
+        for hname in ["If-Match", "If-None-Match"] {
+            let (s, _, body) = fx.hreq("GET", &route, Some(&fx.alice), &[(hname, "abc")], b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] malformed {hname}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {body}");
+        }
+    }
+}
+
+// ---- restact#660: a non-empty data-plane write with no Content-Type is refused ---------------
+
+/// PUT `body` at `uri` as alice, with `ct` as the Content-Type or none at all.
+async fn put_typed_as_alice(
+    st: &Arc<AppState>,
+    uri: &str,
+    ct: Option<&str>,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")));
+    if let Some(ct) = ct {
+        rb = rb.header(header::CONTENT_TYPE, ct);
+    }
+    let (s, _, b) = send(st, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+#[tokio::test]
+async fn unlabelled_json_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        // A new object stays absent.
+        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/new", None, br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
+        assert!(body.contains("application/json"), "[{n}] the detail asks for application/json: {body}");
+        assert_eq!(
+            get_as(&st, "/v1/nolabel660/new", &crate::grants_tests::token("alice")).await.0,
+            StatusCode::NOT_FOUND,
+            "[{n}] nothing was written"
+        );
+        // An existing object keeps its old value.
+        let (s, body) =
+            put_typed_as_alice(&st, "/v1/nolabel660/old", Some("application/json"), br#"{"k":"old"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        let (s, body) = put_typed_as_alice(&st, "/v1/nolabel660/old", None, br#"{"k":"new"}"#).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        let (s, got) = get_as(&st, "/v1/nolabel660/old", &crate::grants_tests::token("alice")).await;
+        assert_eq!(s, StatusCode::OK, "[{n}]");
+        assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
+    }
+}
+
+/// Green pin: every labelled JSON body still merges.
+#[tokio::test]
+async fn labelled_json_puts_still_merge() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        for (i, ct) in ["application/json", "application/merge-patch+json", "text/json"].iter().enumerate() {
+            let uri = format!("/v1/labelled660/o{i}");
+            let (s, body) = put_typed_as_alice(&st, &uri, Some(ct), br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {ct}: {body}");
+            let (s, got) = get_as(&st, &uri, &crate::grants_tests::token("alice")).await;
+            assert_eq!(s, StatusCode::OK, "[{n}] {ct}");
+            assert!(got.contains("\"k\""), "[{n}] {ct} stored as properties: {got}");
+        }
+    }
+}
+
+/// Green pin: a non-JSON type still stores a binary value.
+#[tokio::test]
+async fn binary_put_with_a_type_still_stores_a_blob() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let (s, body) =
+            put_typed_as_alice(&st, "/v1/blob660/x", Some("application/octet-stream"), &[1, 2, 3]).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] {body}");
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/blob660/x")
+            .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")))
+            .body(Body::empty())
+            .unwrap();
+        let (s, h, bytes) = send(&st, req).await;
+        assert_eq!(s, StatusCode::OK, "[{n}]");
+        assert_eq!(bytes, vec![1, 2, 3], "[{n}]");
+        assert_eq!(
+            h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream"),
+            "[{n}]"
+        );
+    }
+}
+
+/// Green pin: an empty body with no type is not the unlabelled-write refusal. Today it is a
+/// 400 `invalid-input` (an empty body is not a JSON object), and it must stay that, not 415.
+#[tokio::test]
+async fn empty_unlabelled_put_keeps_its_current_answer() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let (s, body) = put_typed_as_alice(&st, "/v1/empty660/x", None, b"").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
+        assert!(body.contains("invalid-input"), "[{n}] {body}");
+    }
+}
+
+// ---- restact#660 review round 1: repeated and blank Content-Type, and the check's ordering ---
+
+/// PUT `body` at `uri` as alice with each of `cts` as its own `Content-Type` field line.
+async fn put_cts_as_alice(
+    st: &Arc<AppState>,
+    uri: &str,
+    cts: &[&str],
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut rb = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", crate::grants_tests::token("alice")));
+    for ct in cts {
+        rb = rb.header(header::CONTENT_TYPE, *ct);
+    }
+    let (s, _, b) = send(st, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Two `Content-Type` lines are refused in either order, and nothing is written; one line works.
+#[tokio::test]
+async fn repeated_content_type_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, cts) in [["application/json", "image/png"], ["image/png", "application/json"]].iter().enumerate() {
+            let uri = format!("/v1/rep660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, cts, br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {cts:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] problem type: {body}");
+            assert!(body.contains("more than one Content-Type"), "[{n}] the detail names the cause: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {cts:?}: nothing was written");
+        }
+        let (s, body) = put_cts_as_alice(&st, "/v1/rep660/one", &["application/json"], br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] one line still works: {body}");
+    }
+}
+
+/// A blank media type counts as no type: a body is the 415, an empty body keeps its 400.
+#[tokio::test]
+async fn blank_content_type_put_counts_as_none() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, ct) in ["", ";charset=utf-8"].iter().enumerate() {
+            let uri = format!("/v1/blank660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: no blob was stored");
+            let (s, body) = put_cts_as_alice(&st, &format!("{uri}e"), &[ct], b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {ct:?} empty body keeps its answer: {body}");
+        }
+    }
+}
+
+/// Ordering pin: under auth the M3 gate answers an anonymous unlabelled PUT first (401, not 415).
+#[tokio::test]
+async fn anonymous_unlabelled_put_is_401_before_415() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let req = Request::builder().method("PUT").uri("/v1/order660/x").body(Body::from(br#"{"k":"v"}"#.to_vec())).unwrap();
+        let (s, _, body) = send(&st, req).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {}", String::from_utf8_lossy(&body));
+    }
+}
+
+/// Ordering pin: a path a deployed `:update` accessor serves gets the body unparsed, so an
+/// unlabelled PUT reaches the accessor.
+#[tokio::test]
+async fn unlabelled_put_reaches_an_update_accessor() {
+    if !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return;
+    }
+    let st = js_auth_state().expect("js runner artifact present (checked above)");
+    let alice = tok("alice");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=acc660/{id}:update&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "ran"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/acc660/x")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(b"not json at all".to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert!(s.is_success(), "the accessor ran: {s} {}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("ran"), "{}", String::from_utf8_lossy(&body));
+    // A repeated type still reaches the accessor: it receives the body unparsed.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/acc660/y")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(b"not json at all".to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert!(s.is_success(), "the accessor ran on a repeated type: {s} {}", String::from_utf8_lossy(&body));
+}
+
+/// Ordering pin: on a secrets-mount path an unlabelled `{"value":...}` is the 415 and creates nothing.
+#[tokio::test]
+async fn unlabelled_put_on_a_mount_path_is_415_and_creates_nothing() {
+    let (st, backend, alice, _bob) = r3_mount_fixture(false, false).await.unwrap();
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{R3_OTHER_SLOT}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::from(br#"{"value":"sk_x"}"#.to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", String::from_utf8_lossy(&body));
+    assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
+    assert_eq!(get_as(&st, &format!("/v1/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- restact#660 review round 2: a Content-Type that is not one type/subtype -------------------
+
+/// A comma-joined or slash-less type is refused like a missing one, on both backends, and
+/// nothing is written; a plain parameterised JSON type still merges.
+#[tokio::test]
+async fn malformed_content_type_put_is_415_and_writes_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        let cases = ["image/png, application/merge-patch+json", "x+json", "image/png, text/html", "text/ html", "/json", "image/png; a=1, text/html", "text/plain; q=\"a,b\""];
+        for (i, ct) in cases.iter().enumerate() {
+            let uri = format!("/v1/mal660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {ct:?}: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing was written");
+            let (s, body) = put_cts_as_alice(&st, &format!("{uri}e"), &[ct], b"").await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {ct:?} empty body keeps its 400: {body}");
+        }
+        let (s, body) =
+            put_cts_as_alice(&st, "/v1/mal660/ok", &["application/json; charset=utf-8"], br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] control: {body}");
+    }
+}
+
+/// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
+#[tokio::test]
+async fn tab_in_content_type_put_is_422_and_stores_nothing() {
+    for b in crate::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::grants_tests::state_on(b.store.clone());
+        let tok = crate::grants_tests::token("alice");
+        for (i, ct) in ["image/png\tx", "application/json\tx"].iter().enumerate() {
+            let uri = format!("/v1/tab660/o{i}");
+            let (s, body) = put_cts_as_alice(&st, &uri, &[ct], br#"{"k":"v"}"#).await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "[{n}] {ct:?}: {body}");
+            assert!(body.contains("invalid-input"), "[{n}] {ct:?}: {body}");
+            assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing stored");
+        }
     }
 }

@@ -343,7 +343,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if http().get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
                 break;
             }
             if Instant::now() > deadline {

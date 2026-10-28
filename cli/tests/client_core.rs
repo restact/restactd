@@ -2,24 +2,26 @@
 //! (`restact mcp`) imports once the code moved out of `mcp/` (#486, design cli.md 2.1 and T5).
 //!
 //! The tests are behaviour-neutral against `cli/src/mcp`: they pin what `host.rs`, `discovery.rs`,
-//! `problem.rs`, the protocol half of `route.rs` and `Catalog::kind_for_route` do today.
+//! `problem.rs`, the protocol half of `route.rs` and `Catalog::resolve_route_kind` do today.
 //!
 //! Items imported from `restact` (the implementer creates them; none of this may need rmcp):
 //!   restact::host::{HostClient, Invocation, RequestOptions, CONDITIONAL_REQUESTS,
 //!                   VERB_CONDITIONAL_REQUESTS}
 //!   restact::discovery::{DiscoveryDoc, ServiceInfo, VerbKind}
 //!   restact::problem::Problem            (from_http, summary, public fields; no into_tool_error)
-//!   restact::route::{CatalogEntry, kind_for_route, route_matches_template, check_route}
+//!   restact::route::{CatalogEntry, resolve_route_kind, RouteKind, route_matches_template, check_route}
 //!   restact::testing::{MockHost, mock_router, json_reply, problem_reply, Reply, CapturedRequest}
 //!       the bridge's `#[cfg(test)]` mock host from the old `mcp/src/host.rs`, moved into a plain
 //!       `#[doc(hidden)] pub mod testing` so integration tests and the bridge's dev-dependency use it.
 //!       `CapturedRequest` exposes `method`, `path`, `body` and `header(name)` publicly.
-//!   `kind_for_route` becomes a free function over catalog entries because `Catalog` holds rmcp `Tool`s.
+//!   `resolve_route_kind` becomes a free function over catalog entries because `Catalog` holds rmcp `Tool`s.
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::{HostClient, Invocation, RequestOptions, CONDITIONAL_REQUESTS};
 use restact::problem::Problem;
-use restact::route::{check_route, kind_for_route, route_matches_template, CatalogEntry};
+use restact::route::{
+    check_route, resolve_route_kind, route_matches_template, CatalogEntry, RouteKind,
+};
 use restact::testing::{json_reply, mock_router, problem_reply, MockHost};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -349,80 +351,89 @@ fn summary_prefers_the_code_then_the_title_and_never_prints_debug_artifacts() {
     assert!(!p.summary().contains("Some("));
 }
 
-// --- kind_for_route ----------------------------------------------------------------------
+// --- resolve_route_kind ----------------------------------------------------------------------
 
 #[test]
-fn kind_for_route_resolves_an_exact_route() {
+fn resolve_route_kind_resolves_an_exact_route() {
     let entries = [entry(0, "demo:shout", VerbKind::Function)];
     assert_eq!(
-        kind_for_route(&entries, 0, "demo:shout"),
-        Some(VerbKind::Function)
+        resolve_route_kind(&entries, 0, "demo:shout"),
+        RouteKind::Kind(VerbKind::Function)
     );
-    assert_eq!(kind_for_route(&entries, 0, "demo:missing"), None);
+    assert_eq!(
+        resolve_route_kind(&entries, 0, "demo:missing"),
+        RouteKind::NoMatch
+    );
 }
 
 #[test]
-fn kind_for_route_matches_a_concrete_route_against_a_wildcard_template() {
+fn resolve_route_kind_matches_a_concrete_route_against_a_wildcard_template() {
     let entries = [entry(0, "ws/{id}:rowCreate", VerbKind::Action)];
     assert_eq!(
-        kind_for_route(&entries, 0, "ws/m11fixture:rowCreate"),
-        Some(VerbKind::Action)
+        resolve_route_kind(&entries, 0, "ws/m11fixture:rowCreate"),
+        RouteKind::Kind(VerbKind::Action)
     );
     assert_eq!(
-        kind_for_route(&entries, 0, "ws/m11fixture:rowDelete"),
-        None,
+        resolve_route_kind(&entries, 0, "ws/m11fixture:rowDelete"),
+        RouteKind::NoMatch,
         "different verb tail"
     );
     assert_eq!(
-        kind_for_route(&entries, 0, "ws/m11fixture/extra:rowCreate"),
-        None,
+        resolve_route_kind(&entries, 0, "ws/m11fixture/extra:rowCreate"),
+        RouteKind::NoMatch,
         "different segment count"
     );
     assert_eq!(
-        kind_for_route(&entries, 0, ":rowCreate"),
-        None,
+        resolve_route_kind(&entries, 0, ":rowCreate"),
+        RouteKind::NoMatch,
         "an unbound route never matches a bound template"
     );
 }
 
 #[test]
-fn kind_for_route_prefers_an_exact_entry_over_a_template() {
+fn resolve_route_kind_prefers_an_exact_entry_over_a_template() {
     let entries = [
         entry(0, "ws/{id}:rowCreate", VerbKind::Action),
         entry(0, "ws/m11fixture:rowCreate", VerbKind::Function),
     ];
     assert_eq!(
-        kind_for_route(&entries, 0, "ws/m11fixture:rowCreate"),
-        Some(VerbKind::Function)
+        resolve_route_kind(&entries, 0, "ws/m11fixture:rowCreate"),
+        RouteKind::Kind(VerbKind::Function)
     );
 }
 
 #[test]
-fn kind_for_route_agreeing_templates_resolve_and_disagreeing_ones_follow_the_leftmost_literal() {
+fn resolve_route_kind_agreeing_templates_resolve_and_disagreeing_ones_follow_the_leftmost_literal()
+{
     let agree = [
         entry(0, "{a}/y:go", VerbKind::Action),
         entry(0, "x/{b}:go", VerbKind::Action),
     ];
-    assert_eq!(kind_for_route(&agree, 0, "x/y:go"), Some(VerbKind::Action));
+    assert_eq!(
+        resolve_route_kind(&agree, 0, "x/y:go"),
+        RouteKind::Kind(VerbKind::Action)
+    );
     let disagree = [
         entry(0, "{a}/y:go", VerbKind::Function),
         entry(0, "x/{b}:go", VerbKind::Action),
     ];
     assert_eq!(
-        kind_for_route(&disagree, 0, "x/y:go"),
-        Some(VerbKind::Action),
+        resolve_route_kind(&disagree, 0, "x/y:go"),
+        RouteKind::Kind(VerbKind::Action),
         "the template with the earlier literal decides, as the host's precedence does"
     );
 }
 
 #[test]
-fn kind_for_route_identically_shaped_templates_that_disagree_refuse_in_any_order() {
+fn resolve_route_kind_identically_shaped_templates_that_disagree_refuse_in_any_order() {
     let a = entry(0, "amb/{id}:go", VerbKind::Function);
     let b = entry(0, "amb/{a}:go", VerbKind::Action);
     for entries in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
-        assert_eq!(
-            kind_for_route(&entries, 0, "amb/x:go"),
-            None,
+        assert!(
+            matches!(
+                resolve_route_kind(&entries, 0, "amb/x:go"),
+                RouteKind::Conflict { .. }
+            ),
             "neither template outranks the other: refuse, never let listing order decide"
         );
     }
@@ -435,34 +446,46 @@ fn kind_for_route_identically_shaped_templates_that_disagree_refuse_in_any_order
         [top.clone(), f.clone(), g.clone()],
         [f.clone(), top.clone(), g.clone()],
     ] {
-        assert_eq!(kind_for_route(&entries, 0, "s/x/y:go"), Some(VerbKind::Action));
+        assert_eq!(
+            resolve_route_kind(&entries, 0, "s/x/y:go"),
+            RouteKind::Kind(VerbKind::Action)
+        );
     }
     // A tie on the new best, after it replaced a lower tied pair, refuses too.
     let top_fn = entry(0, "s/x/{m}:go", VerbKind::Function);
-    assert_eq!(kind_for_route(&[f, g, top, top_fn], 0, "s/x/y:go"), None);
-    let agree = [entry(0, "amb/{id}:go", VerbKind::Action), entry(0, "amb/{a}:go", VerbKind::Action)];
+    assert!(matches!(
+        resolve_route_kind(&[f, g, top, top_fn], 0, "s/x/y:go"),
+        RouteKind::Conflict { .. }
+    ));
+    let agree = [
+        entry(0, "amb/{id}:go", VerbKind::Action),
+        entry(0, "amb/{a}:go", VerbKind::Action),
+    ];
     assert_eq!(
-        kind_for_route(&agree, 0, "amb/x:go"),
-        Some(VerbKind::Action),
+        resolve_route_kind(&agree, 0, "amb/x:go"),
+        RouteKind::Kind(VerbKind::Action),
         "identically shaped templates that agree still resolve"
     );
 }
 
 #[test]
-fn kind_for_route_is_scoped_to_the_given_host() {
+fn resolve_route_kind_is_scoped_to_the_given_host() {
     let entries = [
         entry(0, "demo:shout", VerbKind::Function),
         entry(1, "demo:shout", VerbKind::Action),
     ];
     assert_eq!(
-        kind_for_route(&entries, 0, "demo:shout"),
-        Some(VerbKind::Function)
+        resolve_route_kind(&entries, 0, "demo:shout"),
+        RouteKind::Kind(VerbKind::Function)
     );
     assert_eq!(
-        kind_for_route(&entries, 1, "demo:shout"),
-        Some(VerbKind::Action)
+        resolve_route_kind(&entries, 1, "demo:shout"),
+        RouteKind::Kind(VerbKind::Action)
     );
-    assert_eq!(kind_for_route(&entries, 7, "demo:shout"), None);
+    assert_eq!(
+        resolve_route_kind(&entries, 7, "demo:shout"),
+        RouteKind::NoMatch
+    );
 }
 
 #[test]

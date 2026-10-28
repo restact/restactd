@@ -19,21 +19,10 @@ use restact::config::{
 };
 use restact::output::sanitize;
 
-fn set(key: &str) -> bool {
-    std::env::var(key).is_ok()
-}
-
 /// The context default for `Config::from_vars_with_default`, or `None` when the `RESTACT_MCP_*`
 /// target variables already decide the host.
 pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault>, CliError> {
-    let hosts_set = std::env::var("RESTACT_MCP_HOSTS").is_ok_and(|raw| !raw.trim().is_empty());
-    let explicit = if hosts_set {
-        Some("RESTACT_MCP_HOSTS")
-    } else if set("RESTACT_MCP_HOST_URL") {
-        Some("RESTACT_MCP_HOST_URL")
-    } else {
-        None
-    };
+    let explicit = super::config::explicit_target_var(&|key| std::env::var(key).ok());
     if let Some(var) = explicit {
         if env.url_flag.is_some() || env.context_flag.is_some() {
             return Err(CliError::usage(format!(
@@ -104,6 +93,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         &target.url,
         bearer.is_some() || listening,
         target.allow_plaintext,
+        target.context.is_some(),
     )
     .map_err(|e| {
         if listening && bearer.is_none() {

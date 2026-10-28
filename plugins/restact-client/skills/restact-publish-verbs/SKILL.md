@@ -1,6 +1,6 @@
 ---
 name: restact-publish-verbs
-description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Includes a deploy script and JS/Python verb templates.
+description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Deploys with the restact CLI; includes JS/Python verb templates.
 ---
 
 # Publishing verbs to a REST:ACT server
@@ -38,6 +38,16 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 > field schemas instead of guessing at property names. Curl/probe only for
 > what neither document answers.
 
+> **The `restact` CLI.** Deploys use `restact deploy`. Point it at a server with
+> `--url <base-url>` or `RESTACT_URL`, and give it a token in `RESTACT_TOKEN`
+> (never on the command line). If `restact` is not on `PATH`, install it with
+> `cargo install --git https://github.com/stackumi/restactd restact`; the
+> plugin's MCP bootstrap caches the same binary under `~/.cache/restact/restact/`.
+
+> A token over plain `http://` to a non-loopback host is refused. Use https, or
+> `restact context add NAME --url http://… --allow-plaintext`,
+> then target it with `--context NAME`, not `--url` or `RESTACT_URL`.
+
 ## Workflow
 
 1. **Check the language** (above) and `service.objectBinding` — under `strict`,
@@ -51,21 +61,27 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 3. **Deploy**:
 
    ```sh
-   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function
-   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function \
+   restact deploy ./wc.js --verb docs:wordCount --kind function
+   restact deploy ./wc.js --verb docs:wordCount --kind function \
        --exec public      # a new verb is born owner-only; --exec public lets other callers run it
-   scripts/deploy-verb.sh <base-url> rooms/{id}:look ./look.js --kind function \
-       --lib ./_lib.js --token "$TOKEN"
-   scripts/deploy-verb.sh <base-url> docs:summarize ./sum.js \
+   restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
+       --lib ./_lib.js
+   restact deploy ./sum.js --verb docs:summarize \
        --calls docs:wordCount --produces application/json
-   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc2.js --update   # replace code
+   restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
+
+   The language comes from the file extension (`.wasm`, `.js`, `.py`); any other
+   extension is refused locally. Set the server with `--url <base-url>` or
+   `RESTACT_URL` and the token in `RESTACT_TOKEN`. Further flags: `--description`,
+   `--fuel`, `--mem-mb`, `--wall-ms`, `--runs-as owner`, `--deny <cap>`,
+   `--create-only`. `--update` replaces only the code and takes no other option except `--lib`.
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
    `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
-   `../restact-http-basics/scripts/invoke.sh`). A `422` at deploy names the
+   `restact call`). A `422` at deploy names the
    syntax error; a runtime exception surfaces as `script-error` with the
    message in the problem `detail` (your debugging channel).
 5. **Set policy if needed** — a new verb is owner-only on hosts advertising
@@ -73,8 +89,8 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
 
    ```sh
-   curl -gsS -X PUT -H 'Content-Type: application/json' \
-     --data-binary '{"execute":["role:member"]}' "$BASE/v1/docs:summarize/policy"
+   echo '{"execute":["role:member"]}' |
+     restact put docs:summarize/policy --content-type application/json
    ```
 
 6. **Iterate / manage** via the `:verb/{code,policy,meta,props}` properties —
@@ -99,12 +115,12 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
 | `415` | language not in `acceptedSourceLanguages` |
 | `422` | syntax error — read `detail`, fix, redeploy |
 
-`deploy-verb.sh` prints these hints automatically.
+On a server error, `restact` prints `restact: <restact_code, else title> (HTTP <status>): <detail>`; with `--json` the whole problem is in `error.problem`.
 
 ## Bulk publishing (seeding an app's verbs)
 
 Redeploys are idempotent (`POST` on a route you own replaces it), so loop
-`deploy-verb.sh` over your verb files. For whole-application seeding — object
+`restact deploy` over your verb files. For whole-application seeding — object
 ordering, shared libs, policies, reset loops — use the
 `restact-build-application` skill (restact-builder plugin, if installed).
 

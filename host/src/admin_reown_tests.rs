@@ -1642,6 +1642,29 @@ async fn reown_audit_line_is_written_when_the_response_is_dropped() {
     assert_eq!(lines.len(), 1, "exactly one `admin reown by` line for the dropped call, got {lines:?}");
 }
 
+/// restact#674: an operator-supplied path carrying a bidi override or other format character is
+/// escaped in the audit line, as a control character is, so the line cannot be made to read
+/// differently in an operator's viewer.
+#[tokio::test]
+async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
+    let Some(runner) = have_runner() else { return };
+    let (layer, _guard) = capture();
+    let fx = Fx::on(ProbeStore::new(Arc::new(MemStore::new())), &runner, None);
+    fx.seed().await;
+    let crafted = format!("{}/x\u{202e}gpj.\u{200b}\u{2066}evil\u{feff}", fx.acme);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", fx.op).parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let body = Bytes::from(json!({"from": "bob", "to": "alice", "path": crafted, "subtree": true}).to_string());
+    let _ = crate::admin_reown::admin_reown(State(fx.st.clone()), headers, body).await;
+    let lines = audit_lines(&layer);
+    assert_eq!(lines.len(), 1, "the crafted-path call must reach the audit line (else this test is vacuous): {lines:?}");
+    for c in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}'] {
+        assert!(!lines[0].contains(c), "U+{:04X} reached the audit line raw: {:?}", c as u32, lines[0]);
+    }
+    assert!(lines[0].contains("\\u{202e}"), "escaped form present: {:?}", lines[0]);
+}
+
 // 36 (m1)
 /// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 500 `store-error`: a
 /// reown that lands between the PUT's owner read and its write makes the executor answer
