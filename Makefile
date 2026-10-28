@@ -554,7 +554,7 @@ help: ## Show this help
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
-STRUCTURIZR_IMAGE ?= structurizr/structurizr@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl

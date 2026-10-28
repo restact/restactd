@@ -107,7 +107,7 @@ jobs:
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
       mcp: ${{ steps.c.outputs.mcp }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && 1 || 0 }}   # 0 (full history) for a PR (merge base) and a push (so the last-green base commit is present); `&& 0 ||` would always yield 1, since 0 is falsy
       - id: c
@@ -144,14 +144,22 @@ jobs:
     if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust-toolchain
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.x'
       - uses: ./.github/actions/node-toolchain
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
+      - name: toolchain pin guard self-test (incl. the Dockerfile builder rule)
+        run: make check-toolchain-pin-selftest
+      - name: every third-party action is pinned to a commit SHA
+        run: make check-actions-pinned-test
+      - name: every external container image is pinned by tag and digest
+        run: make check-image-pins-test
+      - name: pins-behind-cooldown report self-test (offline)
+        run: make check-pins-current-test
       - name: workspace version, locks and changelogs agree (restact#523)
         run: make check-version
       - name: every Cargo.toml survives `cargo install --git` (restactd#520)
@@ -218,7 +226,7 @@ jobs:
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
       # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
       # before); there is no extra scheduled run; the weekly wipe (--weekly-wipe, here only) makes the
@@ -309,7 +317,7 @@ jobs:
     # ~29 min of black-box suites + ~11 min of restactd tests, plus headroom.
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -327,7 +335,7 @@ jobs:
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.x'
       # scripts/oidc-test.sh serves a JWKS from a local node process; the version is mise.toml's.
@@ -543,7 +551,7 @@ jobs:
     if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install shellcheck (pinned like mise.toml)
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
@@ -560,7 +568,7 @@ jobs:
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.plugins_e2e != 'false' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -578,7 +586,7 @@ jobs:
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.x'
       # The deploy tests upload text/javascript, so the JS runner TCB is required.
@@ -614,7 +622,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c
         env:
           POSTGRES_PASSWORD: restact
           POSTGRES_DB: restact
@@ -633,7 +641,7 @@ jobs:
       # is the documented verification for the dind sidecar.
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -729,7 +737,7 @@ jobs:
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -769,7 +777,7 @@ jobs:
     if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # the gitleaks step scans the whole history, not just the tip
       - uses: ./.github/actions/rust-toolchain

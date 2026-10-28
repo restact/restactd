@@ -2,6 +2,8 @@
 # Guard: the Rust toolchain pin has ONE source of truth (mise.toml's `rust` version) and two
 # mirrors that must agree with it — rust-toolchain.toml's `channel` (for rustup-only callers
 # and CI) and Cargo.toml's workspace `rust-version` (the pinned version's major.minor).
+# The Dockerfile's builder stage (`FROM rust:<X.Y.Z>-... AS builder`) must carry exactly the
+# same version; a floating tag such as `rust:1-bookworm` is drift too.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,8 +28,17 @@ if [ "$fail" -eq 0 ]; then
   mm="${mise_v%.*}"
   [ "$rv" = "$mm" ] || err "Cargo.toml rust-version '$rv' != major.minor '$mm' of the pinned $mise_v"
 fi
+if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
+  # The builder stage's image tag, e.g. `FROM [--platform=...] rust:1.99.0-bookworm@sha256:... AS builder`.
+  df_v="$(sed -nE 's/^FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*rust:([^@[:space:]]+).*[[:space:]][Aa][Ss][[:space:]]+builder[[:space:]]*$/\2/p' Dockerfile | head -1)"
+  if [ -z "$df_v" ]; then
+    err "Dockerfile has no 'FROM rust:<version>-... AS builder' stage"
+  elif [ "${df_v%%-*}" != "$mise_v" ]; then
+    err "Dockerfile builder 'rust:$df_v' != mise.toml rust '$mise_v' (the tag must start with the exact pinned version)"
+  fi
+fi
 if [ "$fail" -ne 0 ]; then
-  echo "check-toolchain-pin: bump mise.toml, rust-toolchain.toml and Cargo.toml together." >&2
+  echo "check-toolchain-pin: bump mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder together." >&2
   exit 1
 fi
 echo "check-toolchain-pin: ok (Rust $mise_v; rust-version $rv)"

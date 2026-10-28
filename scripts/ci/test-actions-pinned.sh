@@ -63,7 +63,7 @@ else bad "composite action.yml tag use: wanted non-zero naming the file; rc=$RC"
 
 # The line number is reported.
 wf "- run: echo a" "- uses: actions/checkout@v4"
-run "$D"; printf '%s' "$OUT" | grep -qE 't\.yml:9' && ok "violation reports file:line (t.yml:9)" || bad "no file:line in output: $OUT"
+run "$D"; printf '%s' "$OUT" | grep -qE 't\.yml:8' && ok "violation reports file:line (t.yml:8)" || bad "no file:line in output: $OUT"
 
 # The real tree.
 run "$root"

@@ -34,7 +34,7 @@ x-dev-root-token: &dev-root-token "restact-dev-root-token"
 
 services:
   openbao:
-    image: openbao/openbao:2
+    image: openbao/openbao:2.7.1@sha256:6d2b93856e3fcf7b18ad855a0b51eaba474dc8b79cf554379ea32034797d2acf
     environment:
       BAO_DEV_ROOT_TOKEN_ID: *dev-root-token
       BAO_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
@@ -62,7 +62,7 @@ services:
   # 13)") — `check_secure_permissions`'s refusal is about GROUP/OTHER bits, not
   # ownership, so this is a compose-harness concern, not a host-code one.
   token-writer:
-    image: busybox:1
+    image: busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
     environment:
       DEV_ROOT_TOKEN: *dev-root-token
     command: >
