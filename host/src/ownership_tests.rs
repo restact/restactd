@@ -777,8 +777,9 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
 }
 
 /// 25. M6 (restact#254 F1 review, flipped by restact#276): a bearer whose `sub` is literally
-/// "anonymous" used to verify, and the `$policy` owner-equality check (an ownerless object is owned by `anonymous`, ADR-0111) then let it
-/// re-policy an ownerless object (an absent owner resolves to the subject "anonymous").
+/// "anonymous" used to verify, and the `$policy` owner-equality check then let it
+/// re-policy an ownerless object (an absent owner resolves to the subject "anonymous",
+/// ADR-0111).
 /// The subject is now RESERVED: such a credential is refused `401` at authentication, so the
 /// `$policy` write never reaches the object, which is unchanged. Control: another subject's
 /// bearer authenticates (and is refused by the object's policy as a non-owner).

@@ -1,5 +1,4 @@
-//! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (Chris's
-//! ruling, now ADR-0100 D10: "yes, I'm happy with those as recommended"). Tests
+//! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (ADR-0100 D10). Tests
 //! only; written BEFORE the fix (TDD), so the pins marked RED below fail
 //! against the current binary FOR THE DEFECT, and every presence control is
 //! GREEN now and must stay GREEN (ordinary bytes stay identical -- the

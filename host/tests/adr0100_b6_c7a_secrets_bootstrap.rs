@@ -64,7 +64,8 @@
 //! message, for example) would reach stderr, and, once this cluster lands,
 //! the exportable `restact.secrets` target. Pre-existing (this conversion
 //! changes nothing about WHAT text `{e}` carries, only how it is emitted --
-//! rule 1). ADR-0100 D10 closed this finding: openbao error text is escaped and URLs redacted.
+//! rule 1). ADR-0100 D10 closed this finding: an OpenBao HTTP error now carries
+//! only its status and a fixed class, never the response body.
 //!
 //! **Finding 2 -- a `RESTACT_SECRETS_URL` an operator embeds with userinfo
 //! credentials (`https://user:pass@host/mount`, unusual but legal syntax)

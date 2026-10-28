@@ -563,7 +563,6 @@ async fn registration_item(
         return resp;
     }
     // ADR-0109 D5: deleting a registration is a change; reading one is not.
-
     if let Some(resp) = crate::delegation::deny_change(&deleg, &method, noun) {
         return resp;
     }

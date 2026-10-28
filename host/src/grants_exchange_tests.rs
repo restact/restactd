@@ -814,7 +814,8 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
 /// After bob exchanges it, all three are `403` `delegation-bound`; GET and DELETE
 /// of his own grants stay allowed; a stranger mints normally. After alice
 /// revokes, all three succeed again. Kills: the sub-token mint missing the
-/// refusal (the grants POST/PATCH sites are covered elsewhere), the refusal binding a
+/// refusal (the grants POST/PATCH sites are pinned by
+/// `grants_tests::deleg_actor_of_a_live_grant_cannot_mint_or_renew`), the refusal binding a
 /// merely-named actor, and a second predicate that is not `is_bound_actor`.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {

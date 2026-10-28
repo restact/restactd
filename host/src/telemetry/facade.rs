@@ -1669,7 +1669,7 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// URL, including any userinfo credential in it (`ureq` 2.12's
 /// `Transport` `Display` prints the full URL), and, on a parse failure,
 /// `serde_json`'s quotation of values from the JWKS SERVER's own response
-/// body; `UnsupportedKey(m)` Debug-prints the JWKS-sourced JWK's own
+/// body; `UnsupportedKey(m)` Debug-printed the JWKS-sourced JWK's own
 /// parameters (e.g. an `oct` JWK's `k`). The one CALLER-chosen content
 /// anywhere on this line is `Verify`'s base64 case, which renders one
 /// invalid signature byte as a DECIMAL NUMBER plus its offset (`base64`
@@ -1681,8 +1681,8 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// not "host/library text only" either; see review-B6-c6.md m-2's full
 /// per-variant trace, and n-7 for the pre-existing
 /// `UnsupportedKey`/`Jwks` JWKS-content exposure this target now makes
-/// exportable. ADR-0100 D10 closed that exposure (URLs
-/// are redacted and errors escaped).
+/// exportable. ADR-0100 D10 closed that exposure (the JWKS URL is redacted, a
+/// parse error names only its position, and a JWK's key material is never dumped).
 /// Distinct from the pre-existing `restact.auth` SPAN name (`SPAN_AUTH`
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
