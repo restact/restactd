@@ -113,6 +113,24 @@ go OPEN 0 "BEHIND pnpm 12.11.2 -> 12.14.0
 "
 [ "$RC" -eq 0 ] && ok "control: a complete BEHIND report exits 0 (only an incomplete check goes red)" || bad "complete BEHIND report must exit 0; rc=$RC"
 
+# An incomplete check goes red on an OPEN tracking issue too, and on the create path (no issue yet).
+go OPEN 0 "SKIPPED cargo-deny registry unreachable
+"
+[ "$RC" -ne 0 ] && ok "SKIPPED on an open issue: exits non-zero (rc=$RC)" || bad "incomplete check on an open issue must exit non-zero; rc=$RC"
+go OPEN 1 ""
+[ "$RC" -ne 0 ] && ok "producer exit 1 on an open issue: exits non-zero (rc=$RC)" || bad "failed producer on an open issue must exit non-zero; rc=$RC"
+export GH_NO_ISSUE=1
+go OPEN 0 "SKIPPED cargo-deny registry unreachable
+"
+{ printf '%s\n' "$LOG" | grep -q '^issue list' && [ "$RC" -ne 0 ]; } && ok "SKIPPED, no issue: exits non-zero (rc=$RC)" || bad "incomplete check on the create path must exit non-zero; rc=$RC log: $LOG"
+go OPEN 1 ""
+[ "$RC" -ne 0 ] && ok "producer exit 1, no issue: exits non-zero (rc=$RC)" || bad "failed producer on the create path must exit non-zero; rc=$RC"
+go OPEN 0 "BEHIND pnpm 12.11.2 -> 12.14.0
+SKIPPED cargo-deny registry unreachable
+"
+[ "$RC" -ne 0 ] && ok "BEHIND plus SKIPPED, no issue: exits non-zero (rc=$RC)" || bad "BEHIND+SKIPPED on the create path must exit non-zero; rc=$RC"
+unset GH_NO_ISSUE
+
 # The lookup finds the issue by its bot author, so a look-alike issue by someone else is never edited.
 go OPEN 0 ""
 printf '%s\n' "$LOG" | grep '^issue list' | grep -qE -- '--author[ =]app/github-actions' && ok "issue lookup is restricted to --author app/github-actions" || bad "lookup argv lacks --author app/github-actions; log: $LOG"

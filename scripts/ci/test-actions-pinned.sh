@@ -63,6 +63,16 @@ fails  "flow mapping, uses: inside a name string" "evil/act@main" "- { uses: evi
 fails  "flow mapping is refused even when pinned (use the block form)" "{ uses:" "- { uses: actions/checkout@$SHA # v7.0.1" "    }"
 passes "control: pinned use, ordinary comment after the version" "- uses: actions/checkout@$SHA # v7.0.1 (see the uses docs)"
 
+# Round 3: the guard parses the YAML, so a real `uses` hidden behind a fake one in a multi-line string, a
+# quoted key or a spaced colon is still seen.
+fails  "multi-line double-quoted string hides the real uses" "evil/act@main" \
+  '- { name: "x' "    uses: actions/checkout@$SHA # v7.0.1\", uses: evil/act@main }"
+fails  "multi-line single-quoted string hides the real uses" "evil/act@main" \
+  "- { name: 'x" "    uses: actions/checkout@$SHA # v7.0.1', uses: evil/act@main }"
+fails  "quoted key \"uses\"" "evil/act@main" '- "uses": evil/act@main'
+fails  "space before the colon (uses :)" "evil/act@main" "- uses : evil/act@main"
+fails  "unparseable workflow file is refused, file named" "t.yml" "- run: [unclosed" "  - : :"
+
 # A composite action file is scanned too.
 n=$((n+1)); D="$tmp/t$n"; mkdir -p "$D/.github/actions/x"
 printf 'name: x\nruns:\n  using: composite\n  steps:\n    - uses: actions/setup-node@v7\n' > "$D/.github/actions/x/action.yml"
