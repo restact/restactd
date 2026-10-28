@@ -241,7 +241,7 @@ impl BridgeServer {
                 );
             }
         }
-        self.listeners.notify_tools_list_changed().await;
+        self.listeners.notify_tools_list_changed();
     }
 
     /// Set `RESTACT_MCP_MAX_BLOB_BYTES` (default 25 MiB).
@@ -1228,8 +1228,8 @@ impl ServerHandler for BridgeServer {
                  tools/list again to see it as a callable tool, then call it; if \
                  your client never surfaces the new tool, skip the re-list and call \
                  the verb through invoke_verb with its route directly. delete_verb \
-                 removes a verb's code the same way, again followed by \
-                 tools/list_changed.",
+                 removes a verb's code and rollback_verb restores an earlier \
+                 version, each again followed by tools/list_changed.",
             );
         }
 
@@ -1244,24 +1244,46 @@ impl ServerHandler for BridgeServer {
         .with_instructions(instructions)
     }
 
-    /// `subscriptions/listen` grants `tools/list_changed` only (see `listen::supported_filter`).
+    /// `subscriptions/listen` grants `tools/list_changed` only (see `listen::supported_filter`),
+    /// and nothing at all once every stream slot is taken.
     fn accepted_subscription_filter(
         &self,
         requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
+        if self.listeners.is_full() {
+            return Some(SubscriptionFilter::new());
+        }
         Some(requested.intersection(&listen::supported_filter()))
     }
 
-    /// Hold the stream open, registered for `tools/list_changed`, until the client cancels it.
+    /// Hold a stream that was granted `tools/list_changed` open until the client cancels it. Each
+    /// stream writes its own notifications, bounded by `listen::SEND_TIMEOUT`, so a client that
+    /// stops reading ends its own stream and never delays a deploy.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
-        let Some(_registration) = self.listeners.register(context.sink().clone()) else {
-            return Err(McpError::internal_error(
-                "too many open subscriptions/listen streams",
-                None,
-            ));
+        if context.accepted().tools_list_changed != Some(true) {
+            return Ok(());
+        }
+        let Some(mut slot) = self.listeners.acquire() else {
+            return Ok(());
         };
-        context.cancelled().await;
-        Ok(())
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                changed = slot.changed() => {
+                    if !changed {
+                        return Ok(());
+                    }
+                    let sent = tokio::time::timeout(
+                        listen::SEND_TIMEOUT,
+                        context.sink().notify_tool_list_changed(),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     /// Re-fetches discovery from every host on *every* call — the host is

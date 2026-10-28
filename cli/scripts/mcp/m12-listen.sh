@@ -68,6 +68,20 @@ drain() {
   done
 }
 
+# wait_ack <subscription-id> [secs] -> read into NOTIFS until the acknowledgement tagged with that
+# subscription id has arrived (an earlier stream's acknowledgement does not count).
+wait_ack() {
+  local deadline=$((SECONDS + ${2:-5})) line
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$1" 'select(.method=="notifications/subscriptions/acknowledged")
+        | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id)' >/dev/null 2>&1; then
+      return 0
+    fi
+    if read -r -t 1 -u "${MCP[0]}" line; then NOTIFS+=("$line"); fi
+  done
+  return 1
+}
+
 run_listen_round() {
   say "M12 / restact#268 — 2026-07-28: subscriptions/listen is accepted and carries tools/list_changed"
   start_host || exit 1
@@ -116,8 +130,13 @@ run_listen_round() {
   fi
 
   # A redeploy of the same route, then rollback_verb: the stream hears about the rollback too.
+  NOTIFS=()
   mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  # Delivery is asynchronous: take the redeploy's own notification before the reset below, or it
+  # could arrive late and satisfy the rollback cell.
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
   local HIST SHA SSHA SMT CODE_ETAG
   HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
   # History lists superseded versions only: entry 0 is the first deploy.
@@ -180,7 +199,7 @@ run_filter_round() {
   fi
   # Categories the bridge does not offer (it advertises no prompts) are not granted either.
   mcp26_listen '{"toolsListChanged":true,"promptsListChanged":true}'
-  mcp_wait_notification notifications/subscriptions/acknowledged 5 >/dev/null
+  wait_ack "$LISTEN_ID" 5 >/dev/null
   drain 1
   if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == '"$LISTEN_ID"') | .params.notifications | (.toolsListChanged == true) and (.promptsListChanged != true)' >/dev/null 2>&1; then
     ok "listen {tools,prompts}: tools granted, prompts (not advertised) not granted"
@@ -209,7 +228,7 @@ run_filter_round() {
 }
 
 run_legacy_round() {
-  say "M12 / restact#268 — a 2025-11-25 session keeps receiving the plain notification"
+  say "M12 / restact#268 — an initialize-based (2025) session keeps receiving the plain notification"
   start_host || exit 1
   mcp_start RESTACT_MCP_HOST_URL="$BASE"   # lib.sh's handshake: initialize + notifications/initialized
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
@@ -219,9 +238,12 @@ run_legacy_round() {
   else
     bad "the initialize-based session lost its tools/list_changed notification"
   fi
-  # A rollback changes the tool list too, so a 2025-11-25 session hears about it.
+  # A rollback changes the tool list too, so a 2025 session hears about it.
+  NOTIFS=()
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
   local HIST SHA SSHA SMT CODE_ETAG
   HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
   SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
@@ -261,6 +283,7 @@ run_http_round() {
   bridge_pid=$!
   local up=0 _
   for _ in $(seq 1 100); do
+    kill -0 "$bridge_pid" 2>/dev/null || break   # the bridge died at startup
     curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
     sleep 0.1
   done
@@ -271,8 +294,7 @@ run_http_round() {
     -d "$(jq -nc --argjson m "$META26" '{jsonrpc:"2.0",id:7,method:"subscriptions/listen",params:{_meta:$m,notifications:{toolsListChanged:true}}}')" \
     >"$sse" 2>&1 &
   local listen_pid=$!
-  local i
-  for i in $(seq 1 50); do grep -q 'subscriptions/acknowledged' "$sse" && break; sleep 0.2; done
+  for _ in $(seq 1 50); do grep -q 'subscriptions/acknowledged' "$sse" && break; sleep 0.2; done
   if grep -q 'subscriptions/acknowledged' "$sse"; then
     ok "HTTP: subscriptions/listen is acknowledged on its POST stream"
   else
@@ -284,7 +306,7 @@ run_http_round() {
     -d "$(jq -nc --argjson m "$META26" --arg src "$SHOUT_JS" \
       '{jsonrpc:"2.0",id:8,method:"tools/call",params:{_meta:$m,name:"deploy_verb",arguments:{object:"demo",verb:"shout",kind:"function",source:$src,wall_ms:30000}}}')" \
     >/dev/null
-  for i in $(seq 1 50); do grep -q 'tools/list_changed' "$sse" && break; sleep 0.2; done
+  for _ in $(seq 1 50); do grep -q 'tools/list_changed' "$sse" && break; sleep 0.2; done
   if grep 'tools/list_changed' "$sse" | grep -q '"io.modelcontextprotocol/subscriptionId":7'; then
     ok "HTTP: a deploy_verb on another POST reached the listen stream, tagged with its subscriptionId"
   else
@@ -298,9 +320,53 @@ run_http_round() {
   stop_host
 }
 
+# 256 listen streams are the cap, one pool for the process. The 257th is acknowledged with no grant
+# and ends at once; cancelling one stream frees a slot for the next.
+run_capacity_round() {
+  say "M12 / restact#268 — the listen stream cap: refused past 256, a cancel frees a slot"
+  start_host || exit 1
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+  local n id
+  for n in $(seq 1 256); do mcp26_listen '{"toolsListChanged":true}'; done
+  local first_id=1 granted=0 line deadline=$((SECONDS + 60))
+  while [ "$granted" -lt 256 ] && [ "$SECONDS" -lt "$deadline" ]; do
+    if read -r -t 2 -u "${MCP[0]}" line; then
+      case "$line" in *'"toolsListChanged":true'*) granted=$((granted + 1));; esac
+    fi
+  done
+  if [ "$granted" -eq 256 ]; then ok "256 listen streams were each granted toolsListChanged"; else bad "only $granted of 256 listen streams were acknowledged"; fi
+
+  mcp26_listen '{"toolsListChanged":true}'
+  id="$LISTEN_ID"
+  NOTIFS=()
+  wait_ack "$id" 5
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$id" 'select(.method=="notifications/subscriptions/acknowledged")
+      | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id) | .params.notifications.toolsListChanged != true' >/dev/null 2>&1; then
+    ok "the 257th listen stream is acknowledged with no toolsListChanged grant"
+  else
+    bad "the 257th stream should be granted nothing (${NOTIFS[*]-none})"
+  fi
+
+  printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$first_id}}" >&"${MCP[1]}"
+  sleep 1
+  mcp26_listen '{"toolsListChanged":true}'
+  id="$LISTEN_ID"
+  NOTIFS=()
+  wait_ack "$id" 5
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$id" 'select(.method=="notifications/subscriptions/acknowledged")
+      | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id) | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+    ok "after cancelling one stream, the next listen is admitted"
+  else
+    bad "a freed slot should admit a new listen (${NOTIFS[*]-none})"
+  fi
+  mcp_stop
+  stop_host
+}
+
 run_listen_round
 run_filter_round
 run_legacy_round
 run_http_round
+run_capacity_round
 
 summary

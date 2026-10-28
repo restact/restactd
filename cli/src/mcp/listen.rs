@@ -1,81 +1,102 @@
-//! `subscriptions/listen` (2026-07-28): the registry of live listen streams and the
-//! `tools/list_changed` fan-out over them (restact#268).
+//! `subscriptions/listen` (2026-07-28): the slots for live listen streams and the
+//! `tools/list_changed` fan-out to them (restact#268).
 //!
 //! A 2026-07-28 request is stateless, so the bridge cannot push `tools/list_changed` on the
 //! connection: the notification is only delivered on a stream the client opened with
-//! `subscriptions/listen`. A deploy, rollback or delete therefore notifies every live listen
-//! sink; a 2025-11-25 session keeps `Peer::notify_tool_list_changed`.
+//! `subscriptions/listen`. A deploy, rollback or delete bumps a generation counter
+//! ([`Listeners::notify_tools_list_changed`], synchronous, never touches a stream) and each
+//! `listen` task wakes and writes to its own stream. A stream that is closed, failed or
+//! stalled for [`SEND_TIMEOUT`] ends and frees its slot, so a client that stops reading can
+//! delay nobody's tool call. A 2025-11-25 session keeps `Peer::notify_tool_list_changed`.
 //!
-//! The registry is shared (an `Arc`) by every `BridgeServer` of one bridge process. Over stdio
+//! The state is shared (an `Arc`) by every `BridgeServer` of one bridge process. Over stdio
 //! there is one server; over Streamable HTTP a 2026-07-28 request is served by a fresh server
 //! each time, so the change made by one request must reach the stream another request holds
-//! open. The notification carries no data and every client re-lists under its own bearer, so
-//! sharing it across callers discloses nothing.
+//! open. The notification carries no data, so sharing it across callers discloses only the
+//! timing of a tool-list change, which discovery already exposes; each client re-lists under
+//! its own bearer.
+//!
+//! The [`MAX_LISTENERS`] slots are one pool for the whole process, across all callers.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-use rmcp::model::{ServerNotification, SubscriptionFilter, ToolListChangedNotification};
-use rmcp::service::SubscriptionSink;
+use rmcp::model::SubscriptionFilter;
+use tokio::sync::watch;
 
-/// Most listen streams a bridge holds at once; one over this is refused rather than queued.
+/// Most listen streams a bridge holds at once; one over this is granted nothing.
 pub const MAX_LISTENERS: usize = 256;
 
-/// The live listen sinks, keyed by a bridge-local counter (HTTP requests may reuse JSON-RPC ids).
-#[derive(Debug, Default)]
+/// How long one notification may take to be written to a stream before the stream is dropped.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The open-stream count and the tool-list generation counter.
+#[derive(Debug)]
 pub struct Listeners {
-    next: AtomicU64,
-    sinks: Mutex<HashMap<u64, SubscriptionSink>>,
+    slots: AtomicUsize,
+    generation: watch::Sender<u64>,
 }
 
-/// Removes its sink from the registry when dropped, so a cancelled or abandoned stream
-/// cannot leave an entry behind.
-pub struct Registration {
-    key: u64,
+impl Default for Listeners {
+    fn default() -> Self {
+        Self {
+            slots: AtomicUsize::new(0),
+            generation: watch::channel(0).0,
+        }
+    }
+}
+
+/// One stream's slot. Dropping it frees the slot.
+pub struct Slot {
     listeners: Arc<Listeners>,
+    seen: watch::Receiver<u64>,
 }
 
-impl Drop for Registration {
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.listeners.lock().remove(&self.key);
+        self.listeners.slots.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Slot {
+    /// Wait until the tool list changes after this slot was taken (or the last wait).
+    /// `false` when the registry is gone.
+    pub async fn changed(&mut self) -> bool {
+        self.seen.changed().await.is_ok()
     }
 }
 
 impl Listeners {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, SubscriptionSink>> {
-        self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Whether every slot is taken.
+    pub fn is_full(&self) -> bool {
+        self.slots.load(Ordering::Acquire) >= MAX_LISTENERS
     }
 
-    /// Register a stream's sink; `None` when `MAX_LISTENERS` streams are already open.
-    pub fn register(self: &Arc<Self>, sink: SubscriptionSink) -> Option<Registration> {
-        let mut sinks = self.lock();
-        if sinks.len() >= MAX_LISTENERS {
+    /// Take a slot; `None` when `MAX_LISTENERS` streams are already open. A change made before
+    /// this call is not delivered to the new stream.
+    pub fn acquire(self: &Arc<Self>) -> Option<Slot> {
+        let taken = self
+            .slots
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_LISTENERS).then_some(n + 1)
+            })
+            .is_ok();
+        if !taken {
             return None;
         }
-        let key = self.next.fetch_add(1, Ordering::Relaxed);
-        sinks.insert(key, sink);
-        Some(Registration {
-            key,
+        let mut seen = self.generation.subscribe();
+        seen.borrow_and_update();
+        Some(Slot {
             listeners: Arc::clone(self),
+            seen,
         })
     }
 
-    /// Send `notifications/tools/list_changed`, tagged with its subscription id, to every
-    /// live stream that asked for it. A closed stream is dropped from the registry.
-    pub async fn notify_tools_list_changed(&self) {
-        let sinks: Vec<(u64, SubscriptionSink)> =
-            self.lock().iter().map(|(k, s)| (*k, s.clone())).collect();
-        for (key, sink) in sinks {
-            let sent = sink
-                .send(ServerNotification::ToolListChangedNotification(
-                    ToolListChangedNotification::default(),
-                ))
-                .await;
-            if let Err(rmcp::service::SubscriptionSendError::SubscriptionClosed) = sent {
-                self.lock().remove(&key);
-            }
-        }
+    /// Record that the tool list changed; every open stream's task wakes and writes its own
+    /// notification. Never awaits, so a stalled stream cannot slow the caller.
+    pub fn notify_tools_list_changed(&self) {
+        self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
 }
 
@@ -86,4 +107,43 @@ pub fn supported_filter() -> SubscriptionFilter {
     let mut filter = SubscriptionFilter::new();
     filter.tools_list_changed = Some(true);
     filter
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_is_synchronous_and_needs_no_stream() {
+        // `notify_tools_list_changed` is a plain fn: it cannot await a stream. Open streams are
+        // only counted, and a change with all slots taken still returns at once.
+        let listeners = Arc::new(Listeners::default());
+        let slots: Vec<_> = (0..MAX_LISTENERS).filter_map(|_| listeners.acquire()).collect();
+        assert_eq!(slots.len(), MAX_LISTENERS);
+        listeners.notify_tools_list_changed();
+    }
+
+    #[tokio::test]
+    async fn an_open_stream_wakes_on_a_change_and_a_late_joiner_does_not() {
+        let listeners = Arc::new(Listeners::default());
+        let mut early = listeners.acquire().expect("slot");
+        listeners.notify_tools_list_changed();
+        let mut late = listeners.acquire().expect("slot");
+        assert!(early.changed().await);
+        let stale = tokio::time::timeout(Duration::from_millis(50), late.changed()).await;
+        assert!(stale.is_err(), "a change before subscribing must not be delivered");
+        listeners.notify_tools_list_changed();
+        assert!(late.changed().await);
+    }
+
+    #[test]
+    fn capacity_is_enforced_and_a_dropped_slot_is_reusable() {
+        let listeners = Arc::new(Listeners::default());
+        let mut slots: Vec<_> = (0..MAX_LISTENERS).filter_map(|_| listeners.acquire()).collect();
+        assert!(listeners.is_full());
+        assert!(listeners.acquire().is_none());
+        slots.pop();
+        assert!(!listeners.is_full());
+        assert!(listeners.acquire().is_some());
+    }
 }

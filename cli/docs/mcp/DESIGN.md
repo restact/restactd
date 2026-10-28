@@ -1712,11 +1712,19 @@ receive a real refusal can still re-throw the code, and it then carries the host
 
 A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
 opens with `subscriptions/listen`. The bridge accepts it with the requested filter intersected with
-`{toolsListChanged: true}` (no prompts, no resource changes, no per-resource updates), acknowledges
-it, registers the stream's `SubscriptionSink` in a registry (`cli/src/mcp/listen.rs`) and holds it
-until the client cancels; the registration is removed on cancel or drop, and the registry holds at
-most 256 streams. `deploy_verb`, `rollback_verb` and `delete_verb` send the tagged notification to
-every live sink; a 2025-11-25 session keeps the plain `Peer` notification. Over Streamable HTTP each
-2026-07-28 request gets a fresh server, so the registry is one `Arc` shared by every server of the
-process: a deploy on one POST reaches the stream another POST holds open. The notification carries
-no data and each client re-lists under its own bearer.
+`{toolsListChanged: true}` (no prompts, no resource changes, no per-resource updates) and
+acknowledges it. A stream granted nothing tools-related, including every stream once the slots are
+full, ends at once with the final result and takes no slot.
+
+A stream granted `toolsListChanged` takes one of 256 slots (`cli/src/mcp/listen.rs`). The slots are
+one pool for the whole process, across all callers; a slot is freed when the client cancels or the
+stream ends. `deploy_verb`, `rollback_verb` and `delete_verb` bump a generation counter (a
+synchronous `tokio::sync::watch`), and each stream's own task wakes and writes the tagged
+notification to its stream, bounded by a 5 second send timeout. A stream that is closed, failed or
+stalled past the timeout ends and frees its slot, so a client that stops reading cannot delay a
+deploy for anyone. A stream does not receive a change made before it subscribed. A 2025-11-25
+session keeps the plain `Peer` notification. Over Streamable HTTP each 2026-07-28 request gets a
+fresh server, so the state is one `Arc` shared by every server of the process: a deploy on one POST
+reaches the stream another POST holds open. The notification carries no data, so sharing it across
+callers discloses only the timing of a tool-list change, which discovery already exposes; each
+client re-lists under its own bearer.
