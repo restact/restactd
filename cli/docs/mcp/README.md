@@ -31,10 +31,10 @@ service's verbs appear as MCP tools.
 | `get_policy` (built-in tool) | `GET /v1/<path>?meta=policy[&raw=1]` (needs `object-policy-read`) |
 | `invoke_verb` (built-in tool) | invoke ANY verb by its raw route (function → `GET /v1/<route>`, action → `POST /v1/<route>`), kind resolved from discovery with a one-shot re-discovery for a route the bridge hasn't seen yet — the always-present escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool |
 | `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`; the host narrows through the prefix's last `/` when it advertises `object-listing-prefix`, the bridge matches the rest) |
-| `get_object` (built-in tool) | `GET /v1/<path>` |
+| `get_object` (built-in tool) | `GET /v1/<path>`; the host's `ETag` comes back in the result's `_meta.etag`, to pass as `if_match` to `put_object`/`delete_object` |
 | `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge; gated by `RESTACT_MCP_ALLOW_DATA_WRITES`) |
 | `delete_object` (built-in tool) | `DELETE /v1/<path>` (gated by `RESTACT_MCP_ALLOW_DATA_WRITES`) |
-| `notifications/tools/list_changed` | fired after a successful deploy/delete, so the forged verb appears in the agent's own palette |
+| `notifications/tools/list_changed` | fired after a successful deploy, rollback or delete, so the forged verb appears in the agent's own palette. A 2025-11-25 session gets it on its connection; a 2026-07-28 client receives it on a `subscriptions/listen` stream it opened with `toolsListChanged: true`, tagged with that request's id (stdio and Streamable HTTP alike). The bridge grants `toolsListChanged` only, never prompts, resource changes or per-resource updates |
 
 The bridge is a **pure HTTP client** of the host — it embeds nothing and grants nothing. Its
 authority is exactly the bearer token you hand it (runs-as-caller end to end), and everything an

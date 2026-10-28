@@ -9,6 +9,7 @@
 # client capabilities, with no initialize handshake. lib.sh's mcp_req/mcp_wait_notification are reused;
 # only the session start and the request metadata are local to this file.
 set -u
+HTTP_PORT="${HTTP_PORT:-18081}"
 cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
 . ./lib.sh
@@ -218,6 +219,24 @@ run_legacy_round() {
   else
     bad "the initialize-based session lost its tools/list_changed notification"
   fi
+  # A rollback changes the tool list too, so a 2025-11-25 session hears about it.
+  mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  local HIST SHA SSHA SMT CODE_ETAG
+  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
+  SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
+  SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
+  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  NOTIFS=()
+  mcp_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
+    '{name:"rollback_verb", arguments:{object:"demo",verb:"shout",sha256:$s,sourceSha256:$ss,sourceMediaType:$m,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && mcp_wait_notification notifications/tools/list_changed 5; then
+    ok "initialize-based session: notifications/tools/list_changed after rollback_verb"
+  else
+    bad "no tools/list_changed on the initialize-based session after rollback_verb ($BODY; ${NOTIFS[*]-none})"
+  fi
   # The plain notification is not a subscription notification.
   if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/tools/list_changed") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] != null)' >/dev/null 2>&1; then
     bad "the plain notification should carry no subscriptionId"
@@ -228,8 +247,60 @@ run_legacy_round() {
   stop_host
 }
 
+# Streamable HTTP carries 2026-07-28 requests statelessly, each on its own POST: a listen stream is
+# one POST held open, and a deploy made by another POST reaches it.
+run_http_round() {
+  say "M12 / restact#268 — Streamable HTTP: a subscriptions/listen POST receives tools/list_changed from a deploy on another POST"
+  start_host || exit 1
+  local port=$((HTTP_PORT)) url sse bridge_log bridge_pid
+  url="http://127.0.0.1:$port/mcp"
+  sse=$(mktemp)
+  bridge_log=$(mktemp)
+  test_host_kill_port "$port" 'restact'
+  env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$VBIN" mcp >"$bridge_log" 2>&1 &
+  bridge_pid=$!
+  local up=0 _
+  for _ in $(seq 1 100); do
+    curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+    sleep 0.1
+  done
+  if [ "$up" != 1 ]; then bad "HTTP bridge did not start on $port: $(head -c 300 "$bridge_log")"; stop_host; return; fi
+
+  curl -sN --max-time 20 -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: subscriptions/listen' "$url" \
+    -d "$(jq -nc --argjson m "$META26" '{jsonrpc:"2.0",id:7,method:"subscriptions/listen",params:{_meta:$m,notifications:{toolsListChanged:true}}}')" \
+    >"$sse" 2>&1 &
+  local listen_pid=$!
+  local i
+  for i in $(seq 1 50); do grep -q 'subscriptions/acknowledged' "$sse" && break; sleep 0.2; done
+  if grep -q 'subscriptions/acknowledged' "$sse"; then
+    ok "HTTP: subscriptions/listen is acknowledged on its POST stream"
+  else
+    bad "HTTP: subscriptions/listen was not acknowledged ($(head -c 300 "$sse"))"
+  fi
+
+  curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: deploy_verb' "$url" \
+    -d "$(jq -nc --argjson m "$META26" --arg src "$SHOUT_JS" \
+      '{jsonrpc:"2.0",id:8,method:"tools/call",params:{_meta:$m,name:"deploy_verb",arguments:{object:"demo",verb:"shout",kind:"function",source:$src,wall_ms:30000}}}')" \
+    >/dev/null
+  for i in $(seq 1 50); do grep -q 'tools/list_changed' "$sse" && break; sleep 0.2; done
+  if grep 'tools/list_changed' "$sse" | grep -q '"io.modelcontextprotocol/subscriptionId":7'; then
+    ok "HTTP: a deploy_verb on another POST reached the listen stream, tagged with its subscriptionId"
+  else
+    bad "HTTP: no tagged tools/list_changed on the listen stream ($(head -c 400 "$sse"))"
+  fi
+
+  kill "$listen_pid" 2>/dev/null
+  kill "$bridge_pid" 2>/dev/null
+  wait "$bridge_pid" 2>/dev/null
+  rm -f "$sse" "$bridge_log"
+  stop_host
+}
+
 run_listen_round
 run_filter_round
 run_legacy_round
+run_http_round
 
 summary

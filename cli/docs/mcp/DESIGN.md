@@ -299,7 +299,7 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
 |---|---|
 | `deploy_verb` (built-in tool) | `POST /v1/modules?verb=<obj>:<verb>&kind=<kind>&lang=<language>` (route not yet in the catalog) / `PUT /v1/<obj>:<verb>/code` with `Content-Type: <language>` (route already in the catalog — a redeploy) |
 | `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
-| `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`delete_verb`, on the SAME session that made the call |
+| `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`rollback_verb`/`delete_verb`: on the SAME session on 2025-11-25, on every live `subscriptions/listen` stream (tagged with its subscription id) on 2026-07-28 |
 
 `deploy_verb`/`delete_verb` are the forge: the mechanism behind the README's motivating scenario
 (an agent notices a missing tool, writes it, deploys it, and calls it — all within one MCP
@@ -1566,8 +1566,9 @@ bridge-side, so one rule holds on every path-shaped argument.
 - **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
   ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from
   every schema.
-- `rollback_verb` and the other admin tools do not notify `tools/list_changed`: a rollback keeps
-  the verb's route and kind.
+- `rollback_verb` notifies `tools/list_changed` and refreshes the catalog: a rollback keeps the
+  verb's route and kind but swaps its version, and with it the tool's schema. The other admin
+  tools do not notify.
 
 **`set_verb_policy` keys are closed (fix round 1).** The host reads exactly `read`, `execute`,
 `write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
@@ -1706,3 +1707,16 @@ invocation tree, and then in its own words (restact#266), so a verb that merely 
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
 receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
 (never the verb's text, and no route).
+
+## `subscriptions/listen` (2026-07-28, restact#268)
+
+A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
+opens with `subscriptions/listen`. The bridge accepts it with the requested filter intersected with
+`{toolsListChanged: true}` (no prompts, no resource changes, no per-resource updates), acknowledges
+it, registers the stream's `SubscriptionSink` in a registry (`cli/src/mcp/listen.rs`) and holds it
+until the client cancels; the registration is removed on cancel or drop, and the registry holds at
+most 256 streams. `deploy_verb`, `rollback_verb` and `delete_verb` send the tagged notification to
+every live sink; a 2025-11-25 session keeps the plain `Peer` notification. Over Streamable HTTP each
+2026-07-28 request gets a fresh server, so the registry is one `Arc` shared by every server of the
+process: a deploy on one POST reaches the stream another POST holds open. The notification carries
+no data and each client re-lists under its own bearer.
