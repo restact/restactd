@@ -158,10 +158,21 @@ truncate_all() {
   [ -n "$PG_CONTAINER" ] || return 0
   docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc \
     "BEGIN; SELECT 1 FROM event_log_ledger FOR UPDATE; \
-     TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_fires; \
+     TRUNCATE blobs, deployments, object_attrs, registrations, idempotency, operations, quota_usage, event_log, event_prune_marks, subscription_cursors; \
      UPDATE event_log_ledger SET bytes = 0, n_rows = 0, n_marks = 0, trimmed_to = 0, marks_floor = 0; COMMIT;" >/dev/null 2>&1
 }
 
+# Without a container of our own (CI's service container), a psql on PATH or, failing that, the
+# postgres:16 image's psql on the host network reaches the same RESTACT_DATABASE_URL.
+pg_sql() { # one SQL statement -> stdout, unaligned
+  if [ -n "$PG_CONTAINER" ]; then
+    docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
+  elif command -v psql >/dev/null 2>&1; then
+    psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  else
+    docker run --rm --network host postgres:16 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+  fi
+}
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
   python3 - "$1" "$SECRET" <<'PY'
 import hmac,hashlib,base64,json,sys
@@ -693,17 +704,13 @@ if [ -n "$hdel" ]; then   # a lost DELETE would make the count=0 and the log che
   fi
 fi
 
-# ADR-0110 (added after review): a delivery SKIPPED by the read gate takes the same per-event
-# (sub_id, seq) claim as a delivery, so it is FINAL. A restarted node's listener starts at
-# `last_seen = 0` (pg/events.rs) and drains the retained event_log; without the skip claim the
-# event skipped while bob was revoked would be DELIVERED on that replay once he is re-granted.
-# The object is created WITH its policy in ONE PUT: creating it first and setting the policy
-# later would let a pre-subscription onChange fire at the restart drain and turn step 5 red for
-# the wrong reason.
-# The subscription filters on `onChange`: the object's own `onCreate` (seq below the registration)
-# was never ATTEMPTED by this subscription, so the restart drain legitimately delivers it once
-# bob can read (ADR-0110 D5's pre-existing start-up-drain residue). Only pairs the subscription
-# DID decide (E, the skipped onChange) must stay final.
+# ADR-0110 (added after review): a delivery SKIPPED by the read gate takes the same claim a
+# delivery takes (it advances the subscription's cursor, restact#683), so it is FINAL: a peer that
+# evaluates the event later cannot deliver it. A restarted node's listener starts at the log head it
+# read when it connected, so a restart re-reads nothing. This restart leg guards that start and the
+# skip's claim together.
+# The object is created WITH its policy in ONE PUT, and the subscription filters on `onChange`, so
+# the setup events (the object's own `onCreate`, below the registration) are never candidates.
 say "Phase H3 (ADR-0110): subscription skip is final across a node restart"
 hreq -X POST -H "$BH" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript&$WALL"
@@ -735,10 +742,10 @@ curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
 poll_ge 1 h3n "$A" \
   || bad "H3: the re-grant's delivery never landed (count='$POLL_GOT'; want >= 1)"   # c0 is the baseline the restart must not move
 c0=$(h3n "$A")
-# Restart BOTH nodes over the same database: each listener replays the whole event_log from 0
-# (restarting only A would need a per-node handle this script does not keep; both is stricter).
+# Restart BOTH nodes over the same database (restarting only A would need a per-node handle this
+# script does not keep; both is stricter). Neither re-reads the log, so E must not come back.
 start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
-sleep 6   # the replay drain, and any (wrong) redelivery of E
+sleep 6   # long enough for any (wrong) redelivery of E to land
 c1=$(h3n "$A")
 if [ -n "$h3rev" ]; then
   [ "$c1" = "$c0" ] && ok "H3: nothing was redelivered after the restart replay (count=$c1)" \
@@ -749,9 +756,134 @@ curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
 c2=$c1; for _ in $(seq 1 50); do c2=$(h3n "$A"); [ "$c2" -gt "$c1" ] && break; sleep 0.2; done
 [ "$c2" = "$((c1+1))" ] && ok "H3: the subscription is live after the restart (count=$c2)" \
   || bad "H3: positive control count=$c2 (want $((c1+1)))"
-# Non-vacuity is proven by ATTACK, not by reading: with the skip's (sub_id, seq) claim removed
-# from the host temporarily, the c1 assertion above MUST fail (c0 -> c0+1). If it does not,
-# lengthen the post-restart sleep until it does, then restore the code.
+# Non-vacuity is proven by ATTACK, not by reading: with the listener's start at the log head
+# reverted AND the skip's claim removed from the host temporarily, the c1 assertion above MUST fail
+# (c0 -> c0+1). Either change alone is caught elsewhere (H6 and the claim unit test), so this leg
+# only goes red when both are gone.
+
+# ----------------------------------------------------------------------------
+# restact#683: the PostgreSQL claim state is one cursor per subscription, created at the log head.
+# Helpers shared by H4-H6: B holds the verb and the subscription; the counter is the verb's object.
+h_ready() { # $1 = target verb: ready once node B holds the verb and a subscription for it
+  local vc sc
+  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$AH" "$B/v1/$1/code")
+  sc=$(curl -sf -m 10 -H "$AH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='$1'))" 2>/dev/null || echo 0)
+  if [ "$vc" = "200" ] && [ "${sc:-0}" -ge 1 ] 2>/dev/null; then echo ready; else echo "verb=$vc sub=$sc"; fi
+}
+h_count() { # $1 = counter object
+  curl -sf -m 10 -H "$AH" "$A/v1/$1" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0
+}
+h_put() { # $1 = object path, $2 = body (default {"k":"v"}): alice writes it on node A
+  local body=${2:-'{"k":"v"}'}
+  hreq -X PUT -H "$AH" -H 'content-type: application/json' -d "$body" "$A/v1/$1"
+}
+h_sub() { # $1 = target, $2 = topic, $3 = event: alice registers on A; prints the id
+  hreq -X POST -H "$AH" -H 'Content-Type: application/json' \
+    -d "{\"target\":\"$1\",\"topic\":\"$2\",\"event\":\"$3\"}" "$A/v1/subscriptions"
+  printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null
+}
+
+say "Phase H4 (restact#683): a subscription never receives an event published before it was registered, even through a restart"
+truncate_all
+start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
+hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subpre:bump&kind=action&lang=text/javascript&$WALL"
+h4=1; setup_ok "H4 setup: subpre:bump deploy" || h4=""
+for i in 1 2 3; do   # one onCreate and two onChange, all BEFORE the registration
+  [ -n "$h4" ] && { h_put pre/7 "{\"v\":\"$i\"}"; setup_ok "H4 setup: pre/7 PUT $i" || h4=""; }
+done
+if [ -n "$h4" ]; then
+  h4id=$(h_sub subpre:bump pre/7 onChange)
+  if [ -z "$h4id" ]; then bad "H4 setup: registration returned no id"; h4=""; fi
+fi
+if [ -n "$h4" ]; then
+  if poll_eq ready h_ready subpre:bump; then
+    start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2   # both nodes restart over the same database
+    sleep 6   # long enough for a (wrong) delivery of the earlier events to land
+    n=$(h_count subpre)
+    [ "$n" = "0" ] && ok "H4: nothing published before the registration was delivered, through a restart (count=$n)" \
+      || bad "H4: count=$n after a restart (want 0: an event from before the registration was delivered)"
+    poll_eq ready h_ready subpre:bump >/dev/null
+    h_put pre/7 '{"v":"4"}'   # positive control: an event after the registration fires it
+    setup_ok "H4 setup: pre/7 control PUT" && { poll_ge 1 h_count subpre; sleep 1; n=$(h_count subpre)
+      [ "$n" = "1" ] && ok "H4: a later event fires the subscription once (count=$n)" || bad "H4: positive control count=$n (want 1)"; }
+  else
+    bad "H4 setup: verb/subscription did not propagate to B within ${POLL_CAP}s (last: $POLL_GOT)"
+  fi
+fi
+
+say "Phase H6 (restact#683, restact#220): a restart never delivers an event every node dropped"
+truncate_all
+start_two RESTACT_SUB_MIN_GAP_MS=60000 || exit 2
+hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subgap:bump&kind=action&lang=text/javascript&$WALL"
+h6=1; setup_ok "H6 setup: subgap:bump deploy" || h6=""
+[ -n "$h6" ] && { h_put gap/1 '{"v":"0"}'; setup_ok "H6 setup: gap/1 PUT" || h6=""; }
+if [ -n "$h6" ]; then
+  h6id=$(h_sub subgap:bump gap/1 onChange)
+  if [ -z "$h6id" ]; then bad "H6 setup: registration returned no id"; h6=""; fi
+fi
+if [ -n "$h6" ]; then
+  if poll_eq ready h_ready subgap:bump; then
+    # Three quick writes under a one-minute min gap: the 1st fires on one node, the 2nd on the other
+    # (the node that did not fire is not gap-blocked), and the 3rd falls inside BOTH nodes' gaps.
+    for i in 1 2 3; do h_put gap/1 "{\"v\":\"w$i\"}"; setup_ok "H6 setup: gap/1 write $i" || h6=""; sleep 0.4; done
+    sleep 3
+    n=$(h_count subgap)
+    if [ -n "$h6" ]; then
+      [ "$n" = "2" ] && ok "H6: two of the three events fired, the third was dropped by both nodes (count=$n)" \
+        || bad "H6 setup: count=$n before the restart (want 2: one fire per node, the third gap-dropped)"
+      start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
+      sleep 6   # long enough for a (wrong) delivery of the dropped event to land
+      n=$(h_count subgap)
+      [ "$n" = "2" ] && ok "H6: the restart delivered nothing the nodes had dropped (count=$n)" \
+        || bad "H6: count=$n after the restart (want 2: the dropped event was delivered late)"
+      poll_eq ready h_ready subgap:bump >/dev/null
+      h_put gap/1 '{"v":"w4"}'   # positive control
+      setup_ok "H6 setup: control PUT" && { poll_ge 3 h_count subgap; sleep 1; n=$(h_count subgap)
+        [ "$n" = "3" ] && ok "H6: a later event fires once (count=$n)" || bad "H6: positive control count=$n (want 3)"; }
+    fi
+  else
+    bad "H6 setup: verb/subscription did not propagate to B within ${POLL_CAP}s (last: $POLL_GOT)"
+  fi
+fi
+
+say "Phase H5 (restact#683): subscription claim state does not grow with events"
+truncate_all
+start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
+hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subgrow:bump&kind=action&lang=text/javascript&$WALL"
+h5=1; setup_ok "H5 setup: subgrow:bump deploy" || h5=""
+[ -n "$h5" ] && { h_put grow/1 '{"v":"0"}'; setup_ok "H5 setup: grow/1 PUT" || h5=""; }
+h5ids=""
+if [ -n "$h5" ]; then
+  for _ in 1 2 3 4; do
+    id=$(h_sub subgrow:bump grow/1 onDelete)
+    if [ -z "$id" ]; then bad "H5 setup: registration returned no id"; h5=""; break; fi
+    h5ids="$h5ids '$id',"
+  done
+fi
+if [ -n "$h5" ]; then
+  poll_eq ready h_ready subgrow:bump >/dev/null
+  for i in $(seq 1 100); do   # each DELETE is an onDelete event: a read-gate skip on every node
+    curl -s -m 10 -o /dev/null -X DELETE -H "$AH" "$A/v1/grow/1"
+    curl -s -m 10 -o /dev/null -X PUT -H "$AH" -H 'content-type: application/json' -d '{"v":"x"}' "$A/v1/grow/1"
+  done
+  sleep 3
+  if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
+    ok "H5: the cycles produced read-gate skips (so the claim path ran)"
+  else
+    bad "H5: no 'reason=no-pre-delete-snapshot' line in either node's log (the loop proved nothing)"
+  fi
+  mine=$(pg_sql "SELECT count(*) FROM subscription_cursors WHERE sub_id IN (${h5ids%,})")
+  [ "$mine" = "4" ] && ok "H5: the four subscriptions hold four cursors after 100 cycles (count=$mine)" \
+    || bad "H5: cursors for the four subscriptions: '$mine' (want 4)"
+  tot=$(pg_sql "SELECT (SELECT count(*) FROM subscription_cursors) - (SELECT count(*) FROM registrations WHERE kind = 'subscription')")
+  [ "$tot" = "0" ] && ok "H5: one cursor per subscription in the whole table (difference=$tot)" \
+    || bad "H5: cursors minus subscriptions = '$tot' (want 0)"
+  old=$(pg_sql "SELECT coalesce(to_regclass('subscription_fires')::text, '')")
+  [ -z "$old" ] && ok "H5: no per-event marker table" || bad "H5: the per-event marker table is still there ('$old')"
+fi
 
 # ============================================================================
 # Phase I: object collection listing + DELETE + idempotency-claim RELEASE (review E) —
@@ -1105,17 +1237,6 @@ fi
 # no notification exists for it, so only a reconcile can bring a node to it. Node B runs with its
 # own application_name so its LISTEN backend can be picked out in pg_stat_activity.
 say "Phase P: nodes converge on the stored registry after a lost notification (restact#580)"
-# Without a container of our own (CI's service container), a psql on PATH or, failing that, the
-# postgres:16 image's psql on the host network reaches the same RESTACT_DATABASE_URL.
-pg_sql() { # one SQL statement -> stdout, unaligned
-  if [ -n "$PG_CONTAINER" ]; then
-    docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>&1
-  elif command -v psql >/dev/null 2>&1; then
-    psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
-  else
-    docker run --rm --network host postgres:16 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
-  fi
-}
 # bob invokes the (execute=public) function verb on a node; 200 = still allowed.
 resync_code() { code_of -H "Authorization: Bearer $BOB" "$1/v1/resync:echo"; }
 not_200() { local c; c=$(resync_code "$1"); [ "$c" != 200 ] && echo ok || echo "$c"; }

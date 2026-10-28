@@ -196,11 +196,11 @@ The rule is defensive and unreachable in practice: a real delete's snapshot is t
   delivery needs.
 - The skip **takes the same per-event claim a delivery takes**, `claim_subscription_fire(rec.id,
   ev.seq)`, and drops the event whether or not it wins the claim. This records the pair
-  `(subscription, event)` as decided. On PostgreSQL every node starts its event listener at
-  `last_seen = 0` and drains the retained `event_log` rows through the subscription loop
-  (`pg/events.rs`), so a skipped pair left unclaimed would be evaluated again after a restart. If the
-  registrant had been granted read access in between, or the path re-created under a policy that
-  admits it, the event would be delivered after the fact. That is a deferred retry, which is forbidden. The claim key is per event, so taking it can never suppress a *later* event. On the
+  `(subscription, event)` as decided. On PostgreSQL the claim advances the
+  subscription's cursor (ADR-0050, restact#683): taking it never suppresses a *later* event, and it
+  closes any earlier event no node has decided. A skipped pair left unclaimed could be delivered
+  after the fact by a peer that evaluates it later, once the registrant had been granted read access
+  or the path re-created under a policy that admits it. That is a deferred retry, which is forbidden. On the
   in-process coordinator the claim is a no-op that always succeeds, and nothing replays events into
   the subscription loop there.
 - No retry, no queue, no deferral. No span is created and nothing on the subscription resource
@@ -214,8 +214,7 @@ node claims first decides. If A wins, the event is skipped. If B wins, the event
 B's evaluation admitted.
 
 **The log line.** Each skip writes exactly one stderr line, emitted by
-the node that wins the claim. A node that loses it, or a restart drain that meets an already-decided
-pair, writes nothing, so one skipped pair is logged once across the cluster:
+the node that wins the claim. A node that loses it writes nothing, so one skipped pair is logged once across the cluster:
 
 ```text
 tracing::warn!(target: TARGET_REGISTRATIONS,
@@ -271,17 +270,14 @@ event**, in both directions:
   No event this subscription skipped while the registrant could not read can reach it later, because
   a skipped pair is decided and never re-evaluated (D3). This covers pairs the subscription
   attempted. An old-object event the subscription never attempted (one published before it was
-  registered, or lagged out of the subscription loop's buffer) can still reach a PostgreSQL node's
-  start-up drain, evaluated against the authority in force then, as SSE `Last-Event-ID` replay is.
-  That drain is restact#220.
+  registered, or lagged out of the subscription loop's buffer) is never delivered later: no
+  start-up drain reaches the subscription loop (amendment below).
 
 **The gate reflects read authority at the first delivery attempt for each (subscription, event)
 pair, and that verdict is final.** Live delivery attempts each event as it is published, so the gap
 between publishing and the verdict is normally milliseconds. An event published while Bob could not
-read the topic is skipped then, and a later grant never brings it back. The one way a pair can be
-attempted for the first time long after publication is a PostgreSQL node's start-up drain of retained
-events that no node had attempted. That drain is pre-existing behavior (restact#220), and the
-gate then evaluates the authority in force at that attempt.
+read the topic is skipped then, and a later grant never brings it back. Every pair is
+attempted live or never, so the verdict is always given at publication time.
 
 ### D6 — Discovery: a new token, required alongside `verb-subscriptions`, with no opt-out
 
@@ -362,13 +358,13 @@ Each case needs alice and bob tokens and a JS source tier and skips cleanly with
 - **L. Log a skip at `debug`, or not at all.** Rejected. An operator has no other way to find stale or hostile subscriptions.
 - **M. Evaluate the gate after the min gap, or leave a skipped event unclaimed.** Rejected. A skip
   that recorded the min gap would suppress the next permitted delivery, so the gate runs first. A skip
-  that left the per-event claim untaken would be evaluated again by a PostgreSQL node's restart drain,
-  and could deliver the event later, which is a deferred retry (D3). Taking the claim costs nothing:
-  the key is per event, and every node reaches the same verdict from the same shared state (no
+  that left the claim untaken could be delivered later by a peer, which is a deferred retry (D3). Taking the claim costs no stored state:
+  it advances one cursor per subscription, and every node reaches the same verdict from the same shared state (no
   PostgreSQL node has a delete snapshot, residual 1), apart from a race at a policy change, which
   fails closed.
 - **N. Skip events at or below a node's start-up high-water mark instead of claiming skips.** Not
-  chosen. It would also fix the pre-existing restart-drain re-deliveries (restact#220), but
+  chosen at first; **reversed 2026-10-27 (restact#683, restact#220)**: a node's listener now starts at
+  the log head it read when it connected (see the amendment below). The original reasoning follows. It would also fix the pre-existing restart-drain re-deliveries (restact#220), but
   it changes when *admitted* events are delivered, which is out of scope. It would also remove a
   recovery path. Today a node's drain from `last_seen = 0` is how an event gets attempted when it was
   inserted into `event_log` but never fanned out, because the node died between the insert and its own
@@ -413,11 +409,8 @@ exception. Each channel only has to surface the `404`/`403` refusal.
 2. **Log volume.** Each event writes one `warn` line per matching subscription that fails the gate,
    bounded by the per-owner cap times the number of owners matching that topic. A hostile pre-gate
    subscription on a busy topic is loud, which is the point. A stale one is loud until its owner
-   deletes it. Rate-limiting the lines is not part of this change. On PostgreSQL a node's start-up
-   drain re-evaluates up to `RESTACT_PG_EVENT_LOG_CAP` retained events at once. Pairs already decided
-   are silent (D3), so the burst is bounded by the retained events no node had attempted, times the
-   failing subscriptions on each event's topic. The real burst is smaller: the subscription loop's
-   tap buffer holds 256 events, so a large drain lags and only its tail is evaluated.
+   deletes it. Rate-limiting the lines is not part of this change. A PostgreSQL node no longer
+   re-evaluates retained events at start-up, so there is no drain burst.
 3. **SSE exact-topic streams are gated at open and per delivery** (restact#308), through the same
    `event_read_gate` as the subtree branch, so a reader revoked after open stops receiving the
    topic's events. One carve-out, by decision: a topic-self `onDelete` carrying no pre-delete
@@ -446,12 +439,29 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    and has the host add a `$publisher` member to every event's data (D3 to D5).
 6. **A skip whose claim errors is not final.** `claim_subscription_fire` fails closed on a PostgreSQL
    error: it returns `false` and writes no row (`pg/coordinator.rs`). A skip whose claim errors
-   drops the event now, but leaves the pair unclaimed, so a later start-up drain can evaluate it
-   again and deliver it if the registrant has since become authorized. No node logs that skip,
-   because only the claim winner logs. A delivery whose claim errors behaves the same way today, so
-   this is not new. It is bounded by event retention and needs a database error at the exact
-   moment of the skip.
+   drops the event now and records nothing. The next decided event of that subscription closes the
+   pair, and it is never re-attempted. No node logs that skip, because only the claim winner logs. A
+   delivery whose claim errors behaves the same way. It needs a database error at the exact moment
+   of the skip.
 7. **Deny attenuation elsewhere in the draft.** The same latent widening exists for `runs_as=owner` execution and path-scoped sub-tokens on a deny-capable server (restact#310); the reference host is deny-free, so it is a text-only risk today. [ADR-0120](0120-event-and-hook-integrity.md) D9 moves D2's clause to the draft's §Authorization as one rule for every attenuated principal, and §Verb subscriptions keeps a cross-reference.
+
+## Amendment (2026-10-27, restact#683, restact#220): claims advance a cursor; no start-up drain
+
+On PostgreSQL the per-event claim is an advance of the subscription's cursor in `subscription_cursors`
+(ADR-0050, migration `0011_subscription_cursors.sql`), created at the log head with the registration.
+A subscription is delivered or skipped at most once per event, in seq order across the cluster. Once
+any node decides an event, no node delivers an earlier event of that subscription. An event published
+before the registration is never delivered. A skip still takes the claim, still never suppresses a
+later event, and the cursor is never part of the subscription resource, so a skip stays invisible to
+the registrant.
+
+A node's event listener starts at the log head it read when it connected, so a node attempts only
+events published after it connected and a restart delivers nothing published before it. This reverses
+alternative N. The recovery path N kept (a restart draining an event committed to `event_log` whose
+node died before fanning it out) is gone: a live peer receives the commit's NOTIFY and still delivers
+the event, and only a single-node PostgreSQL deployment or a whole-cluster outage loses such an event.
+Mem and Fs already behave this way. Delivery is live-only on every backend. Residual 2's drain burst
+no longer exists, and residual 6's unclaimed skip is closed by the next decided event.
 
 ## References
 

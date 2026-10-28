@@ -32,7 +32,7 @@
 //! * [`Coordinator::claim_schedule`] — atomically claim the right to fire a due
 //!   schedule (advancing + persisting its `last_fired`), so it fires once cluster-wide.
 //! * [`Coordinator::claim_subscription_fire`] — claim a (subscription, event) so it
-//!   fires once cluster-wide.
+//!   is decided once cluster-wide, in seq order.
 //! * [`Coordinator::notify_registry_change`] — signal peer nodes that a verb's
 //!   deployment record changed, so they reload that route's in-memory registry entry
 //!   (the control-plane analogue of the data-plane event fan-out).
@@ -87,8 +87,9 @@ pub trait Coordinator: Send + Sync {
     /// Atomically claim the right to fire subscription `sub_id` for the event with
     /// `ev_seq`, so a subscription fires exactly ONCE cluster-wide (every node receives
     /// every event via the LISTEN fan-out, ADR-0050, so without this each would fire
-    /// it). In-process: always wins (single node). PostgreSQL: an
-    /// `INSERT … ON CONFLICT DO NOTHING` on `(sub_id, ev_seq)` — one node wins.
+    /// it). Returns `true` at most once per (subscription, seq) and never at or below a seq already claimed.
+    /// In-process: always wins (single node, one loop in order). PostgreSQL: advances the subscription's
+    /// cursor, and the node that moves it past `ev_seq` wins.
     fn claim_subscription_fire(&self, sub_id: &str, ev_seq: u64) -> bool;
 
     /// Signal peer nodes that the deployment record for `route` changed (a runtime
