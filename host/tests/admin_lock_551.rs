@@ -406,6 +406,8 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     let nowasm = data.path().join("no-such-demo.wasm");
     let nowasm = nowasm.to_str().unwrap().to_string();
     env.push(("RESTACT_DEMO_WASM", &nowasm));
+    // Example content is opt-in (ADR-0132); the marker comes from the example bootstrap.
+    env.push(("RESTACT_EXAMPLES", "1"));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
     let boot_runs = bootstrap_runs(&h);
     assert!(boot_runs >= 1, "the boot bootstrap leaves its marker line on stderr:\n{}", text(&h.stderr));
