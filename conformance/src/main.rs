@@ -5537,13 +5537,128 @@ mod tests {
         out
     }
 
+    /// Index of the `}` that closes the `{` at `open`, counting braces outside strings, char
+    /// literals and comments with the same rules as `string_literals`. `None` if unbalanced.
+    fn matching_brace(b: &[char], open: usize) -> Option<usize> {
+        let (mut i, mut depth) = (open, 0usize);
+        while i < b.len() {
+            let c = b[i];
+            if c == '/' && b.get(i + 1) == Some(&'/') {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && b.get(i + 1) == Some(&'*') {
+                let mut d = 0;
+                while i < b.len() {
+                    if b[i] == '/' && b.get(i + 1) == Some(&'*') {
+                        d += 1;
+                        i += 2;
+                    } else if b[i] == '*' && b.get(i + 1) == Some(&'/') {
+                        d -= 1;
+                        i += 2;
+                        if d == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if (c == 'r' || (c == 'b' && b.get(i + 1) == Some(&'r')))
+                && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+                && {
+                    let mut j = i + if c == 'b' { 2 } else { 1 };
+                    while b.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    b.get(j) == Some(&'"')
+                }
+            {
+                let mut j = i + if c == 'b' { 2 } else { 1 };
+                let mut hashes = 0;
+                while b[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                j += 1;
+                let close: Vec<char> = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                while j < b.len() && b[j..].len() >= close.len() && b[j..j + close.len()] != close[..] {
+                    j += 1;
+                }
+                i = j + close.len();
+            } else if c == '"' {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != '"' {
+                    j += if b[j] == '\\' { 2 } else { 1 };
+                }
+                i = j + 1;
+            } else if c == '\'' {
+                if b.get(i + 1) == Some(&'\\') {
+                    let mut j = i + 2;
+                    while j < b.len() && b[j] != '\'' {
+                        j += 1;
+                    }
+                    i = j + 1;
+                } else if b.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                if c == '{' {
+                    depth += 1;
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    /// `src` with every `#[cfg(test)] mod name { .. }` block (at any nesting) blanked to spaces,
+    /// newlines kept so line numbers stay right. Code before and after each block is kept.
+    fn without_test_modules(src: &str) -> String {
+        let mut b: Vec<char> = src.chars().collect();
+        let attr: Vec<char> = "#[cfg(test)]".chars().collect();
+        let mut i = 0;
+        while i + attr.len() <= b.len() {
+            let at_line_start = b[..i].iter().rev().take_while(|c| **c != '\n').all(|c| c.is_whitespace());
+            if at_line_start && b[i..i + attr.len()] == attr[..] {
+                let mut j = i + attr.len();
+                while b.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                let line: String = b[j..].iter().take_while(|c| **c != '\n').collect();
+                let trimmed = line.trim_end();
+                let decl = trimmed.strip_prefix("pub ").unwrap_or(trimmed);
+                if decl.starts_with("mod ") && trimmed.ends_with('{') {
+                    let open = j + trimmed.chars().count() - 1;
+                    if let Some(close) = matching_brace(&b, open) {
+                        for c in &mut b[i..=close] {
+                            if *c != '\n' {
+                                *c = ' ';
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        b.into_iter().collect()
+    }
+
     /// restact#425: the runner's report is public output, so a check label or title cites the
     /// spec section, never a design-record id, an issue number or a bare decision id. Ids stay
     /// in code comments.
     #[test]
     fn check_labels_carry_no_design_record_id() {
         let mut hits = Vec::new();
-        for (line, lit) in string_literals(&runner_source()) {
+        for (line, lit) in string_literals(&without_test_modules(&include_str!("main.rs").replace("\r\n", "\n"))) {
             let c: Vec<char> = lit.chars().collect();
             let digit = |k: usize| c.get(k).is_some_and(char::is_ascii_digit);
             let starts = |at: usize, pat: &str| pat.chars().enumerate().all(|(k, p)| c.get(at + k) == Some(&p));
@@ -5557,6 +5672,13 @@ mod tests {
             }
         }
         assert_eq!(hits, Vec::<String>::new(), "design-record ids inside string literals");
+    }
+
+    #[test]
+    fn the_label_guard_skips_a_test_module_and_scans_the_rest() {
+        let src = "#[cfg(test)]\nmod t {\n fn x() { let _ = \"}\"; let _ = \"ADR-0009\"; }\n}\nfn prod() { let s = \"ADR-0001\"; }";
+        let lits: Vec<String> = string_literals(&without_test_modules(src)).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lits, vec!["ADR-0001".to_string()]);
     }
 
     #[test]
