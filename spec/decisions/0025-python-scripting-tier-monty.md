@@ -144,7 +144,7 @@ accepted, with the mitigations in that sub-decision.
 
 - New `examples/py-runner/` component (frame parse → `MontyRun` start/resume dispatch loop bridging the
   WIT imports → `MontyObject` ⇄ bytes coercion → a `ResourceTracker` impl → a validate mode), built by
-  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; monty pinned `=1.1.0` from crates.io). It is
+  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; monty pinned from crates.io to an exact version). It is
   **excluded from the Cargo workspace** like the other guests and `js-runner`.
 - New env vars **`RESTACT_PY_RUNNER_WASM`** (default
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
@@ -195,7 +195,9 @@ parse-only validation is the contract, consistent with ADR-0024.
   as a one-off. Chris ruled on 2026-10-28:
   - The wider pure surface is accepted: `hashlib` (without `file_digest`/`scrypt`), the `os.path`
     string functions, `csv`, `bisect`, `tomllib`, `match` statements, dataclass `field` and `decimal`.
-    Only `yield` is still refused at upload.
+    `yield` and the other statements monty 1.4.0 refuses at parse (`del`, `yield from`, class
+    inheritance and metaclasses, method decorators, `async for`/`async with`, async
+    comprehensions, `try*`, t-strings) are still refused at upload.
   - An unknown import is a catchable `ModuleNotFoundError`. The runner resumes only
     `OsFunctionCall::Import`, answering with `on_no_handler()`; every other OS call, including any
     variant a later monty adds, keeps the uncatchable `unsupported operation (os/filesystem)` abort.

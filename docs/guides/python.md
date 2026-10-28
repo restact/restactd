@@ -62,7 +62,7 @@ curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
 ```
 
 ```json
-{"detail":"<the interpreter's own message for the unsupported statement>","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+{"detail":"Traceback (most recent call last):\n  File \"verb\", line 2, in <module>\n    yield i\n    ~~~~~~~\nNotImplementedError: The monty syntax parser does not yet support yield expressions","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
 ## What the Python subset supports
@@ -83,8 +83,8 @@ These work:
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
-- Generators (`yield`): refused at upload.
-- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
+- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
 
