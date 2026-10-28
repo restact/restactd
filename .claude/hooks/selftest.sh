@@ -80,6 +80,90 @@ check "session-start exits 0" "$RC" 0
 has "prints the session's own handoff" "$OUT" "body-marker-own"
 has "names its path" "$OUT" ".superpowers/sdd/prog/HANDOFF.md"
 hasnt "does not print a handoff that only mentions the session below line 3" "$OUT" "body-marker-other"
+# restact#504: Claude Code saves hook output over 10,000 chars to a file and shows the model only a
+# preview. The session's OWN handoff must come first, and its "Next" line must land inside that
+# preview even when the handoff is 15 KB and the shared index is large too.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s. Rewritten just now.\n' "${SID:0:8}"
+  for i in $(seq 1 300); do printf 'history line %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf 'Next: NEXT-MARKER-resume-here\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+{ printf '# HANDOFF pointer index\n'
+  for i in $(seq 1 200); do printf 'index row %d: pointer to program file number %d under .claude\n' "$i" "$i"; done; } > "$P/.claude/HANDOFF.md"
+touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+run session-start.sh "$P" "{\"session_id\":\"$SID\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}"
+check "large resume: exits 0" "$RC" 0
+own_at=$(printf '%s' "$OUT" | grep -bo 'YOUR handoff' | head -1 | cut -d: -f1)
+idx_at=$(printf '%s' "$OUT" | grep -bo 'shared index' | head -1 | cut -d: -f1)
+check "large resume: the session's own handoff block is printed before the shared index" \
+  "$([ -n "$own_at" ] && { [ -z "$idx_at" ] || [ "$own_at" -lt "$idx_at" ]; } && echo before || echo "after (own=${own_at:-none} idx=${idx_at:-none})")" before
+has "large resume: the Next line is inside the 10,000-char preview" "$(printf '%s' "$OUT" | head -c 10000)" "NEXT-MARKER-resume-here"
+has "large resume: the own handoff's path is inside the preview" "$(printf '%s' "$OUT" | head -c 10000)" ".superpowers/sdd/prog/HANDOFF.md"
+has "large resume: the shared index is still pointed at" "$OUT" ".claude/HANDOFF.md"
+hasnt "large resume: the index body is trimmed, not dumped whole" "$OUT" "index row 200:"
+# restact#504 (review round 1): the WHOLE output must stay at or under 10,000 chars, since Claude
+# Code replaces anything longer with a path plus a 2,000-char preview. Worst case: a big own
+# handoff with very long lines, 8 index lines over 200 chars, long commit subjects.
+SS="{\"session_id\":\"$SID\",\"hook_event_name\":\"SessionStart\",\"source\":\"resume\"}"
+long() { head -c "$1" /dev/zero | tr '\0' 'x'; }
+P=$(mkproj)
+git -C "$P" init -q
+for i in 1 2 3 4 5 6; do git -C "$P" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "commit $i $(long 300)"; done
+{ printf '# HANDOFF prog\nSession %s. Rewritten just now.\n' "${SID:0:8}"
+  for i in $(seq 1 400); do printf 'history %d: %s\n' "$i" "$(long 500)"; done
+  printf '## Next\nNEXT-WORST-CASE-BODY\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+{ printf '# HANDOFF pointer index\n'; for i in $(seq 1 30); do printf 'row %d %s\n' "$i" "$(long 300)"; done; } > "$P/.claude/HANDOFF.md"
+touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "worst case: the whole output is at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "worst case: the Next body survives" "$OUT" "NEXT-WORST-CASE-BODY"
+has "worst case: the index is still pointed at" "$OUT" "shared index"
+
+# I1: a real "## Next" early, a decoy "Next ..." log line later: the real section is printed.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s. Rewritten just now.\n' "${SID:0:8}"
+  for i in $(seq 1 40); do printf 'early history %d: lorem ipsum dolor sit amet consectetur\n' "$i"; done
+  printf '## Next\nREAL-NEXT-BODY do this first\n'
+  for i in $(seq 1 80); do printf 'log line %d: lorem ipsum dolor sit amet consectetur adipiscing elit\n' "$i"; done
+  printf '  Next 58f616be, In progress 47fc9ee4, Done 98236657\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "decoy: the real ## Next body is printed" "$OUT" "REAL-NEXT-BODY"
+
+# M3: Next label inside the printed head is not printed twice.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s.\n**Next:** ONCE-ONLY-NEXT-LABEL\n' "${SID:0:8}"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "next label in the head is printed once" "$(printf '%s' "$OUT" | grep -c ONCE-ONLY-NEXT-LABEL)" 1
+
+# M1: the legacy single file (the shared index names the session) is capped as YOUR handoff.
+P=$(mkproj); rm -rf "$P/.superpowers/sdd/prog" "$P/.claude/HANDOFF-other.md"
+{ printf '# HANDOFF legacy\nSession %s.\n' "${SID:0:8}"
+  for i in $(seq 1 300); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf 'Next: LEGACY-NEXT\n'; } > "$P/.claude/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "own == index: labelled YOUR handoff" "$OUT" "YOUR handoff: .claude/HANDOFF.md"
+has "own == index: Next is kept" "$OUT" "LEGACY-NEXT"
+hasnt "own == index: capped, no second index block" "$OUT" "shared index"
+check "own == index: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+
+# M2: multi-byte text is never split mid-sequence. "x" + 3-byte dashes, so a byte cut at the
+# line limit lands inside a sequence (a 4-byte repeat unit would hide a byte-based cut).
+P=$(mkproj)
+DASHES=$(printf -- '—%.0s' $(seq 1 500))
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"
+  for i in $(seq 1 30); do printf 'x%s\n' "$DASHES"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+printf '%s' "$OUT" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 && ok "multi-byte handoff: output is valid UTF-8" || bad "multi-byte handoff: output is not valid UTF-8"
+
+# M4: no Next section -> the tail is kept; no index file; fine.
+P=$(mkproj); rm -f "$P/.claude/HANDOFF.md"
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"
+  for i in $(seq 1 300); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done
+  printf 'LAST-LINE-NO-NEXT\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "no index file: exits 0" "$RC" 0
+has "no Next section: the tail fallback keeps the last line" "$OUT" "LAST-LINE-NO-NEXT"
+hasnt "no index file: no index block" "$OUT" "shared index"
 run session-start.sh "$P" "{\"session_id\":\"$NOBODY\",\"hook_event_name\":\"SessionStart\",\"source\":\"clear\"}"
 has "unowned session is told how to claim a handoff" "$OUT" "session ${NOBODY:0:8}"
 
@@ -106,6 +190,48 @@ check "subagent -> silent" "$OUT" ""
 P=$(mkproj); T=$(mktranscript "$P" 210000)
 run handoff-nudge.sh "$P" "$(pt $NOBODY "$T")"
 has "unowned session with big context is told to write one" "$OUT" "session ${NOBODY:0:8}"
+
+
+# restact#504 (review round 2): the tail budget and the whole-print path under worst-case surroundings.
+worst_proj() { # -> P: 300-char index rows, 300-char commit subjects
+  P=$(mkproj); git -C "$P" init -q
+  for i in 1 2 3 4 5 6; do git -C "$P" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "commit $i $(long 300)"; done
+  { printf '# HANDOFF pointer index\n'; for i in $(seq 1 30); do printf 'row %d %s\n' "$i" "$(long 300)"; done; } > "$P/.claude/HANDOFF.md"
+  touch -d '3 hours ago' "$P/.claude/HANDOFF.md"
+}
+worst_proj  # (a) just under the whole-print cap, 300-char lines
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 18); do printf '%s\n' "$(long 299)"; done
+  printf 'Next: WHOLE-PATH-NEXT\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "just under WHOLE_MAX: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "just under WHOLE_MAX: printed whole" "$OUT" "WHOLE-PATH-NEXT"
+worst_proj  # (c) just over the whole-print cap: must be trimmed, not printed whole
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 34); do printf '%s\n' "$(long 299)"; done
+  printf '## Next\nOVER-CAP-NEXT\n'; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "over WHOLE_MAX: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "over WHOLE_MAX: the Next body is kept" "$OUT" "OVER-CAP-NEXT"
+worst_proj  # (b) Next starts past the head and is longer than the tail budget
+{ printf '# HANDOFF prog\nSession %s.\n' "${SID:0:8}"; for i in $(seq 1 40); do printf '%s\n' "$(long 299)"; done
+  printf '## Next\nTAIL-PATH-NEXT\n'; for i in $(seq 1 60); do printf '%s\n' "$(long 299)"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+check "long Next past the head: output at most 10,000 chars (got ${#OUT})" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+has "long Next past the head: the Next heading's body starts" "$OUT" "TAIL-PATH-NEXT"
+
+# R1: a cut line is marked; a 700-char Next line is not cut, a 1000-char one is marked.
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s.\n**Next:** %s END700\n' "${SID:0:8}" "$(long 700)"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "700-char Next line is printed to its end" "$OUT" "END700"
+check "700-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
+P=$(mkproj)
+{ printf '# HANDOFF prog\nSession %s.\n**Next:** %s END1000\n' "${SID:0:8}" "$(long 1000)"
+  for i in $(seq 1 200); do printf 'history %d: lorem ipsum dolor sit amet consectetur adipiscing\n' "$i"; done; } > "$P/.superpowers/sdd/prog/HANDOFF.md"
+run session-start.sh "$P" "$SS"
+has "1000-char Next line is marked as cut" "$OUT" "[…line cut]"
+hasnt "1000-char Next line: its end is gone, not silently kept" "$OUT" "END1000"
+check "1000-char Next: output at most 10,000 chars" "$([ ${#OUT} -le 10000 ] && echo yes || echo no)" yes
 
 echo "# $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

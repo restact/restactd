@@ -178,6 +178,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 .PHONY: check-old-name
 check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --set bridge --check
+	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
 	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
 	@out=$$(git grep -Iil 'verbs''mith' -- . ':!scripts/rebrand' ':!spec/decisions/*-mcp-bridge-rename*'; [ $$? -le 1 ]) || exit 2; \
@@ -218,6 +219,10 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
+.PHONY: release-yml-version-test
+release-yml-version-test: ## Static check that release.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#638)
+	bash scripts/ci/test-release-yml-version.sh
+
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
 	bash scripts/ci/test-bootstrap.sh
@@ -228,7 +233,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test quickjs-watch-selftest check-cli-buildinfo
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -255,6 +260,14 @@ conformance: ## Full conformance suite, both executor backends (in-process + pro
 .PHONY: cli-test
 cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, exit codes, --version + a hostile-server fixture (no redirect, escapes sanitized, body capped), both backends (restact#486)
 	./scripts/cli-test.sh
+
+.PHONY: check-env-namespaces
+check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_* (restact#589)
+	python3 scripts/check-env-namespaces.py
+
+.PHONY: check-env-namespaces-selftest
+check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
+	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-cli-buildinfo
 check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
@@ -422,7 +435,7 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python
 	./plugins/tools/lint-skills.sh
 
 .PHONY: plugins-e2e
-plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
+plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
 ##@ Docs

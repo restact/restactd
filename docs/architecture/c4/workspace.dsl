@@ -224,7 +224,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
         r_pg_quota = restactd.host.pg -> restactd.host.quota "uses" "" "Minor"
         r_pg_shared_state = restactd.host.pg -> restactd.host.shared_state "uses" "" "Minor"
-        r_pg_store = restactd.host.pg -> restactd.host.store "uses" "" "Minor"
+        r_pg_store = restactd.host.pg -> restactd.host.store "uses"
         r_pg_sync = restactd.host.pg -> restactd.host.sync "uses" "" "Minor"
         r_pg_wasm_exec = restactd.host.pg -> restactd.host.wasm_exec "uses" "" "Minor"
         r_policy_auth = restactd.host.policy -> restactd.host.auth "uses" "" "Minor"
@@ -358,6 +358,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.egress
             include restactd.host.llm
             include restactd.host.management
+            include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.quota
@@ -422,11 +423,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.auth
             include restactd.host.cli
             include restactd.host.management
+            include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
             include restactd.host.store
             include restactd.host.wasm_exec
             exclude r_management_auth
+            exclude r_pg_wasm_exec
             exclude r_process_exec_auth
             exclude r_process_exec_store
             exclude r_wasm_exec_auth
@@ -438,12 +441,17 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.pg
             include restactd.host.policy
             include restactd.host.process_exec
+            include restactd.host.store
             include restactd.host.telemetry
             include restactd.host.wasm_exec
+            exclude r_coordinator_store
             exclude r_coordinator_wasm_exec
             exclude r_executors_policy
+            exclude r_executors_store
             exclude r_executors_wasm_exec
             exclude r_pg_wasm_exec
+            exclude r_process_exec_store
+            exclude r_store_policy
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_executors

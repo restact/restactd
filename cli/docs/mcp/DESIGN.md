@@ -342,7 +342,7 @@ provide them.
 
 ### `RESTACT_MCP_ALLOW_DEPLOY`: gated at discovery AND at the call layer
 
-Setting `RESTACT_MCP_ALLOW_DEPLOY` to `false`/`0` removes `deploy_verb`/`delete_verb` from
+Setting `RESTACT_MCP_ALLOW_DEPLOY` to a false value (`0`/`false`/`off`/`no`) removes `deploy_verb`/`delete_verb` from
 `tools/list` entirely — an operator running a read/invoke-only bridge in front of an
 otherwise-writable host doesn't want an agent even seeing the forge is possible. But hiding a name
 from discovery is not, by itself, an access control: a client that cached an older `tools/list`,
@@ -684,7 +684,7 @@ host B: 201 Created                                   -- lands on host B, NOT th
 - **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
   `StreamableHttpServerConfig::default()`'s `allowed_hosts` already restricts to
   `localhost`/`127.0.0.1`/`::1`; binding `RESTACT_MCP_LISTEN` to a non-loopback address is supported
-  only with the `RESTACT_MCP_ALLOW_NONLOOPBACK` acknowledgement (boot refuses without it and warns
+  only with the `RESTACT_MCP_ALLOW_NONLOOPBACK=1`/`true` acknowledgement (any other value exits 2; boot refuses without it and warns
   once on stderr with it), and the security note above applies — no additional bridge-side hardening (e.g. an explicit
   `allowed_hosts` override surfaced through config) shipped with this milestone.
 
@@ -1017,7 +1017,7 @@ advertise one) is not a failure and warrants no warning; (3) a conventional prob
 `<base>/openapi.json` then `<base>/openapi.yaml` — genuinely speculative (most hosts this bridge
 will ever point at are NOT REST:ACT reference hosts and won't have either), so a miss here is
 completely silent; (4) nothing found, the pre-M5 fully-permissive fallback. The chosen source is
-logged to stderr (`restact-mcp: host '<name>' OpenAPI document source: ...`) exactly once per
+logged to stderr (`restact mcp: host '<name>' OpenAPI document source: ...`) exactly once per
 resolution, mirroring M0's existing "log the interesting thing, not every request" posture.
 
 ### D12 — lazy re-resolution: a host that comes up late still gets enriched
@@ -1266,7 +1266,7 @@ verb cannot tell which surface called it.
 
 The method is derived from the verb's kind, and the kind comes from discovery — the same
 authority everything else trusts. Resolution order (`bridge::call_invoke_verb_impl`): the current
-catalog snapshot (`Catalog::kind_for_route` — no per-call discovery tax on the common path), then
+catalog snapshot (`Catalog::resolve_route_kind` — no per-call discovery tax on the common path), then
 one `refresh_catalog` and a retry (the just-deployed case: a route forged seconds ago, by this
 session or any other channel entirely, resolves without a session restart), then a clean
 `invalid_params` naming the route, the host, and the discovery state. Deliberately NEVER a blind
@@ -1333,11 +1333,12 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   EVERY configured host (it is the same call `tools/list` makes), not just the one the route
   targets — acceptable because the miss path is rare and the code reuse keeps one refresh
   semantics, but a many-host deployment with a chatty mistyping agent would feel it.
-- **A same-name function/action ambiguity is theoretically unrepresentable.** `kind_for_route`
-  returns the single entry for `(host, route)`; REST:ACT itself keys a deployment on the route,
-  so one route cannot be both kinds — recorded only because `SchemaIndex` (M5) chose a
-  `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
-  an oversight.
+- **One route can be listed with two kinds.** A native default and an uploaded verb that shadows it
+  can sit under the same route, and two equally specific wildcard templates can match one concrete
+  route, each with a different kind (restact#630). `restact::route::resolve_route_kind` returns
+  `RouteKind::Conflict` for that, not the first entry listed. The bridge refuses the `invoke_verb`
+  call with a tool error ("ambiguous route kind") that names both entries and sends nothing, rather
+  than guess a method. `SchemaIndex` (M5) keys on `(route, kind)` for the same reason.
 
 ## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
 
@@ -1349,8 +1350,8 @@ way until D23 gave them a body.
 
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
-**Decision.** Three new opt-in gates, all **default closed** (only `1`/`true`, case-insensitive,
-opens a flag) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
+**Decision.** Three new opt-in gates, all **default closed** (only a true spelling, `1`/`true`/`on`/`yes` in any case,
+opens a flag; a value that is neither a true nor a false spelling exits 2) — the opposite of `RESTACT_MCP_ALLOW_DEPLOY`/`RESTACT_MCP_ALLOW_DATA_WRITES`, which stay
 default open with their M2/M7 meaning:
 
 | Tool or argument | Gate |

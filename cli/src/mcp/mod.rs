@@ -33,13 +33,72 @@ pub use target::resolve_default;
 
 /// Run the bridge to completion. The multi-thread tokio runtime is built here, so no other
 /// `restact` command ever starts it.
-pub fn run(default: Option<ContextDefault>) -> anyhow::Result<()> {
-    let config = config::Config::from_vars_with_default(&|key| std::env::var(key).ok(), default)?;
+pub fn run(default: Option<ContextDefault>) -> Result<(), crate::client::CliError> {
+    use crate::client::CliError;
+    let get = |key: &str| std::env::var(key).ok();
+    // `from_vars_with_default` only reads the environment, so every error it returns is a local
+    // configuration error: exit 2, as the CLI's exit table says.
+    let config = config::Config::from_vars_with_default(&get, default)
+        .map_err(|e| CliError::usage(format!("{e:#}")))?;
+    check_plaintext_targets(&config, &get)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("starting the async runtime")?;
-    runtime.block_on(serve(config))
+        .context("starting the async runtime")
+        .map_err(|e| CliError::new(restact::exit::FAILED, format!("{e:#}")))?;
+    runtime.block_on(serve(config)).map_err(|e| {
+        // A local OpenAPI file that cannot be read is a configuration error like the rest.
+        let code = if e.is::<openapi::LocalFileError>() {
+            restact::exit::USAGE
+        } else {
+            restact::exit::FAILED
+        };
+        CliError::new(code, format!("{e:#}"))
+    })
+}
+
+/// Every explicit target URL (`RESTACT_MCP_HOST_URL`, each `RESTACT_MCP_HOSTS` entry) must pass the
+/// CLI's own server-URL rule, whether or not a token is involved: an unparsable URL such as
+/// `http://` would otherwise reach the HTTP client as raw text and send a bearer to a host
+/// the operator never named. The message names the variable or the entry and the reason, never the
+/// value, which may carry userinfo.
+///
+/// restact#640: the plaintext rule then runs on the parsed URL. A non-loopback `http://` target is
+/// refused when the bridge would send it a token (the entry's bearer, or any token under
+/// `RESTACT_MCP_LISTEN`, since each client's own bearer is forwarded), unless
+/// `RESTACT_MCP_ALLOW_PLAINTEXT` is true. A context-supplied target was already checked against its
+/// own `allow-plaintext` in `target::resolve_default`.
+fn check_plaintext_targets(
+    config: &config::Config,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), crate::client::CliError> {
+    use crate::client::CliError;
+    const VAR: &str = "RESTACT_MCP_ALLOW_PLAINTEXT";
+    let allow = match get(VAR) {
+        None => false,
+        Some(raw) => config::parse_switch(VAR, &raw).map_err(CliError::usage)?,
+    };
+    if !config.explicit_target {
+        return Ok(());
+    }
+    for host in &config.hosts {
+        let who = if config.multi_host {
+            format!("RESTACT_MCP_HOSTS entry '{}'", host.name)
+        } else {
+            "RESTACT_MCP_HOST_URL".to_string()
+        };
+        let url = restact::config::parse_server_url(&host.url)
+            .map_err(|e| CliError::usage(format!("{who}: {e:#}")))?;
+        let sends_token = host.bearer.is_some() || config.listen.is_some();
+        if !allow && restact::config::check_plaintext(url.as_str(), sends_token, false, false).is_err()
+        {
+            let host_name = url.host_str().unwrap_or_default();
+            return Err(CliError::usage(format!(
+                "refusing to send a token over plain http:// to {who} (host {host_name}); use https://, or set {VAR}=1 to accept the risk"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn serve(config: config::Config) -> anyhow::Result<()> {
@@ -75,8 +134,13 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
     // `restact-mcp:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
-        let doc =
-            openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
+        let doc = openapi::resolve(
+            &host_config.name,
+            host_config.openapi.as_deref(),
+            &host_config.openapi_var,
+            client,
+        )
+        .await?;
         docs.push(doc);
     }
     // Parallel to `hosts`/`docs`: whether each host had an env override configured at
@@ -176,7 +240,7 @@ async fn serve(config: config::Config) -> anyhow::Result<()> {
         Some(addr) => {
             if !config::is_loopback(&addr) {
                 eprintln!(
-                    "warning: serving MCP off loopback ({addr}) because {} is set; \
+                    "restact mcp: warning: serving MCP off loopback ({addr}) because {} is set; \
                      the bridge has no authentication of its own",
                     config::ALLOW_NONLOOPBACK_VAR
                 );

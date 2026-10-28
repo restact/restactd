@@ -78,7 +78,7 @@ config while an agent brute-forces its way to the same information (see SPEC-GAP
 
 Four built-in tools bridge the object data plane directly, so an agent never has to curl it by
 hand: `list_objects`/`get_object` (reads, always present) and `put_object`/`delete_object` (writes,
-gated by `RESTACT_MCP_ALLOW_DATA_WRITES` — `false`/`0` hides them, mirroring `deploy_verb`/
+gated by `RESTACT_MCP_ALLOW_DATA_WRITES` — a false value (`0`/`false`/`off`/`no`) hides them, mirroring `deploy_verb`/
 `delete_verb`'s own `RESTACT_MCP_ALLOW_DEPLOY` gate, and independent of it). Every one of the four
 names the `restact-mcp:spec/openapi` resource in its own description, so a cold-start agent knows to
 read the object landscape's field schemas before guessing at a path (see DESIGN.md's M7 section).
@@ -158,11 +158,11 @@ one-time local setup cost, not a per-push one.
 
 - `RESTACT_MCP_LISTEN` — unset (default): serve MCP over stdio, exactly as M0–M3. Set to a
   `host:port` (e.g. `127.0.0.1:8080`) to instead serve MCP's Streamable HTTP transport at
-  `http://<host:port>/mcp`. An invalid socket address is a startup error. Binding a
+  `http://<host:port>/mcp`. An invalid socket address is a startup error (exit 2, like every configuration error of the bridge). Binding a
   non-loopback address makes any configured `RESTACT_MCP_BEARER`/`RESTACT_MCP_BEARER_<NAME>` the
   default identity for anyone who can reach the port — see DESIGN.md's M4 security note — so
-  it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is set (any value). With the
-  acknowledgement the bridge boots and prints one `warning:` line on stderr. Loopback means a
+  it **refuses to start** unless `RESTACT_MCP_ALLOW_NONLOOPBACK` is `1` or `true` (any case). Any other value, an empty or `0` or `false` one included, exits 2 naming the variable, on a loopback address too. With the
+  acknowledgement the bridge boots and prints one `restact mcp: warning:` line on stderr. Loopback means a
   parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
   acknowledgement; hostnames are rejected (no resolver). With it set, the selected `restact`
   context supplies the URL only: neither its stored token nor `RESTACT_TOKEN` becomes the
@@ -173,10 +173,24 @@ one-time local setup cost, not a per-push one.
 - `RESTACT_MCP_HOST_URL` — base URL of the single REST:ACT host to bridge (default `http://127.0.0.1:8080`). Ignored when
   `RESTACT_MCP_HOSTS` is set. When this, `RESTACT_MCP_HOSTS` and every `RESTACT_MCP_BEARER*` variable
   are unset, the host URL and bearer come from the selected `restact` context (`--context`, `--url`),
-  and the context's token goes only to that context's own origin.
+  and the context's token goes only to that context's own origin. A non-loopback `http://` URL is
+  refused at startup (exit 2) when the bridge would send it a token: `RESTACT_MCP_BEARER` applies, or
+  `RESTACT_MCP_LISTEN` is set, since each client's own bearer is forwarded. Set
+  `RESTACT_MCP_ALLOW_PLAINTEXT` to accept that. Whether or not a token is involved, every explicit
+  value must be an `http` or `https` URL with a host and no credentials, query or fragment; anything
+  else exits 2, and `RESTACT_MCP_ALLOW_PLAINTEXT` does not excuse it.
+- `RESTACT_MCP_ALLOW_PLAINTEXT` — `1`/`true`/`on`/`yes` lets `RESTACT_MCP_HOST_URL` and
+  `RESTACT_MCP_HOSTS` name a non-loopback `http://` host that receives a token; `0`/`false`/`off`/`no`
+  keeps the rule (the default). Any other value exits 2. It is parsed like the host's
+  `RESTACT_PG_ALLOW_PLAINTEXT`.
 - `RESTACT_MCP_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
-  **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each name must match
-  `^[a-zA-Z0-9_-]{1,32}$`; duplicate names and empty names/URLs are startup errors. **Any** named
+  **Replaces** `RESTACT_MCP_HOST_URL` entirely when set. Each entry gets the plaintext rule above on its
+  own: a non-loopback `http://` entry with a token (its `RESTACT_MCP_BEARER_<NAME>`, else the global
+  bearer, or any entry under `RESTACT_MCP_LISTEN`) is refused by name. Each entry's URL must also meet
+  the URL rule above, token or not. Each name must match
+  `^[a-zA-Z0-9_-]{1,32}$`; duplicate names, empty names/URLs and entries not in `name=url` form are
+  startup errors (exit 2) that never quote the entry's text: an entry is named by its position, or by its
+  name once that name has passed the name rule. **Any** named
   entry — even a single one — switches the whole bridge into multi-host mode: every bridged tool
   name becomes `<name>--<encoded-route>` (e.g. `alpha--demo__greet`), and `resources/list` entries
   get a `<name>:` prefix on their `name` field (URIs stay the object's real absolute per-host URL,
@@ -207,13 +221,15 @@ one-time local setup cost, not a per-push one.
 
 **Other**
 
-- `RESTACT_MCP_ALLOW_DEPLOY` — set `false`/`0` to hide `deploy_verb`/`delete_verb` and serve a
+The four `RESTACT_MCP_ALLOW_*` switches below (and `RESTACT_MCP_ALLOW_PLAINTEXT`) take `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`, in any case. Any other value stops the bridge at startup with exit 2, naming the variable. Unset keeps the default; an empty value is an error.
+
+- `RESTACT_MCP_ALLOW_DEPLOY` — set `0`/`false`/`off`/`no` to hide `deploy_verb`/`delete_verb` and serve a
   read/invoke-only bridge.
-- `RESTACT_MCP_ALLOW_DATA_WRITES` — set `false`/`0` to hide `put_object`/`delete_object` (the two
+- `RESTACT_MCP_ALLOW_DATA_WRITES` — set `0`/`false`/`off`/`no` to hide `put_object`/`delete_object` (the two
   data-plane WRITE built-in tools; M7) — `list_objects`/`get_object` (reads) are never gated by
   this. Independent of `RESTACT_MCP_ALLOW_DEPLOY`: an operator can disable one without the other.
 - `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS` — **default closed** (M9, DESIGN.md
-  D22): `1`/`true` opens them. Verb admin lists `set_verb_policy`/`set_verb_props` and adds
+  D22): `1`/`true`/`on`/`yes` opens them. Verb admin lists `set_verb_policy`/`set_verb_props` and adds
   `runs_as`/`invoker`/`exec` to `deploy_verb`'s schema; registrations lists `create_schedule`/
   `create_subscription`/`delete_registration` (when the host advertises the feature). A gated
   call is refused with `invalid_params` even if the tool was never listed.
@@ -230,9 +246,11 @@ one-time local setup cost, not a per-push one.
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the
   doc gets that operation's `requestBody`/200-response schema as its `inputSchema`/`outputSchema`,
   instead of the permissive `additionalProperties:true` fallback — enrich-only, never a source of
-  truth for what verbs exist (discovery still decides that). A file path that doesn't exist or
-  doesn't parse is a **startup error**; a URL that fails to fetch only warns and the bridge runs
-  unenriched (from this source — see below). Loaded once at startup — editing the doc needs a
+  truth for what verbs exist (discovery still decides that). A local file that can't be read or
+  doesn't parse is a **startup error** (exit 2); a URL that fails to fetch only warns and the bridge
+  runs unenriched (from this source — see below). A value whose scheme is `http` or `https`, in any
+  case, is a URL; log lines print it without userinfo, query or fragment, and text taken from the
+  document or from discovery is cleaned of control characters before it is printed. Loaded once at startup — editing the doc needs a
   bridge restart to take effect. Single-host only; ignored (in favor of the per-host form below)
   once `RESTACT_MCP_HOSTS` is set. **This is now an explicit override, not the only way to get
   enrichment** (ADR-0054, see M6 above): when unset, the bridge instead tries the host's own
@@ -245,6 +263,16 @@ one-time local setup cost, not a per-push one.
   through to the same discovery-advertised/probe chain as the single-host form.
 
 The host's own variables are separate; `restact mcp` adds no server configuration.
+
+### TLS trust
+
+An `https://` host is verified against the operating system's CA store, the same for `restact mcp` and
+the `restact` command ([ADR-0133](../../../spec/decisions/0133-client-https-trust-store.md)). A slim
+container base needs the `ca-certificates` package. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` replace
+the system store rather than add to it. There is no switch to skip verification. An `http://` host uses a
+client with no trust roots, so it needs no CA store; an `http://` host that redirects to https is
+refused with a named error, so configure the https URL. The client trusts whatever the machine trusts,
+including a TLS-inspection root.
 
 ## Repository layout
 

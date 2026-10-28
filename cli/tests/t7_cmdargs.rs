@@ -1,5 +1,5 @@
 //! restact#486 (T7): unit tests for the pure helpers behind `deploy`, `call`, `get`, `put` and `rm`
-//! (design: oss-readiness cli.md section 3.1, task T7).
+//! (grammar: docs/cli.md).
 //!
 //! These tests do not compile until the implementer adds `pub mod cmdargs;` to `cli/src/lib.rs`
 //! with the functions used below. The names and signatures are the contract; the bodies are the
