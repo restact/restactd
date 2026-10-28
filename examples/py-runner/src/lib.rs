@@ -54,7 +54,7 @@ use bindings::{Guest, InvocationError, Payload};
 use monty::{MontyRun, RunProgress};
 use monty_types::{
     unstable::{self, MontyNode}, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsPolicy, PrintWriter, RandomStart,
+    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, RandomStart,
     ResourceLimits, ResourceTracker, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
 };
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
@@ -81,8 +81,8 @@ const FRAME_VALIDATE: u8 = 0x02;
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// Recursion cap (monty's default). Bounds deep recursion as a catchable
 /// `RecursionError` BEFORE the wasm guard page — a cleaner `script-error` than a
-/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (so the
-/// runner needs no wasi:clocks), exactly as the JS runner relies on it.
+/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (monty never
+/// reads the clock under `os_policy`), exactly as the JS runner relies on it.
 const MAX_RECURSION: usize = 1000;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
@@ -848,8 +848,17 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 let result = dispatch(&call.function_name, &call.args, call.object_id.is_some());
                 progress = call.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
-            // monty surfaces no OS or async work for a verb (no fs/net/clocks
-            // bridged); treat either as a script fault rather than hanging.
+            // An import nobody serves is a missing module: answer it exactly as
+            // monty's own standard runner does, so `try: import x` / `except
+            // ImportError` works. This is the ONLY OS call the runner answers.
+            RunProgress::OsCall(call) if matches!(call.function_call, OsFunctionCall::Import(_)) => {
+                progress = call
+                    .resume_with(PrintWriter::Stdout, |f| ExtFunctionResult::Error(f.on_no_handler()))
+                    .map_err(|e| exc_to_err(&e))?;
+            }
+            // Every other OS call (filesystem, env, clocks, entropy, sleep, and any
+            // variant a later monty adds) is refused as an uncatchable abort; no
+            // fs/net/clocks are bridged. Async work is likewise a script fault.
             RunProgress::OsCall(_) => return Err(err("script-error", "unsupported operation (os/filesystem)")),
             RunProgress::ResolveFutures(_) => return Err(err("script-error", "unsupported operation (async)")),
         }
