@@ -39,6 +39,8 @@ Each invocation runs under three limits, enforced by Wasmtime:
 
 A verb that requests nothing gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory. It may request its own limits at deploy time with `?fuel=`, `?wall_ms=` and `?mem_mb=`. The host clamps each request to an operator ceiling (`RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_WALL_MS`, `RESTACT_MAX_VERB_MEMORY_MB`; defaults 100000000000, 30000 and 512), so an upload cannot grant itself unbounded compute. The wall-clock limit is the real bound on CPU time. The same limits apply on both executor backends.
 
+A JavaScript or Python verb is parsed again on every call, and the parse uses part of the run fuel before the verb's own code starts. A large source can use up the default 200,000,000 units on loading alone and answer `429`. Roughly, depending on the source, Python hits this at about 73 KB and JavaScript at about 185 KB; both are accepted at upload up to 256 KiB. Deploy a large source with a higher `?fuel=`, up to the operator's ceiling.
+
 Beyond the per-invocation limits, operators can set per-tenant quotas on cumulative fuel, call count and stored bytes, optionally over a rolling window. A tenant over quota gets `429` and, for a windowed quota, an accurate `Retry-After`. See [Configuration](../configuration.md).
 
 ## One budget under composition
