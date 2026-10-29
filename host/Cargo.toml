@@ -87,8 +87,8 @@ serde_json = "1"
 # Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
 # `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained
 # C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see the `serde-saphyr` entry in `cli/Cargo.toml`) —
-# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 1.3.x.
-serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"] }
+# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `cli/` (`restact mcp`). Pinned to 2.0.x.
+serde-saphyr = { version = "~2.0", default-features = false, features = ["deserialize"] }
 
 # ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
 # C's exporter feature, which stays off `default`). `tracing-subscriber`'s
@@ -212,7 +212,7 @@ base64 = "0.23"
 # onto another (anonymous) caller's work. Already in the tree transitively.
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
-ureq = { version = "~3.4", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "~3.5", default-features = false, features = ["rustls", "gzip"] }
 # ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
 # through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
 ring = "0.17"
@@ -256,7 +256,7 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
 # generated) and only need the server + Streamable HTTP server transport, not
 # the client-side transports the `restact mcp` bridge (`cli/`) also pulls in. This
 # requirement is a caret range; the lockfile resolves it to the SAME version as `cli/Cargo.toml`'s
-# exact `rmcp = "=3.5.1"`. Keep them equal: they are separate targets and Cargo
+# exact `rmcp = "=3.7.0"`. Keep them equal: they are separate targets and Cargo
 # would happily resolve two majors side by side, which is what the workspace
 # carried until that pin was bumped — two rmcp majors and two copies of the
 # protocol model. `http` (carrying `http::request::Parts`, which
@@ -266,7 +266,7 @@ sqlx = { version = "0.9", optional = true, default-features = false, features = 
 # crate instance), so no separate `http` dependency is declared here — the
 # module reaches the type via `axum::http::request::Parts` (`axum::http` is
 # `pub use http;`).
-rmcp = { version = "3.1", default-features = false, features = [
+rmcp = { version = "3.7", default-features = false, features = [
     "server",
     "transport-streamable-http-server",
 ] }

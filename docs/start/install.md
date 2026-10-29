@@ -18,7 +18,7 @@ make build-js-runner                     # the JavaScript verb tier
 cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
 
-The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
+The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
 
 The server prints its build as the first line on stdout. A build from source reports `dev` as its version, and the commit it was built from, read from git in every profile; `commit=unknown` appears only when there is no git checkout and `RESTACT_BUILD_COMMIT` is unset. A published release build reports its version number instead of `dev`. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
 
@@ -42,7 +42,7 @@ Without them the server still starts. It omits a language tier whose runner is m
 
 | You want | Run | Notes |
 |---|---|---|
-| Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` 1.1.0 from crates.io, pinned to that exact version. |
+| Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to an exact version. |
 | The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
 | The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |

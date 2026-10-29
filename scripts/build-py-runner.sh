@@ -14,7 +14,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/examples/py-runner"
-cargo component build --release --target wasm32-wasip2
+cargo component build --locked --release --target wasm32-wasip2
 
 WASM="target/wasm32-wasip2/release/py_runner.wasm"
 # NOTE: no wasm-opt pass — Binaryen does not yet support wasm *components*

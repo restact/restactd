@@ -177,8 +177,8 @@ entity `&#N;`, and a heading anchor `#N-slug`. Any design-record id (`ADR` or
 `allow` entries are `{ file, text, max?, why }`. A hit is skipped only when it lies wholly inside one of the first
 `max` (default all) occurrences of `text` in a file whose DIST-relative path matches `^(?:file)$` (the code adds the
 anchors). `text` is an exact, case-sensitive match on the raw output, not tag-stripped, so it must fit in one
-text run of the built HTML. `file`, `text` and `why` must be non-empty strings, `max` a positive integer, `file` a valid regex (else exit 2). An entry whose `text` occurs in no scanned file matching `file` is stale: exit 1 with `allow entry … matched nothing in <file>; remove it`. The shipped entries are the three server
-messages quoted on the troubleshooting page, and in `llms-full.txt`, which repeats every page (`llms-small.txt` leaves that page out, see `astro.config.mjs`); each `why` names #425, which removes them. Known limit: an id split
+text run of the built HTML. `file`, `text` and `why` must be non-empty strings, `max` a positive integer, `file` a valid regex (else exit 2). An entry whose `text` occurs in no scanned file matching `file` is stale: exit 1 with `allow entry … matched nothing in <file>; remove it`. The shipped list is
+empty; the tests exercise entries through a fixture. Known limit: an id split
 by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not strip tags.
 
 ## CI
