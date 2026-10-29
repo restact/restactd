@@ -73,6 +73,7 @@
         "object-listing-prefix",
         "verb-object-query",
         "object-self-path",
+        "put-null-removes",
         "binary-values",
         "object-binary",
         "object-binding",

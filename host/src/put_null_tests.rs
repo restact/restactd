@@ -351,7 +351,7 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         let o = fx.p("acl");
-        fx.must_put(&fx.alice, &o, &format!(r#"{{"locked":"x","open":"y","$policy":{{"read":["public"],"write":["public"],"delete":["owner"]}}}}"#)).await;
+        fx.must_put(&fx.alice, &o, r#"{"locked":"x","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
         fx.declare(r#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]"#).await;
         // Control: the declared ACL refuses a set of `locked`, and an undeclared member is free.
         let set = fx.put(&fx.bob, &o, r#"{"locked":"z"}"#).await;
@@ -449,7 +449,7 @@ async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, true, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, &format!(r#"{{"$policy":{{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}}}"#)).await;
+        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await;
         let (hidden, free) = (format!("{ws}/priv"), format!("{ws}/ghost"));
         fx.must_put(&fx.alice, &hidden, r#"{"k":"v"}"#).await;
         assert_eq!(fx.get(Some(&fx.bob), &hidden).await.status, StatusCode::NOT_FOUND, "[{n}] bob cannot read it");
@@ -510,7 +510,7 @@ async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, &format!(r#"{{"$policy":{{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}}}"#)).await;
+        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
         let d = format!("{ws}/d");
         fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
         // The anchor owner gives `d` a policy of its own that still admits bob to write.
@@ -536,12 +536,12 @@ async fn pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descend
         let n = b.name;
         let fx = Fx::new(b.store.clone(), true, false, None).await;
         let ws = fx.p("ws");
-        fx.must_put(&fx.alice, &ws, &format!(r#"{{"$policy":{{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}}}"#)).await;
+        fx.must_put(&fx.alice, &ws, r#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
         let (plain, own) = (format!("{ws}/plain"), format!("{ws}/own"));
         fx.must_put(&fx.alice, &plain, r#"{"k":"v"}"#).await;
         fx.must_put(&fx.alice, &own, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
         assert_eq!(fx.get(None, &plain).await.status, StatusCode::NOT_FOUND, "[{n}] control: the anchor governs `plain`");
-        let rewrite = fx.put(&fx.bob, &ws, &format!(r#"{{"$policy":{{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}}}"#)).await;
+        let rewrite = fx.put(&fx.bob, &ws, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
         assert_eq!(rewrite.status, StatusCode::FORBIDDEN, "[{n}] control: a writer who is not the owner: {}", rewrite.body);
         let rm = fx.put(&fx.bob, &ws, r#"{"$policy":null}"#).await;
         assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
@@ -611,7 +611,7 @@ async fn pn_a_mixed_put_is_one_stamp_one_event_one_hook() {
         let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
         fx.hooks().await;
         let o = fx.p("mixed");
-        let policy = format!(r#"{{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#);
+        let policy = r#"{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}"#;
         fx.must_put(&fx.alice, &o, &format!(r#"{{"a":"1","b":"2","c":"3","$policy":{policy}}}"#)).await;
         let before = fx.trace(&o).await;
         assert_eq!(before.create_hooks, 1, "[{n}] control: the create hook ran, so the hook wiring and counting work");
