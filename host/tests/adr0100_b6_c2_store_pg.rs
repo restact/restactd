@@ -9,16 +9,22 @@
 //! ## Site inventory (grep at cluster-2 dispatch HEAD, `48bc3d7` after cluster
 //! 1 landed; line numbers may drift but the message text is what's pinned)
 //!
-//! `store.rs` (the `FsStore`/fs backend — 3 production sites, all reachable
-//! WITHOUT postgres, so all three are driven for real, process-level, exactly
-//! like cluster 1):
-//! - `read_object_index`'s corrupt-JSON branch: `"warning: {} is corrupt
-//!   ({e}); object listing starts empty until objects are re-written"` — WARN
-//!   (already opens `warning:`; per rule 2 also LOST WORK — the objects.json
-//!   entries "re-appear as each object is next written", the file's own doc
-//!   comment).
-//! - `read_object_index`'s other-`io::Error` branch: `"warning: could not
-//!   read {} ({e}); object listing starts empty"` — WARN (same reasoning).
+//! `store.rs` (the `FsStore`/fs backend — 3 tracing sites, pinned in the site
+//! table; the first bullet is `lib.rs`'s fatal server-open refusal, driven for
+//! real, process-level, exactly like cluster 1):
+//! - A damaged `objects.json` is no longer a warn-and-start-empty site. A
+//!   server-role `FsStore::open` refuses (`read_object_index` returns an
+//!   error naming the file), and `lib.rs`'s `fatal_cannot_open_data_dir`
+//!   reports it as an ERROR on `restact.boot` (`"fatal: cannot open
+//!   RESTACT_DATA_DIR={dir}: refusing to open the store: …"`) and exits 1.
+//!   The process-level pins below drive that for a corrupt file and an
+//!   unreadable one.
+//! - A worker-role open (`open_for_worker`) tolerates the damage: `"warning:
+//!   {e}; this worker starts with an empty object hint and refuses requests
+//!   that need the index"` — WARN on `restact.store`, pinned in the site table.
+//! - `recount_owner_objects`'s unreadable-state-file branch: `"warning: state
+//!   file {} is unreadable and is not counted"` — WARN, pinned in the site
+//!   table.
 //! - `FsStore::open`'s pre-stamp-adoption notice: `"restact: adopting
 //!   pre-stamp state store at {} (writing format.json)"` — INFO (not a
 //!   failure, not lost work — a one-time migration notice for an existing
@@ -287,70 +293,162 @@ fn write_valid_format_stamp(dir: &std::path::Path) {
 // must keep it identical once converted to a `tracing` event).
 // ═════════════════════════════════════════════════════════════════════════
 
-/// `store.rs`'s `read_object_index` corrupt-JSON branch. Driven by
-/// pre-writing an invalid `objects.json` before boot — `FsStore::open` calls
-/// `read_object_index` unconditionally during startup, so the warning fires
-/// before `/healthz` ever answers. The `{e}` (a `serde_json::Error`'s Display)
-/// is engine-version-dependent, so this pin checks the fixed prefix/suffix
-/// around it, not the whole line.
-#[test]
-fn b6c2_store_corrupt_objects_index_stderr_byte_identical() {
-    let runner = require_js_runner!();
+/// Run `restactd` against a prepared data dir that is expected to refuse
+/// to start. Returns the exit code, stdout and stderr. `RESTACT_BIND` is a
+/// literal `:0` that is never bound on this pre-bind refusal path.
+fn run_to_exit(
+    data: &std::path::Path,
+    runner: &PathBuf,
+    extra_env: &[(&str, &str)],
+) -> (Option<i32>, String, String) {
+    let bin = env!("CARGO_BIN_EXE_restactd");
+    let mut cmd = Command::new(bin);
+    cmd.env("RESTACT_BIND", "127.0.0.1:0")
+        .env("RESTACT_DATA_DIR", data)
+        .env("RESTACT_JS_RUNNER_WASM", runner)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    strip_telemetry_env(&mut cmd);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn restactd");
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b);
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_pipe.read_to_end(&mut b);
+        b
+    });
+    let end = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let so_far = String::from_utf8_lossy(&err.join().expect("stderr reader")).into_owned();
+            panic!("restactd did not exit within 30s on a damaged objects.json; stderr:\n{so_far}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = String::from_utf8_lossy(&out.join().expect("stdout reader")).into_owned();
+    let err = String::from_utf8_lossy(&err.join().expect("stderr reader")).into_owned();
+    (status.code(), out, err)
+}
+
+/// Seed a corrupt `objects.json`; returns the data dir and the file's path.
+fn seed_corrupt_index() -> (tempfile::TempDir, PathBuf) {
     let data = private_tempdir::private_tempdir();
     write_valid_format_stamp(data.path());
     let objects_path = data.path().join("objects.json");
     std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
-    let expected_prefix = format!("warning: {} is corrupt (", objects_path.display());
-    let expected_suffix = "; object listing starts empty until objects are re-written";
+    (data, objects_path)
+}
 
-    let host = HostProc::start_with_data(data, &runner, &[]);
-    let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_prefix));
+/// Seed a valid `objects.json` and chmod it unreadable. The caller restores
+/// the mode so the TempDir's Drop can remove the file.
+fn seed_unreadable_index() -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let data = private_tempdir::private_tempdir();
+    write_valid_format_stamp(data.path());
+    let objects_path = data.path().join("objects.json");
+    std::fs::write(&objects_path, b"[]").expect("write objects.json");
+    std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod objects.json unreadable");
+    (data, objects_path)
+}
+
+fn restore_index_mode(objects_path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(objects_path, std::fs::Permissions::from_mode(0o644));
+}
+
+const REFUSAL_REMEDY: &str =
+    "Restore objects.json from a snapshot or repair it (see docs/operate/storage.md), then start the host again";
+
+/// A server-role open on a corrupt `objects.json` is a fatal boot refusal
+/// (`lib.rs`'s `fatal_cannot_open_data_dir`): exit 1, no boot line, an ERROR
+/// line naming the file and the remedy, and the file left untouched. It
+/// replaces the old warn-and-start-empty line, which listed no objects and
+/// let the next write drop every other entry from the file. The `{e}` (a
+/// `serde_json::Error`'s Display) is engine-version-dependent, so the pin
+/// checks the fixed text around it.
+#[test]
+fn b6c2_store_corrupt_objects_index_is_a_fatal_boot_refusal() {
+    let runner = require_js_runner!();
+    let (data, objects_path) = seed_corrupt_index();
+    let dir = data.path().display().to_string();
+    let (code, stdout, stderr) = run_to_exit(data.path(), &runner, &[]);
+    assert_eq!(code, Some(1), "a corrupt objects.json must refuse the boot; stderr:\n{stderr}");
     assert!(
-        stderr
-            .lines()
-            .any(|l| l.starts_with(&expected_prefix) && l.ends_with(expected_suffix)),
-        "expected a line starting {expected_prefix:?} and ending {expected_suffix:?}; full \
-         stderr:\n{stderr}"
+        !stdout.contains("REST:ACT host on"),
+        "a refused boot must never print the bound-address line; stdout:\n{stdout}"
+    );
+    let expected_prefix = format!(
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is corrupt (",
+        objects_path.display()
+    );
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(&expected_prefix))
+        .unwrap_or_else(|| panic!("expected a line starting {expected_prefix:?}; full stderr:\n{stderr}"));
+    assert!(
+        line.contains("the object index cannot be read and the file was left untouched")
+            && line.ends_with(REFUSAL_REMEDY),
+        "the fatal line must say the file was left untouched and end with the remedy; got: {line:?}"
+    );
+    assert!(
+        !stderr.contains("object listing starts empty"),
+        "the old warn-and-start-empty text must be gone; full stderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&objects_path).expect("read objects.json after refused boot"),
+        b"not json",
+        "a refused boot must leave the damaged file byte-for-byte untouched"
     );
 }
 
-/// `store.rs`'s `read_object_index` other-`io::Error` branch (NOT
-/// `NotFound`). Driven by pre-writing a valid `objects.json` then chmod'ing it
-/// unreadable before boot — same fault-injection trick cluster 1 used for
-/// `events.rs`'s durable-persist-failure pin. Skipped as root (permission
-/// bits are meaningless there) rather than false-failing.
+/// The same refusal for an `objects.json` that exists but cannot be read
+/// (not `NotFound`). Skipped as root (permission bits are meaningless there).
 #[test]
-fn b6c2_store_unreadable_objects_index_stderr_byte_identical() {
+fn b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal() {
     if is_root() {
         eprintln!("SKIP: chmod-based fault injection is meaningless as root");
         return;
     }
     let runner = require_js_runner!();
-    let data = private_tempdir::private_tempdir();
-    write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
-    std::fs::write(&objects_path, b"[]").expect("write objects.json");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod objects.json unreadable");
-    }
-    let expected_prefix = format!("warning: could not read {} (", objects_path.display());
-    let expected_suffix = "); object listing starts empty";
-
-    let host = HostProc::start_with_data(data, &runner, &[]);
-    let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_prefix));
-    // Restore so the TempDir's own Drop can remove the file (best-effort).
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o644));
-    }
+    let (data, objects_path) = seed_unreadable_index();
+    let dir = data.path().display().to_string();
+    let (code, stdout, stderr) = run_to_exit(data.path(), &runner, &[]);
+    restore_index_mode(&objects_path);
+    assert_eq!(code, Some(1), "an unreadable objects.json must refuse the boot; stderr:\n{stderr}");
     assert!(
-        stderr
-            .lines()
-            .any(|l| l.starts_with(&expected_prefix) && l.ends_with(expected_suffix)),
-        "expected a line starting {expected_prefix:?} and ending {expected_suffix:?}; full \
-         stderr:\n{stderr}"
+        !stdout.contains("REST:ACT host on"),
+        "a refused boot must never print the bound-address line; stdout:\n{stdout}"
+    );
+    let expected_prefix = format!(
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} cannot be read (",
+        objects_path.display()
+    );
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(&expected_prefix))
+        .unwrap_or_else(|| panic!("expected a line starting {expected_prefix:?}; full stderr:\n{stderr}"));
+    assert!(
+        line.contains("); the file was left untouched. ") && line.ends_with(REFUSAL_REMEDY),
+        "the fatal line must say the file was left untouched and end with the remedy; got: {line:?}"
+    );
+    assert!(
+        !stderr.contains("object listing starts empty"),
+        "the old warn-and-start-empty text must be gone; full stderr:\n{stderr}"
     );
 }
 
@@ -439,44 +537,38 @@ fn assert_json_line_prefix(
 }
 
 #[test]
-fn b6c2_json_format_corrupt_objects_index_is_a_warn_event_on_restact_store() {
+fn b6c2_json_format_corrupt_objects_index_is_an_error_event_on_restact_boot() {
     let runner = require_js_runner!();
-    let data = private_tempdir::private_tempdir();
-    write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
-    std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
-    let expected_prefix = format!("warning: {} is corrupt (", objects_path.display());
-
-    let host = HostProc::start_with_data(data, &runner, &[("RESTACT_LOG_FORMAT", "json")]);
-    let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_prefix));
-    assert_json_line_prefix(&stderr, &expected_prefix, "restact.store", "WARN");
+    let (data, objects_path) = seed_corrupt_index();
+    let dir = data.path().display().to_string();
+    let expected_prefix = format!(
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is corrupt (",
+        objects_path.display()
+    );
+    let (code, _stdout, stderr) =
+        run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line_prefix(&stderr, &expected_prefix, "restact.boot", "ERROR");
 }
 
 #[test]
-fn b6c2_json_format_unreadable_objects_index_is_a_warn_event_on_restact_store() {
+fn b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot() {
     if is_root() {
         eprintln!("SKIP: chmod-based fault injection is meaningless as root");
         return;
     }
     let runner = require_js_runner!();
-    let data = private_tempdir::private_tempdir();
-    write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
-    std::fs::write(&objects_path, b"[]").expect("write objects.json");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod objects.json unreadable");
-    }
-    let expected_prefix = format!("warning: could not read {} (", objects_path.display());
-
-    let host = HostProc::start_with_data(data, &runner, &[("RESTACT_LOG_FORMAT", "json")]);
-    let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_prefix));
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&objects_path, std::fs::Permissions::from_mode(0o644));
-    }
-    assert_json_line_prefix(&stderr, &expected_prefix, "restact.store", "WARN");
+    let (data, objects_path) = seed_unreadable_index();
+    let dir = data.path().display().to_string();
+    let expected_prefix = format!(
+        "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} cannot be read (",
+        objects_path.display()
+    );
+    let (code, _stdout, stderr) =
+        run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
+    restore_index_mode(&objects_path);
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line_prefix(&stderr, &expected_prefix, "restact.boot", "ERROR");
 }
 
 #[test]
@@ -494,14 +586,10 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Pin 3 — RESTACT_LOG filter: RED today (a plain `eprintln!` ignores the
-// filter entirely). This cluster's three `store.rs` sites are WARN/WARN/INFO
-// — there is no ERROR-level site among them to use as an "error survives"
-// positive control the way cluster 1 did, so the boundary this pin proves is
-// the one this cluster actually has: `RESTACT_LOG=warn` hides the INFO line
-// but not the WARN line. (Pin 1's own default-filter run is the separate,
-// already-established proof that the WARN line is not vacuously invisible
-// under every filter — so the negative test below is not vacuously true.)
+// Pin 3 — RESTACT_LOG filter. The INFO adoption line is hidden by
+// `RESTACT_LOG=warn`; the ERROR-level fatal refusal for a corrupt objects
+// index is the positive control that proves the filter does not silence
+// everything, so the negative test below is not vacuously true.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -523,23 +611,20 @@ fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     );
 }
 
-/// The positive control: `RESTACT_LOG=warn` must NOT hide the WARN-level
-/// corrupt-objects-index line — proving the negative test above is not
-/// vacuously true because `RESTACT_LOG=warn` silences everything.
+/// The positive control: `RESTACT_LOG=warn` must NOT hide the ERROR-level
+/// fatal refusal for a corrupt objects index — proving the negative test above
+/// is not vacuously true because `RESTACT_LOG=warn` silences everything.
 #[test]
-fn b6c2_restact_log_warn_does_not_hide_the_warn_level_corrupt_objects_line() {
+fn b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal() {
     let runner = require_js_runner!();
-    let data = private_tempdir::private_tempdir();
-    write_valid_format_stamp(data.path());
-    let objects_path = data.path().join("objects.json");
-    std::fs::write(&objects_path, b"not json").expect("write corrupt objects.json");
-    let expected_prefix = format!("warning: {} is corrupt (", objects_path.display());
-
-    let host = HostProc::start_with_data(data, &runner, &[("RESTACT_LOG", "warn")]);
-    let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_prefix));
+    let (data, objects_path) = seed_corrupt_index();
+    let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={}: ", data.path().display());
+    let (code, _stdout, stderr) = run_to_exit(data.path(), &runner, &[("RESTACT_LOG", "warn")]);
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert!(
-        stderr.lines().any(|l| l.starts_with(&expected_prefix)),
-        "RESTACT_LOG=warn must NOT hide a WARN-level line; full stderr:\n{stderr}"
+        stderr.lines().any(|l| l.starts_with(&expected_prefix)
+            && l.contains(&format!("{} is corrupt (", objects_path.display()))),
+        "RESTACT_LOG=warn must NOT hide an ERROR-level line; full stderr:\n{stderr}"
     );
 }
 
@@ -850,17 +935,17 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // ---- store.rs (3) ----
     site_pin::SitePin {
         file: "src/store.rs",
-        fragment: "warning: {} is corrupt ({e}); object listing starts empty until objects are re-written",
+        fragment: "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index",
         level: "warn",
         target: "TARGET_STORE",
-        args: "path.display()",
+        args: "",
     },
     site_pin::SitePin {
         file: "src/store.rs",
-        fragment: "warning: could not read {} ({e}); object listing starts empty",
+        fragment: "warning: state file {} is unreadable and is not counted",
         level: "warn",
         target: "TARGET_STORE",
-        args: "path.display()",
+        args: r#"path.file_name().and_then(|n| n.to_str()).unwrap_or("?")"#,
     },
     site_pin::SitePin {
         file: "src/store.rs",

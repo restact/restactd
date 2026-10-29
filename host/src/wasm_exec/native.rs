@@ -192,6 +192,10 @@ impl NativeCtx {
                     code: "invalid-input".into(),
                     message: e.to_string(),
                 },
+                crate::PageTokenError::StoreUnavailable => InvocationError {
+                    code: "unavailable".into(),
+                    message: e.to_string(),
+                },
                 _ => InvocationError { code: "host-error".into(), message: e.to_string() },
             })
     }
