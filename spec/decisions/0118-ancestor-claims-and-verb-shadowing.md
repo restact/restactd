@@ -835,12 +835,10 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   ancestor intention lock, which phase 1 does not take. The window gives a creator nothing beyond
   H2, because creating X earlier, which D1 always allows, reaches the same state; no ancestor lock
   is taken. D1's invariant names H7b, with H8, as its exceptions.
-- **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a
-  crash, or a killed isolation worker, between the two writes leaves a committed object unindexed;
-  the probe and `GET /v1` miss it until that path's next write. The lock-free fast path of a repeat
-  write has a similar window: a DELETE that lands between its `stored_owner` read and its state write
-  can leave the state file behind. A damaged `objects.json` is not part of H8: it is an error.
-  Tracked as restact#731.
+- **H8, the Fs crash window.** On Fs an object's state file is written before its index entry, so a crash or a killed
+  isolation worker between the two leaves a committed object unindexed; the probe and `GET /v1` miss it until that
+  path's next write. The lock-free fast path of a repeat write has a similar window: a DELETE between its `stored_owner`
+  read and its state write. A damaged `objects.json` is not part of H8: it is an error. Tracked as restact#731.
 
 ## Downstream
 
