@@ -74,6 +74,22 @@
       "js": "obj.setAtIf",
       "py": "obj.set_at_if"
     },
+    "object.remove": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 197 },
+        "py": { "issue": 197 }
+      }
+    },
+    "object.remove-at": {
+      "js": null,
+      "py": null,
+      "exempt": {
+        "js": { "issue": 197 },
+        "py": { "issue": 197 }
+      }
+    },
     "object.shape": {
       "js": "obj.shape",
       "py": "obj.shape"

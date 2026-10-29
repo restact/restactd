@@ -898,6 +898,188 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Remove a data property of `this` (feature `object-remove`).
+            /// Afterwards it reads as a property that was never set: none, or, for an
+            /// `inherit` property, the inherited value or its default. Authorized
+            /// exactly as `set` of the same name. Returns an error on a write-ACL denial
+            /// (`forbidden`), a `final` property that is set (`property-final`), or an
+            /// instance-scoped name on a `this` that holds no data (`not-found`). A
+            /// `shared`-scoped name is removed from the verb's shared state, where
+            /// `set` writes it. Removing a property that is not set succeeds and
+            /// changes nothing. The host persists the removal only if the whole
+            /// invocation succeeds.
+            pub fn remove(name: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = name;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove"]
+                        fn wit_import2(_: *mut u8, _: usize, _: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import2(_: *mut u8, _: usize, _: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import2(ptr0.cast_mut(), len0, ptr1) };
+                    let l3 = i32::from(*ptr1.add(0).cast::<u8>());
+                    let result10 = match l3 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l4 = *ptr1
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l5 = *ptr1
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len6 = l5;
+                                let bytes6 = _rt::Vec::from_raw_parts(
+                                    l4.cast(),
+                                    len6,
+                                    len6,
+                                );
+                                let l7 = *ptr1
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l8 = *ptr1
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len9 = l8;
+                                let bytes9 = _rt::Vec::from_raw_parts(
+                                    l7.cast(),
+                                    len9,
+                                    len9,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes6),
+                                    message: _rt::string_lift(bytes9),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result10
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
+            /// Remove a data property of ANOTHER object by path (feature
+            /// `object-remove`), under the same cross-object write-policy intersection
+            /// as `set-at`: permitted only if the caller could have removed it through
+            /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
+            /// commits synchronously at the call (buffered at the `atomic-invocation`
+            /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+            /// to `remove`. Returns `not-found` when no object is stored at `path`: a
+            /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
+            /// `shared`-scoped properties.
+            pub fn remove_at(path: &str, name: &str) -> Result<(), InvocationError> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 5 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 5
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let vec0 = path;
+                    let ptr0 = vec0.as_ptr().cast::<u8>();
+                    let len0 = vec0.len();
+                    let vec1 = name;
+                    let ptr1 = vec1.as_ptr().cast::<u8>();
+                    let len1 = vec1.len();
+                    let ptr2 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/object@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "remove-at"]
+                        fn wit_import3(
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                            _: usize,
+                            _: *mut u8,
+                        );
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import3(
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                        _: usize,
+                        _: *mut u8,
+                    ) {
+                        unreachable!()
+                    }
+                    unsafe {
+                        wit_import3(ptr0.cast_mut(), len0, ptr1.cast_mut(), len1, ptr2)
+                    };
+                    let l4 = i32::from(*ptr2.add(0).cast::<u8>());
+                    let result11 = match l4 {
+                        0 => {
+                            let e = ();
+                            Ok(e)
+                        }
+                        1 => {
+                            let e = {
+                                let l5 = *ptr2
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l6 = *ptr2
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len7 = l6;
+                                let bytes7 = _rt::Vec::from_raw_parts(
+                                    l5.cast(),
+                                    len7,
+                                    len7,
+                                );
+                                let l8 = *ptr2
+                                    .add(3 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l9 = *ptr2
+                                    .add(4 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len10 = l9;
+                                let bytes10 = _rt::Vec::from_raw_parts(
+                                    l8.cast(),
+                                    len10,
+                                    len10,
+                                );
+                                super::super::super::rest_act::plugin::types::InvocationError {
+                                    code: _rt::string_lift(bytes7),
+                                    message: _rt::string_lift(bytes10),
+                                }
+                            };
+                            Err(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result11
+                }
+            }
+            #[allow(unused_unsafe, clippy::all)]
             /// Enumerate the shape of the bound object `this`: readable
             /// properties + readable direct children + invokable verbs. Reflects the
             /// COMMITTED object state — a property written earlier in THIS invocation via
@@ -2336,12 +2518,12 @@ pub(crate) use __export_plugin_object_compose_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1412] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf8\x09\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1465] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xad\x0a\x01A\x02\x01\
 A\x12\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-\
 level\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
 p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\0\x02\x03\
-\0\0\x10invocation-error\x01B+\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
+\0\0\x10invocation-error\x01B/\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\
 \0\0\x01ps\x01r\x03\x0aproperties\x02\x08children\x02\x05verbs\x02\x04\0\x0cobje\
 ct-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0\
 \x05\x01o\x02ss\x01p\x07\x01r\x03\x04paths\x0aproperties\x08\x0border-values\x04\
@@ -2351,25 +2533,26 @@ ct-shape\x03\0\x03\x01r\x02\x0border-values\x04paths\x04\0\x0cquery-cursor\x03\0
 ues\0\x12\x04\0\x03set\x01\x13\x01@\x02\x04paths\x04names\0\x0f\x04\0\x06get-at\x01\
 \x14\x01@\x03\x04paths\x04names\x05values\0\x12\x04\0\x06set-at\x01\x15\x01@\x04\
 \x04paths\x04names\x05values\x08expected\x0f\0\x12\x04\0\x09set-at-if\x01\x16\x01\
-@\0\0\x04\x04\0\x05shape\x01\x17\x01@\x01\x04paths\0\x04\x04\0\x08shape-at\x01\x18\
-\x01p}\x01o\x02s\x19\x01k\x1a\x01@\0\0\x1b\x04\0\x09get-bytes\x01\x1c\x01@\x01\x04\
-paths\0\x1b\x04\0\x0cget-bytes-at\x01\x1d\x01k\x07\x01@\x06\x06prefixs\x08order-\
-by\x0f\x0adescending\x7f\x09predicate\x1e\x05limity\x06cursor\x0c\0\x0e\x04\0\x05\
-query\x01\x1f\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\x01B\x0e\x01ks\x01@\0\
-\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-anonymous\x01\x02\x01ps\x01\
-@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\x04\0\x06groups\x01\x04\
-\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07invoker\x01\x01\x04\0\x05\
-actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\x03\x02\x03\0\0\x07pay\
-load\x01B\x07\x02\x03\x02\x01\x04\x04\0\x07payload\x03\0\0\x02\x03\x02\x01\x01\x04\
-\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01@\x02\x04verbs\x05input\
-\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plugin/compose@0.1.0\x05\x05\
-\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\0\x01\x02\x03\0\0\x09l\
-og-level\x01B\x04\x02\x03\x02\x01\x08\x04\0\x09log-level\x03\0\0\x01@\x02\x05lev\
-el\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.\
-0\x05\x09\x01j\x01\x06\x01\x07\x01@\x01\x05input\x06\0\x0a\x04\0\x06invoke\x01\x0b\
-\x04\0+rest-act:plugin/plugin-object-compose@0.1.0\x04\0\x0b\x1b\x01\0\x15plugin\
--object-compose\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\
-\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+@\x01\x04names\0\x12\x04\0\x06remove\x01\x17\x01@\x02\x04paths\x04names\0\x12\x04\
+\0\x09remove-at\x01\x18\x01@\0\0\x04\x04\0\x05shape\x01\x19\x01@\x01\x04paths\0\x04\
+\x04\0\x08shape-at\x01\x1a\x01p}\x01o\x02s\x1b\x01k\x1c\x01@\0\0\x1d\x04\0\x09ge\
+t-bytes\x01\x1e\x01@\x01\x04paths\0\x1d\x04\0\x0cget-bytes-at\x01\x1f\x01k\x07\x01\
+@\x06\x06prefixs\x08order-by\x0f\x0adescending\x7f\x09predicate\x20\x05limity\x06\
+cursor\x0c\0\x0e\x04\0\x05query\x01!\x03\0\x1crest-act:plugin/object@0.1.0\x05\x02\
+\x01B\x0e\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0cis-ano\
+nymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\x04\
+\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07i\
+nvoker\x01\x01\x04\0\x05actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\
+\x03\x02\x03\0\0\x07payload\x01B\x07\x02\x03\x02\x01\x04\x04\0\x07payload\x03\0\0\
+\x02\x03\x02\x01\x01\x04\0\x10invocation-error\x03\0\x02\x01j\x01\x01\x01\x03\x01\
+@\x02\x04verbs\x05input\x01\0\x04\x04\0\x06invoke\x01\x05\x03\0\x1drest-act:plug\
+in/compose@0.1.0\x05\x05\x03\0\x07payload\x03\0\x04\x03\0\x10invocation-error\x03\
+\0\x01\x02\x03\0\0\x09log-level\x01B\x04\x02\x03\x02\x01\x08\x04\0\x09log-level\x03\
+\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\x1arest-\
+act:plugin/host@0.1.0\x05\x09\x01j\x01\x06\x01\x07\x01@\x01\x05input\x06\0\x0a\x04\
+\0\x06invoke\x01\x0b\x04\0+rest-act:plugin/plugin-object-compose@0.1.0\x04\0\x0b\
+\x1b\x01\0\x15plugin-object-compose\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\
+\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

@@ -1039,10 +1039,20 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     return Ok(());
                 }
             };
+            // A name written but absent from `src` is a buffered removal (ADR-0127 D5).
+            let mut changed = false;
             for name in written {
-                if let Some(v) = src.get(name) {
-                    fresh.insert(name.clone(), v.clone());
+                match src.get(name) {
+                    Some(v) => {
+                        fresh.insert(name.clone(), v.clone());
+                        changed = true;
+                    }
+                    None => changed |= fresh.remove(name).is_some(),
                 }
+            }
+            // A commit that changed nothing stores nothing (ADR-0127 D5).
+            if !changed {
+                return Ok(());
             }
             // restact#450: the per-object size caps on the merged result, as the
             // bound arm does; over them the write drops (best-effort).
@@ -1088,6 +1098,11 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
+                    // ADR-0127 D5: a commit whose every write is a removal of a property that
+                    // is not stored has no effect: it creates nothing and records no trace.
+                    if !d.wrote_instance.iter().any(|n| d.instance_attrs.contains_key(n) || fresh.contains_key(n)) {
+                        return Ok(());
+                    }
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the mediated PUT or a stamped, manage-gated write
@@ -1190,9 +1205,15 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     // later `prop:` ACL. Phase 2 folds the admitted pairs in.
                     let mut written: Vec<&String> = d.wrote_instance.iter().collect();
                     written.sort();
-                    let mut admitted: Vec<(String, String)> = Vec::new();
+                    let mut admitted: Vec<(String, Option<String>)> = Vec::new();
                     for name in written {
-                    if let Some(v) = d.instance_attrs.get(name) {
+                    {
+                        // `None` is a buffered removal; one of a property that is not stored
+                        // is no effect (ADR-0127 D5).
+                        let v = d.instance_attrs.get(name);
+                        if v.is_none() && !fresh.contains_key(name) {
+                            continue;
+                        }
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
                         // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
                         // buffered `object.set` checked `final` against the stale
@@ -1266,7 +1287,7 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                             }
                             continue;
                         }
-                        admitted.push((name.clone(), v.clone()));
+                        admitted.push((name.clone(), v.cloned()));
                     }
                 }
                 // Rule (restact#612): a refused write records no provenance,
@@ -1277,7 +1298,14 @@ fn persist_object_data_checked(ctx: &ExecCtx, d: &ObjData, principal: &Principal
                     return Ok(());
                 }
                 for (n, v) in admitted {
-                    fresh.insert(n, v);
+                    match v {
+                        Some(v) => {
+                            fresh.insert(n, v);
+                        }
+                        None => {
+                            fresh.remove(&n);
+                        }
+                    }
                 }
                 // ADR-0111 D1 / restact#254 F1: a bound `set` that CREATES the object
                 // records the frame's principal as owner, exactly as a foreign
@@ -1463,7 +1491,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // sorted order (ADR-0050: per-process today, cross-node `pg_advisory_lock`s on the
     // PostgreSQL backend). `staged` is filled under the locks and read after for the
     // hooks.
-    let mut staged: Vec<(BTreeMap<String, String>, bool)> = Vec::with_capacity(pending.len());
+    let mut staged: Vec<(BTreeMap<String, String>, bool, bool)> = Vec::with_capacity(pending.len());
     let committed = ctx.coordinator.with_locks(&keys, &mut || {
         staged.clear();
         // Phase A — reload + re-validate every key; build the merged candidates. ANY
@@ -1491,6 +1519,20 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 .written
                 .iter()
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
+                .collect();
+            // A written name with no buffered value is a removal (ADR-0127 D5). A key whose
+            // write set holds no set and no removal of a stored property has no effect: it
+            // is not stored, stamped or hooked, and no gate runs for it.
+            let removed: Vec<&String> = p.written.iter().filter(|n| !p.src.contains_key(*n)).collect();
+            if incoming.is_empty() && !removed.iter().any(|n| merged.contains_key(*n)) {
+                staged.push((merged, created, false));
+                continue;
+            }
+            // Authority sees each removed name as a member being written.
+            let authz: BTreeMap<String, String> = incoming
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(removed.iter().map(|n| ((*n).clone(), String::new())))
                 .collect();
             if let Some(op) = p.object_path {
                 // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
@@ -1526,7 +1568,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                             op,
                             principal,
                             &merged,
-                            &incoming,
+                            &authz,
                             &effective,
                             data::WriteFlags::default(),
                         )
@@ -1584,6 +1626,9 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
+                for n in &removed {
+                    merged.remove(*n);
+                }
                 if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
@@ -1601,13 +1646,16 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
+                for n in &removed {
+                    merged.remove(*n);
+                }
                 // restact#450: the component-private `@shared/<def>` state is
                 // size-capped like every other object.
                 if let Err(e) = data::check_object_size(&merged) {
                     return Err(atomic_over_caps(&p.key, &e));
                 }
             }
-            staged.push((merged, created));
+            staged.push((merged, created, true));
         }
         // Phase B — commit the WHOLE write set as one unit (ADR-0050 / review C1): on
         // PostgreSQL this is a single transaction, so the multi-key commit is atomic
@@ -1617,7 +1665,8 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
         let batch: Vec<(String, BTreeMap<String, String>)> = pending
             .iter()
             .zip(&staged)
-            .map(|(p, (merged, _))| (p.key.clone(), merged.clone()))
+            .filter(|(_, (_, _, effective))| *effective)
+            .map(|(p, (merged, _, _))| (p.key.clone(), merged.clone()))
             .collect();
         // ADR-0100 D4: `restact.store.op` (`op="put"`) around the buffered
         // `object.set`/`set-at` commit — the atomic-invocation write path
@@ -1662,7 +1711,10 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) -> std::res
     // write via `object.set`/`set-at` and re-enter the lock). Only when the whole set
     // actually persisted (Phase A validation passed AND Phase B committed).
     if committed.is_ok() {
-        for (p, (_, created)) in pending.iter().zip(&staged) {
+        for (p, (_, created, effective)) in pending.iter().zip(&staged) {
+            if !*effective {
+                continue;
+            }
             if let Some(op) = p.object_path {
                 on_object_write(ctx, op, *created, principal.subject.as_deref());
             }
@@ -2140,6 +2192,128 @@ impl HostState {
     }
 }
 
+impl HostState {
+    /// The names this invocation has buffered a removal of on object `path`: written, and
+    /// absent from the buffered view (ADR-0127 D5). `shape` and `query` hide them, so a
+    /// removal reads like a property never set.
+    pub(super) fn buffered_removals(&self, path: &str) -> Vec<String> {
+        let Some(d) = self.data.as_ref() else { return Vec::new() };
+        if d.object_path == path {
+            return d.wrote_instance.iter().filter(|n| !d.instance_attrs.contains_key(*n)).cloned().collect();
+        }
+        match d.foreign.get(path) {
+            Some(b) => b.wrote.iter().filter(|n| !b.attrs.contains_key(*n)).cloned().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Buffer a FOREIGN `remove-at` under atomic-invocation (ADR-0127 D5): the same early
+    /// gates and write-authorization core as [`Self::buffer_foreign_set`], run against the
+    /// buffered snapshot; the removal is recorded as a tombstone (written, absent from the
+    /// overlay) and commits with the rest of the write set.
+    fn buffer_foreign_remove(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+        if !is_addressable_object_path(&path) {
+            return Err(ie(
+                "forbidden",
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        if is_reserved_property(&name) || name.starts_with('@') {
+            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        }
+        if crate::secrets::is_mount_reserved_member(
+            self.ctx.secrets_mount_pattern.as_deref(),
+            &path,
+            &name,
+        ) {
+            return Err(ie(
+                "forbidden",
+                format!("'{name}' is reserved on the secrets mount at '{path}'"),
+            ));
+        }
+        let ctx = self.ctx.clone();
+        let mut incoming = BTreeMap::new();
+        incoming.insert(name.clone(), String::new());
+        if let Err(e) = data::write_stateless_refusal(&ctx.registry, &path, &self.principal, &incoming) {
+            return Err(invoke_error_to_ie(e));
+        }
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        if !d.foreign.contains_key(&path) {
+            if d.foreign.len() >= MAX_FOREIGN_PATHS {
+                return Err(ie(
+                    "too-large",
+                    format!("an invocation may write at most {MAX_FOREIGN_PATHS} distinct foreign objects"),
+                ));
+            }
+            let attrs = {
+                let lock = ctx.lock_for(&path);
+                let _held = lock.lock_safe();
+                match ctx.store.get_attrs(&path) {
+                    Ok(m) => m,
+                    Err(e) => return Err(ie("internal", format!("object load failed: {e}"))),
+                }
+            };
+            d.foreign.insert(
+                path.clone(),
+                ForeignBuf {
+                    pending_create: attrs.is_empty(),
+                    ancestry_admitted: false,
+                    stored: attrs.clone(),
+                    attrs,
+                    wrote: HashSet::new(),
+                },
+            );
+        }
+        let buf = match d.foreign.get_mut(&path) {
+            Some(b) => b,
+            None => return Err(ie("internal", "foreign write buffer missing".into())),
+        };
+        // D1 step 4: an object stored in the invocation's view (the snapshot plus its writes).
+        if buf.stored.is_empty() && buf.wrote.is_empty() {
+            return Err(ie("not-found", "object not found".into()));
+        }
+        // D1 step 5: the authority a `set-at` of the name needs. A non-reader is answered as at
+        // a free path, which for a removal is `not-found`.
+        {
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
+            let checked = effective.require_resolved().and_then(|()| {
+                data::check_object_write(
+                    &ctx.registry,
+                    &path,
+                    &self.principal,
+                    &buf.stored,
+                    &incoming,
+                    &effective,
+                    data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
+                )
+                .map_err(|e| {
+                    if matches!(e, InvokeError::Forbidden(_))
+                        && !buf.stored.is_empty()
+                        && !effective.allows_read(&self.principal)
+                    {
+                        InvokeError::NotFound
+                    } else {
+                        e
+                    }
+                })
+            });
+            if let Err(e) = checked {
+                return Err(object_write_error_to_ie(e));
+            }
+        }
+        // D1 step 6: a `final` property that is set.
+        if let Some(m) = ctx.overlay_final_violation(&path, &name, &buf.attrs) {
+            return Err(ie("property-final", m));
+        }
+        buf.attrs.remove(&name);
+        buf.wrote.insert(name);
+        Ok(())
+    }
+}
+
 // object.get / object.set — gated, ACL- and scope-aware data access (ADR-0023).
 // The interface is only linked for verbs whose world imports `object`, and is
 // additionally gated on the EFFECTIVE (attenuated) capability set, mirroring
@@ -2398,6 +2572,124 @@ impl rest_act::plugin::object::Host for HostState {
             .map_err(object_write_error_to_ie)
     }
 
+    fn remove(&mut self, name: String) -> std::result::Result<(), InvocationError> {
+        // D1 step 1: the `object` grant.
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        // D1 step 2: function purity. Nothing is buffered.
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
+        if is_reserved_property(&name) || name.starts_with('@') {
+            return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
+        }
+        let decision = {
+            let d = match self.data.as_ref() {
+                Some(d) => d,
+                None => return Err(ie("forbidden", "object-data state unavailable".into())),
+            };
+            if crate::secrets::is_mount_reserved_member(
+                self.ctx.secrets_mount_pattern.as_deref(),
+                &d.object_path,
+                &name,
+            ) {
+                return Err(ie(
+                    "forbidden",
+                    format!("'{name}' is reserved on the secrets mount at '{}'", d.object_path),
+                ));
+            }
+            // D1 step 4: an instance-scoped (or undeclared) name needs an object stored in the
+            // invocation's view; a `shared` name of this verb's own state needs none.
+            let own_shared = matches!(
+                self.ctx.registry.resolve_property(&d.object_path, &name),
+                Some((p, _, p_def)) if p.scope == PropScope::Shared && p_def == d.def_path
+            );
+            let in_view = !d.stored_instance.is_empty() || !d.wrote_instance.is_empty();
+            if !own_shared && !in_view {
+                return Err(ie("not-found", "object not found".into()));
+            }
+            // D1 step 5: the authority a `set` of the same name needs.
+            self.ctx.buffered_prop_write_check(
+                &d.object_path,
+                &d.stored_instance,
+                &d.shared_attrs,
+                &d.def_path,
+                &self.principal,
+                &name,
+                d.pending_create,
+            )
+        };
+        let d = match self.data.as_mut() {
+            Some(d) => d,
+            None => return Err(ie("forbidden", "object-data state unavailable".into())),
+        };
+        match decision {
+            Ok(true) => {
+                d.shared_attrs.remove(&name);
+                d.wrote_shared.insert(name);
+                Ok(())
+            }
+            Ok(false) => {
+                // D1 step 6: a `final` property that is set.
+                if let Some(m) = self.ctx.overlay_final_violation(&d.object_path, &name, &d.instance_attrs) {
+                    return Err(ie("property-final", m));
+                }
+                // D1 step 7: buffered as a tombstone: written, and absent from the overlay.
+                d.instance_attrs.remove(&name);
+                d.wrote_instance.insert(name);
+                Ok(())
+            }
+            Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
+            Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
+        }
+    }
+
+    fn remove_at(&mut self, path: String, name: String) -> std::result::Result<(), InvocationError> {
+        if !self.effective.data {
+            return Err(ie(
+                "forbidden",
+                format!(
+                    "verb '{}' is not granted the object-data capability",
+                    self.verb
+                ),
+            ));
+        }
+        if self.kind == VerbKind::Function {
+            return Err(ie(
+                "forbidden-side-effect",
+                format!("function '{}' may not write object data", self.verb),
+            ));
+        }
+        // A `remove-at` of the verb's own bound object is `remove`.
+        let is_bound = self.data.as_ref().map(|d| d.object_path == path).unwrap_or(false);
+        if is_bound {
+            return self.remove(name);
+        }
+        if self.ctx.atomic_invocation {
+            return self.buffer_foreign_remove(path, name);
+        }
+        self.ctx.object_remove_at(&path, &name, &self.principal).map_err(object_write_error_to_ie)?;
+        // The removal may have exposed an ancestor's value to an `inherit` property of the
+        // bound object: forget what the snapshot seeded for the name, so the next `get` re-resolves.
+        if let Some(d) = self.data.as_mut() {
+            d.inherited.remove(&name);
+            d.inherit_checked.remove(&name);
+        }
+        Ok(())
+    }
+
     fn set_at_if(
         &mut self,
         path: String,
@@ -2466,14 +2758,20 @@ impl rest_act::plugin::object::Host for HostState {
             Some(d) => d.object_path.clone(),
             None => return empty_object_shape(),
         };
-        object_shape_to_wit(self.ctx.object_shape(&object_path, &self.principal))
+        let mut shape = self.ctx.object_shape(&object_path, &self.principal);
+        let gone = self.buffered_removals(&object_path);
+        shape.properties.retain(|p| !gone.contains(p));
+        object_shape_to_wit(shape)
     }
 
     fn shape_at(&mut self, path: String) -> rest_act::plugin::object::ObjectShape {
         if !self.effective.data || !is_addressable_object_path(&path) {
             return empty_object_shape();
         }
-        object_shape_to_wit(self.ctx.object_shape(&path, &self.principal))
+        let mut shape = self.ctx.object_shape(&path, &self.principal);
+        let gone = self.buffered_removals(&path);
+        shape.properties.retain(|p| !gone.contains(p));
+        object_shape_to_wit(shape)
     }
 
     fn get_bytes(&mut self) -> Option<(String, Vec<u8>)> {
@@ -2543,6 +2841,13 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(rest_act::plugin::object::QueryPage {
             objects: rows
                 .into_iter()
+                .map(|mut o| {
+                    // A buffered removal reads as a property never set (ADR-0127 D5).
+                    for n in self.buffered_removals(&o.path) {
+                        o.readable.remove(&n);
+                    }
+                    o
+                })
                 .map(|o| rest_act::plugin::object::QueryObject {
                     path: o.path,
                     // `BTreeMap` iteration order — the pairs cross the boundary sorted

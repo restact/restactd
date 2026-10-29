@@ -1034,7 +1034,7 @@ async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag(
         }
         // The event carries no property name.
         let (replay, _rx) = fx.exec.event_bus().subscribe(&o, 0);
-        let last = replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).filter(|p| p["event"] == "onChange").last().expect("a change event");
+        let last = replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).rfind(|p| p["event"] == "onChange").expect("a change event");
         assert!(!last.to_string().contains("\"a\""), "[{n}] a change event names no property: {last}");
     }
 }

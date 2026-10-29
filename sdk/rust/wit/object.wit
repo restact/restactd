@@ -123,6 +123,29 @@ interface object {
     set-at-if: func(path: string, name: string, value: string,
                     expected: option<string>) -> result<_, invocation-error>;
 
+    /// Remove a data property of `this` (feature `object-remove`).
+    /// Afterwards it reads as a property that was never set: none, or, for an
+    /// `inherit` property, the inherited value or its default. Authorized
+    /// exactly as `set` of the same name. Returns an error on a write-ACL denial
+    /// (`forbidden`), a `final` property that is set (`property-final`), or an
+    /// instance-scoped name on a `this` that holds no data (`not-found`). A
+    /// `shared`-scoped name is removed from the verb's shared state, where
+    /// `set` writes it. Removing a property that is not set succeeds and
+    /// changes nothing. The host persists the removal only if the whole
+    /// invocation succeeds.
+    remove: func(name: string) -> result<_, invocation-error>;
+
+    /// Remove a data property of ANOTHER object by path (feature
+    /// `object-remove`), under the same cross-object write-policy intersection
+    /// as `set-at`: permitted only if the caller could have removed it through
+    /// the data plane, so a verb is never a confused deputy. Like `set-at`, it
+    /// commits synchronously at the call (buffered at the `atomic-invocation`
+    /// level), and a `remove-at` of the verb's OWN bound object is equivalent
+    /// to `remove`. Returns `not-found` when no object is stored at `path`: a
+    /// removal never creates one. Rejects the reserved `@`/`$` namespaces and
+    /// `shared`-scoped properties.
+    remove-at: func(path: string, name: string) -> result<_, invocation-error>;
+
     /// The shape of an object as visible to this verb: the data property names it
     /// may read, the direct child object paths it may read, and the verb names
     /// invokable on it. See `shape`/`shape-at` (`list` is a reserved WIT keyword).

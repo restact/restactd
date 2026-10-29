@@ -71,6 +71,15 @@ impl NativeCtx {
         )
     }
 
+    /// Remove a property of the bound object `this` (`object.remove`).
+    pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove(&mut self.inner, name.to_string())
+    }
+    /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
+    pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
+    }
+
     // ---- compose (ADR-0009/0022) -----------------------------------------------
 
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),
@@ -187,6 +196,15 @@ impl NativeCtx {
                 cursor,
                 &self.inner.principal,
             )
+            .map(|(mut rows, next)| {
+                // A buffered removal reads as a property never set (ADR-0127 D5).
+                for row in &mut rows {
+                    for n in self.inner.buffered_removals(&row.path) {
+                        row.readable.remove(&n);
+                    }
+                }
+                (rows, next)
+            })
             .map_err(|e| match e {
                 crate::PageTokenError::Refused => InvocationError {
                     code: "invalid-input".into(),
