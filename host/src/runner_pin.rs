@@ -5,7 +5,6 @@
 //! same values, so the pin the lookup reads and the hash the version line prints cannot differ.
 
 /// A script tier (ADR-0024, ADR-0025).
-#[allow(dead_code)] // consumed by the install layout
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tier {
     Js,
@@ -14,7 +13,6 @@ pub(crate) enum Tier {
 
 /// The runner hash baked into this build by `RESTACT_BUILD_{JS,PY}_RUNNER_SHA` (host/build.rs), if any.
 /// An empty value is "not stamped"; both tiers are stamped together or not at all.
-#[allow(dead_code)] // read by the install layout's pin rule
 pub(crate) fn baked_runner_sha(tier: Tier) -> Option<&'static str> {
     let v = match tier {
         Tier::Js => option_env!("RESTACT_BAKED_JS_RUNNER_SHA"),
