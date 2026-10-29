@@ -198,13 +198,13 @@ Test locally with `make ci` and the suites that cover your change, then mark the
 with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
 first, then restactd's own tests and the black-box suites. Each later push runs them again.
 
-Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and
-manual runs, and pull requests, forks included. The self-hosted runners serve the repository only
-while it is private, and they are not registered to the public one. That registration is the
+In the public repository every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
+runs, and pull requests, forks included. The self-hosted runners serve only a private repository
+and are not registered to the public one. That registration is the
 control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
 `runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) only picks the runner for cost and
 speed, each self-hosted job opens with a step that fails if it finds itself on a non-hosted runner
-of a public repository (a guard against our own misconfiguration), and `make check-runner-routing`
+outside that private repository (a guard against our own misconfiguration), and `make check-runner-routing`
 keeps the expression and that step in place. The hosted runners are smaller than the self-hosted
 ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
 before treating it as a regression.

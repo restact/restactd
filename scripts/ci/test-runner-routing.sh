@@ -19,7 +19,7 @@ assert ns["s"] != s, "edit changed nothing"
 open(p, "w").write(ns["s"])
 PY
 }
-R="runs-on: \${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}"
+R="runs-on: \${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}"
 
 expect "real tree" .github/workflows 0
 
@@ -29,8 +29,10 @@ fresh; edit "$t/w/nightly.yml" "s = s.replace(\"$R\", 'runs-on: self-hosted')"
 expect "self-hosted" "$t/w" 1
 fresh; edit "$t/w/nightly.yml" "s = s.replace(\"$R\", 'runs-on: \${{ vars.RUNNER }}')"
 expect "vars label" "$t/w" 1
-fresh; edit "$t/w/nightly.yml" "s = s.replace('private == true', 'private != false')"
+fresh; edit "$t/w/nightly.yml" "s = s.replace(\"== '1255628624'\", \"!= '1255628624'\")"
 expect "weakened expression" "$t/w" 1
+fresh; edit "$t/w/nightly.yml" "s = s.replace(\"== '1255628624' && 'arc\", \"== '1' && 'arc\")"
+expect "different id literal" "$t/w" 1
 fresh; cp "$t/w/nightly.yml" "$t/w/extra.yaml"; edit "$t/w/extra.yaml" "s = s.replace(\"$R\", 'runs-on: arc-light')"
 expect "bare arc label in a .yaml file" "$t/w" 1
 fresh; edit "$t/w/nightly.yml" "s = s.replace(\"runner.environment != 'github-hosted'\", \"runner.environment == 'self-hosted'\")"

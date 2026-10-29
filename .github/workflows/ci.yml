@@ -43,12 +43,12 @@
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
 # anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
 #
-# Runner routing (restact#470): while the repository is private every arc-* job runs on its ARC label; once it is
-# public every job (push, schedule, dispatch and pull request, forks included) runs on `ubuntu-latest`. The
-# `runs-on` expression is a cost and performance switch, NOT a security control: a pull request runs its own copy
-# of this file. The control is outside the repo: the self-hosted runners are not registered to the public
-# repository. The first step of each job fails closed if one ever is (defence in depth against our own
-# misconfiguration); `make check-runner-routing` pins the expression and that step.
+# Runner routing (restact#470): ARC only for the private archive repository (matched by repository id, which
+# survives its rename); every other repository, including the public one, runs hosted on `ubuntu-latest`. A cost
+# switch, NOT a security control: a pull request runs its own copy of this file. The control is runner
+# registration: the self-hosted runners are not registered to the public repository. The first step of each job
+# fails closed if one ever is (defence in depth against our own misconfiguration); `make check-runner-routing`
+# pins the expression and that step.
 #
 # Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
 # dedicated CPUs, request = limit, because restactd enforces a hard 2000 ms per-verb deadline).
@@ -99,7 +99,7 @@ env:
 jobs:
   classify:
     name: classify changes (docs-only PRs skip the heavy jobs)
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     timeout-minutes: 10
     # pull-requests: read for the live draft lookup (scripts/ci/pr-draft.sh); the job-level grant
     # replaces the workflow default, so contents stays listed.
@@ -119,9 +119,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,7 +156,7 @@ jobs:
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
   static:
     name: static guards + openapi + playground + adr-check
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     needs: classify
     if: ${{ !cancelled() }}
     timeout-minutes: 10
@@ -166,9 +166,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -284,7 +284,7 @@ jobs:
 
   lint-test:
     name: clippy + unit tests
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
@@ -294,9 +294,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -386,7 +386,7 @@ jobs:
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     # ~29 min of black-box suites + ~11 min of restactd tests, plus headroom.
@@ -397,9 +397,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -633,7 +633,7 @@ jobs:
     name: agent plugins — skill lint + vendored drift
     # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
     # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     needs: classify
     if: ${{ !cancelled() }}
     timeout-minutes: 10
@@ -643,9 +643,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -661,7 +661,7 @@ jobs:
 
   plugins-e2e:
     name: agent plugins — e2e vs local host
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.plugins_e2e != 'false' }}
     timeout-minutes: 15
@@ -671,9 +671,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -724,7 +724,7 @@ jobs:
     # runner against that sidecar's daemon, and its published port lands in the pod's
     # own network namespace, which the runner container shares — so
     # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
     timeout-minutes: 25
@@ -747,9 +747,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       # The daemon proof. `services:` above has ALREADY had to talk to the sidecar by
       # the time any step runs (the runner starts service containers before step 1),
@@ -852,7 +852,7 @@ jobs:
     # bound on :0 (never a real collector — CI opens no socket to one, ADR-0100
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
-    runs-on: ${{ github.event.repository.private == true && 'arc-restact' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
     timeout-minutes: 35
@@ -862,9 +862,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -904,7 +904,7 @@ jobs:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
     # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
     # scans only, nothing deadline-sensitive.
-    runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
     needs: classify
     if: ${{ !cancelled() }}
     timeout-minutes: 10
@@ -914,9 +914,9 @@ jobs:
       # here can stop a malicious one. The control is outside the repo: ARC is not registered to the
       # public repository (docs/development.md, Pull requests). Fails closed.
       - name: refuse a non-hosted runner unless the repository is private
-        if: ${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
         run: |
-          echo "::error::this repository is public (or its visibility is unknown): jobs run on GitHub-hosted runners only" >&2
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

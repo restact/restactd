@@ -17,8 +17,8 @@ import re, sys, pathlib
 import yaml
 
 HOSTED = re.compile(r"(ubuntu|macos|windows)-[a-z0-9.-]+")
-ROUTED = re.compile(r"\$\{\{ github\.event\.repository\.private == true && '(arc-[a-z]+)' \|\| 'ubuntu-latest' \}\}")
-GUARD_IF = "${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}"
+ROUTED = re.compile(r"\$\{\{ github\.repository_id == '1255628624' && '(arc-[a-z]+)' \|\| 'ubuntu-latest' \}\}")
+GUARD_IF = "${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}"
 
 def norm(s): return re.sub(r"\s+", " ", str(s)).strip()
 
