@@ -211,6 +211,9 @@ mod secret_mount_lock_tests;
 mod blob_read_tests;
 #[cfg(test)]
 mod link_at_deploy_tests;
+/// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
+#[cfg(test)]
+mod stack_overflow_tests;
 /// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
 #[cfg(test)]
 mod verb_unlinkable_tests;

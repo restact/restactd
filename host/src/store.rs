@@ -4257,27 +4257,78 @@ mod tests {
         );
     }
 
+    /// A corrupt or unreadable `objects.json` is an error, never an empty index. The
+    /// store may refuse at `open` or on the first index read/write; what it must not
+    /// do is answer as if no object existed, or rewrite the damaged file.
     #[test]
-    fn fsstore_corrupt_object_index_recovers_to_empty_and_self_heals() {
-        // A corrupt objects.json degrades the listing to empty (the object DATA
-        // under state/ is intact) rather than panicking/erroring, and the next
-        // write re-establishes the index (review OPS-2 / T-F3).
+    fn fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = BTreeMap::new();
         a.insert("k".to_string(), "v".to_string());
         {
             let s = FsStore::open(dir.path()).unwrap();
             s.put_attrs("docs/intro", &a).unwrap();
-            assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
+            s.put_attrs("docs/other", &a).unwrap();
         }
-        fs::write(dir.path().join("objects.json"), b"{ this is not json").unwrap();
+        let garbage: &[u8] = b"{ this is not json";
+        fs::write(dir.path().join("objects.json"), garbage).unwrap();
+        match FsStore::open(dir.path()) {
+            Err(_) => {} // refusing at open is fail-closed
+            Ok(s) => {
+                assert!(s.list_objects().is_err(), "a corrupt index must not list as empty");
+                assert!(
+                    s.query(&Query::default()).is_err(),
+                    "a corrupt index must not query as empty"
+                );
+                assert!(s.put_attrs("docs/new", &a).is_err(), "a write needing the index must fail");
+                assert!(s.delete_attrs("docs/intro").is_err(), "a delete needing the index must fail");
+            }
+        }
+        assert_eq!(
+            fs::read(dir.path().join("objects.json")).unwrap(),
+            garbage,
+            "the damaged index must be left for the operator, not rewritten"
+        );
+    }
+
+    /// The same, when the file is damaged under a running store (another process, a
+    /// disk fault): the write path's read-merge-write must not start from empty and
+    /// drop every other object.
+    #[test]
+    fn fsstore_put_after_index_damage_does_not_drop_the_other_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
         let s = FsStore::open(dir.path()).unwrap();
-        assert!(s.list_objects().unwrap().is_empty(), "corrupt index -> empty listing");
-        // The data is still readable directly (only the index was lost).
-        assert_eq!(s.get_attrs("docs/intro").unwrap().get("k").map(String::as_str), Some("v"));
-        // A subsequent write rebuilds a valid index.
         s.put_attrs("docs/intro", &a).unwrap();
-        assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
+        s.put_attrs("docs/other", &a).unwrap();
+        let index = dir.path().join("objects.json");
+        let garbage: &[u8] = b"\x00\x01 not json";
+        fs::write(&index, garbage).unwrap();
+        assert!(s.put_attrs("docs/new", &a).is_err(), "a write that must update a damaged index fails");
+        assert_eq!(fs::read(&index).unwrap(), garbage, "the put must not replace the damaged index with a one-entry one");
+        assert!(s.delete_attrs("docs/other").is_err(), "a delete that must prune a damaged index fails");
+        assert_eq!(fs::read(&index).unwrap(), garbage, "the delete must not rewrite the damaged index");
+    }
+
+    /// An unreadable index (here a directory in its place) is the same error, while a
+    /// MISSING file stays an empty index (a fresh store).
+    #[test]
+    fn fsstore_unreadable_object_index_fails_closed_but_missing_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            assert!(s.list_objects().unwrap().is_empty(), "no objects.json yet: empty, not an error");
+        }
+        let index = dir.path().join("objects.json");
+        fs::create_dir(&index).unwrap();
+        let mut a = BTreeMap::new();
+        a.insert("k".to_string(), "v".to_string());
+        if let Ok(s) = FsStore::open(dir.path()) {
+            assert!(s.list_objects().is_err(), "an unreadable index must not list as empty");
+            assert!(s.put_attrs("docs/new", &a).is_err());
+        }
+        assert!(index.is_dir(), "the unreadable index is left alone");
     }
 
     #[test]
