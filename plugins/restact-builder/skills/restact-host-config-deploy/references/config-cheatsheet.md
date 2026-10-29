@@ -137,7 +137,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
 | `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. |
-| `RESTACT_DOCS_DIR` | `docs` | `*.md` seeded as object data with `RESTACT_EXAMPLES=1`. |
+| `RESTACT_DOCS_DIR` | `docs` | Only the listed docs pages (`README`, `architecture`, `authoring-verbs`, `building-applications`, `cli`, `configuration`, `development`, `http-api`) are seeded as object data with `RESTACT_EXAMPLES=1`. |
 | `RESTACT_RENDER_WASM` | `examples/render-html/target/wasm32-wasip1/release/render_html.wasm` | Markdown renderer for `docs:renderHTML` with `RESTACT_EXAMPLES=1`; absent → docs seeding skipped. |
 
 ## PostgreSQL cluster tunables (`--features postgres`)

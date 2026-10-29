@@ -55,7 +55,7 @@ The examples below call the client as `restact`; put `target/debug` on your `PAT
 
 The first build compiles Wasmtime and takes a few minutes. A plain start seeds no example
 content. `make build-all` adds the Python runner and the example verbs, and `make run` starts the
-host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the docs objects) and a
+host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the main docs pages as objects) and a
 browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
