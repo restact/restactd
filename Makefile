@@ -244,9 +244,13 @@ bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools 
 docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
 	bash scripts/ci/test-docker-release-version.sh
 
+.PHONY: image-check-test
+image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on the build-only and tag paths
+	bash scripts/ci/test-image-check.sh
+
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test image-check-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 
 .PHONY: check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
@@ -506,6 +510,13 @@ docker-build-core: ## Build a lighter image with no scripting tiers (fast iterat
 docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-0050; tag -pg)
 	docker build $(DOCKER_COMMIT_ARG) --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
+# IMAGE with a tag (restactd:x, ghcr.io/o/restactd:1) is used as given; a bare repository gets :$(TAG).
+IMAGE_CHECK_REF = $(if $(findstring :,$(notdir $(IMAGE))),$(IMAGE),$(IMAGE):$(TAG))
+.PHONY: image-check
+image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=<ref> (default $(IMAGE):$(TAG)); port RESTACT_IMAGE_SMOKE_PORT (default 9311)
+	bash scripts/ci/image-structure.sh $(IMAGE_CHECK_REF)
+	bash scripts/ci/image-boot-smoke.sh $(IMAGE_CHECK_REF)
+
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
 	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
@@ -518,9 +529,9 @@ docker-run-d: ## Run the image detached, with the built-in site
 docker-logs: ## Tail logs of the running container
 	docker logs -f $(CONTAINER)
 
-.PHONY: docker-shell
-docker-shell: ## Open a shell in a throwaway container (debug the image contents)
-	docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)
+.PHONY: docker-build-debug
+docker-build-debug: ## Build a LOCAL-ONLY debug variant ($(IMAGE):$(TAG)-debug, distroless debug-nonroot with busybox; never published): docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)-debug
+	docker build $(DOCKER_COMMIT_ARG) --build-arg RUNTIME_BASE=runtime-debug-base -t $(IMAGE):$(TAG)-debug .
 
 .PHONY: docker-stop
 docker-stop: ## Stop + remove the running container
