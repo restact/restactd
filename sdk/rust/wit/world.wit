@@ -1,4 +1,4 @@
-// REST:ACT plugin contract — versioned 0.1.0; freezes at outside adoption (ADR-0116).
+// REST:ACT plugin contract — versioned 0.1.0; freezes at outside adoption.
 //
 // Every ACT verb is a WebAssembly component that targets one of two worlds:
 //
@@ -8,7 +8,7 @@
 // Targeting `plugin-compose` IS the composition declaration: a host links the
 // `compose` import only for components built against it, and MUST refuse to link
 // `compose` to a verb built against bare `plugin`. This makes a verb's world an
-// exact, auditable capability manifest (deny-by-default; see ADR-0009).
+// exact, auditable capability manifest (deny-by-default).
 //
 // Deny-by-default: a verb can only reach capabilities its world IMPORTS. There
 // is intentionally NO wasi:filesystem and NO wasi:sockets in either world.

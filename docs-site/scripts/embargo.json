@@ -4,12 +4,6 @@
     "\\b[\\w.-]+#\\d+(?![\\w-])",
     "\\b(?:issues|pull)/\\d+(?!\\d)",
     "\\bADRs?[\\s#\\u2010-\\u2015\\u2212-]{0,3}\\d{1,4}\\b",
-    "(?<![0-9])012[01]-[a-z]",
-    "residual risk",
-    "\\borderValue\\b",
-    "\\bH5b\\b",
-    "\\bH8\\b",
-    "\\bknown gaps?\\b",
     "(?<!:\\/\\/[^\\s/@]*)[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.(?!(?:png|jpg|jpeg|svg|gif|webp|js|css|mjs|json)\\b)[A-Za-z]{2,}\\b",
     "\\bpathfinder\\b",
     "\\.ts\\.net\\b",
@@ -18,10 +12,7 @@
     "\\bssh\\s[^\\n]*\\bdiscovery\\b",
     "--context[= ]discovery\\b",
     "\\bdiscovery\\.(?:local|ts\\.net)\\b",
-    "spec/decisions/[0-9]|/(?:blob|tree)/[^\\s\"'<>]*spec/decisions",
-    "\\brestact-specs/(?:issues|pull)/13(?!\\d)",
-    "\\bstackumi/(?:[\\w.-]+/)?(?:issues|pull)/687(?!\\d)",
-    "\\b(?:restact-specs|stackumi)\\s*#\\s*(?:13|687)\\b"
+    "spec/decisions/[0-9]|/(?:blob|tree)/[^\\s\"'<>]*spec/decisions"
   ],
   "allow": []
 }

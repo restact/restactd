@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 #
 # REST:ACT host image. Multi-stage:
-#   builder  — rust:<mise.toml's Rust pin>-bookworm: native host binary + the wasm verb guests / the
+#   builder  — rust:<mise.toml's Rust pin>-trixie: native host binary + the wasm verb guests / the
 #              shared JS & Python runner components (cargo-component).
-#   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with
+#   runtime  — gcr.io/distroless/cc-debian13:nonroot: same glibc (Debian 13) as the builder, no
+#              shell and no package manager, uid/gid 65532, with
 #              the repo layout reproduced under /app so the host's relative
 #              default paths (RESTACT_*_WASM, site/, docs/) resolve, and the
 #              built-in static site + same-origin repo_doc routes resolve when
@@ -19,8 +20,16 @@
 # produce a lighter image whose host simply starts without that tier (bootstrap
 # is best-effort — a missing runner wasm is skipped, not fatal).
 
+ARG RUNTIME_BASE=runtime-base
+
+# The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
+# runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
+# RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:1b89bf5fd2bce2d4bd25bcf083c6da90178d2cd06bfb75dc3a66bc5c3eb6c3e7 AS runtime-debug-base
+
 # ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
-FROM rust:1.99.1-bookworm@sha256:e9da6f6c3ed5095fd5d33bf7cdf309830a178a8147888f1b2f76d5769bd9306c AS builder
+FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS builder
 ARG WITH_JS=true
 ARG WITH_PY=true
 
@@ -114,51 +123,49 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       $([ "$WITH_OPENBAO" = true ] && echo --features openbao) && \
     cp target/release/restactd /restactd
 
-# ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
+# ---- Prep: the world-readable /out tree and the empty /data directory -------------
+# The runtime stage has no shell, so every chmod happens here. cargo-component emits some wasip1
+# component artifacts mode 0600, which the non-root runtime user could not read (and an
+# unreadable render_html.wasm silently skips the docs bootstrap).
+FROM builder AS prep
+RUN chmod -R a+rX /out /src/site /src/docs /src/spec /src/openapi /src/wit /src/conformance && \
+    chmod 0755 /restactd && \
+    mkdir -p /prep/data
 
-# ca-certificates for outbound TLS. The HEALTHCHECK below is restactd itself, so the image
-# carries no curl.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Non-root runtime user. /data (the durable store) is chowned to it; the
-# process-isolation worker re-exec inherits the same uid.
-RUN useradd --system --uid 10001 --create-home --home-dir /home/restact restact
+# ---- Runtime: distroless cc (Debian 13), non-root 65532 -----------------------
+# Same glibc as the builder. CA roots are in the base; the HEALTHCHECK below is restactd itself.
+FROM ${RUNTIME_BASE} AS runtime
 
 WORKDIR /app
 
-COPY --from=builder /restactd        /usr/local/bin/restactd
+COPY --from=prep /restactd        /usr/local/bin/restactd
 
 # wasm artifacts at their natural relative paths so the host's default
 # RESTACT_*_WASM paths resolve with cwd=/app.
-COPY --from=builder /out/examples        /app/examples
+COPY --from=prep /out/examples        /app/examples
 
 # The built-in static site + the read-only repo docs it serves same-origin
 # (repo_doc SAFE list: spec, openapi, examples, conformance, wit, docs) — both
 # OFF by default (ADR-0106); an operator turns them on with
 # `-e RESTACT_BUILTIN_SITE=1`. Copied unconditionally: site/examples also
 # feeds the example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
-COPY --from=builder /src/site            /app/site
-COPY --from=builder /src/docs            /app/docs
-COPY --from=builder /src/spec            /app/spec
-COPY --from=builder /src/openapi         /app/openapi
-COPY --from=builder /src/wit             /app/wit
-COPY --from=builder /src/conformance     /app/conformance
+COPY --from=prep /src/site            /app/site
+COPY --from=prep /src/docs            /app/docs
+COPY --from=prep /src/spec            /app/spec
+COPY --from=prep /src/openapi         /app/openapi
+COPY --from=prep /src/wit             /app/wit
+COPY --from=prep /src/conformance     /app/conformance
 
-# Make the copied tree world-readable: cargo-component emits some wasip1
-# component artifacts mode 0600, which the non-root runtime user can't read
-# (and an unreadable render_html.wasm silently skips the docs bootstrap).
-RUN chmod -R a+rX /app && \
-    mkdir -p /data && chown restact:restact /data
+# The durable store, owned by the runtime user; the process-isolation worker re-exec inherits
+# the same uid.
+COPY --from=prep --chown=65532:65532 /prep/data /data
 VOLUME ["/data"]
 
-USER restact
+USER 65532:65532
 
-# Expose beyond localhost (the host defaults to 127.0.0.1, unreachable from
-# outside the container) and persist to the /data volume by default.
-ENV RESTACT_BIND=0.0.0.0:8080 \
+# HOME is where the compile cache (~/.cache/restactd) lives.
+ENV HOME=/home/nonroot \
+    RESTACT_BIND=0.0.0.0:8080 \
     RESTACT_DATA_DIR=/data \
     RUST_BACKTRACE=1
 # The image binds 0.0.0.0 but answers only to loopback Host names until this is

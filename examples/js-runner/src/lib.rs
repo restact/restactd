@@ -99,7 +99,7 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
     // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
     // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
     // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
-    // only the error shape is coarser (host-fault `trap`/500, not `script-error`).
+    // only the error shape is coarser (`memory-limit`/507, not `script-error`).
     rt.set_max_stack_size(512 * 1024);
     Ok(rt)
 }

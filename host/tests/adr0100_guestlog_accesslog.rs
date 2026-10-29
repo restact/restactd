@@ -1056,7 +1056,7 @@ const LOG_SIZE_THEN_RATE: &str =
 // operator-facing `access …` line. Review probe 1, reproduced live before
 // this commit (see report): the raw route splits the one `eprintln!` call
 // into two physical stderr lines, and the second IS the guest's forged text,
-// verbatim `access method=DELETE path=/v1/victim subject=alice status=204:noisy log LogLevel::Info] hi`.
+// verbatim `access method=DELETE path=/v1/victim subject=alice status=204:noisy log info] hi`.
 
 #[test]
 fn adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_access_line() {
@@ -1165,9 +1165,9 @@ fn adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id() {
 fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     let runner = require_js_runner!();
     // The cap covers the WHOLE escaped line (R6), whose prefix here is
-    // `[guest i3fix:t log LogLevel::Info] ` = 35 bytes. Raw message 30 bytes
-    // (all newlines) -> raw line 65; escaped message 120 bytes (`\x0a` per
-    // byte) -> escaped line 155. Cap 100 sits between them, so the line is
+    // `[guest i3fix:t log info] ` = 25 bytes. Raw message 30 bytes
+    // (all newlines) -> raw line 55; escaped message 120 bytes (`\x0a` per
+    // byte) -> escaped line 145. Cap 100 sits between them, so the line is
     // over the cap ONLY when measured on the escaped form.
     let host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
     assert_eq!(
@@ -1180,8 +1180,8 @@ fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     let stderr = host.stderr_text();
     assert!(
         !stderr.contains("[guest i3fix:t log"),
-        "a line whose ESCAPED form (155 bytes) exceeds the 100-byte cap must be dropped whole, \
-         even though its raw form (65 bytes) does not; full stderr:\n{stderr}"
+        "a line whose ESCAPED form (145 bytes) exceeds the 100-byte cap must be dropped whole, \
+         even though its raw form (55 bytes) does not; full stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("telemetry: guest log dropped")
@@ -1191,7 +1191,7 @@ fn adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form() {
     );
 
     // Control: a message whose whole escaped line is under the cap lands
-    // (prefix 39 bytes + 50 = 89 < 100).
+    // (prefix 29 bytes + 50 = 79 < 100).
     let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "100")]);
     assert_eq!(
         ctrl_host.deploy_js("i3fixctrl:t", "action", LOG_PASSTHROUGH, &[], None),
@@ -1396,7 +1396,7 @@ fn adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default() 
 // the `[guest <route> log <level>] ` prefix included, not just the message —
 // the docs row says "per-line cap" and the fix round makes it mean that.
 // Live before this commit (see report): a 60-byte message under a 64-byte
-// cap LANDS even though the full line (prefix + message) is ~96 bytes.
+// cap LANDS even though the full line (prefix + message) is ~86 bytes.
 
 #[test]
 fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
@@ -1407,7 +1407,7 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
         201
     );
     // 60-byte, control-byte-free message: under the 64-byte cap by itself,
-    // but `[guest r6test:t log LogLevel::Info] ` (the prefix) pushes the
+    // but `[guest r6test:t log info] ` (the prefix) pushes the
     // WHOLE line past 64 bytes.
     let msg = "A".repeat(60);
     assert_eq!(host.post_route("r6test:t", &msg, None), 200);
@@ -1426,7 +1426,7 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
     );
 
     // Control: the same 60-byte message under a 200-byte cap (line height
-    // ~96 bytes) lands, on a fresh host.
+    // ~86 bytes) lands, on a fresh host.
     let ctrl_host = HostProc::start(&runner, &[("RESTACT_GUEST_LOG_MAX_BYTES", "200")]);
     assert_eq!(
         ctrl_host.deploy_js("r6ctrl:t", "action", LOG_PASSTHROUGH, &[], None),
@@ -1437,7 +1437,7 @@ fn adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included() {
     let ctrl_stderr = ctrl_host.stderr_text();
     assert!(
         ctrl_stderr.contains("[guest r6ctrl:t log") && ctrl_stderr.contains(&msg),
-        "the same message under a 200-byte cap (whole line ~96 bytes) must land; \
+        "the same message under a 200-byte cap (whole line ~86 bytes) must land; \
          full stderr:\n{ctrl_stderr}"
     );
 }

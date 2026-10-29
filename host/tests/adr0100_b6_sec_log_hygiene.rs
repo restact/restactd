@@ -883,15 +883,26 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
-/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` writes the
-/// state file, then its index `write_atomic` rename onto a non-empty
-/// directory fails -- as root too (a `chmod` fixture would not).
+/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` reads the
+/// index before it writes anything, and that read fails (EISDIR) -- as root
+/// too (a `chmod` fixture would not) -- so the write is refused and nothing
+/// lands.
 fn block_the_object_index(data_dir: &Path) {
     let oj = data_dir.join("objects.json");
     if oj.exists() {
         std::fs::remove_file(&oj).expect("remove objects.json");
     }
     std::fs::create_dir_all(oj.join("blocker")).expect("objects.json as a non-empty dir");
+}
+
+/// The index fault a blocked `objects.json` raises, os-error masked: the store
+/// refuses to read a damaged index and names the file (an operator-visible host
+/// path, the same one the boot refusal names), never the caller's path.
+fn blocked_index_fault(data_dir: &Path) -> String {
+    format!(
+        "{} cannot be read (Is a directory (os error #)); the file was left untouched",
+        data_dir.join("objects.json").display()
+    )
 }
 
 /// `wasm_exec.rs:824` -- `put_attrs` failed for the caller's path.
@@ -910,7 +921,10 @@ fn sec_p1_persist_failed_is_one_escaped_record() {
     ));
     assert_one_escaped_record(
         &stderr,
-        &format!("warning: object-data persist failed for '{FORGED_PATH_ESC}': Is a directory (os error #)"),
+        &format!(
+            "warning: object-data persist failed for '{FORGED_PATH_ESC}': {}",
+            blocked_index_fault(&host.data_dir)
+        ),
         true,
     );
 }
@@ -922,11 +936,13 @@ fn sec_p1_persist_failed_ordinary_path_byte_identical() {
     assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
     block_the_object_index(&host.data_dir);
     assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
-    let expected =
-        "warning: object-data persist failed for 'things/plain': Is a directory (os error #)";
-    let stderr = host.stderr_when(|s| has_masked_line(s, expected));
+    let expected = format!(
+        "warning: object-data persist failed for 'things/plain': {}",
+        blocked_index_fault(&host.data_dir)
+    );
+    let stderr = host.stderr_when(|s| has_masked_line(s, &expected));
     assert!(
-        has_masked_line(&stderr, expected),
+        has_masked_line(&stderr, &expected),
         "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
     );
 }
@@ -1286,9 +1302,9 @@ fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
 
 /// `management.rs:663` -- the DEPLOYER's route names an absent object
 /// (`RESTACT_OBJECT_BINDING=auto-create`) and minting it fails.
-fn auto_create_failure(route: &str, stem: &str) -> String {
+fn auto_create_failure(route: &str, stem: &str) -> (String, String) {
     let Some(runner) = js_runner() else {
-        return String::new();
+        return (String::new(), String::new());
     };
     let host = HostProc::start(&[
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
@@ -1300,7 +1316,9 @@ fn auto_create_failure(route: &str, stem: &str) -> String {
         503,
         "a failed auto-create materialization rolls the deploy back and returns its error"
     );
-    host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"))
+    let fault = blocked_index_fault(&host.data_dir);
+    let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"));
+    (stderr, fault)
 }
 
 #[test]
@@ -1308,13 +1326,15 @@ fn sec_p1_auto_create_failed_is_one_escaped_record() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = auto_create_failure(
+    let (stderr, fault) = auto_create_failure(
         "ac/x\nfatal c7sforged:go",
         "warning: auto-create object 'ac/x",
     );
     assert_one_escaped_record(
         &stderr,
-        "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: Is a directory (os error #)",
+        &format!(
+            "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
+        ),
         true,
     );
 }
@@ -1324,11 +1344,12 @@ fn sec_p1_auto_create_failed_ordinary_path_byte_identical() {
     if js_runner().is_none() {
         return;
     }
-    let stderr = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
-    let expected =
-        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: Is a directory (os error #)";
+    let (stderr, fault) = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
+    let expected = format!(
+        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: its index (objects.json) is damaged or unreadable: {fault}"
+    );
     assert!(
-        has_masked_line(&stderr, expected),
+        has_masked_line(&stderr, &expected),
         "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
     );
 }
@@ -2691,8 +2712,12 @@ fn listing_store_error(content: &[u8], sentinel: &str, json: bool) {
     let host = HostProc::start_at(dir.path(), env);
     let (status, body) = host.get_with("/v1", None);
     assert_eq!(
-        status, 200,
-        "the listing fails closed to a short page: {body}"
+        status, 503,
+        "a store error fails the listing as 503, not a short page: {body}"
+    );
+    assert!(
+        body.contains("unavailable"),
+        "the problem document names the `unavailable` type: {body}"
     );
     assert!(
         !body.contains(sentinel),
@@ -2737,9 +2762,16 @@ fn verb_query_store_error(content: &[u8], sentinel: &str) {
     );
     let (status, body) = host.post("f2q:go", "");
     assert_eq!(
-        (status, body.as_str()),
-        (200, "n=0"),
-        "presence control: the verb ran its query"
+        status, 503,
+        "a store error fails the verb's query as 503 `unavailable`: {body}"
+    );
+    assert!(
+        body.contains("unavailable"),
+        "the problem document names the `unavailable` type: {body}"
+    );
+    assert!(
+        !body.contains(sentinel),
+        "the verb's HTTP response never carries the stored value: {body}"
     );
     let stderr = host.stderr_when(|s| s.contains("store_error"));
     assert_absent_with_presence(

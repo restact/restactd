@@ -358,9 +358,8 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 
 /// The guest line (`wasm_exec.rs:1098`), driven with a control byte to prove
 /// the escaping this byte-identical pin depends on still holds through the
-/// conversion. `LogLevel::Info`'s `{:?}` form is `"LogLevel::Info"` (D6
-/// fixture convention, matching `adr0100_guestlog_accesslog.rs`'s own
-/// evidence).
+/// conversion. The level renders lowercase (`info`), as the WIT enum names it,
+/// not in Rust's `{:?}` form.
 #[test]
 fn b6c5_guest_line_byte_identical_with_control_byte_escaped() {
     let runner = require_js_runner!();
@@ -378,7 +377,7 @@ fn b6c5_guest_line_byte_identical_with_control_byte_escaped() {
     host.settle();
     let stderr = host.stderr_text();
 
-    let expected = "[guest c5gline:t1 log LogLevel::Info] x\\x0actrl";
+    let expected = "[guest c5gline:t1 log info] x\\x0actrl";
     let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
     assert_eq!(
         guest_lines.len(),
@@ -498,7 +497,7 @@ fn b6c5_json_format_guest_line_is_an_info_event_on_restact_guest() {
     let stderr = host.stderr_text();
     assert_json_line(
         &stderr,
-        "[guest c5gjson:t3 log LogLevel::Info] hi",
+        "[guest c5gjson:t3 log info] hi",
         "restact.guest",
         "INFO",
     );
@@ -642,7 +641,7 @@ fn b6c5_default_filter_prints_both_the_guest_line_and_the_drop_marker() {
     host.settle();
     let stderr2 = host.stderr_text();
     assert!(
-        stderr2.contains("[guest c5default:t5b log LogLevel::Info] hi"),
+        stderr2.contains("[guest c5default:t5b log info] hi"),
         "with RESTACT_LOG unset, the guest line must still print; full stderr:\n{stderr2}"
     );
 }
@@ -682,7 +681,7 @@ fn b6c5_restact_log_error_hides_the_info_guest_line() {
     host2.settle();
     let stderr2 = host2.stderr_text();
     assert!(
-        stderr2.contains("[guest c5filter:t6 log LogLevel::Info] hi"),
+        stderr2.contains("[guest c5filter:t6 log info] hi"),
         "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
          the byte-identical guest line MUST print — proving the absence above is the filter's \
          doing, not a fixture that never emits the line; full stderr:\n{stderr2}"
@@ -1165,7 +1164,7 @@ fn b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout() {
     );
 
     let stderr = host.stderr_text();
-    let expected = format!("[guest c5worker:t8 log LogLevel::Info] {msg}");
+    let expected = format!("[guest c5worker:t8 log info] {msg}");
     let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
     assert_eq!(
         guest_lines.len(),
@@ -1217,7 +1216,7 @@ fn b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout() {
     );
 
     let stderr = host.stderr_text();
-    let expected = format!("[guest c5worker:t9 log LogLevel::Info] {msg}");
+    let expected = format!("[guest c5worker:t9 log info] {msg}");
     let guest_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[guest ")).collect();
     assert_eq!(
         guest_lines.len(),

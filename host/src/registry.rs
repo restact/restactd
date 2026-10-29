@@ -892,6 +892,31 @@ mod tests {
     use super::*;
     use crate::wasm_exec::Limits;
 
+    /// `canonical_route` collapses exactly the spellings the registry treats as one route
+    /// (a wildcard's name, empty segments) and nothing else.
+    #[test]
+    fn canonical_route_collapses_aliases_and_nothing_more() {
+        for (raw, want) in [
+            ("a/{x}:go", "a/{id}:go"),
+            ("a/{y}:go", "a/{id}:go"),
+            ("a/{id}:go", "a/{id}:go"),
+            ("a//b:go", "a/b:go"),
+            ("/a/b:go", "a/b:go"),
+            ("/:get", ":get"),
+            (":get", ":get"),
+            ("k//m:go", "k/m:go"),
+            ("a/{x}/b:go", "a/{id}/b:go"),
+            ("t/a{b}:v", "t/a{b}:v"),
+            ("a/x:go", "a/x:go"),
+        ] {
+            assert_eq!(canonical_route(raw), want, "canonical_route({raw:?})");
+            assert_eq!(canonical_route(want), want, "idempotent on {want:?}");
+        }
+        for (a, b) in [("a/x:go", "a/{x}:go"), ("t/a{b}:v", "t/{b}:v"), ("a/{x}/b:go", "a/{y}/c:go"), ("a/b:go", "a/b:run")] {
+            assert_ne!(canonical_route(a), canonical_route(b), "{a:?} and {b:?} are different routes");
+        }
+    }
+
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
             sha256: "deadbeef".into(),

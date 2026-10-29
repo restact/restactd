@@ -44,7 +44,11 @@ ADR-0054).
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
   caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,
   verb-private-default, verb conditional requests, operations listing, query input and atomic
-  conditional writes. `conformance/src/main.rs` names every check id, and a run prints each check it
+  conditional writes. Event and hook integrity: reserved event names (`OPT/EVENT-RESERVED-NAMES`), the
+  name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
+  `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
+  `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
   runs or skips with its outcome.
 
 ## Run
