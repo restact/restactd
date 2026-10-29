@@ -32,6 +32,47 @@ pub struct Client {
     setup_skipped: Option<String>,
 }
 
+/// One Server-Sent Events frame: the fields of one blank-line-terminated block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SseFrame {
+    pub id: Option<String>,
+    pub event: String,
+    pub data: String,
+}
+
+/// Line-at-a-time `text/event-stream` parser. Feed it each line without its terminator; a blank
+/// line dispatches the frame being built (a block with no `data` line dispatches nothing).
+#[derive(Default)]
+pub struct SseParser {
+    id: Option<String>,
+    event: Option<String>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    pub fn feed_line(&mut self, line: &str) -> Option<SseFrame> {
+        if line.is_empty() {
+            let (id, event, data) = (self.id.take(), self.event.take(), std::mem::take(&mut self.data));
+            if data.is_empty() {
+                return None;
+            }
+            return Some(SseFrame { id, event: event.unwrap_or_else(|| "message".to_string()), data: data.join("\n") });
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "id" => self.id = Some(value.to_string()),
+            "event" => self.event = Some(value.to_string()),
+            "data" => self.data.push(value.to_string()),
+            _ => {}
+        }
+        None
+    }
+}
+
 pub struct Resp {
     pub status: u16,
     pub etag: Option<String>,
@@ -138,9 +179,87 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Open `path` as an event stream and return the frames read, in order. Reading ends when
+    /// `stop` (called with every frame so far, after each new one) returns true, when the server
+    /// closes the stream, or when `deadline` passes; running out of time is not an error, so the
+    /// caller asserts on what arrived. A non-200 answer is an error.
+    pub fn sse_frames(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        deadline: Duration,
+        stop: impl Fn(&[SseFrame]) -> bool,
+    ) -> Result<Vec<SseFrame>, String> {
+        use std::io::{BufRead, BufReader};
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .timeout_global(Some(deadline))
+            .build()
+            .into();
+        let url = if path.starts_with("http") { path.to_string() } else { format!("{}{}", self.base, path) };
+        let mut req = ureq::http::Request::builder().method("GET").uri(url.as_str()).header("accept", "text/event-stream");
+        if let Some(t) = &self.token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            if let Some(h) = req.headers_mut() {
+                h.remove(*k);
+            }
+            req = req.header(*k, *v);
+        }
+        let req = req.body(()).map_err(|e| format!("transport: {e}"))?;
+        let mut resp = agent.run(req).map_err(|e| format!("transport: {e}"))?;
+        if resp.status().as_u16() != 200 {
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("event stream answered {status}; body={body}"));
+        }
+        let mut reader = BufReader::new(resp.body_mut().as_reader());
+        let mut parser = SseParser::default();
+        let mut frames = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break, // closed, or the deadline cut the read
+                Ok(_) => {}
+            }
+            let text = line.strip_suffix('\n').unwrap_or(&line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            if let Some(f) = parser.feed_line(text) {
+                frames.push(f);
+                if stop(&frames) {
+                    break;
+                }
+            }
+        }
+        Ok(frames)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Vec<SseFrame> {
+        let mut p = SseParser::default();
+        text.lines().filter_map(|l| p.feed_line(l)).collect()
+    }
+
+    #[test]
+    fn parser_reads_id_event_and_multiline_data() {
+        let f = parse("id: 7\nevent: ping\ndata: {\"a\":1}\n\n: keepalive\n\ndata: x\ndata: y\n\n");
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0], SseFrame { id: Some("7".into()), event: "ping".into(), data: "{\"a\":1}".into() });
+        assert_eq!(f[1], SseFrame { id: None, event: "message".into(), data: "x\ny".into() });
+    }
+
+    #[test]
+    fn parser_drops_a_block_without_data() {
+        assert!(parse("event: ping\n\n").is_empty());
+    }
 
     #[test]
     fn every_setup_route_is_blocked_and_look_alikes_are_not() {
