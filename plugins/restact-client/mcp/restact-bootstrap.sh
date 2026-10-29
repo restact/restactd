@@ -150,7 +150,7 @@ fi
 
 TAG_DIR="$CACHE_ROOT/$RESTACT_MCP_RELEASE_TAG"
 ASSET="restact-$RESTACT_MCP_RELEASE_TAG-$TARGET.tar.gz"
-BIN="$TAG_DIR/restact-$RESTACT_MCP_RELEASE_TAG-$TARGET/restact"
+BIN="$TAG_DIR/restact-$RESTACT_MCP_RELEASE_TAG-$TARGET/bin/restact"
 
 if [ -x "$BIN" ]; then
   log "cache hit -> $BIN"
