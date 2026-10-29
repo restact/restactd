@@ -83,15 +83,17 @@ test('embargo: design-record ids are refused in every spelling', () => {
   for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
 });
 
-const SHIPPED_ALLOW = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
 const TROUBLE = 'operate/troubleshooting/index.html';
-const scanFile = (rel, text) => scan(text, EMBARGO, SHIPPED_ALLOW, rel);
 
+// A fixture allow list (three quoted server messages, scoped to the troubleshooting page and llms-full.txt) that
+// exercises the allow mechanism independently of what embargo.json ships.
 const MSGS = [
   'is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)',
   'a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.',
   'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
 ];
+const FIXTURE_ALLOW = MSGS.map((text) => ({ file: '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$', text, max: 2, why: 'fixture' }));
+const scanFile = (rel, text) => scan(text, EMBARGO, FIXTURE_ALLOW, rel);
 
 test('allow: the three quoted server messages pass on the troubleshooting page and llms-full.txt only', () => {
   for (const q of MSGS) {
@@ -99,14 +101,12 @@ test('allow: the three quoted server messages pass on the troubleshooting page a
     assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
-  assert.equal(SHIPPED_ALLOW.length, 3);
-  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2 && a.file === '^(?:operate/troubleshooting/index\\.html|llms-full\\.txt)$'));
   for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
   for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
 });
 
-test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {
-  for (const a of SHIPPED_ALLOW) {
+test('allow: each fixture text holds only id hits, and none is an embargoed record', () => {
+  for (const a of FIXTURE_ALLOW) {
     const raw = scan(a.text, EMBARGO);
     assert.ok(raw.length > 0 && raw.every((h) => /^ADR/i.test(h.match)), a.text);
     assert.deepEqual(scan(a.text, EMBARGO, [a], TROUBLE), [], a.text);
@@ -131,6 +131,12 @@ test('allow: the same id in other text fails, even on the troubleshooting page',
 });
 
 const ALL = MSGS.map((m) => `<p>${m}</p>`).join('');
+// The shipped patterns with the fixture allow list, for the CLI tests that exercise allow entries.
+const fixtureDeny = () => {
+  const f = path.join(dist({}), 'deny.json');
+  fs.writeFileSync(f, JSON.stringify({ patterns: EMBARGO, allow: FIXTURE_ALLOW }));
+  return f;
+};
 
 test('CLI: an allow entry whose text occurs nowhere fails as stale', () => {
   const d = dist({ 'a.html': 'ok', 'b.html': 'gone here' });
@@ -145,9 +151,6 @@ test('CLI: an allow entry whose text occurs nowhere fails as stale', () => {
   assert.equal(run([{ file: '^nofile$', text: 'gone', why: 'w' }]).status, 1);
   assert.equal(run([{ file: '^b\\.html$', text: 'gone', why: 'w' }]).status, 0);
   assert.equal(run([{ file: '^(?:a|b)\\.html$', text: 'gone', why: 'w' }]).status, 0);
-  const shipped = cli('--dir', dist({ [TROUBLE]: `<p>${MSGS[0]}</p>` }));
-  assert.equal(shipped.status, 1, 'shipped entries missing from the page are stale');
-  assert.match(shipped.stderr, /matched nothing/);
 });
 
 test('CLI: a malformed allow entry exits 2', () => {
@@ -163,13 +166,14 @@ test('CLI: a malformed allow entry exits 2', () => {
 });
 
 test('CLI: ids fail the gate; the troubleshooting contexts pass only at their own path', () => {
+  const deny = fixtureDeny();
   const ok = dist({ [TROUBLE]: ALL, 'index.html': '<p>ADRs and ADR</p>' });
-  assert.equal(cli('--dir', ok).status, 0);
-  assert.equal(cli('--dir', dist({ [TROUBLE]: ALL })).status, 0);
+  assert.equal(cli('--dir', ok, '--denylist', deny).status, 0);
+  assert.equal(cli('--dir', dist({ [TROUBLE]: ALL }), '--denylist', deny).status, 0);
   const bad1 = dist({ [TROUBLE]: `${ALL}<p>see ADR-0117</p>` });
-  assert.equal(cli('--dir', bad1).status, 1);
-  const bad2 = dist({ 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
-  const r = cli('--dir', bad2);
+  assert.equal(cli('--dir', bad1, '--denylist', deny).status, 1);
+  const bad2 = dist({ [TROUBLE]: ALL, 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
+  const r = cli('--dir', bad2, '--denylist', deny);
   assert.equal(r.status, 1);
   assert.match(r.stdout, /http-api\/index\.html: ADR-0071/);
   assert.match(r.stdout, /x\/y\.json: ADR-0117/);
@@ -189,7 +193,7 @@ function dist(files) {
 const cli = (...a) => spawnSync(process.execPath, [CHECK, ...a], { encoding: 'utf8' });
 
 test('CLI: clean tree exits 0', () => {
-  const d = dist({ 'index.html': '<p>The discovery document.</p>', 'a/b.json': '{"x":1}', [TROUBLE]: ALL });
+  const d = dist({ 'index.html': '<p>The discovery document.</p>', 'a/b.json': '{"x":1}', [TROUBLE]: '<p>Host is not allowed</p>' });
   assert.equal(cli('--dir', d).status, 0);
 });
 
