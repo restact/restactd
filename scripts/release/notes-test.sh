@@ -162,6 +162,7 @@ notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --i
 [ "$RC" -eq 0 ] && ok "--no-images with digests given still renders" || bad "--no-images with digests given still renders" "rc=$RC stderr=[$ERR]"
 wantnot "--no-images prints no image digest" "sha256:1111"
 wantnot "--no-images names no ghcr.io image" "ghcr.io"
+wantnot "--no-images does not mention the -full image" '-full` image'
 wantnot "--no-images has no oci verify line" "oci://"
 wantnot "--no-images has no Images section" "## Images"
 want    "--no-images keeps the archive verify line" "gh attestation verify <archive>"

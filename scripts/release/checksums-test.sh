@@ -27,7 +27,22 @@ bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '
 S="$HERE/checksums.sh"
 if [ ! -x "$S" ]; then
   bad "scripts/release/checksums.sh exists and is executable"
-  printf '\n%d passed, %d failed\n' "$pass" "$fail"; exit 1
+  # ---- --x86-only (r2 finding 4): the private repository's dry run ------------------------------------------
+X="$TMP/x86"; mkset "$X" 0.1.0
+find "$X" -type f \( -name '*aarch64*' \) -delete
+run --x86-only "$X" 0.1.0
+[ "$RC" -eq 0 ] && [ -z "$OUT" ] && [ "$(wc -l < "$X/checksums.txt")" -eq 5 ] && ok "--x86-only: the 4 x86_64 archives and the runners tarball (5 lines) pass" || bad "--x86-only: the x86_64 archives and the runners tarball pass" "rc=$RC err=[$ERR]"
+if awk '{print $2}' "$X/checksums.txt" | grep -qE 'aarch64'; then bad "--x86-only lists no aarch64 archive"; else ok "--x86-only lists no aarch64 archive"; fi
+X2="$TMP/x86-extra"; mkset "$X2" 0.1.0
+run --x86-only "$X2" 0.1.0
+if [ "$RC" -eq 1 ] && [ ! -e "$X2/checksums.txt" ] && printf '%s' "$ERR" | grep -q aarch64; then ok "--x86-only refuses an aarch64 archive as unexpected"; else bad "--x86-only refuses an aarch64 archive as unexpected" "rc=$RC err=[$ERR]"; fi
+X3="$TMP/x86-missing"; mkset "$X3" 0.1.0; find "$X3" -name '*aarch64*' -delete; rm "$X3/restact-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+run --x86-only "$X3" 0.1.0
+if [ "$RC" -eq 1 ] && [ ! -e "$X3/checksums.txt" ] && printf '%s' "$ERR" | grep -q 'restact-v0.1.0-x86_64'; then ok "--x86-only still refuses a missing x86_64 archive"; else bad "--x86-only still refuses a missing x86_64 archive" "rc=$RC err=[$ERR]"; fi
+run "$X" 0.1.0
+if [ "$RC" -eq 1 ] && printf '%s' "$ERR" | grep -q aarch64; then ok "without --x86-only a set lacking the aarch64 archives is refused"; else bad "without --x86-only a set lacking the aarch64 archives is refused" "rc=$RC err=[$ERR]"; fi
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"; exit 1
 fi
 
 TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"

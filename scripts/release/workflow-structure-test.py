@@ -356,8 +356,8 @@ def check_release_r1(t, d):
     for s in steps(jobs['image']):
         if str(s.get('uses', '')).startswith('actions/upload-artifact@') and (s.get('with') or {}).get('name') == 'image-oci':
             pth = str((s.get('with') or {}).get('path'))
-            if 'b-' in pth or '[ab]' in pth:
-                out.append(f'R33-OCI image-oci must upload the a-*.tar archives only, path is {pth!r}')
+            if pth != 'a-*.tar':
+                out.append(f'R33-OCI image-oci must upload exactly a-*.tar (the archives publish pushes), path is {pth!r}')
     vt = '\n'.join(runs(jobs['verify']))
     pin_steps = [s for s in steps(jobs['verify']) if 'update-restact-pins.sh' in s.get('run', '')]
     cmp_steps = [s for s in steps(jobs['verify']) if 'sha256sum' in s.get('run', '') and re.search(r'SHA256_|pins', s.get('run', ''))
@@ -377,6 +377,162 @@ def check_release_r1(t, d):
     return out
 
 
+def _find(job, pred):
+    return next((i for i, x in enumerate(steps(job)) if pred(x)), None)
+
+
+def _exec_run(run, files, env, cwd_setup=None):
+    """Run a step's `run:` block the way Actions does (`bash -e`) in a scratch directory holding `files`
+    ({path: bytes|str}); returns the exit code. The block is the REAL one (or a mutant of it)."""
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory(prefix='wst-exec-') as tmp:
+        for rel, content in files.items():
+            fp = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            with open(fp, 'wb') as f:
+                f.write(content if isinstance(content, bytes) else content.encode())
+            if rel.endswith('.sh'):
+                os.chmod(fp, 0o755)
+        e = {'PATH': os.environ['PATH'], 'HOME': tmp, 'RUNNER_TEMP': tmp, 'GITHUB_OUTPUT': os.path.join(tmp, 'out')}
+        e.update(env)
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-c', run], cwd=tmp, env=e,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return r.returncode
+
+
+PINS_STUB = r"""#!/usr/bin/env bash
+# a stand-in for plugins/tools/update-restact-pins.sh: writes the pins file from the checksums file,
+# or (STUB=bad) a wrong hash for the first target
+while [ $# -gt 0 ]; do case "$1" in --pins-file) P="$2"; shift ;; --checksums-file) C="$2"; shift ;; esac; shift; done
+: > "$P"
+for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+  h="$(grep " restact-v.*-$t.tar.gz\$" "$C" | cut -d' ' -f1)"
+  [ "$STUB" = bad ] && h=0000000000000000000000000000000000000000000000000000000000000000
+  v="SHA256_$(printf '%s' "$t" | tr 'a-z-' 'A-Z_')"
+  printf '%s="%s"\n' "$v" "$h" >> "$P"
+  if [ "$STUB" = bad ]; then STUB=good; fi
+done
+"""
+
+
+def exec_pins_step(d, stub):
+    """Exit code of verify's pins step with a good (stub=good) or wrong (stub=bad) pins file; None if absent."""
+    i = _find(d['jobs']['verify'], lambda x: 'update-restact-pins.sh' in x.get('run', ''))
+    if i is None:
+        return None
+    t = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin']
+    files = {'plugins/tools/update-restact-pins.sh': PINS_STUB}
+    import hashlib
+    lines = ''
+    for x in t:
+        body = ('tarball ' + x).encode()
+        files[f'assets/restact-v1.0.0-{x}.tar.gz'] = body
+        lines += f'{hashlib.sha256(body).hexdigest()}  restact-v1.0.0-{x}.tar.gz\n'
+    files['assets/checksums.txt'] = lines
+    return _exec_run(steps(d['jobs']['verify'])[i]['run'], files, {'VERSION': '1.0.0', 'STUB': stub})
+
+
+def exec_digest_step(d, slim, full):
+    i = _find(d['jobs']['publish'], lambda x: 'index.json' in x.get('run', ''))
+    if i is None:
+        return None
+    import subprocess, tempfile, io, tarfile, json
+    files = {}
+    for which, dg in (('slim', 'sha256:' + 'a' * 64), ('full', 'sha256:' + 'b' * 64)):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w') as tf:
+            data = json.dumps({'manifests': [{'digest': dg}]}).encode()
+            ti = tarfile.TarInfo('index.json'); ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+        files[f'images/a-{which}.tar'] = buf.getvalue()
+    return _exec_run(steps(d['jobs']['publish'])[i]['run'], files, {'SLIM': slim, 'FULL': full})
+
+
+def check_release_r2(t, d):
+    """The r2 code-review rules (2026-10-29). REAL release.yml only; mutated deep copies prove each one bites."""
+    out = []
+    jobs = d['jobs']
+    pub = jobs['publish']
+    ps = steps(pub)
+    ptxt = '\n'.join(runs(pub))
+    # 2. Re-runs never touch a published release: the state comes from release-state.sh, which tells a
+    # missing release from an API error; the image push re-checks that the release is still a draft.
+    i_state = _find(pub, lambda x: 'release-state.sh' in x.get('run', '') and 'gh release create' in x.get('run', ''))
+    if i_state is None:
+        out.append('R36-STATE publish: the step that creates the draft must ask scripts/release/release-state.sh first')
+    else:
+        rs = ps[i_state]['run']
+        if not 0 <= rs.find('release-state.sh') < rs.find('gh release create'):
+            out.append('R36-STATE publish: release-state.sh must run before gh release create')
+    if re.search(r'gh release view[^\n]*(/dev/null|\|\| *(true|:))', ptxt) or re.search(r'2>&1', '\n'.join(r for r in runs(pub) if 'gh release' in r)):
+        out.append('R36-STATE publish: gh release view output/errors must not be swallowed (/dev/null, 2>&1, || true)')
+    if 'gh release view' in ptxt:
+        out.append('R36-STATE publish: ask release-state.sh, not an inline gh release view')
+    i_push = _find(pub, lambda x: 'push-images.sh' in x.get('run', ''))
+    if i_push is None or not 0 <= ps[i_push]['run'].find('release-state.sh --require-draft') < ps[i_push]['run'].find('push-images.sh'):
+        out.append('R36-STATE publish: the image push step must run `release-state.sh --require-draft` before push-images.sh')
+    # 5. Every check before the first write.
+    i_sum = _find(pub, lambda x: 'sha256sum -c' in x.get('run', ''))
+    i_dl = _find(pub, lambda x: str(x.get('uses', '')).startswith('actions/download-artifact@') and (x.get('with') or {}).get('name') == 'image-oci')
+    i_dig = _find(pub, lambda x: 'index.json' in x.get('run', ''))
+    i_first_write = _find(pub, lambda x: 'release-state.sh' in x.get('run', '') or 'gh release' in x.get('run', ''))
+    if None in (i_sum, i_dl, i_dig, i_first_write):
+        out.append('R37-ORDER publish: needs the checksum step, the image-oci download, the digest check and the draft step')
+    else:
+        if not (i_sum < i_first_write and i_dl < i_dig < i_first_write):
+            out.append('R37-ORDER publish: sha256sum -c, the image download and the OCI digest check must all come before the draft is created')
+        for j, x in enumerate(ps):
+            if (str(x.get('uses', '')).startswith('actions/attest-build-provenance@') or 'push-images.sh' in x.get('run', '')) and j < i_dig:
+                out.append('R37-ORDER publish: an attestation or push comes before the OCI digest check')
+    # 6. Upload exactly the names in checksums.txt.
+    up = [x for x in ps if 'gh release upload' in x.get('run', '')]
+    if not up or any('*' in x['run'] or 'asset-names.sh' not in x['run'] for x in up):
+        out.append('R38-UPLOAD publish: gh release upload must take the names from scripts/release/asset-names.sh, never a glob')
+    # 4. The two private-dry-run flags hang on github.event.repository.private, exactly.
+    for n, job in jobs.items():
+        for x in steps(job):
+            r = x.get('run', '')
+            for flag in ('--amd64-only', '--x86-only'):
+                if flag not in r:
+                    continue
+                want_job = 'image' if flag == '--amd64-only' else 'verify'
+                if n != want_job:
+                    out.append(f'R39-PRIVATE-FLAG {n}: {flag} belongs to the {want_job} job only')
+                if (x.get('env') or {}).get('PRIVATE') != '${{ github.event.repository.private }}':
+                    out.append(f'R39-PRIVATE-FLAG {n}: {flag} must hang on env PRIVATE: ${{{{ github.event.repository.private }}}} exactly (the key build-hosted skips on), got {(x.get("env") or {}).get("PRIVATE")!r}')
+                if not re.search(r'if \[ "\$PRIVATE" = true \]; then [^\n]*' + re.escape(flag), r):
+                    out.append(f'R39-PRIVATE-FLAG {n}: {flag} must be set only under `if [ "$PRIVATE" = true ]`')
+    for n, job in jobs.items():
+        for x in steps(job):
+            r = x.get('run', '')
+            if ('stage-images.sh' in r and '--amd64-only' not in r) or ('scripts/release/checksums.sh' in r and '--x86-only' not in r):
+                out.append(f'R39-PRIVATE-FLAG {n}: the script is called without its private-dry-run flag path')
+    # 7. publish checks out the triggering sha only.
+    for x in ps:
+        if str(x.get('uses', '')).startswith('actions/checkout@'):
+            w = x.get('with') or {}
+            if set(w) - {'persist-credentials'}:
+                out.append(f'R40-CHECKOUT publish: checkout must take no ref/repository/path input (the triggering sha only), got {sorted(set(w) - {"persist-credentials"})}')
+    # 7. The pins comparison and the digest comparison are behaviour: execute the real steps.
+    good, wrong = exec_pins_step(d, 'good'), exec_pins_step(d, 'bad')
+    if good is None:
+        out.append('R41-PINS-EXEC verify: no pins step to execute')
+    elif good != 0:
+        out.append(f'R41-PINS-EXEC verify: the pins step fails on matching hashes (exit {good})')
+    elif wrong == 0:
+        out.append('R41-PINS-EXEC verify: the pins step passes a pins file whose hash is not the tarball\'s (the comparison must be fatal)')
+    dg = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
+    ok_, bad_, empty_ = exec_digest_step(d, *dg), exec_digest_step(d, dg[0], 'sha256:' + 'c' * 64), exec_digest_step(d, '', dg[1])
+    if ok_ is None:
+        out.append('R42-DIGEST-EXEC publish: no digest step to execute')
+    elif ok_ != 0:
+        out.append(f'R42-DIGEST-EXEC publish: the digest step fails on matching digests (exit {ok_})')
+    elif bad_ == 0 or empty_ == 0:
+        out.append('R42-DIGEST-EXEC publish: the digest step must fail on a differing digest and on an empty expected digest')
+    return out
+
+
+
 def check_scripts_and_make():
     out = []
     if not os.path.isfile(os.path.join(ROOT, 'scripts/release/checksums-test.sh')):
@@ -388,6 +544,16 @@ def check_scripts_and_make():
     runs_rs = '*-test.sh' in rs or 'bump-version-test.sh' in rs
     if runs_cv and runs_rs:
         out.append('M01-ONCE bump-version-test.sh runs twice in the static gates (check-version and the release-static glob)')
+    # Stale text (r2 finding 9).
+    rel = open(os.path.join(ROOT, '.github/workflows/release.yml')).read()
+    if 'docs/development.md' in rel:
+        out.append('S02-STALE release.yml points to docs/development.md, which has no Releasing section')
+    if 'verify and notes never branch on it' in rel:
+        out.append('S02-STALE release.yml says notes never branch on PUBLISH_APPROVED; publish\'s notes do')
+    mk = open(os.path.join(ROOT, 'Makefile')).read()
+    m = re.search(r'(?m)^image-check-test:.*##(.*)$', mk)
+    if not m or 'tag paths' in m.group(1):
+        out.append('S02-STALE the Makefile help for image-check-test still says "tag paths" (docker.yml has no tag path)')
     return out
 
 
@@ -467,6 +633,70 @@ REAL_MUTANTS = [
     ('verify: branching on PUBLISH_APPROVED', lambda d: _add_step(d['jobs']['verify'], {'if': "${{ vars.PUBLISH_APPROVED == 'true' }}", 'run': 'true'}), 'R32-APPROVED'),
     ('a second job packing the runners tarball through the script', lambda d: _add_step(d['jobs']['image'], {'run': 'scripts/release/pack-runners.sh runners assets 1.0.0'}), 'R28-RUNNERS-TARBALL'),
     ('a build leg packing the runners tarball', lambda d: _add_step(d['jobs']['build-hosted'], {'run': 'tar -czf dist/restactd-runners-v1.tar.gz dist/runners'}), 'R28-RUNNERS-TARBALL'),
+]
+
+
+def _step_sub(job, pred, old, new):
+    hit = False
+    for x in job['steps']:
+        if pred(x) and old in x.get('run', ''):
+            x['run'] = x['run'].replace(old, new)
+            hit = True
+    return hit
+
+
+def _move_step(job, pred, to_end=True):
+    i = _find(job, pred)
+    if i is None:
+        return False
+    x = job['steps'].pop(i)
+    job['steps'].append(x)
+
+
+def _set_with(job, pred, key, val):
+    for x in job['steps']:
+        if pred(x):
+            x.setdefault('with', {})[key] = val
+            return
+    return False
+
+
+def _set_env(job, pred, key, val):
+    for x in job['steps']:
+        if pred(x):
+            x.setdefault('env', {})[key] = val
+            return
+    return False
+
+
+_is_create = lambda x: 'gh release create' in x.get('run', '')
+_is_digest = lambda x: 'index.json' in x.get('run', '')
+_is_pins = lambda x: 'update-restact-pins.sh' in x.get('run', '')
+_is_push = lambda x: 'push-images.sh' in x.get('run', '')
+_is_xonly = lambda x: '--x86-only' in x.get('run', '')
+_is_aonly = lambda x: '--amd64-only' in x.get('run', '')
+_is_upload = lambda x: 'gh release upload' in x.get('run', '')
+_is_ckout = lambda x: str(x.get('uses', '')).startswith('actions/checkout@')
+_is_dl_img = lambda x: str(x.get('uses', '')).startswith('actions/download-artifact@') and (x.get('with') or {}).get('name') == 'image-oci'
+
+R2_MUTANTS = [
+    ('publish: the state script removed from the create step', lambda d: _step_sub(d['jobs']['publish'], _is_create, 'release-state.sh', 'true'), 'R36-STATE'),
+    ('publish: an inline gh release view swallowing its errors', lambda d: _add_step(d['jobs']['publish'], {'run': 'gh release view "$TAG" >/dev/null 2>&1 || true'}), 'R36-STATE'),
+    ('publish: the image push without the draft re-check', lambda d: _step_sub(d['jobs']['publish'], _is_push, '--require-draft', ''), 'R36-STATE'),
+    ('publish: the OCI digest check moved after the draft create', lambda d: _move_step(d['jobs']['publish'], _is_digest), 'R37-ORDER'),
+    ('publish: the image download moved after the draft create', lambda d: _move_step(d['jobs']['publish'], _is_dl_img), 'R37-ORDER'),
+    ('publish: sha256sum -c moved after the draft create', lambda d: _move_step(d['jobs']['publish'], lambda x: 'sha256sum -c' in x.get('run', '')), 'R37-ORDER'),
+    ('publish: upload by glob', lambda d: _step_sub(d['jobs']['publish'], _is_upload, 'asset-names.sh', 'asset-names.sh >/dev/null; echo assets/*'), 'R38-UPLOAD'),
+    ('publish: upload without asset-names.sh', lambda d: _step_sub(d['jobs']['publish'], _is_upload, 'scripts/release/asset-names.sh', 'ls'), 'R38-UPLOAD'),
+    ('verify: --x86-only keyed on the event name', lambda d: _set_env(d['jobs']['verify'], _is_xonly, 'PRIVATE', "${{ github.event_name == 'workflow_dispatch' }}"), 'R39-PRIVATE-FLAG'),
+    ('image: --amd64-only keyed on the event name', lambda d: _set_env(d['jobs']['image'], _is_aonly, 'PRIVATE', "${{ github.event_name != 'push' }}"), 'R39-PRIVATE-FLAG'),
+    ('verify: --x86-only always passed', lambda d: _step_sub(d['jobs']['verify'], _is_xonly, 'if [ "$PRIVATE" = true ]; then', 'if true; then'), 'R39-PRIVATE-FLAG'),
+    ('image: --amd64-only under the inverse condition', lambda d: _step_sub(d['jobs']['image'], _is_aonly, '"$PRIVATE" = true', '"$PRIVATE" != true'), 'R39-PRIVATE-FLAG'),
+    ('the pins comparison made non-fatal', lambda d: _step_sub(d['jobs']['verify'], _is_pins, '|| { echo', '|| true || { echo'), 'R41-PINS-EXEC'),
+    ('the digest comparison replaced by true', lambda d: _step_sub(d['jobs']['publish'], _is_digest, '[ -n "$want" ] && [ "$got" = "$want" ]', 'true'), 'R42-DIGEST-EXEC'),
+    ('image-oci uploading *-*.tar', lambda d: _set_with(d['jobs']['image'], lambda x: (x.get('with') or {}).get('name') == 'image-oci', 'path', '*-*.tar'), 'R33-OCI'),
+    ('publish: checkout of the default branch', lambda d: _set_with(d['jobs']['publish'], _is_ckout, 'ref', '${{ github.event.repository.default_branch }}'), 'R40-CHECKOUT'),
+    ('publish: checkout of main', lambda d: _set_with(d['jobs']['publish'], _is_ckout, 'ref', 'main'), 'R40-CHECKOUT'),
 ]
 
 
@@ -578,6 +808,19 @@ def main():
         row(bool(hit) and clean, f'real release.yml: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + ', so the mutant is not distinguishable. ' if not clean else '')
             + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    r2 = check_release_r2(rt, rd) + [x for x in check_release_r1(rt, rd) + check_release(rt, rd) if x.startswith('R33')]
+    row(not r2, 'the real release.yml satisfies every r2 rule', '\n'.join(r2))
+    for name, mut, rule in R2_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'r2 mutant [{name}] applies', 'the mutation target is absent from the real file')
+            continue
+        mt = yaml.safe_dump(md)
+        mv = check_release_r2(mt, md) + check_release_r1(mt, md) + check_release(mt, md)
+        hit = [x for x in mv if x.split()[0] == rule]
+        clean = not [x for x in r2 if x.split()[0] == rule]
+        row(bool(hit) and clean, f'r2: [{name}] is rejected as {rule}',
+            ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
     md = copy.deepcopy(rd)
     md['jobs']['image']['steps'].append({'run': 'scripts/release/notes.sh --tag v1.0.0 --runner-sums x --no-images > /dev/null'})
     nv = [x for x in check_release_r1(yaml.safe_dump(md), md) if x.split()[0] == 'R28-RUNNERS-TARBALL']
