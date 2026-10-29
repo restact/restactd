@@ -13,7 +13,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
         restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 49.0.4" "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 50.0.0" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -116,6 +116,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 config = component "config" "Bridge configuration, read from the environment only." "Rust module" "Component"
                 forge = component "forge" "Argument parsing and host calls for the deploy and delete verb tools." "Rust module" "Component"
                 guide = component "guide" "The authoring guide, served as an MCP resource." "Rust module" "Component"
+                listen = component "listen" "Subscriptions/listen (2026-07-28): the slots for live listen streams and the tools/list_changed fan-out to them…" "Rust module" "Component"
                 openapi = component "openapi" "Input and output schemas for discovered verbs, derived from the host's OpenAPI document." "Rust module" "Component"
                 problem = component "problem" "Adapts a host problem response into an MCP tool error." "Rust module" "Component"
                 registrations = component "registrations" "Tools that create and operate schedules and subscriptions." "Rust module" "Component"
@@ -361,6 +362,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         mcp.bridge.bridge -> mcp.bridge.admin_tools "uses"
         mcp.bridge.bridge -> mcp.bridge.forge "uses"
         mcp.bridge.bridge -> mcp.bridge.guide "uses"
+        mcp.bridge.bridge -> mcp.bridge.listen "uses"
         mcp.bridge.bridge -> mcp.bridge.openapi "uses"
         mcp.bridge.bridge -> mcp.bridge.problem "uses"
         mcp.bridge.bridge -> mcp.bridge.resources "uses"

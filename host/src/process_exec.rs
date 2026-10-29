@@ -3914,10 +3914,10 @@ mod tests {
         let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
         eprintln!("N4 fuel light={light} heavy={heavy}");
         assert!(light > 0, "control: an invocation always costs something");
-        // Wasmtime 49 baseline: light=4, heavy=5 (the 300 globals are not charged). The wasmtime
-        // 50 bump PR tightens this to `heavy - light >= 300`, or whatever 50 actually charges.
+        // Wasmtime 50 charges each const-expr operator of a global initializer to the store's
+        // fuel: the light module costs 4 and the 300 five-operator globals cost 1505 in all.
         assert!(
-            heavy > light,
+            heavy - light >= 1000,
             "300 multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
         );
     }
