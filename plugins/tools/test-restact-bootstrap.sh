@@ -500,10 +500,11 @@ mk_tarball() { # mk_tarball OUT LAYOUT(bin|flat) : a real .tar.gz whose binary p
   rm -rf "$TMP/mk-$layout"; mkdir -p "$d"
   if [ "$layout" = bin ]; then
     mkdir -p "$d/bin" "$d/share/restact"
-    printf '#!/usr/bin/env bash\necho "tarball-bin-ran $*"\n' >"$d/bin/restact"; chmod +x "$d/bin/restact"
+    # Each tarball binary drops a marker when it runs, so "the flat binary never ran" is observable.
+    printf '#!/usr/bin/env bash\n: > "%s"\necho "tarball-bin-ran $*"\n' "$TMP/s10-bin-ran" >"$d/bin/restact"; chmod +x "$d/bin/restact"
     printf 'MIT\n' >"$d/LICENSE-MIT"
   else
-    printf '#!/usr/bin/env bash\necho "tarball-flat-ran $*"\n' >"$d/restact"; chmod +x "$d/restact"
+    printf '#!/usr/bin/env bash\n: > "%s"\necho "tarball-flat-ran $*"\n' "$TMP/s10-flat-ran" >"$d/restact"; chmod +x "$d/restact"
   fi
   tar -C "$TMP/mk-$layout" -czf "$out" restact-v1.2.3-x86_64-unknown-linux-gnu
 }
@@ -523,6 +524,10 @@ for LAYOUT in bin flat; do
     else
       fail "bin/ layout: expected 'tarball-bin-ran mcp', got '$out' (stderr: $(cat "$TMP/s10-bin.err"))"
     fi
+    # The marker mechanism works: the bin/ binary really ran and left its marker (so the absence of the
+    # flat marker below is evidence, not a vacuous pass).
+    if [ -e "$TMP/s10-bin-ran" ]; then pass "the bin/ binary ran and left its marker (the marker mechanism is live)"
+    else fail "bin/ layout: the binary left no s10-bin-ran marker, so the flat marker check below proves nothing"; fi
     if [ -x "$CACHE10/restact/restact/v1.2.3/restact-v1.2.3-x86_64-unknown-linux-gnu/bin/restact" ]; then
       pass "the verified extract is cached at <tag>/restact-<tag>-<target>/bin/restact"
     else

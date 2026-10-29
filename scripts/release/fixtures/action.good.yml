@@ -14,3 +14,11 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
       run: scripts/release/build-target.sh "$TARGET"
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: scripts/release/package.sh "$TARGET"
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: scripts/release/smoke.sh "$TARGET"

@@ -10,7 +10,7 @@ so the implementer cannot satisfy them by editing the checker; they pin behaviou
      scripts/ci/test-image-check.sh); the mutation must apply, so a fixture edit breaks loudly;
   3. the same rules run on the REAL files; that half is red until the workflows are written.
 """
-import re, sys, os
+import copy, re, sys, os
 import yaml
 
 ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
@@ -58,6 +58,24 @@ def guard_first(job):
     c = str(g.get('if', ''))
     return ("runner.environment != 'github-hosted'" in c and 'github.repository_id' in c
             and re.search(r'\bexit 1\b', g.get('run', '')) is not None)
+
+
+def retention(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def referenced_scripts(text):
+    """The contents of every scripts/(release|ci)/*.sh the text names and the tree has (the thin workflow
+    moves logic into scripts; the structure rules look through the call)."""
+    out = ''
+    for m in sorted(set(re.findall(r'scripts/(?:release|ci)/[A-Za-z0-9_.-]+\.sh', text))):
+        f = os.path.join(ROOT, m)
+        if os.path.isfile(f):
+            out += '\n' + open(f).read()
+    return out
 
 
 def check_common(t, d, out, prefix):
@@ -115,10 +133,14 @@ def check_release(t, d):
     priv = {'id-token', 'attestations', 'packages'}
     for n, job in jobs.items():
         p = job.get('permissions') or {}
+        if isinstance(p, str):   # `permissions: write-all` (a string) is a violation, not a crash
+            if n != 'publish' or p != 'read-all':
+                out.append(f'R09-PRIV {n}: permissions: {p} is a blanket grant')
+            continue
         if n != 'publish' and (set(p) & priv or 'write' in p.values()):
             out.append(f'R09-PRIV {n}: holds a privileged permission, only publish may')
     pp = pub.get('permissions') or {}
-    if not {'id-token', 'attestations'} <= set(pp):
+    if isinstance(pp, str) or not {'id-token', 'attestations'} <= set(pp):
         out.append('R09-PRIV publish: must hold id-token and attestations')
     prun = '\n'.join(runs(pub))
     i_create, i_up, i_undraft = prun.find('gh release create'), prun.find('gh release upload'), prun.find('--draft=false')
@@ -131,15 +153,15 @@ def check_release(t, d):
         out.append('R14-ATTEST publish: attest-build-provenance with subject-checksums is required')
     if not any(str((s.get('with') or {}).get('push-to-registry')).lower() == 'true' for s in atts):
         out.append('R14-ATTEST publish: an image attestation with push-to-registry is required')
-    sk = [s for s in steps(pub) if 'skopeo' in s.get('run', '')]
-    if not sk or any('vars.PUBLISH_APPROVED' not in str(s.get('if', '')) for s in sk):
-        out.append('R15-PUSH publish: every skopeo push step must be guarded by vars.PUBLISH_APPROVED')
-    if any(not re.search(r'quay\.io/skopeo/\S+@sha256:[0-9a-f]{64}', s.get('run', '')) for s in sk):
+    sk = [s for s in steps(pub) if 'skopeo' in s.get('run', '') or 'push-images.sh' in s.get('run', '')]
+    if not sk or any('PUBLISH_APPROVED' not in str(s.get('if', '')) for s in sk):
+        out.append('R15-PUSH publish: every image push step must be guarded by PUBLISH_APPROVED')
+    if any('skopeo' in s.get('run', '') and not re.search(r'quay\.io/skopeo/\S+@sha256:[0-9a-f]{64}', s.get('run', '')) for s in sk):
         out.append('R21-SKOPEO publish: skopeo must run from a digest-pinned container')
     for n, job in jobs.items():
         for s in steps(job):
-            if str(s.get('uses', '')).startswith('actions/upload-artifact@') and str((s.get('with') or {}).get('retention-days')) != '1':
-                out.append(f'R16-RETENTION {n}: upload-artifact must set retention-days: 1')
+            if str(s.get('uses', '')).startswith('actions/upload-artifact@') and retention((s.get('with') or {}).get('retention-days')) < 7:
+                out.append(f'R16-RETENTION {n}: upload-artifact must set retention-days >= 7 (a re-run after a failed publish needs them)')
     for n in ('build-linux-x86_64', 'build-hosted'):
         if './.github/actions/release-build' not in uses(jobs[n]):
             out.append(f'R17-BUILD {n}: must call ./.github/actions/release-build')
@@ -150,7 +172,7 @@ def check_release(t, d):
     vr = '\n'.join(runs(jobs['verify']))
     if 'scripts/release/notes.sh' not in vr or 'update-restact-pins.sh' not in vr or '--checksums-file' not in vr:
         out.append('R19-VERIFY verify: must run notes.sh and update-restact-pins.sh --checksums-file')
-    it = yaml.safe_dump(jobs['image'])
+    it = yaml.safe_dump(jobs['image']) + referenced_scripts(yaml.safe_dump(jobs['image']))
     if it.count('rewrite-timestamp=true') < 2:
         out.append('R20-IMAGE image: both of the two builds must set rewrite-timestamp=true')
     for tok in ('SOURCE_DATE_EPOCH', 'linux/amd64', 'linux/arm64',
@@ -187,6 +209,8 @@ def check_action(t, d):
     body = '\n'.join(s.get('run', '') for s in r.get('steps', []))
     if 'scripts/release/build-target.sh' not in body:
         out.append('A01-COMPOSITE release-build must run scripts/release/build-target.sh')
+    if 'scripts/release/smoke.sh' not in body or not 0 <= body.find('scripts/release/package.sh') < body.find('scripts/release/smoke.sh'):
+        out.append('A04-SMOKE release-build must run scripts/release/smoke.sh on the packaged tarball, after package.sh')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
@@ -194,6 +218,235 @@ def check_action(t, d):
         if u and not u.startswith('./') and not PIN.match(u):
             out.append(f'A03-PIN release-build: action not pinned: {u}')
     return out
+
+
+def norm(c):
+    """An `if:` condition with a surrounding ${{ }} removed and whitespace collapsed."""
+    c = str(c).strip()
+    m = re.fullmatch(r'\$\{\{(.*)\}\}', c, re.S)
+    return ' '.join((m.group(1) if m else c).split())
+
+
+def private_id(d):
+    m = re.search(r"github\.repository_id == '(\d+)'", str(d['jobs']['preflight'].get('runs-on', '')))
+    return m.group(1) if m else '<private repository id not found in the routed runs-on>'
+
+
+def job_text(job):
+    """The job's YAML plus the contents of every release/ci script it calls."""
+    t = yaml.safe_dump(job)
+    return t + referenced_scripts(t)
+
+
+def makefile_recipe(target):
+    mk = open(os.path.join(ROOT, 'Makefile')).read().split('\n')
+    body, on = [], False
+    for l in mk:
+        if re.match(r'^[A-Za-z0-9_.-]+:', l):
+            on = l.startswith(target + ':')
+            continue
+        if on and l.startswith('\t'):
+            body.append(l)
+    return '\n'.join(body)
+
+
+def published_if(d):
+    return ("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' "
+            f"&& github.repository_id != '{private_id(d)}' && !github.event.repository.private && !cancelled() && !failure()")
+
+
+def check_release_r1(t, d):
+    """The r1 code-review rules (2026-10-29). Run on the REAL release.yml only; the unit of mutation is
+    a deep copy of the real parsed file (see REAL_MUTANTS), so every rule is also proven to bite."""
+    out = []
+    jobs = d['jobs']
+    pub = jobs['publish']
+    pid = private_id(d)
+    want_pub = published_if(d)
+    if norm(pub.get('if', '')) != want_pub:
+        out.append(f'R22-PUBLISH-IF publish: if must be exactly [{want_pub}], got [{norm(pub.get("if", ""))}]')
+    if norm(jobs['build-hosted'].get('if', '')) != '!github.event.repository.private':
+        out.append(f'R23-HOSTED-IF build-hosted: if must be exactly [!github.event.repository.private], got [{norm(jobs["build-hosted"].get("if", ""))}]')
+    for n, job in jobs.items():
+        if n == 'publish':
+            continue
+        jt = yaml.safe_dump(job)
+        for pat in ('--push', 'docker push', 'push: true', 'push-to-registry', 'type=registry'):
+            if pat in jt:
+                out.append(f'R24-NOPUSH {n}: mentions {pat}; only publish may push or attest an image (skopeo is fine for a local archive conversion)')
+    for s in steps(pub):
+        if 'subject-checksums' in (s.get('with') or {}) and 'if' in s:
+            out.append('R25-ATTEST-IF publish: the checksums attestation step must run unconditionally (no if:)')
+    for n, job in jobs.items():
+        for s in steps(job):
+            w = s.get('with') or {}
+            if s.get('uses') == './.github/actions/release-build':
+                if w.get('version') != '${{ needs.preflight.outputs.version }}':
+                    out.append(f'R26-VERSION-SRC {n}: the version input must be ${{{{ needs.preflight.outputs.version }}}}, got {w.get("version")!r}')
+                if w.get('target') != '${{ matrix.target }}' and '${{' in str(w.get('target')):
+                    out.append(f'R26-VERSION-SRC {n}: the target input must be a literal or matrix.target, got {w.get("target")!r}')
+            elif 'version' in w and '${{' in str(w['version']) and w['version'] != '${{ needs.preflight.outputs.version }}':
+                out.append(f'R26-VERSION-SRC {n}: a version input from {w["version"]!r}')
+    # The runners tarball is packed exactly once, by runners or verify, never per build leg.
+    packers = [n for n, j in jobs.items() if re.search(r'restactd-runners-', '\n'.join(runs(j)) + referenced_scripts('\n'.join(runs(j))))]
+    if len(packers) != 1 or packers[0] not in ('runners', 'verify'):
+        out.append(f'R28-RUNNERS-TARBALL restactd-runners-v<VERSION>.tar.gz must be packed by exactly one of runners/verify, found in {packers}')
+    act = os.path.join(ROOT, '.github/actions/release-build/action.yml')
+    if os.path.exists(act):
+        at = open(act).read()
+        if 'restactd-runners-' in at + referenced_scripts(at):
+            out.append('R28-RUNNERS-TARBALL the release-build action (a per-leg step) must not pack the runners tarball')
+    # Thin workflow.
+    for n, job in jobs.items():
+        for r in runs(job):
+            if re.search(r'sha256sum(?! -c)', r) and 'update-restact-pins.sh' not in r and 'pins' not in r:
+                out.append(f'R29-THIN {n}: inline sha256sum in run: (use scripts/release/checksums.sh)')
+            if 'docker buildx build' in r or re.search(r'for flavour in', r):
+                out.append(f'R29-THIN {n}: an inline image build loop in run: (use scripts/release/stage-images.sh)')
+    for n, scr in (('verify', 'checksums.sh'), ('image', 'stage-images.sh'), ('publish', 'push-images.sh')):
+        if f'scripts/release/{scr}' not in '\n'.join(runs(jobs[n])):
+            out.append(f'R29-THIN {n}: must call scripts/release/{scr}')
+    for scr in ('checksums.sh', 'stage-images.sh', 'push-images.sh'):
+        f = os.path.join(ROOT, 'scripts/release', scr)
+        if not (os.path.isfile(f) and os.access(f, os.X_OK)):
+            out.append(f'R29-THIN scripts/release/{scr} must exist and be executable')
+    pj = os.path.join(ROOT, 'scripts/release/push-images.sh')
+    if os.path.isfile(pj) and not re.search(r'quay\.io/skopeo/\S+@sha256:[0-9a-f]{64}', open(pj).read()):
+        out.append('R29-THIN push-images.sh: skopeo must run from a digest-pinned container')
+    # Handoff integrity.
+    ps = steps(pub)
+    ptxt = '\n'.join(runs(pub))
+    i_sum, i_up = ptxt.find('sha256sum -c'), ptxt.find('gh release upload')
+    if not (0 <= i_sum < i_up):
+        out.append('R30-HANDOFF publish: must run `sha256sum -c` over the downloaded assets before `gh release upload`')
+    idx = lambda pred: next((i for i, s in enumerate(ps) if pred(s)), None)
+    i_dig = idx(lambda s: 'index.json' in s.get('run', '') and 'needs.image.outputs.slim' in str(s.get('env', {})) and 'needs.image.outputs.full' in str(s.get('env', {})))
+    i_push = idx(lambda s: 'skopeo' in s.get('run', '') or 'push-images.sh' in s.get('run', ''))
+    i_att = idx(lambda s: str(s.get('uses', '')).startswith('actions/attest-build-provenance@') and 'subject-digest' in (s.get('with') or {}))
+    if i_dig is None:
+        out.append('R30-HANDOFF publish: a step must compare each OCI archive index.json digest with needs.image.outputs.slim/full (both in env:)')
+    elif any(x is not None and i_dig > x for x in (i_push, i_att)):
+        out.append('R30-HANDOFF publish: the OCI digest check must come before the skopeo push and the image attestation')
+    # Re-runs.
+    if not (0 <= ptxt.find('gh release view') < ptxt.find('gh release create')):
+        out.append('R31-RERUN publish: create the draft only if absent (`gh release view` before `gh release create`)')
+    if '--clobber' not in ptxt:
+        out.append('R31-RERUN publish: `gh release upload` must use --clobber')
+    cc = d.get('concurrency')
+    if not isinstance(cc, dict) or 'github.ref' not in str(cc.get('group', '')) or cc.get('cancel-in-progress') is not False:
+        out.append('R31-RERUN release.yml: needs concurrency: {group keyed on github.ref, cancel-in-progress: false}')
+    # PUBLISH_APPROVED is read once.
+    whole = yaml.safe_dump(d)
+    if whole.count('vars.PUBLISH_APPROVED') != 1:
+        out.append(f'R32-APPROVED vars.PUBLISH_APPROVED must be read in exactly one place, found {whole.count("vars.PUBLISH_APPROVED")}')
+    if 'vars.PUBLISH_APPROVED' not in yaml.safe_dump(pub.get('env', {})):
+        out.append('R32-APPROVED publish: vars.PUBLISH_APPROVED must be read once, at the publish job env: scope')
+    for n in jobs:
+        if n != 'publish' and 'PUBLISH_APPROVED' in yaml.safe_dump(jobs[n]):
+            out.append(f'R32-APPROVED {n}: must not branch on PUBLISH_APPROVED')
+    # Minors.
+    for s in steps(jobs['image']):
+        if str(s.get('uses', '')).startswith('actions/upload-artifact@') and (s.get('with') or {}).get('name') == 'image-oci':
+            pth = str((s.get('with') or {}).get('path'))
+            if 'b-' in pth or '[ab]' in pth:
+                out.append(f'R33-OCI image-oci must upload the a-*.tar archives only, path is {pth!r}')
+    vt = '\n'.join(runs(jobs['verify']))
+    pin_steps = [s for s in steps(jobs['verify']) if 'update-restact-pins.sh' in s.get('run', '')]
+    cmp_steps = [s for s in steps(jobs['verify']) if 'sha256sum' in s.get('run', '') and re.search(r'SHA256_|pins', s.get('run', ''))
+                 or re.search(r'scripts/release/\S*pins\S*\.sh', s.get('run', ''))]
+    if not pin_steps or '--pins-file' not in vt or not cmp_steps:
+        out.append('R34-PINS-SHA verify: after update-restact-pins.sh writes the temp pins file, compare its three SHA256_* values with `sha256sum` of the restact tarballs')
+    return out
+
+
+def check_scripts_and_make():
+    out = []
+    if not os.path.isfile(os.path.join(ROOT, 'scripts/release/checksums-test.sh')):
+        out.append('S01-CHECKSUMS-TEST scripts/release/checksums-test.sh is missing')
+    # Each release test runs once in the static gates: check-version runs bump-version-test.sh, and
+    # release-static runs every scripts/release/*-test.sh by glob, so the two must not overlap.
+    cv, rs = makefile_recipe('check-version'), makefile_recipe('release-static')
+    runs_cv = 'bump-version-test.sh' in cv
+    runs_rs = '*-test.sh' in rs or 'bump-version-test.sh' in rs
+    if runs_cv and runs_rs:
+        out.append('M01-ONCE bump-version-test.sh runs twice in the static gates (check-version and the release-static glob)')
+    return out
+
+
+def apply_if_present(d, fn):
+    try:
+        return fn(d) is not False
+    except (KeyError, StopIteration, IndexError, TypeError):
+        return False
+
+
+def _sub_if(job, old, new):
+    c = str(job.get('if', ''))
+    if old not in c:
+        return False
+    job['if'] = c.replace(old, new, 1)
+
+
+def _pub_if(d, fn):
+    """Mutate the publish condition starting from the CORRECT one, so a mutant is a one-edit departure from
+    the rule whatever the file says today."""
+    d['jobs']['publish']['if'] = fn(published_if(d))
+
+
+def _add_step(job, step):
+    job['steps'].append(step)
+
+
+def _attest_if(d):
+    for s in d['jobs']['publish']['steps']:
+        if 'subject-checksums' in (s.get('with') or {}):
+            s['if'] = "${{ vars.PUBLISH_APPROVED == 'true' }}"
+            return
+    return False
+
+
+def _build_version(d, v):
+    for s in d['jobs']['build-linux-x86_64']['steps']:
+        if s.get('uses') == './.github/actions/release-build':
+            s['with']['version'] = v
+            return
+    return False
+
+
+def _sub_runs(job, old, new):
+    hit = False
+    for s in job['steps']:
+        if old in s.get('run', ''):
+            s['run'] = s['run'].replace(old, new)
+            hit = True
+    return hit
+
+
+# (name, mutator over a deep copy of the REAL parsed release.yml, rule that must report). A row passes only
+# when the unmutated file is clean for that rule (else the mutant cannot be told apart) and the mutant
+# is reported. `mutator` returns False when the mutation could not be applied (the feature is absent).
+REAL_MUTANTS = [
+    ('publish: && changed to ||', lambda d: _pub_if(d, lambda c: c.replace(' && ', ' || ', 1)), 'R22-PUBLISH-IF'),
+    ('publish: the ! dropped from private', lambda d: _pub_if(d, lambda c: c.replace('!github.event.repository.private', 'github.event.repository.private')), 'R22-PUBLISH-IF'),
+    ('publish: always() for !cancelled() && !failure()', lambda d: _pub_if(d, lambda c: c.replace('!cancelled() && !failure()', 'always()')), 'R22-PUBLISH-IF'),
+    ('publish: the tag-ref condition dropped', lambda d: _pub_if(d, lambda c: c.replace("startsWith(github.ref, 'refs/tags/v') && ", '')), 'R22-PUBLISH-IF'),
+    ('publish: the repository pin dropped', lambda d: _pub_if(d, lambda c: c.replace("github.repository == 'stackumi/restactd' && ", '')), 'R22-PUBLISH-IF'),
+    ('publish: the repository_id guard dropped', lambda d: _pub_if(d, lambda c: re.sub(r"github\.repository_id != '\d+' && ", '', c)), 'R22-PUBLISH-IF'),
+    ('build-hosted: if inverted', lambda d: _sub_if(d['jobs']['build-hosted'], '!github.event.repository.private', 'github.event.repository.private'), 'R23-HOSTED-IF'),
+    ('--push added to a non-publish job', lambda d: _add_step(d['jobs']['build-linux-x86_64'], {'run': 'docker buildx build --push -t x .'}), 'R24-NOPUSH'),
+    ('the checksums attestation step given an if:', _attest_if, 'R25-ATTEST-IF'),
+    ('a build version from github.ref_name', lambda d: _build_version(d, '${{ github.ref_name }}'), 'R26-VERSION-SRC'),
+    ('a build version from github.event.inputs.version', lambda d: _build_version(d, '${{ github.event.inputs.version }}'), 'R26-VERSION-SRC'),
+    ('permissions: write-all on a job is a rule violation, not a crash', lambda d: d['jobs']['build-hosted'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
+    ('permissions: write-all on publish', lambda d: d['jobs']['publish'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
+    ('publish: gh release upload without --clobber', lambda d: _sub_runs(d['jobs']['publish'], ' --clobber', ''), 'R31-RERUN'),
+    ('concurrency: cancel-in-progress true', lambda d: d['concurrency'].__setitem__('cancel-in-progress', True), 'R31-RERUN'),
+    ('publish: no sha256sum -c over the assets', lambda d: _sub_runs(d['jobs']['publish'], 'sha256sum -c', 'true'), 'R30-HANDOFF'),
+    ('verify: an inline sha256sum', lambda d: _add_step(d['jobs']['verify'], {'run': 'sha256sum assets/* > assets/checksums.txt'}), 'R29-THIN'),
+    ('image: an inline image build loop', lambda d: _add_step(d['jobs']['image'], {'run': 'for flavour in slim full; do docker buildx build .; done'}), 'R29-THIN'),
+    ('verify: branching on PUBLISH_APPROVED', lambda d: _add_step(d['jobs']['verify'], {'if': "${{ vars.PUBLISH_APPROVED == 'true' }}", 'run': 'true'}), 'R32-APPROVED'),
+    ('a build leg packing the runners tarball', lambda d: _add_step(d['jobs']['build-hosted'], {'run': 'tar -czf dist/restactd-runners-v1.tar.gz dist/runners'}), 'R28-RUNNERS-TARBALL'),
+]
 
 
 CHECKS = {'release': check_release, 'docker': check_docker, 'action': check_action}
@@ -228,7 +481,8 @@ MUTANTS = [
     ('release', 'no subject-checksums attestation', "          subject-checksums: checksums.txt\n", "          subject-path: dist/x\n", 'R14-ATTEST'),
     ('release', 'an unguarded image push', "        if: ${{ vars.PUBLISH_APPROVED == 'true' }}\n", "", 'R15-PUSH'),
     ('release', 'skopeo from the runner PATH', "docker run --rm -v \"$PWD:/w\" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy", "skopeo copy", 'R21-SKOPEO'),
-    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: 1\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: 7\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for one day', "          name: runners\n          path: dist/runners\n          retention-days: 7\n", "          name: runners\n          path: dist/runners\n          retention-days: 1\n", 'R16-RETENTION'),
     ('release', 'hosted build not using the composite action', "      - uses: ./.github/actions/release-build\n        with:\n          target: ${{ matrix.target }}\n", "      - run: cargo build --release\n", 'R17-BUILD'),
     ('release', 'a workflow input interpolated into a shell', "scripts/release/preflight.sh --dispatch-version \"$DISPATCH_VERSION\"", "scripts/release/preflight.sh --dispatch-version ${{ inputs.version }}", 'R18-INJECTION'),
     ('release', 'the tag name interpolated into a shell', "gh release edit \"$TAG\" --draft=false", "gh release edit ${{ github.ref_name }} --draft=false", 'R18-INJECTION'),
@@ -240,6 +494,8 @@ MUTANTS = [
     ('docker', 'the -pg variant', "restactd-check:default .", "restactd-check:default . && docker build -t restactd-check:pg --build-arg WITH_PG=1 -pg .", 'D03-NOPUSH'),
     ('docker', 'a hosted literal runner', "runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", 'D05-RUNNER'),
     ('docker', 'a missing boot smoke', "      - run: scripts/ci/image-boot-smoke.sh restactd-check:default\n", "", 'D06-CHECKS'),
+    ('action', 'the smoke step removed', "      run: scripts/release/smoke.sh \"$TARGET\"\n", "      run: echo skipped\n", 'A04-SMOKE'),
+    ('action', 'the smoke run before the package step', "run: scripts/release/package.sh \"$TARGET\"\n    - shell: bash\n      env:\n        TARGET: ${{ inputs.target }}\n      run: scripts/release/smoke.sh \"$TARGET\"", "run: scripts/release/smoke.sh \"$TARGET\"\n    - shell: bash\n      env:\n        TARGET: ${{ inputs.target }}\n      run: scripts/release/package.sh \"$TARGET\"", 'A04-SMOKE'),
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),
     ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\"", "run: scripts/release/build-target.sh ${{ inputs.target }}", 'A02-INJECTION'),
 ]
@@ -286,6 +542,23 @@ def main():
             continue
         v = run(kind, path)
         row(not v, f'{f} satisfies every rule', '\n'.join(v))
+    # r1 review rules: the REAL release.yml, then mutants of a deep copy of it (never a fixture).
+    rt, rd = load(os.path.join(ROOT, REAL['release']))
+    base = check_release_r1(rt, rd)
+    row(not base, 'the real release.yml satisfies every r1 rule', '\n'.join(base))
+    for name, mut, rule in REAL_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'real release.yml mutant [{name}] applies', 'the mutation target is absent from the real file (the feature this rule pins is not there yet)')
+            continue
+        mv = check_release(yaml.safe_dump(md), md) + check_release_r1(yaml.safe_dump(md), md)
+        hit = [x for x in mv if x.split()[0] == rule]
+        clean = not [x for x in base if x.split()[0] == rule]
+        row(bool(hit) and clean, f'real release.yml: [{name}] is rejected as {rule}',
+            ('the unmutated real file already violates ' + rule + ', so the mutant is not distinguishable. ' if not clean else '')
+            + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    v = check_scripts_and_make()
+    row(not v, 'the release scripts exist and the Makefile runs each release test once', '\n'.join(v))
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 

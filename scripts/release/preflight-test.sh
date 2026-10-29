@@ -9,6 +9,10 @@
 #   GITHUB_OUTPUT must not be possible); usage error: exit 2.
 # The tree is the one the script lives in (<root>/scripts/release/), like bump-version.sh; the tests
 # copy the scripts into a fixture git repo with a bare `origin`, so "the commit is on main" is real.
+# r1 review (the 2026-10-29 orchestrator decision): a workflow_dispatch version needs only a valid
+# semver shape (no workspace match) and its notes come from `## [X.Y.Z]` when that section exists and
+# else from `## [Unreleased]` (still non-empty); a TAG stays strict (workspace match, non-empty
+# `## [X.Y.Z]` for a final).
 # The checks: the tag is well formed, equals the workspace version, `bump-version.sh --check` passes,
 # the CHANGELOG has a non-empty section (final: `## [X.Y.Z]`; candidate: `## [Unreleased]`), and the
 # tagged commit is an ancestor of origin/main. The SDK checks of design 7.6 are out of the 0.1.0 cut.
@@ -81,7 +85,7 @@ expect_refused "a dispatch input with the v prefix is refused" "$R" 'version' --
 # ---- refused: tag versus the tree -----------------------------------------------------------------
 expect_refused "a tag that differs from the workspace version is refused, naming both" "$R" '0\.1\.1.*0\.1\.0|0\.1\.0.*0\.1\.1' --tag v0.1.1
 expect_refused "a final tag on a candidate-versioned tree is refused" "$(fx_repo "$TMP" rcfinal 0.1.0-rc.1 rc)" '0\.1\.0.*0\.1\.0-rc\.1|0\.1\.0-rc\.1.*0\.1\.0' --tag v0.1.0
-expect_refused "a dispatch input that differs from the workspace version is refused" "$R" '0\.2\.0.*0\.1\.0|0\.1\.0.*0\.2\.0' --dispatch-version 0.2.0
+# A tag is strict about the tree; a dispatch is not (r1): see the dispatch block below.
 
 # ---- refused: CHANGELOG ---------------------------------------------------------------------------
 expect_refused "a final tag with no [X.Y.Z] CHANGELOG section is refused" "$(fx_repo "$TMP" cl-missing 0.1.0 missing)" 'changelog' --tag v0.1.0
@@ -89,7 +93,27 @@ expect_refused "a final tag with an empty [X.Y.Z] section is refused" "$(fx_repo
 expect_refused "a final tag with a whitespace-only [X.Y.Z] section is refused" "$(fx_repo "$TMP" cl-blank 0.1.0 blank)" 'changelog' --tag v0.1.0
 expect_refused "a [0.1.0-rc.1] section does not satisfy v0.1.0" "$(fx_repo "$TMP" cl-prefix 0.1.0 prefix)" 'changelog' --tag v0.1.0
 expect_refused "a candidate with an empty [Unreleased] section is refused" "$(fx_repo "$TMP" cl-rcempty 0.1.0-rc.1 rc-empty)" 'changelog|unreleased' --tag v0.1.0-rc.1
-expect_refused "a dispatch rehearsal checks the CHANGELOG too" "$(fx_repo "$TMP" cl-disp 0.1.0 missing)" 'changelog' --dispatch-version 0.1.0
+
+
+# ---- dispatch versions (r1): shape only, and [Unreleased] stands in for a missing [X.Y.Z] ----------
+# A dispatch on a 0.0.0 workspace whose notes live under [Unreleased] passes: no workspace match.
+R="$(fx_repo "$TMP" d-zero 0.0.0 missing)"
+expect_ok "a dispatch on a 0.0.0 workspace falls back to a non-empty [Unreleased] and passes" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
+expect_ok "a dispatch version that differs from the workspace version passes (shape only)" "$R" --dispatch-version 0.2.0 -- 0.2.0 false
+expect_ok "a candidate dispatch on a 0.0.0 workspace passes and is marked prerelease" "$R" --dispatch-version 0.2.0-rc.1 -- 0.2.0-rc.1 true
+# An empty [Unreleased] still fails, naming the CHANGELOG.
+expect_refused "a dispatch with an empty [Unreleased] and no [X.Y.Z] is refused" "$(fx_repo "$TMP" d-empty 0.0.0 rc-empty)" 'changelog|unreleased' --dispatch-version 0.1.0
+expect_refused "a dispatch with an empty [X.Y.Z] and no usable fallback is refused" "$(fx_repo "$TMP" d-blank 0.0.0 empty)" 'changelog|unreleased' --dispatch-version 0.1.0
+# The shape is still enforced, and nothing reaches stdout on a refusal.
+R="$(fx_repo "$TMP" d-shape 0.0.0 missing)"
+expect_refused "a dispatch input with shell metacharacters is refused with nothing on stdout" "$R" 'version' --dispatch-version '0.1.0;touch${IFS}pwned'
+if [ ! -e "$R/pwned" ]; then ok "a metacharacter dispatch input executes nothing"; else bad "a metacharacter dispatch input created a file"; fi
+expect_refused "a dispatch input carrying a newline and a forged output line is refused with nothing on stdout" "$R" 'version' --dispatch-version "$(printf '0.1.0\nprerelease=false')"
+expect_refused "a dispatch input with a v prefix is still refused" "$R" 'version' --dispatch-version v0.1.0
+expect_refused "a two-part dispatch input is refused" "$R" 'version' --dispatch-version 0.1
+# A TAG stays strict: the same 0.0.0 tree with [Unreleased] only does NOT release v0.1.0.
+expect_refused "a final tag with no [X.Y.Z] section is refused even though [Unreleased] is non-empty" "$R" 'changelog|0\.1\.0' --tag v0.1.0
+expect_refused "a tag on a 0.0.0 workspace is refused for the version mismatch, naming both" "$(fx_repo "$TMP" d-tagmis 0.0.0 final)" '0\.1\.0.*0\.0\.0|0\.0\.0.*0\.1\.0' --tag v0.1.0
 
 # ---- refused: lockstep drift (bump-version.sh --check) --------------------------------------------
 R="$(fx_repo "$TMP" lock 0.1.0 final)"

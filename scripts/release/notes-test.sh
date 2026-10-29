@@ -8,6 +8,8 @@
 #   script lives in (<root>/CHANGELOG.md): the `## [X.Y.Z]` section for a final tag, the
 #   `## [Unreleased]` section for a candidate. FILE is the runners' SHA256SUMS (`sha256sum` format).
 #   Failure: exit 1, `notes: <reason>` on stderr, nothing on stdout; usage: exit 2.
+# r1 review: `--dispatch` (a boolean flag, no value) marks a workflow_dispatch rehearsal: the notes then
+# come from `## [X.Y.Z]` when it exists and else from `## [Unreleased]`; without it a tag stays strict.
 # Out of the 0.1.0 cut, so absent here: an install.sh line (T9, 0.1.1) and the comparison with the
 # previous release's runner hashes.
 set -u
@@ -69,6 +71,12 @@ want  "the file verification names the repository" "stackumi/restactd"
 want  "the slim image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0"
 want  "the full image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0-full"
 want  "the image verification uses the oci reference" "oci://ghcr.io/stackumi/restactd:0.1.0"
+want  "the -full image gets its own verify line" "gh attestation verify oci://ghcr.io/stackumi/restactd:0.1.0-full"
+want  "the verify lines refuse a self-hosted-runner attestation" "--deny-self-hosted-runners"
+n_verify="$(printf '%s\n' "$OUT" | grep -c 'gh attestation verify')"
+n_deny="$(printf '%s\n' "$OUT" | grep 'gh attestation verify' | grep -c -- '--deny-self-hosted-runners')"
+if [ "$n_verify" -ge 3 ] && [ "$n_verify" = "$n_deny" ]; then ok "every gh attestation verify line (archive, slim, full) carries --deny-self-hosted-runners"
+else bad "every gh attestation verify line carries --deny-self-hosted-runners" "verify lines=$n_verify, with the flag=$n_deny (want >=3 and equal)"; fi
 want  "the full runner hash of the JavaScript runner is printed whole" "$JS"
 want  "the full runner hash of the Python runner is printed whole" "$PY"
 want  "the slim image digest is printed" "$SLIM"
@@ -126,6 +134,20 @@ refused "a tag with a newline is refused" "$R" 'tag|version' --tag "$(printf 'v0
 notes "$R"
 if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "no arguments is a usage error (exit 2)"; else bad "no arguments" "rc=$RC stdout=[$OUT]"; fi
 if [ ! -e "$R/pwned" ]; then ok "no refused input executed anything"; else bad "a refused input created a file"; fi
+
+
+# ---- dispatch rehearsal (r1): [Unreleased] stands in for a missing [X.Y.Z] -------------------------
+R="$(fx_repo "$TMP" d-missing 0.0.0 missing)"
+notes "$R" --dispatch --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
+[ "$RC" -eq 0 ] && ok "a dispatch with no [0.1.0] section renders from [Unreleased]" || bad "a dispatch with no [0.1.0] section renders from [Unreleased]" "rc=$RC stderr=[$ERR]"
+want "the dispatch notes carry the [Unreleased] entry" "FIXTURE-ENTRY-UNRELEASED"
+R="$(fx_repo "$TMP" d-final 0.1.0 final)"
+notes "$R" --dispatch --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
+want    "a dispatch prefers the [X.Y.Z] section when it exists" "FIXTURE-ENTRY-ADDED-IN-010"
+wantnot "a dispatch with a [X.Y.Z] section does not mix in [Unreleased]" "FIXTURE-ENTRY-UNRELEASED"
+refused "a dispatch with an empty [Unreleased] and no [X.Y.Z] is refused" "$(fx_repo "$TMP" d-rcempty 0.0.0 rc-empty)" 'changelog|unreleased' --dispatch --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
+# Without --dispatch a tag stays strict (the row above: "a missing CHANGELOG section is refused").
+refused "a tag run (no --dispatch) with only [Unreleased] is refused" "$(fx_repo "$TMP" t-strict 0.0.0 missing)" 'changelog' --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
 
 # ---- without images (a dispatch rehearsal, or a tag before PUBLISH_APPROVED) -----------------------
 R="$(fx_repo "$TMP" noimg 0.1.0 final)"
