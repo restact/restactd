@@ -206,7 +206,7 @@ Every variable is listed in [Configuration](docs/configuration.md#environment-va
 
 ## Running in production
 
-The Docker image runs as a distroless base as a non-root user (uid 65532), binds `0.0.0.0:8080` inside the container,
+The Docker image is built on a distroless base and runs as the non-root uid 65532, binds `0.0.0.0:8080` inside the container,
 keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The build arguments
 `WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
 scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The image sets
