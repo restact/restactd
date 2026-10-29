@@ -110,7 +110,9 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
             e
         }
     })?;
-    if let Some(var) = held_back {
+    // Listening on the default target is refused by the caller, so "the built-in was used" would be
+    // false: the refusal replaces the hint.
+    if let (Some(var), false) = (held_back, listening && target.is_default) {
         eprintln!("restact mcp: {}", restact::config::held_back_hint(var));
     }
     if verbose {
