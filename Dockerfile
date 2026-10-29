@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 #
 # REST:ACT host image. Multi-stage:
-#   builder  — rust:1-bookworm: native host binary + the wasm verb guests / the
+#   builder  — rust:<mise.toml's Rust pin>-bookworm: native host binary + the wasm verb guests / the
 #              shared JS & Python runner components (cargo-component).
 #   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with
 #              the repo layout reproduced under /app so the host's relative
@@ -20,7 +20,7 @@
 # is best-effort — a missing runner wasm is skipped, not fatal).
 
 # ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
-FROM rust:1-bookworm AS builder
+FROM rust:1.99.1-bookworm@sha256:e9da6f6c3ed5095fd5d33bf7cdf309830a178a8147888f1b2f76d5769bd9306c AS builder
 ARG WITH_JS=true
 ARG WITH_PY=true
 
@@ -40,10 +40,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # implicit target-std fetch.
 RUN rustup target add wasm32-wasip2 wasm32-wasip1
 
-# cargo-component builds every wasm component (verbs + the two runners). Left
-# unpinned to match CI (taiki-e/install-action installs the latest); pin a
-# --version here and in ci.yml together if drift ever bites.
-RUN cargo install cargo-component --locked
+# cargo-component builds every wasm component (verbs + the two runners). Pinned to the
+# version CI installs (`tool: cargo-component@...` in ci.yml, which scripts/bootstrap.sh reads);
+# bump the two together.
+RUN cargo install cargo-component --locked --version 0.21.1
 
 WORKDIR /src
 COPY . .
@@ -115,7 +115,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/restactd /restactd
 
 # ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime
 
 # ca-certificates for outbound TLS. The HEALTHCHECK below is restactd itself, so the image
 # carries no curl.
