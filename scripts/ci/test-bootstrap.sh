@@ -19,7 +19,7 @@ bash -n "$B" && ok "bootstrap.sh parses" || bad "bootstrap.sh does not parse"
 code() { grep -vE "^[[:space:]]*(#|echo[[:space:]]+(\"[^\"]*\"|'[^']*')([[:space:]]*>&2)?[[:space:]]*\$)" "$1"; }
 
 # The gate tools, as the script must install and check them, and as mise.toml must pin them.
-want="cargo-deny gitleaks node shellcheck"
+want="actionlint cargo-deny gitleaks node shellcheck zizmor"
 sorted() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' '; }
 
 # `mise install …` line: the real one, not an echo hint.
@@ -50,9 +50,23 @@ ci_pin() { sed -n "s/^ *tool: $1@\\([0-9.]*\\).*/\\1/p" "$CI" | head -n 1; }
 ci_deny=$(ci_pin cargo-deny)
 [ -n "$ci_deny" ] && [ "$(mise_ver cargo-deny)" = "$ci_deny" ] \
   && ok "cargo-deny: mise.toml matches CI ($ci_deny)" || bad "cargo-deny: mise.toml '$(mise_ver cargo-deny)' vs CI '$ci_deny'"
-ci_sc=$(ci_pin shellcheck)
-[ -n "$ci_sc" ] && [ "$(mise_ver shellcheck)" = "$ci_sc" ] \
-  && ok "shellcheck: mise.toml matches CI ($ci_sc)" || bad "shellcheck: mise.toml '$(mise_ver shellcheck)' vs CI '$ci_sc'"
+# The shellcheck pin is installed in more than one job (static for actionlint, plugins-static for the skill lint):
+# every install must carry mise.toml's version.
+sc_all=$(grep -cE '^ *tool: shellcheck' "$CI")
+sc_pinned=$(grep -cE '^ *tool: shellcheck@[0-9.]+ *$' "$CI")
+sc_mise=$(mise_ver shellcheck)
+sc_wrong=$(sed -n 's/^ *tool: shellcheck@\([0-9.]*\) *$/\1/p' "$CI" | grep -vxF "$sc_mise" | sort -u | tr '\n' ' ' || true)
+if [ "$sc_all" -ge 1 ] && [ "$sc_all" -eq "$sc_pinned" ] && [ -n "$sc_mise" ] && [ -z "$sc_wrong" ]; then
+  ok "shellcheck: all $sc_all ci.yml installs match mise.toml ($sc_mise)"
+else
+  bad "shellcheck: mise.toml '$sc_mise' vs ci.yml installs ($sc_pinned pinned of $sc_all; differing: ${sc_wrong:-none})"
+fi
+ci_zz=$(ci_pin zizmor)
+[ -n "$ci_zz" ] && [ "$(mise_ver zizmor)" = "$ci_zz" ] \
+  && ok "zizmor: mise.toml matches CI ($ci_zz)" || bad "zizmor: mise.toml '$(mise_ver zizmor)' vs CI '$ci_zz'"
+ci_al=$(sed -n 's/^ *ACTIONLINT_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
+[ -n "$ci_al" ] && [ "$(mise_ver actionlint)" = "$ci_al" ] \
+  && ok "actionlint: mise.toml matches CI ($ci_al)" || bad "actionlint: mise.toml '$(mise_ver actionlint)' vs CI '$ci_al'"
 ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 [ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
   && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"

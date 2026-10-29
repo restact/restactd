@@ -28,6 +28,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -49,16 +52,15 @@ jobs:
             os: macos-14
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/rust-toolchain
         with:
           extra-target: ${{ matrix.target }}
 
-      # No save (restact#367): a release run's entry is scoped to its tag, so no later run can
-      # read it, but it still counts against the 10 GB repo cap and evicts main's CI entries.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: false
+      # No build cache: a tag run would restore a main-scope cache, and anything that could write one
+      # could then plant a target/ that ends up in the released binary. The build is cold on purpose.
 
       - name: Release version from the tag
         id: release
@@ -119,10 +121,10 @@ jobs:
 
       - name: Generate checksums.txt
         working-directory: dist
-        run: sha256sum *.tar.gz > checksums.txt
+        run: sha256sum -- *.tar.gz > checksums.txt
 
       - name: Attach release assets
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3  # zizmor: ignore[superfluous-actions] the release job's only publisher; replacing it with `gh release` is deferred (stackumi/restactd#727)
         with:
           files: |
             dist/*.tar.gz

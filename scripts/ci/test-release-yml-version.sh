@@ -58,4 +58,14 @@ else
 fi
 grep -q 'RESTACT_RELEASE_VERSION.*github\.sha' "$W" && bad "RESTACT_RELEASE_VERSION must not be derived from the sha"
 
+# checksums.txt must list bare file names: plugins/tools/update-restact-pins.sh matches the name exactly,
+# so a `./name` entry would read as a missing asset.
+sumline=$(grep -E '^\s*run:\s*sha256sum ' "$W" || true)
+case "$sumline" in
+  *"sha256sum -- *.tar.gz > checksums.txt"*) ok "checksums step writes bare names (sha256sum -- *.tar.gz)" ;;
+  *) bad "checksums step must be 'sha256sum -- *.tar.gz > checksums.txt' (no ./ prefix), found: $sumline" ;;
+esac
+# A tag build restores no cache, so a main-scope entry cannot reach the released binary.
+grep -qiE 'rust-cache|actions/cache' "$W" && bad "release.yml must not restore a cache (rust-cache / actions/cache)" || ok "release.yml restores no cache"
+
 exit "$fail"
