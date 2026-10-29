@@ -25,9 +25,9 @@ in the specification repository.
 
 ### Build from source
 
-restactd runs on Linux, which is where CI builds and tests it. restactd is not built or tested on
-macOS yet; only the `restact` client (with `restact mcp`) is built for Apple silicon at release. Windows is not
-supported.
+Supported platforms: Linux (x86-64 and arm64) and, for the `restact` client with `restact mcp`, macOS on Apple
+silicon. The server is built and tested on Linux only, so on a Mac it builds from source untested, and Intel Macs
+build everything from source. Windows is not supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
 first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
@@ -248,8 +248,6 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
 - The built-in site has a demo page at `/demos.html` when the server runs with
   `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` too (also set by `make docker-run`) and return 404 without it.
 
-There are no hosted demos yet.
-
 ## Embedding restactd
 
 restactd is also a Rust library. Your own server adds native verbs and routes with
@@ -302,4 +300,4 @@ Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details
 
 ## License
 
-*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*
+*No license has been chosen yet.*

@@ -13,10 +13,15 @@ it **same-origin**, so the live playground talks to the API with no CORS setup.
 ## View it
 
 ```sh
-RESTACT_BUILTIN_SITE=1 cargo run -p restactd   # serves the site + API on :8080 (off by default)
-open http://localhost:8080/                        # landing page → "Open the playground →"
+make run                                    # the site + API on :8080 (RESTACT_BUILTIN_SITE=1 RESTACT_EXAMPLES=1)
+open http://localhost:8080/                 # landing page → "Open the playground →"
 ```
 
+The site is off by default (`RESTACT_BUILTIN_SITE`). The playground panels and the docs page also call the
+example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` and return 404 without it. Run
+`make build-all` first for the JavaScript and Python tiers. `make docs-site-check` and
+`node --test site/play.test.mjs` are the site's checks.
+
 The host serves only a fixed list of pages and assets from `RESTACT_SITE_DIR` (default `site/`), so
-there is no path traversal. The in-repo doc links (`../spec`, `../openapi`, …) resolve when the site is browsed from
+there is no path traversal. The in-repo links (`../openapi`, `../examples`, …) resolve when the site is browsed from
 the repository (or via any static server rooted there).

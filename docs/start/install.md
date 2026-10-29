@@ -7,6 +7,8 @@ You can run restactd by building it from source or by building a Docker image fr
 
 ## Build from source
 
+Supported platforms: Linux (x86-64 and arm64) and, for the `restact` client with `restact mcp`, macOS on Apple silicon. The server is built and tested on Linux only. Intel Macs build from source, and Windows is not supported.
+
 You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and network access. The first build compiles Wasmtime and takes several minutes.
 
 ```sh
@@ -42,7 +44,7 @@ Without them the server still starts. It omits a language tier whose runner is m
 
 | You want | Run | Notes |
 |---|---|---|
-| Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to an exact version. |
+| Python verbs | `make build-py-runner` | Pure Rust; fetches `monty` from crates.io, pinned to `=1.1.0`. |
 | The Rust example verbs | `make build-examples` | Needs `cargo-component`. Builds the demo verb behind `demo:run`, which the host seeds only with `RESTACT_EXAMPLES=1`. |
 | Everything | `make build-all` | Host, example verbs and both runners. |
 | The browser playground | `make run` | Sets `RESTACT_EXAMPLES=1` and serves the built-in site at `http://127.0.0.1:8080/playground.html`. |
