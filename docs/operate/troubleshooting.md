@@ -33,7 +33,7 @@ A host bound beyond loopback must say which `Host` names it answers to. Set `RES
 fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 ```
 
-The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 10001: use a named volume, or `chown 10001 ./data` for a bind mount.
+The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 65532: use a named volume, or `chown 65532:65532 ./data` for a bind mount.
 
 ### The data directory is in use
 

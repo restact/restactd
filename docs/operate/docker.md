@@ -39,7 +39,7 @@ The image sets these variables, so it works without any:
 | `RESTACT_DATA_DIR` | `/data` | The [filesystem store](storage.md#filesystem) lives on the `/data` volume. |
 | `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. See below. |
 
-The container runs as uid 10001. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 10001, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
+The container runs as uid and gid 65532 on a distroless base with no shell. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 65532 (`sudo chown 65532:65532 ./data`), or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
 
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
@@ -70,6 +70,52 @@ List the public name your clients use and any in-network service name. `/healthz
 Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. The built-in website and playground are off by default; `make docker-run` turns them on with `RESTACT_BUILTIN_SITE=1` (plus `RESTACT_EXAMPLES=1` for the example content), which you should leave off in production. The image itself seeds no example content.
 
 `make docker-run` runs the image in the foreground on port `PORT` (default `127.0.0.1:8080`) with the volume `DATA_VOL`; `make docker-stop` removes the container.
+
+### Debug a running container
+
+The runtime image has no shell and no package manager, so `docker exec <container> sh` fails. The restactd commands still work, because the entrypoint binary is in the image:
+
+```sh
+docker exec <container> restactd token mint --sub alice --ttl 1h
+docker exec <container> restactd healthcheck --ready
+```
+
+`token mint` reads `RESTACT_JWT_SECRET` from the container's environment.
+
+To get a shell beside a running container, start a throwaway one that shares its process and network namespaces:
+
+```sh
+docker run --rm -it --pid=container:<container> --network=container:<container> \
+  busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e
+```
+
+For a shell inside the image itself, `make docker-build-debug` builds a local-only variant, `restactd:dev-debug` by default, on the distroless `debug-nonroot` base, which adds busybox. It is never published; use it on a workstation only:
+
+```sh
+docker run --rm -it --entrypoint sh restactd:dev-debug
+```
+
+### Extend the image
+
+To add files, such as a verb library or a certificate bundle, copy them in from another stage. There is no shell, so a `RUN` instruction (and `apt-get`) cannot run in the final stage:
+
+```dockerfile
+FROM scratch AS extra
+COPY ./my-files /my-files
+
+FROM restactd:dev
+COPY --from=extra --chown=65532:65532 /my-files /app/my-files
+```
+
+Do any package installs or file preparation in an earlier stage and `COPY` the result across.
+
+### Trust a private CA
+
+The image carries the public CA roots. For an OTLP collector (`OTEL_EXPORTER_OTLP_ENDPOINT`) behind a corporate CA, mount a PEM bundle and point `SSL_CERT_FILE` at it. The file replaces the trust roots rather than adding to them, so it must hold every CA the exporter needs:
+
+```sh
+docker run -d -v ./corp-ca.pem:/etc/ssl/corp-ca.pem:ro -e SSL_CERT_FILE=/etc/ssl/corp-ca.pem ... restactd:dev
+```
 
 ## A single-node deployment
 

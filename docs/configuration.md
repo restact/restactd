@@ -823,6 +823,6 @@ docker run -d -p 8080:8080 \
 ```
 
 > A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (uid 10001), or the container **refuses to boot** (an
+> (uid 65532), or the container **refuses to boot** (an
 > unwritable `RESTACT_DATA_DIR` is a fatal error, never a silent fallback to in-memory). A
 > **named volume** (`-v restact-data:/data`, as above) inherits the right ownership automatically.
