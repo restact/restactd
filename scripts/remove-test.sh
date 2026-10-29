@@ -16,8 +16,8 @@
 #   (6) a removal survives a host restart over the same data directory.
 #
 # Phase B, the verb tier (feature `object-remove`): the obj-remove-probe wasm verb drives
-# `object.remove` / `object.remove-at` over HTTP (verb_cells below). Phase C adds the JS and Python
-# runners' obj.remove / obj.removeAt cells.
+# `object.remove` / `object.remove-at` over HTTP (verb_cells below). Phase C: the JS and Python
+# runners' obj.remove / obj.removeAt (obj.remove_at) cells (runner_cells below).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,6 +30,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-remove.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 SECRET="remove-test-secret-$$-padding-to-32-bytes"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -59,7 +60,7 @@ start_host() {
     DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-remove.XXXXXX")"
   fi
   # ADR-0113: an authenticated host defaults to strict binding; these fixtures use absent objects, so pin implicit.
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -139,6 +140,49 @@ verb_cells() {
   code "[$p] removing the last data member keeps the object" 200 -H "$AH" "$B/v1/$o"
 }
 
+# The runner-tier cells: a script verb takes "rm NAME" / "rmat PATH NAME" as its input and calls
+# obj.remove / obj.removeAt (JS) or obj.remove / obj.remove_at (Python); a refusal is uncaught, so
+# the HTTP answer carries its code.
+JS_RM='function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }'
+PY_RM='def invoke(i):
+    w = i.split(" ")
+    if w[0] == "rm":
+        obj.remove(w[1])
+        return "ok"
+    obj.remove_at(w[1], w[2])
+    return "ok"'
+runner_cells() { # <label> <js|py>
+  local p="$1/$2" t="$2" lang runner src AH BH pol o other
+  if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; src="$JS_RM"; else lang=text/x-python; runner="$PY_RUNNER"; src="$PY_RM"; fi
+  if [ ! -f "$runner" ]; then
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$p] $runner missing but RESTACT_REQUIRE_JS/PY=1"
+    else echo "  (skip) [$p] $t runner not built"; fi
+    return
+  fi
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  pol='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  code "[$p] deploy the action $p/{id}:rm" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$p/%7Bid%7D:rm&kind=action&lang=$lang&exec=public&object=allow&$WALL"
+  code "[$p] deploy the function $p/{id}:fn" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$p/%7Bid%7D:fn&kind=function&lang=$lang&exec=public&object=allow&$WALL"
+  o="$p/o"; other="$p/other"
+  code "[$p] seed $o" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",\"once\":\"v\",$pol}" "$B/v1/$o"
+  code "[$p] seed $other" 204 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
+  code "[$p] seed $p/hidden (owner only)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
+  code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:rm/props"
+
+  body  "[$p] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/v1/$o:rm"
+  nbody "[$p] ...and a later GET shows it gone" '"a"' -H "$AH" "$B/v1/$o"
+  body  "[$p] ...b is untouched" '"b":"2"' -H "$AH" "$B/v1/$o"
+  body  "[$p] remove-at of a foreign object answers ok" 'ok' -H "$BH" -X POST -d "rmat $other x" "$B/v1/$o:rm"
+  nbody "[$p] ...x is gone from the other object" '"x"' -H "$AH" "$B/v1/$other"
+  body  "[$p] ...y is untouched" '"y":"2"' -H "$AH" "$B/v1/$other"
+  code  "[$p] a non-reader's remove-at is not-found" 404 -H "$BH" -X POST -d "rmat $p/hidden a" "$B/v1/$o:rm"
+  body  "[$p] ...nothing was removed from hidden" '"a":"1"' -H "$AH" "$B/v1/$p/hidden"
+  body  "[$p] a function verb is forbidden-side-effect" 'forbidden-side-effect' -H "$BH" -X GET "$B/v1/$o:fn?input=rm%20b"
+  body  "[$p] ...and b survived" '"b":"2"' -H "$AH" "$B/v1/$o"
+  body  "[$p] a set final property is property-final" 'property-final' -H "$BH" -X POST -d 'rm once' "$B/v1/$o:rm"
+  body  "[$p] ...and it is still set" '"once":"v"' -H "$AH" "$B/v1/$o"
+}
+
 # The data-plane cells. $1 is a label; paths are namespaced by it so the two backends do not collide.
 matrix() {
   local p="$1" o
@@ -212,6 +256,8 @@ matrix() {
   code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
 
   verb_cells "$p"
+  runner_cells "$p" js
+  runner_cells "$p" py
 }
 
 say "In-process backend"

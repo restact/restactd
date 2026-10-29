@@ -255,6 +255,15 @@ pub mod object {
     pub fn set(name: &str, value: &str) -> Result<(), Error> {
         raw::set(name, value)
     }
+    /// Remove a property of the bound object `this`; removing an unset property succeeds.
+    pub fn remove(name: &str) -> Result<(), Error> {
+        raw::remove(name)
+    }
+    /// Remove a property of ANOTHER object by path (same cross-object authority as `set_at`;
+    /// `not-found` when no object is stored at `path` or the caller may not read it).
+    pub fn remove_at(path: &str, name: &str) -> Result<(), Error> {
+        raw::remove_at(path, name)
+    }
     /// Read a property of ANOTHER object by path (ACL-gated against the caller).
     pub fn get_at(path: &str, name: &str) -> Option<String> {
         raw::get_at(path, name)

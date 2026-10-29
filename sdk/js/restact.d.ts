@@ -101,6 +101,10 @@ interface RestactObj {
   getBytesAt(path: string): RestactBinaryValue | undefined;
   /** Write a property of the bound object. Throws if the caller may not write it. */
   set(name: string, value: string): void;
+  /** Remove a property of the bound object. Removing an unset property succeeds. Throws if the caller may not remove it. */
+  remove(name: string): void;
+  /** Remove a property of another object. Throws not-found when no object is stored at `path`, or the caller may not read it. */
+  removeAt(path: string, name: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
   setAt(path: string, name: string, value: string): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */

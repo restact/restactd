@@ -764,6 +764,15 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
             Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         },
+        // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
+        "remove" if method_call => match object::remove(&as_str(a(0))) {
+            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        },
+        "remove_at" if method_call => match object::remove_at(&as_str(a(0)), &as_str(a(1))) {
+            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+        },
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
         "set_at" if method_call => {
             match object::set_at(&as_str(a(0)), &as_str(a(1)), &as_str(a(2))) {
@@ -1050,7 +1059,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())

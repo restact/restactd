@@ -429,6 +429,20 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
+    // obj.remove / obj.removeAt → the object-remove feature: remove a data property of the
+    // bound object / of another object (same authority and errors as set / setAt).
+    obj.set(
+        "remove",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object
     // write (gated as the caller) + object-graph introspection.
     obj.set(
