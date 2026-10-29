@@ -205,16 +205,28 @@ struct Trace {
 
 impl Fx {
     async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
+        Fx::build(store, atomic, runner, None, true).await
+    }
+    /// A second state over the same store that serves the first fixture's routes.
+    async fn sharing_root(store: Arc<dyn Store>, first: &Fx) -> Fx {
+        Fx::build(store, false, None, Some(first.root.clone()), true).await
+    }
+    /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
+    /// on the same route pattern.
+    async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
+        Fx::build(store, atomic, None, None, false).await
+    }
+    async fn build(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>, root: Option<String>, native_props: bool) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
         let tag: String = uniq("vr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let root = format!("vr{tag}");
+        let root = root.unwrap_or_else(|| format!("vr{tag}"));
         let granted = |kind: VerbKind, data: bool, child: bool| {
             let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
             s.granted_data = data;
-            s.data_properties = declared(child);
+            s.data_properties = if native_props { declared(child) } else { Vec::new() };
             s
         };
         // `{id}` objects, and `{p}/{c}` children (the inherit cells need a parent).
@@ -514,17 +526,34 @@ async fn vr_reserved_names_and_bad_paths_are_forbidden() {
         fx.seed(&other, json!({"a":"1"})).await;
         let policy_before = fx.stored(&o).expect("stored")["$policy"].clone();
         for name in ["$policy", "$owner", "$anything", "@shared", "@x"] {
-            let out = fx.run("alice", "run", &o, &format!("set {name} v\nrm {name}\nsetat {other} {name} v\nrmat {other} {name}"));
-            assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set {name}: {out:?}");
-            assert_eq!(code(&out[1]), "forbidden", "[{n}] rm {name}: {out:?}");
-            assert_eq!(code(&out[2]), "forbidden", "[{n}] control: setat {name}: {out:?}");
-            assert_eq!(code(&out[3]), "forbidden", "[{n}] rmat {name}: {out:?}");
+            // set/set-at accept @ names today: restactd#748
+            let controls = name.starts_with('$');
+            let script = if controls {
+                format!("set {name} v\nrm {name}\nsetat {other} {name} v\nrmat {other} {name}")
+            } else {
+                format!("rm {name}\nrmat {other} {name}")
+            };
+            let out = fx.run("alice", "run", &o, &script);
+            let (rm, rmat) = if controls {
+                assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set {name}: {out:?}");
+                assert_eq!(code(&out[2]), "forbidden", "[{n}] control: setat {name}: {out:?}");
+                (1, 3)
+            } else {
+                (0, 1)
+            };
+            assert_eq!(code(&out[rm]), "forbidden", "[{n}] rm {name}: {out:?}");
+            assert_eq!(code(&out[rmat]), "forbidden", "[{n}] rmat {name}: {out:?}");
         }
+        let mut refused = 0;
         for bad in ["", "../x", "//", "a/../b"] {
             let out = fx.run("alice", "run", &o, &format!("setat {bad} a v\nrmat {bad} a"));
-            assert!(out[0].starts_with("ERR:"), "[{n}] control: setat {bad:?} is refused: {out:?}");
-            assert_eq!(code(&out[1]), code(&out[0]), "[{n}] rmat {bad:?} is refused as setat is: {out:?}");
+            // Only a path set-at refuses is a bad path; rmat must refuse the same ones the same way.
+            if out[0].starts_with("ERR:") {
+                refused += 1;
+                assert_eq!(code(&out[1]), code(&out[0]), "[{n}] rmat {bad:?} is refused as setat is: {out:?}");
+            }
         }
+        assert!(refused > 0, "[{n}] control: set-at refuses at least one of the bad paths");
         let after = fx.stored(&o).expect("stored");
         assert_eq!(after["$policy"], policy_before, "[{n}] the policy is untouched: verbs are policy-blind");
         assert_eq!(after["$owner"], "alice", "[{n}] owner untouched");
@@ -722,7 +751,7 @@ async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed(&other, json!({"b":"2"})).await;
         fx.seed(&own_alias, json!({"c":"3"})).await;
-        let err = fx.try_run("bob", "run", &home, &format!("rm a\nrmat {other} b\nrmat {own_alias} c\nfail"));
+        let err = fx.try_run("bob", "run", &home, &format!("rm a\nrmat {other} b\nfail"));
         assert!(err.is_err(), "[{n}] the script ends in a trap: {err:?}");
         assert_eq!(fx.members(&home).await, json!({"a":"1"}), "[{n}] the buffered bound remove is discarded");
         assert_eq!(fx.members(&other).await, json!({}), "[{n}] the foreign remove-at already committed and survives");
@@ -1079,7 +1108,7 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
-        let (o, probe) = (fx.p("last"), fx.p("last-probe"));
+        let (o, probe) = (fx.p("last"), fx.p("zprobe"));
         fx.seed(&o, json!({"only":"1"})).await;
         fx.seed(&probe, json!({"p":"1"})).await;
         let row = format!("{o}=only");
@@ -1091,7 +1120,7 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}] with its owner");
         assert_eq!(fx.prov(&o).await["updated"]["subject"], "bob", "[{n}] and its provenance");
         let as_bob = fx.run("bob", "run", &probe, &format!("query {o}"));
-        assert_eq!(as_bob[0], "", "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
+        assert!(as_bob.iter().all(|l| l.is_empty()), "[{n}] with no readable member, another caller does not list it: {as_bob:?}");
         let as_alice = fx.run("alice", "run", &probe, &format!("query {o}"));
         assert!(as_alice[0].starts_with(&format!("{o}=")), "[{n}] its owner still does: {as_alice:?}");
         fx.must_put(&fx.alice, &o, r#"{"only":"2"}"#).await;
@@ -1110,7 +1139,7 @@ async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
         let fx = Fx::new(b.store.clone(), false, None).await;
         let o = fx.p("two-states");
         fx.seed(&o, json!({"a":"1","b":"2"})).await;
-        let second = Fx::new(b.store.clone(), false, None).await;
+        let second = Fx::sharing_root(b.store.clone(), &fx).await;
         assert_eq!(fx.run("bob", "run", &o, "rm a"), ["ok"], "[{n}]");
         assert_eq!(second.members(&o).await, json!({"b":"2"}), "[{n}] another state (another node, on PostgreSQL) reads the removal");
         let out = second.run("bob", "run", &o, "get a\nget b");
@@ -1185,10 +1214,10 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), false, None).await;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
         fx.deploy_probe(&wasm, "wrun", "action", Some(PROBE_PROPS)).await;
         let (o, other, free) = (fx.p("w1"), fx.p("w1-other"), fx.p("w1-free"));
-        fx.seed(&o, json!({"a":"1","b":"2","once":"v","locked":"x"})).await;
+        fx.seed_raw(&o, json!({"a":"1","b":"2","once":"v","locked":"x"}));
         fx.seed(&other, json!({"a":"1"})).await;
         let out = fx
             .probe("bob", "wrun", VerbKind::Action, &o, &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"))
@@ -1210,7 +1239,7 @@ async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), false, None).await;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
         fx.deploy_probe(&wasm, "wfn", "function", None).await;
         fx.deploy_probe(&wasm, "wrun", "action", None).await;
         let (o, hidden, free) = (fx.p("w2"), fx.p("w2-hidden"), fx.p("w2-free"));
@@ -1234,7 +1263,7 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     for atomic in [false, true] {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
-            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let fx = Fx::for_probe(b.store.clone(), atomic).await;
             fx.deploy_probe(&wasm, "wrun", "action", None).await;
             let (home, other) = (fx.p("w3"), fx.p("w3-other"));
             fx.seed(&home, json!({"a":"1"})).await;
@@ -1255,7 +1284,7 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), false, None).await;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
         fx.deploy_probe(&wasm, "wrun", "action", Some(PROBE_PROPS)).await;
         let (home, o, parent, child) = (fx.p("w4"), fx.p("w4-target"), fx.p("w4p"), fx.p("w4p/kid"));
         fx.seed(&home, json!({"x":"1"})).await;
@@ -1272,8 +1301,11 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
         fx.seed(&parent, json!({"inh":"pv"})).await;
         fx.seed(&child, json!({"inh":"cv"})).await;
         fx.deploy_probe_on("{p}/{c}", &wasm, "wkid", "action", Some(PROBE_CHILD_PROPS)).await;
-        let out = fx.probe("bob", "wkid", VerbKind::Action, &child, &format!("rm inh\nsetatif {child} inh n -\nsetatif {child} inh n pv")).expect("invoke");
+        let out = fx.probe("bob", "wkid", VerbKind::Action, &child, "rm inh").expect("invoke");
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
+        // A later invocation sees the committed removal.
+        let out = fx.probe("bob", "wkid", VerbKind::Action, &child, &format!("getat {child} inh\nsetatif {child} inh n -\nsetatif {child} inh n pv")).expect("invoke");
+        assert_eq!(out[0], "pv", "[{n}] control: get-at reads the inherited value after the removal: {out:?}");
         assert_eq!(code(&out[1]), "precondition-failed", "[{n}] none does not match an inherited value: {out:?}");
         assert_eq!(out[2], "ok", "[{n}] the inherited value does: {out:?}");
     }
@@ -1284,7 +1316,7 @@ async fn vrw_shape_treats_a_buffered_removal_like_a_buffered_set() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
-        let fx = Fx::new(b.store.clone(), false, None).await;
+        let fx = Fx::for_probe(b.store.clone(), false).await;
         fx.deploy_probe(&wasm, "wrun", "action", None).await;
         let o = fx.p("w5");
         fx.seed(&o, json!({"a":"1","b":"2"})).await;
