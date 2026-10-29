@@ -1,10 +1,10 @@
 package rest-act:plugin@0.1.0;
 
-// REST:ACT object-data access capability (ADR-0023).
+// REST:ACT object-data access capability.
 //
 // A verb reads and writes the declared data properties of the object it is
-// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
-// of the "world"/object-graph capability tier (concepts.md §6, ADR-0009),
+// bound to (`this`), ACL- and scope-aware. This is the first member
+// of the "world"/object-graph capability tier (concepts.md §6),
 // previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
 // specified.
 //
@@ -16,14 +16,14 @@ package rest-act:plugin@0.1.0;
 
 /// Object-graph data access: read/write the bound object's declared data
 /// properties. The host enforces per-property scope (`instance`/`shared`),
-/// write-once (`final`), and read/write ACLs (ADR-0020) against the
+/// write-once (`final`), and read/write ACLs against the
 /// runs-as-caller principal — a verb can never read or write what the caller
 /// could not.
 interface object {
     use types.{invocation-error};
 
     /// The path of the bound object `this` — the CONCRETE object the verb was
-    /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+    /// invoked on, never the route pattern it was deployed at (feature
     /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
     /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
     /// can address its own object with `get-at`/`set-at`/`query`/`publish`
@@ -67,7 +67,7 @@ interface object {
 
     /// Write a declared data property on ANOTHER object by path, ACL-gated
     /// against the runs-as-caller principal — the **cross-object write-policy
-    /// intersection** (ADR-0033): the write is permitted only if the CALLER could
+    /// intersection**: the write is permitted only if the CALLER could
     /// have written it via the data plane (`PUT /v1/<path>`), so a verb is never a
     /// confused deputy. Honors the target property's write ACL + `final`, the
     /// object-level `$policy.write` for undeclared properties, first-writer-owns,
@@ -82,7 +82,7 @@ interface object {
     /// (a creation refusal, else `not-found`), and nothing is written.
     set-at: func(path: string, name: string, value: string) -> result<_, invocation-error>;
 
-    /// Conditional write — a per-property compare-and-swap (ADR-0061, feature
+    /// Conditional write — a per-property compare-and-swap (feature
     /// `object-cas`). Write property `name` on the object at `path` to `value`
     /// ONLY IF its current committed value (exactly what `get-at` would return for
     /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
@@ -107,8 +107,8 @@ interface object {
     /// not read an existing target gets the answer the same call gets when nothing is
     /// stored at the target, including the outcome of its comparison.
     ///
-    /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
-    /// amendment, 2026-08-08): while an invocation executes at that level, this
+    /// REFUSED under the `atomic-invocation` consistency level: while an
+    /// invocation executes at that level, this
     /// call fails with `unsupported-consistency` and performs no compare and no
     /// write. A synchronous CAS commit cannot join a buffered frame — admitting
     /// it would durably commit a CAS *reference* mid-frame while its buffered
@@ -139,7 +139,7 @@ interface object {
         verbs: list<string>,
     }
 
-    /// Enumerate the shape of the bound object `this` (ADR-0033): readable
+    /// Enumerate the shape of the bound object `this`: readable
     /// properties + readable direct children + invokable verbs. Reflects the
     /// COMMITTED object state — a property written earlier in THIS invocation via
     /// `set` is not yet visible here (buffered writes merge only on success); use
@@ -150,7 +150,7 @@ interface object {
     /// runs-as-caller principal exactly as `shape` / `get-at` are.
     shape-at: func(path: string) -> object-shape;
 
-    /// Read the BINARY representation of the bound object `this` (ADR-0053): the
+    /// Read the BINARY representation of the bound object `this`: the
     /// `(content-type, bytes)` of its content-addressed `$blob`, or `none` when the
     /// object has no binary value or the caller may not read it (object-level read
     /// policy, same gate as `get`). Lets a verb transform stored media at read time
@@ -163,10 +163,10 @@ interface object {
     /// runs-as-caller principal exactly as `get-at` / `shape-at` are.
     get-bytes-at: func(path: string) -> option<tuple<string, list<u8>>>;
 
-    /// A keyset continuation cursor for `query` (ADR-0071). OPAQUE to the guest: a verb
+    /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
     /// threads the `cursor` it received back into the next `query` unmodified and never
     /// constructs or interprets one. The host seals the scan position with authenticated
-    /// encryption (ADR-0071, amended for restact#291): `order-value` carries the sealed
+    /// encryption: `order-value` carries the sealed
     /// token and `path` is always empty. The token is bound to the query (`prefix`,
     /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
     /// the host did not issue for that query and subject, or one whose `path` is not
@@ -203,7 +203,7 @@ interface object {
     }
 
     /// An ordered, prefix-scoped, ACL-filtered, CURSOR-PAGINATED object query
-    /// (ADR-0071, feature `verb-object-query`) — the read counterpart to `set-at-if`.
+    /// (feature `verb-object-query`) — the read counterpart to `set-at-if`.
     /// Reads a whole page of objects' readable property maps in ONE host crossing,
     /// instead of the O(rows x properties) `get-at` loop a collection view otherwise
     /// costs, and optionally pushes ordering and an equality filter down to the host.
@@ -227,7 +227,7 @@ interface object {
     ///
     /// Every row is filtered against the runs-as-caller principal by exactly the gate
     /// `get-at` applies (whole-object `$policy` read + per-property ACL, with the
-    /// inherited-policy resolution of ADR-0062) — the query is an ACCELERATOR, never a
+    /// inherited-policy resolution) — the query is an ACCELERATOR, never a
     /// widening of authority. Requires the `object` capability grant; a verb without it
     /// gets an empty page (deny-by-default, as `shape-at` does). It is a pure READ, so
     /// `function` verbs may call it.
@@ -241,7 +241,7 @@ interface object {
 
 /// The minimal `plugin` world plus object-data access. A leaf verb that acts on
 /// its object's data (no composition). Also carries the ambient `identity`
-/// import (ADR-0027) so a data verb can key on the caller.
+/// import so a data verb can key on the caller.
 world plugin-object {
     include plugin;
     import object;
@@ -249,8 +249,8 @@ world plugin-object {
 }
 
 /// Object-data access plus the gated `compose` capability — a verb that both
-/// acts on data and invokes other verbs. Also carries ambient `identity`
-/// (ADR-0027); this is the superset world the reference host binds.
+/// acts on data and invokes other verbs. Also carries ambient `identity`;
+/// this is the superset world the reference host binds.
 world plugin-object-compose {
     include plugin-compose;
     import object;
