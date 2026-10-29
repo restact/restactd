@@ -29,7 +29,7 @@ Concurrency 8, one verb at a time. Latency is measured by the client, from reque
 
 In process, a call costs well under a millisecond for every tier. The JavaScript verb is slower than the Python one in this test; both run inside a shared runner component, and the measurement does not say why. A verb that does real work, calls objects or composes other verbs costs more than this trivial one.
 
-Process isolation starts a worker process for every request, and the worker loads its components before it runs. That start-up likely dominates the figures above. Python is the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it.
+Process isolation starts a worker process for every request, and the worker loads its components before it runs. That start-up dominates the figures above. Python is likely the slowest because its runner component is the largest, 5.9 MB against 1 MB for JavaScript. This is the price of the isolation boundary; see [Storage and scaling](storage.md) for when to pay it.
 
 ### Cold start
 
@@ -41,11 +41,12 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 | Upload of new JavaScript or Python source | 6 ms | 6 ms |
 | First call after upload, in process (Rust / JavaScript / Python) | 0.6 / 1.0 / 0.7 ms | 0.7 / 1.1 / 0.7 ms |
 | First call after upload, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 31 / 188 / 767 ms |
-| Host start to `/healthz` answering, in process | 190 ms | 1,007 ms |
+| Host start to `/healthz` answering, in process | 56 ms | 880 ms |
+| Host start to `/healthz` answering, process isolation | 55 ms | 2.2 s |
 | First call of a stored verb after a restart, in process (Rust / JavaScript / Python) | 1.7 / 1.3 / 1.6 ms | 16 / 1.3 / 1.4 ms |
 | First call of a stored verb after a restart, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 36 / 203 / 732 ms |
 
-In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up from about 1.0 s to about 0.19 s, and under process isolation it saves each worker from compiling the runner: with the cache off, a JavaScript call takes about 190 ms and a Python call about 750 ms, on every request. With process isolation, leave the cache on.
+In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves each worker from compiling the runner: with the cache off, a JavaScript call takes about 190 ms and a Python call about 750 ms, on every request. With process isolation, leave the cache on.
 
 ### Memory
 
@@ -75,7 +76,7 @@ The arguments are the request count, the concurrency and the number of runs. The
 
 ## Sizing
 
-- **Memory, in process.** Start from the idle host, about 40 MB. The measured peaks at 8 concurrent calls were 59 MB (Rust), 54 MB (JavaScript) and 49 MB (Python), which is 10 to 17 MB above idle, or about 1.2 to 2 MB a call. At 64 calls the peaks were 67, 78 and 93 MB, about 0.4 to 0.8 MB for each call beyond the first. A workable rule for verbs like these is 40 MB plus 2 MB for each call you expect to run at once, then add whatever your own verbs allocate. The per-verb `mem_mb` limit is a ceiling for a single call, not a reservation: `RESTACT_MAX_VERB_MEMORY_MB` sizes address space, not resident memory. Set a container memory limit well above the figure you compute, since the peaks are sampled and short-lived.
+- **Memory, in process.** Start from the idle host, about 40 MB. The measured peaks at 8 concurrent calls were 59 MB (Rust), 54 MB (JavaScript) and 49 MB (Python), which is 10 to 17 MB above idle, or about 1.2 to 2 MB a call. At 64 calls the peaks were 67, 78 and 93 MB, about 0.4 to 0.8 MB for each call beyond the first. Per tier, a rule that covers the 8-call peaks is 40 MB plus 2 MB for each call you expect to run at once for compiled verbs (59 MB at 8), and 1.5 MB for JavaScript (54 MB) and Python (49 MB); add whatever your own verbs allocate. The per-verb `mem_mb` limit is a ceiling for a single call, not a reservation: `RESTACT_MAX_VERB_MEMORY_MB` sizes address space, not resident memory. Set a container memory limit well above the figure you compute, since the peaks are sampled and short-lived.
 - **Memory, process isolation.** Every concurrent call is a worker process of its own, on top of the host. A Python worker was seen at up to about 50 MB while it ran. That is an upper bound, because the pages a worker shares with the host are counted twice. Multiply by your concurrency and add the host before you set a memory limit; this page has no clean measurement of it.
 - **Concurrency.** `RESTACT_MAX_INFLIGHT` (default 256) caps requests in flight across the host. Raise it only after you have confirmed that memory and the request timeout hold at the new value.
 - **Process isolation, throughput.** In this test a call cost 16 ms (Rust), 26 ms (JavaScript) or 92 ms (Python) at the median, and the host served 490, 310 and 82 calls a second at concurrency 8. Size for the tier you use, not for a single figure. If you need more, run more hosts against a shared database rather than raising the in-flight cap; see [Storage and scaling](storage.md). `RESTACT_WORKER_TIMEOUT_MS` should stay well above the cold figures in the cold-start table.
@@ -86,6 +87,7 @@ The arguments are the request count, the concurrency and the number of runs. The
 
 - One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
 - The load generator shared the machine with the host. Latency under a separate client and a real network will be higher.
+- Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The rows with the cache off under process isolation were taken while the load rose to about 10, and a repeat of the cold-start set moved the process-isolation first-call figures by up to 25%. Treat them as approximate.
 - Other work was running on the machine, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
 - Memory under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. Measure it on your own deployment with your own verbs.
 - The PostgreSQL store, OpenTelemetry and authentication add cost that this page does not measure.

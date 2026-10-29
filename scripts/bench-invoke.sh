@@ -16,7 +16,8 @@
 #
 # Usage:  ./scripts/bench-invoke.sh [requests] [concurrency] [runs]   (defaults 20000 8 3)
 # Env:    BENCH_OUT=<file>   raw tab-separated results (default: a temp file, path printed)
-#         BENCH_WORKDIR=<dir> data dir, compile cache and scratch files (default: mktemp -d, which is
+#         BENCH_WORKDIR=<dir> data dir, compile cache and scratch files; <dir>/data is DELETED and
+#                            recreated for every fresh host (default: mktemp -d, which is
 #                            tmpfs on many systems; point it at a real disk to measure disk effects)
 #         BENCH_ONLY=lat|cold|mem   run one section only
 #         BENCH_SKIP_BUILD=1 use the existing target/release/restactd
@@ -34,6 +35,7 @@ N="${1:-20000}"
 C="${2:-8}"
 RUNS="${3:-3}"
 if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d)"; OWN_WORK=1; fi
+case "${BENCH_ONLY:-}" in ''|lat|cold|mem) ;; *) echo "BENCH_ONLY must be lat, cold or mem"; exit 2 ;; esac
 want() { [ -z "${BENCH_ONLY:-}" ] || [ "$BENCH_ONLY" = "$1" ]; }
 OUT="${BENCH_OUT:-$WORK/results.tsv}"
 RUST_WASM=examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm
@@ -50,7 +52,8 @@ fi
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_preflight
-B="localhost:$RESTACT_TEST_PORT"
+# 127.0.0.1, never "localhost": curl tries [::1] first, where another session's host could answer.
+B="127.0.0.1:$RESTACT_TEST_PORT"
 HOST=''
 CACHE="$WORK/cache"
 BODY="$WORK/body.txt"
@@ -68,27 +71,33 @@ load1() { cut -d' ' -f1 /proc/loadavg; }
 rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(load1)" >> "$OUT"; }
 
 # launch MODE CACHE_DIR: start a host on the shared data dir and wait until it answers, polling every
-# 10 ms. Then check that the process answering is ours: a host some other session left on the port
-# would otherwise be benchmarked, and our verbs deployed into it.
+# 10 ms. BOOT_US is the time from just before the exec to the first healthy answer (the curl that
+# sees it is included). Only after the clock stops does it check ownership: EVERY pid listening on
+# the port, on either address family, must be our host or its direct child. Otherwise a host some
+# other session left on the port would be benchmarked, and our verbs deployed into it.
 launch() {
   local mode="$1" cache="$2"
   local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
   [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
+  local t0 t1 up='' _ l n=0
+  t0="$(now_us)"
   env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &
   HOST=$!
-  local up='' _ l
   for _ in $(seq 1 3000); do
+    if curl -sf "$B/healthz" >/dev/null 2>&1; then t1="$(now_us)"; up=1; break; fi
     kill -0 "$HOST" 2>/dev/null || { echo "host exited during start (see $WORK/host.log)"; exit 2; }
-    curl -sf "$B/healthz" >/dev/null 2>&1 && { up=1; break; }
     sleep 0.01
   done
   [ -n "$up" ] || { echo "host did not start"; exit 2; }
+  BOOT_US=$((t1 - t0))
   for l in $(test_host_listeners "$RESTACT_TEST_PORT"); do
-    [ "$l" = "$HOST" ] && return 0
-    [ "$(ps -o ppid= -p "$l" 2>/dev/null | tr -d ' ')" = "$HOST" ] && return 0
+    n=$((n + 1))
+    if [ "$l" != "$HOST" ] && [ "$(ps -o ppid= -p "$l" 2>/dev/null | tr -d ' ')" != "$HOST" ]; then
+      echo "port $RESTACT_TEST_PORT has a listener (pid $l) that is not the host this script started; not benchmarking it"
+      exit 2
+    fi
   done
-  echo "port $RESTACT_TEST_PORT is answered by a process that is not the host this script started; not benchmarking it"
-  exit 2
+  [ "$n" -gt 0 ] || { echo "cannot see who listens on port $RESTACT_TEST_PORT; not benchmarking it"; exit 2; }
 }
 # start_host MODE CACHE_DIR  (MODE: inproc|process; CACHE_DIR may be "off"), on an empty data dir
 start_host() { rm -rf "$WORK/data"; mkdir -p "$WORK/data"; launch "$1" "$2"; }
@@ -112,8 +121,11 @@ deploy() {
             --data-binary "$PY_SRC$extra" "$B/v1/modules?verb=$verb&kind=action&lang=text/x-python" ;;
   esac
 }
-# now_us: wall-clock microseconds (bash 5 $EPOCHREALTIME; no process spawn in the timed region)
-now_us() { echo "${EPOCHREALTIME/./}"; }
+# now_us: wall-clock microseconds ($EPOCHREALTIME on bash 5, else date +%s%N, which forks)
+now_us() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then local t="$EPOCHREALTIME"; echo "${t/[.,]/}"
+  else date +%s%N | awk '{printf "%d\n", $1/1000}'; fi
+}
 # call_ms VERB: one POST, wall milliseconds
 call_ms() {
   curl -gs -o /dev/null -w '%{time_total}' -X POST -H 'Content-Type: application/octet-stream' \
@@ -188,11 +200,8 @@ $cm $r $mode $cache")"; e="$(now_us)"
     done
     # host restart: boot to healthy, then the first call of a stored verb
     for r in $(seq 1 "$RUNS"); do
-      stop_host
-      s="$(now_us)"
       restart_host "$mode" "$cdir"
-      e="$(now_us)"
-      rec cold "$mode/$cache" - "$r" restart_to_healthy_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", (b-a)/1000}')"
+      rec cold "$mode/$cache" - "$r" restart_to_healthy_ms "$(awk -v u="$BOOT_US" 'BEGIN{printf "%.1f", u/1000}')"
       for t in "${TIERS[@]}"; do
         rec cold "$mode/$cache" "$t" "$r" first_call_after_restart_ms "$(call_ms "cold:${t}1")"
       done
