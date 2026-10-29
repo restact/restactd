@@ -102,11 +102,12 @@ test('allow: the three quoted server messages pass on the troubleshooting page a
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
   for (const q of MSGS) assert.deepEqual(scanFile('llms-full.txt', q), [], 'llms-full.txt repeats the page text');
-  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'llms-small.txt leaves the page out');
+  for (const q of MSGS) assert.ok(scanFile('llms-small.txt', q).length > 0, 'a path outside `file` fails');
 });
 
-test('allow: each fixture text holds only id hits, and none is an embargoed record', () => {
-  for (const a of FIXTURE_ALLOW) {
+test('allow: each shipped and fixture text holds only id hits, and none is an embargoed record', () => {
+  const shipped = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
+  for (const a of [...shipped, ...FIXTURE_ALLOW]) {
     const raw = scan(a.text, EMBARGO);
     assert.ok(raw.length > 0 && raw.every((h) => /^ADR/i.test(h.match)), a.text);
     assert.deepEqual(scan(a.text, EMBARGO, [a], TROUBLE), [], a.text);
