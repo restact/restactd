@@ -148,7 +148,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       - uses: ./.github/actions/node-toolchain
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
@@ -341,7 +341,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       # scripts/oidc-test.sh serves a JWKS from a local node process; the version is mise.toml's.
       - uses: ./.github/actions/node-toolchain
       # cargo-component builds the wasm example guests and the JS runner.
@@ -592,7 +592,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       # The deploy tests upload text/javascript, so the JS runner TCB is required.
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31

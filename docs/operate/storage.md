@@ -217,7 +217,7 @@ docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshot
 docker start restactd
 ```
 
-On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 10001 (see [Run with Docker](docker.md#run-it)).
+On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 65532 (see [Run with Docker](docker.md#run-it)).
 
 A stopping host finishes a checkpoint that is already copying, with no cap, and starts no new interval checkpoint. If the grace period is shorter than the copy, the container is killed mid-copy: that snapshot is lost, the store is untouched, and the next boot removes the `.partial-*` directory. Size the grace period for your store: `docker stop -t <seconds>`, Compose `stop_grace_period`, or Kubernetes `terminationGracePeriodSeconds`.
 
