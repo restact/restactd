@@ -73,7 +73,7 @@ lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill
 
 ## Run with Docker
 
-The `Dockerfile` is a multi-stage build. The builder stage compiles the host, the example verbs and both runners. The runtime stage is `debian:bookworm-slim` with a non-root `restact` user, and it contains the binary, the built verbs and the runners. You need Docker, `git` and `make`.
+The `Dockerfile` is a multi-stage build. The builder stage compiles the host, the example verbs and both runners. The runtime stage is the distroless `cc-debian13` base, with no shell and no package manager, running as the non-root uid 65532. It contains the binary, the built verbs and the runners. You need Docker, `git` and `make`.
 
 ```sh
 git clone https://github.com/stackumi/restactd

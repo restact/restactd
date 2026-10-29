@@ -177,11 +177,11 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST:ACT object-data access capability (ADR-0023).
+        /// REST:ACT object-data access capability.
         ///
         /// A verb reads and writes the declared data properties of the object it is
-        /// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
-        /// of the "world"/object-graph capability tier (concepts.md §6, ADR-0009),
+        /// bound to (`this`), ACL- and scope-aware. This is the first member
+        /// of the "world"/object-graph capability tier (concepts.md §6),
         /// previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
         /// specified.
         ///
@@ -192,7 +192,7 @@ pub mod rest_act {
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
         /// properties. The host enforces per-property scope (`instance`/`shared`),
-        /// write-once (`final`), and read/write ACLs (ADR-0020) against the
+        /// write-once (`final`), and read/write ACLs against the
         /// runs-as-caller principal — a verb can never read or write what the caller
         /// could not.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
@@ -230,10 +230,10 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// A keyset continuation cursor for `query` (ADR-0071). OPAQUE to the guest: a verb
+            /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
             /// threads the `cursor` it received back into the next `query` unmodified and never
             /// constructs or interprets one. The host seals the scan position with authenticated
-            /// encryption (ADR-0071, amended for restact#291): `order-value` carries the sealed
+            /// encryption: `order-value` carries the sealed
             /// token and `path` is always empty. The token is bound to the query (`prefix`,
             /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
             /// the host did not issue for that query and subject, or one whose `path` is not
@@ -305,7 +305,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The path of the bound object `this` — the CONCRETE object the verb was
-            /// invoked on, never the route pattern it was deployed at (ADR-0080, feature
+            /// invoked on, never the route pattern it was deployed at (feature
             /// `object-self-path`). A verb deployed at `ws/{id}/pages/{id}:render` and
             /// invoked as `GET /v1/ws/w1/pages/p3:render` reads `ws/w1/pages/p3`, so it
             /// can address its own object with `get-at`/`set-at`/`query`/`publish`
@@ -610,7 +610,7 @@ pub mod rest_act {
             #[allow(unused_unsafe, clippy::all)]
             /// Write a declared data property on ANOTHER object by path, ACL-gated
             /// against the runs-as-caller principal — the **cross-object write-policy
-            /// intersection** (ADR-0033): the write is permitted only if the CALLER could
+            /// intersection**: the write is permitted only if the CALLER could
             /// have written it via the data plane (`PUT /v1/<path>`), so a verb is never a
             /// confused deputy. Honors the target property's write ACL + `final`, the
             /// object-level `$policy.write` for undeclared properties, first-writer-owns,
@@ -732,7 +732,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Conditional write — a per-property compare-and-swap (ADR-0061, feature
+            /// Conditional write — a per-property compare-and-swap (feature
             /// `object-cas`). Write property `name` on the object at `path` to `value`
             /// ONLY IF its current committed value (exactly what `get-at` would return for
             /// this runs-as-caller) equals `expected`; `expected = none` means "iff the
@@ -757,10 +757,10 @@ pub mod rest_act {
             /// not read an existing target gets the answer the same call gets when nothing is
             /// stored at the target, including the outcome of its comparison.
             ///
-            /// REFUSED under the `atomic-invocation` consistency level (ADR-0046's
-            /// amendment, 2026-08-08): while an invocation executes at that level, this
-            /// call fails with `unsupported-consistency` and performs no compare and no
-            /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+            /// REFUSED under the `atomic-invocation` consistency level: while an
+            /// invocation executes at that level, this call fails with
+            /// `unsupported-consistency` and performs no compare and no write. A
+            /// synchronous CAS commit cannot join a buffered frame — admitting
             /// it would durably commit a CAS *reference* mid-frame while its buffered
             /// *referent* waits for frame end, so a mere trap (no crash needed) could
             /// manufacture a durable dangling reference. The host also withdraws the
@@ -898,7 +898,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Enumerate the shape of the bound object `this` (ADR-0033): readable
+            /// Enumerate the shape of the bound object `this`: readable
             /// properties + readable direct children + invokable verbs. Reflects the
             /// COMMITTED object state — a property written earlier in THIS invocation via
             /// `set` is not yet visible here (buffered writes merge only on success); use
@@ -1156,7 +1156,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Read the BINARY representation of the bound object `this` (ADR-0053): the
+            /// Read the BINARY representation of the bound object `this`: the
             /// `(content-type, bytes)` of its content-addressed `$blob`, or `none` when the
             /// object has no binary value or the caller may not read it (object-level read
             /// policy, same gate as `get`). Lets a verb transform stored media at read time
@@ -1293,7 +1293,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// An ordered, prefix-scoped, ACL-filtered, CURSOR-PAGINATED object query
-            /// (ADR-0071, feature `verb-object-query`) — the read counterpart to `set-at-if`.
+            /// (feature `verb-object-query`) — the read counterpart to `set-at-if`.
             /// Reads a whole page of objects' readable property maps in ONE host crossing,
             /// instead of the O(rows x properties) `get-at` loop a collection view otherwise
             /// costs, and optionally pushes ordering and an equality filter down to the host.
@@ -1317,7 +1317,7 @@ pub mod rest_act {
             ///
             /// Every row is filtered against the runs-as-caller principal by exactly the gate
             /// `get-at` applies (whole-object `$policy` read + per-property ACL, with the
-            /// inherited-policy resolution of ADR-0062) — the query is an ACCELERATOR, never a
+            /// inherited-policy resolution) — the query is an ACCELERATOR, never a
             /// widening of authority. Requires the `object` capability grant; a verb without it
             /// gets an empty page (deny-by-default, as `shape-at` does). It is a pure READ, so
             /// `function` verbs may call it.
@@ -1586,16 +1586,16 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST:ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability.
         ///
-        /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
-        /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
-        /// token claims. This is the same identity the host already evaluates for
-        /// execute-authorization and per-property ACLs — a verb can now READ it (for
-        /// audit logging, per-user data keying, personalization), never WIDEN it.
+        /// A read-only view of the authenticated caller (the runs-as-caller principal):
+        /// subject, anonymity, roles, scopes, and scalar token claims. This is the same
+        /// identity the host already evaluates for execute-authorization and
+        /// per-property ACLs — a verb can now READ it (for audit logging, per-user data
+        /// keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
-        /// like `object` (ADR-0023): the existing `host`/`compose`/`types` interfaces and
+        /// like `object`: the existing `host`/`compose`/`types` interfaces and
         /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
@@ -1688,7 +1688,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The caller's granted roles (ADR-0020 `role:` matcher), or empty.
+            /// The caller's granted roles (the `role:` policy matcher), or empty.
             pub fn roles() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -1746,7 +1746,7 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's granted scopes (the OAuth-style `scope` claim, split on
-            /// whitespace; ADR-0020 `scope:` matcher), or empty.
+            /// whitespace; the `scope:` policy matcher), or empty.
             pub fn scopes() -> _rt::Vec<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -1804,8 +1804,8 @@ pub mod rest_act {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// The caller's group memberships (the `groups` claim or the trusted
-            /// forwarded-groups header; ADR-0032 `group:` matcher), or empty. Added
-            /// additively, after the interface's first five functions (ADR-0033 precedent); advertised as the
+            /// forwarded-groups header; the `group:` policy matcher), or empty. Added
+            /// additively, after the interface's first five functions; advertised as the
             /// `caller-groups` feature so clients can probe before depending on it.
             pub fn groups() -> _rt::Vec<_rt::String> {
                 unsafe {
@@ -1921,7 +1921,7 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The frame originator (ADR-0084): the subject on whose behalf this whole
+            /// The frame originator: the subject on whose behalf this whole
             /// invocation TREE runs — the principal against which the outermost
             /// authority-switched frame's execute policy was checked (`runs-as-owner`,
             /// or the synthesized registrant for a server-initiated tree), threaded
@@ -1987,17 +1987,16 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The delegation actor (ADR-0109 D11): the identifier of the actor whose
-            /// grant bounds this frame, or none when no delegation bounds it.
-            /// Host-asserted, never derived from request input. Threaded through
-            /// composition, authority-switched frames, hooks fired by a delegated
-            /// write, firings of registrations made under delegation, and
-            /// asynchronous operations started under one; and present in any frame of
-            /// code installed under a delegation, whoever triggered it. None under the
-            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
-            /// actor's subject, or `client:<random>`): never the delegating subject.
-            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
-            /// feature.
+            /// The delegation actor: the identifier of the actor whose grant bounds
+            /// this frame, or none when no delegation bounds it. Host-asserted, never
+            /// derived from request input. Threaded through composition,
+            /// authority-switched frames, hooks fired by a delegated write, firings of
+            /// registrations made under delegation, and asynchronous operations started
+            /// under one; and present in any frame of code installed under a
+            /// delegation, whoever triggered it. None under the actor's own bearer
+            /// elsewhere. Discloses the actor id only (a principal actor's subject, or
+            /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
+            /// grant. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

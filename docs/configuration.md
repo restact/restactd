@@ -822,7 +822,8 @@ docker run -d -p 8080:8080 \
   restactd:dev
 ```
 
-> A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (uid 10001), or the container **refuses to boot** (an
+> A **bind-mounted** data dir (`-v ./data:/data`), or a named volume that already holds files owned by
+> another uid, must be writable by the image's non-root user (uid 65532), or the container **refuses to boot** (an
 > unwritable `RESTACT_DATA_DIR` is a fatal error, never a silent fallback to in-memory). A
-> **named volume** (`-v restact-data:/data`, as above) inherits the right ownership automatically.
+> fresh, empty **named volume** (`-v restact-data:/data`, as above) gets the right ownership automatically.
+> Fix the others as in [Run with Docker](operate/docker.md#run-it).
