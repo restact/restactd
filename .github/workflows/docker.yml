@@ -174,13 +174,16 @@ jobs:
             esac
           done
 
-      # The pushed default image honours the same runtime contract as the build-only one.
+      # Both pushed images honour the same runtime contract as the build-only ones; the boot smoke runs on the default image.
       - name: Image structure and boot smoke (pushed image)
         if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          img="${REGISTRY}/${IMAGE_NAME}:${TAG#v}"
-          docker pull "$img"
-          bash scripts/ci/image-structure.sh "$img"
+          base="${REGISTRY}/${IMAGE_NAME}:${TAG#v}"
+          for img in "$base" "$base-pg"; do
+            docker pull "$img"
+            bash scripts/ci/image-structure.sh "$img"
+          done
+          img="$base"
           bash scripts/ci/image-boot-smoke.sh "$img"
