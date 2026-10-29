@@ -2193,6 +2193,10 @@ pub struct FsStore {
     /// observed by exact count rather than by timing.
     #[cfg(test)]
     index_parses: std::sync::atomic::AtomicUsize,
+    /// Test fault flag: when set, the `objects.json` WRITE in `index_add_locked` fails (the
+    /// read is unaffected), so a test can reach "state file landed, index write failed".
+    #[cfg(test)]
+    fail_index_write: std::sync::atomic::AtomicBool,
 }
 
 // ---- ADR-0077 companion lever: the `objects.json` re-parse-per-call cache --------
@@ -2434,6 +2438,8 @@ impl FsStore {
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             index_parses: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_index_write: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2573,6 +2579,10 @@ impl FsStore {
             if idx.insert(object_path.to_string()) {
                 // A BTreeSet serializes in sorted order — no explicit sort needed.
                 let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+                #[cfg(test)]
+                if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(io::Error::other("injected index write failure"));
+                }
                 write_atomic(&self.objects_path, &json)?;
             }
             // The read cache must not outlive this write (ADR-0077 amendment 2).
@@ -6532,9 +6542,8 @@ mod objcount_tests {
         let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
         let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
         s.put_attrs("oc12/a1", &owned("alice")).unwrap();
-        // The index can no longer be replaced: a directory sits where the file was.
-        std::fs::remove_file(tmp.path().join("objects.json")).unwrap();
-        std::fs::create_dir(tmp.path().join("objects.json")).unwrap();
+        // The index READ succeeds but the index WRITE fails (test fault flag).
+        s.fail_index_write.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(s.put_attrs("oc12/a2", &owned("alice")).is_err(), "the index write fails");
         let stored = ["oc12/a1", "oc12/a2"].iter().filter(|p| !s.get_attrs(p).unwrap().is_empty()).count() as u64;
         assert_eq!(stored, 2, "the state file landed before the index write failed");
@@ -6543,6 +6552,26 @@ mod objcount_tests {
         assert!(s.put_attrs_batch(&[("oc12/a3".to_string(), owned("alice"))]).is_err());
         let stored = ["oc12/a1", "oc12/a2", "oc12/a3"].iter().filter(|p| !s.get_attrs(p).unwrap().is_empty()).count() as u64;
         assert_eq!(s.owner_object_count("alice").unwrap(), stored);
+    }
+
+    /// Ruling A: a damaged index refuses a write of a NEW path before anything is written: no
+    /// state file, no count change, through `put_attrs` and `put_attrs_batch`.
+    #[test]
+    fn objcount_damaged_index_refuses_a_new_path_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        s.put_attrs("oc13/a1", &owned("alice")).unwrap();
+        assert_eq!(s.owner_object_count("alice").unwrap(), 1);
+        let garbage: &[u8] = b"{ not json";
+        std::fs::write(tmp.path().join("objects.json"), garbage).unwrap();
+        assert!(s.put_attrs("oc13/a2", &owned("alice")).is_err(), "the put is refused");
+        assert!(s.get_attrs("oc13/a2").unwrap().is_empty(), "no state file landed for the refused path");
+        assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the refused put left the owner count alone");
+        assert!(s.put_attrs_batch(&[("oc13/a3".to_string(), owned("alice"))]).is_err(), "the batch is refused");
+        assert!(s.get_attrs("oc13/a3").unwrap().is_empty(), "no state file landed for the refused batch path");
+        assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the refused batch left the owner count alone");
+        assert_eq!(std::fs::read(tmp.path().join("objects.json")).unwrap(), garbage);
     }
 
     // ---- S7: the Fs recount ----

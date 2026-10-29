@@ -19843,13 +19843,110 @@ async fn put_with_a_corrupt_object_index_is_a_server_error_and_loses_no_object()
     let garbage: &[u8] = b"{ this is not json";
     std::fs::write(&index, garbage).unwrap();
     let s = put_json_as(&st, "/v1/idx/c", &alice, br#"{"k":"v"}"#).await;
-    assert!(s.is_server_error(), "a write that needs the damaged index must be a 5xx, got {s}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a write that needs the damaged index must be a 503");
     assert_eq!(std::fs::read(&index).unwrap(), garbage, "the damaged index must not be rewritten");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/idx/d")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"k":"v"}"#.to_vec()))
+        .unwrap();
+    let (s, _, body) = send(&st, req).await;
+    let body = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("\"restact_code\":\"unavailable\""), "problem code: {body}");
+    assert!(body.contains("objects.json"), "the detail names the damaged file: {body}");
     for p in ["/v1/idx/a", "/v1/idx/b"] {
         let (s, b) = get_as(&st, p, &alice).await;
         assert_eq!(s, StatusCode::OK, "{p} must still read: {b}");
     }
 }
+
+/// A host over a FRESH FsStore handle on `dir` (its index cache is cold, as after a restart),
+/// seeded earlier through another handle.
+fn idx_state_over(dir: &std::path::Path, js: bool) -> Option<Arc<AppState>> {
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(dir).unwrap());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+    if js {
+        if !artifact(JS_RUNNER).exists() {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+            return None;
+        }
+        crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    }
+    Some(st)
+}
+
+/// Seed `idx/a` and `idx/b` (and, when `verb`, a public `qidx:q` verb that runs `obj.query`).
+async fn idx_seed(dir: &std::path::Path, verb: bool) -> bool {
+    let Some(st) = idx_state_over(dir, verb) else { return false };
+    let alice = tok("alice");
+    for p in ["/v1/idx/a", "/v1/idx/b"] {
+        let s = put_json_as(&st, p, &alice, br#"{"k":"v"}"#).await;
+        assert!(s.is_success(), "seed {p}: {s}");
+    }
+    if verb {
+        let (d, b) = c1_deploy(&st, &alice, "qidx:q", "action", r#"function invoke(i){ return JSON.stringify(obj.query({prefix:"idx/", limit:10})); }"#).await;
+        assert_eq!(d, StatusCode::CREATED, "{b}");
+        let (s, b) = post_as(&st, "/v1/qidx:q", &alice, b"{}").await;
+        assert!(s == StatusCode::OK && b.contains("idx/a") && b.contains("idx/b"), "control: the undamaged query lists both: {s} {b}");
+    }
+    true
+}
+
+/// C1. The listing over a damaged `objects.json` is a 503 `unavailable`, never `200` with an
+/// empty page (an empty first page with no token is indistinguishable from an empty collection).
+#[tokio::test]
+async fn listing_over_a_damaged_object_index_is_503_unavailable_not_an_empty_page() {
+    let data = tempfile::tempdir().unwrap();
+    assert!(idx_seed(data.path(), false).await);
+    let st = idx_state_over(data.path(), false).unwrap(); // fresh handle: cold cache
+    let alice = tok("alice");
+    let index = data.path().join("objects.json");
+    let garbage: &[u8] = b"{ this is not json";
+    std::fs::write(&index, garbage).unwrap();
+    for uri in ["/v1", "/v1?prefix=idx/", "/v1?prefix=idx%2F&pageSize=1"] {
+        let (s, b) = get_as(&st, uri, &alice).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "GET {uri} over a damaged index: {b}");
+        assert!(b.contains("\"restact_code\":\"unavailable\""), "GET {uri}: {b}");
+        assert!(!b.contains("\"objects\":[]"), "GET {uri} must not answer an empty page: {b}");
+    }
+    assert_eq!(std::fs::read(&index).unwrap(), garbage, "reads never rewrite the damaged index");
+}
+
+/// C1, verb tier. `obj.query` on the same damaged store surfaces an error to the guest, never an
+/// empty page.
+#[tokio::test]
+async fn verb_object_query_over_a_damaged_object_index_errors_instead_of_returning_an_empty_page() {
+    let data = tempfile::tempdir().unwrap();
+    if !idx_seed(data.path(), true).await {
+        return;
+    }
+    let st = idx_state_over(data.path(), true).unwrap();
+    let alice = tok("alice");
+    std::fs::write(data.path().join("objects.json"), b"{ this is not json").unwrap();
+    let (s, b) = post_as(&st, "/v1/qidx:q", &alice, b"{}").await;
+    assert!(!s.is_success(), "obj.query over a damaged index must fail, got {s}: {b}");
+    assert!(!b.contains("\"objects\":[]"), "obj.query must not return an empty page: {b}");
+}
+
+/// Ruling A, HTTP leg. A PUT refused for a damaged index wrote nothing: the path is 404 afterwards.
+#[tokio::test]
+async fn put_refused_for_a_damaged_object_index_leaves_no_object_behind() {
+    let data = tempfile::tempdir().unwrap();
+    assert!(idx_seed(data.path(), false).await);
+    let st = idx_state_over(data.path(), false).unwrap();
+    let alice = tok("alice");
+    // Warm nothing: the PUT must read the index itself.
+    std::fs::write(data.path().join("objects.json"), b"{ this is not json").unwrap();
+    let s = put_json_as(&st, "/v1/idx/new", &alice, br#"{"k":"v"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "the PUT is refused");
+    let (s, b) = get_as(&st, "/v1/idx/new", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the refused PUT must not have written the object: {b}");
+}
+
 
 /// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
 /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
@@ -19898,6 +19995,270 @@ fn r279_routes(store: &Arc<dyn crate::store::Store>) -> Vec<String> {
     v
 }
 
+const R279_ACL: &[u8] =
+    br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
+
+/// RV3-B. A deployer who keeps using ITS `{x}` spelling across restarts keeps
+/// props, the declared property ACL, and the newest code.
+/// Red at a4ec65d: after a restart the record is re-keyed to `{id}` but props /
+/// policy / redeploy still look up the raw `{x}` key (props 404, the policy PUT
+/// writes a fresh ACL-less record so bob reads `sec`, V2's record is dropped).
+#[tokio::test]
+async fn wildcard_name_spelling_keeps_props_policy_and_code_across_restarts() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        let (alice, bob) = (tok("alice"), tok("bob"));
+        {
+            let st = rv3_state(store.clone(), imp);
+            let (d, b) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V1"; }"#).await;
+            assert_eq!(d, StatusCode::CREATED, "{tag}: setup deploy: {b}");
+            assert_eq!(put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await, StatusCode::NO_CONTENT, "{tag}: setup props");
+            assert!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"SECRET1"}"#).await.is_success(), "{tag}: setup write");
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            assert!(!bb.contains("SECRET1"), "{tag}: before any restart bob must not read sec: {bb}");
+        }
+        {
+            let st = rv3_state(store.clone(), imp); // restart 1
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb.contains("SECRET1") {
+                fails.push(format!("{tag}: bob reads sec right after restart: {bb}"));
+            }
+            let p = put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await;
+            if p != StatusCode::NO_CONTENT {
+                fails.push(format!("{tag}: PUT {{x}} props after restart -> {p}"));
+            }
+            let (hs, _) = get_as(&st, "/v1/vault/%7Bx%7D:go/history", &alice).await;
+            if hs != StatusCode::OK {
+                fails.push(format!("{tag}: GET {{x}} history after restart -> {hs}"));
+            }
+            let pol = put_json_as(&st, "/v1/vault/%7Bx%7D:go/policy", &alice, br#"{"execute":["public"]}"#).await;
+            if pol != StatusCode::NO_CONTENT {
+                fails.push(format!("{tag}: PUT {{x}} policy after restart -> {pol}"));
+            }
+            let (_, bb2) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb2.contains("SECRET1") {
+                fails.push(format!("{tag}: the policy PUT dropped the declared property ACL; bob reads sec: {bb2}"));
+            }
+            let (d2, b2) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V2"; }"#).await;
+            if d2 != StatusCode::CREATED {
+                fails.push(format!("{tag}: redeploy V2 at {{x}} -> {d2} {b2}"));
+            }
+            let (_, live) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if !live.contains("V2") {
+                fails.push(format!("{tag}: V2 not live after redeploy: {live}"));
+            }
+        }
+        {
+            let st = rv3_state(store.clone(), imp); // restart 2
+            let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if !(s == StatusCode::OK && b.contains("V2")) {
+                fails.push(format!("{tag}: after the next restart V2 must answer: {s} {b} (store {:?})", r279_routes(&store)));
+            }
+            let (_, code) = get_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
+            if !code.contains("V2") {
+                fails.push(format!("{tag}: V2's record is gone from the store: {code} (store {:?})", r279_routes(&store)));
+            }
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb.contains("SECRET1") {
+                fails.push(format!("{tag}: bob reads sec after the second restart: {bb}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "a wildcard-name spelling must keep working across restarts:\n{}", fails.join("\n"));
+}
+
+/// RV3-C. Redeploying under a different wildcard name is a replacement of the
+/// same route (docs/http-api.md: `{x}` = `{id}`), so the NEW code answers after
+/// a restart, whichever spelling was deployed last.
+/// Red at a4ec65d for `{id}`->`{x}` and `{x}`->`{y}` (the old record wins).
+#[tokio::test]
+async fn redeploy_under_other_wildcard_name_serves_new_code_after_restart() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let seqs: [(&str, &str); 3] = [("vault/{id}:go", "vault/{x}:go"), ("vault/{x}:go", "vault/{id}:go"), ("vault/{x}:go", "vault/{y}:go")];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        for (first, second) in seqs {
+            let ctx = format!("{} '{first}' then '{second}'", if fs { "fs" } else { "mem" });
+            let (store, g) = rv3_store(fs);
+            let alice = tok("alice");
+            {
+                let st = rv3_state(store.clone(), imp);
+                let (d1, _) = c1_deploy(&st, &alice, first, "function", r#"function invoke(i){ return "V1-OLD"; }"#).await;
+                let (d2, _) = c1_deploy(&st, &alice, second, "function", r#"function invoke(i){ return "V2-NEW"; }"#).await;
+                assert_eq!((d1, d2), (StatusCode::CREATED, StatusCode::CREATED), "{ctx}: setup deploys");
+                let (_, live) = get_as(&st, "/v1/vault/1:go", &alice).await;
+                assert!(live.contains("V2-NEW"), "{ctx}: live before restart: {live}");
+            }
+            let rstore: Arc<dyn crate::store::Store> = if fs {
+                Arc::new(crate::store::FsStore::open(g.as_ref().unwrap().path()).unwrap())
+            } else {
+                store.clone()
+            };
+            let st2 = rv3_state(rstore.clone(), imp); // restart
+            let (s, after) = get_as(&st2, "/v1/vault/1:go", &alice).await;
+            if !(s == StatusCode::OK && after.contains("V2-NEW")) {
+                fails.push(format!("{ctx}: after restart: {s} {after} (store {:?})", r279_routes(&rstore)));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "the newest redeploy must answer after a restart:\n{}", fails.join("\n"));
+}
+
+/// RV3-D. Building an isolation worker's executor (a fresh store handle over the same dir,
+/// opened BEFORE a parent deploy) must not write the store: every file under the data dir is
+/// byte-identical across the construction. `new()` is the Worker-role constructor; the real
+/// subprocess path is covered by the `RESTACT_ISOLATION=process` legs of the black-box suites.
+#[tokio::test]
+async fn isolation_worker_construction_does_not_write_the_store() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable");
+        return;
+    }
+    fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(base: &std::path::Path, d: &std::path::Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n == "locks") {
+                        continue;
+                    }
+                    walk(base, &p, out);
+                } else {
+                    out.insert(p.strip_prefix(base).unwrap().display().to_string(), std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = Default::default();
+        walk(dir, dir, &mut out);
+        out
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let (store, g) = rv3_store(true);
+    let dir = g.as_ref().unwrap().path().to_path_buf();
+    let alice = tok("alice");
+    {
+        let st = rv3_state(store.clone(), imp);
+        let (d1, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+        assert_eq!(d1, StatusCode::CREATED);
+        let (d2, _) = c1_deploy(&st, &alice, "a/b:go", "function", r#"function invoke(i){ return "AB"; }"#).await;
+        assert_eq!(d2, StatusCode::CREATED);
+        let wstore: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap()); // worker opens
+        let (d3, _) = c1_deploy(&st, &alice, "other:go", "function", r#"function invoke(i){ return "OTHER"; }"#).await; // parent deploys
+        assert_eq!(d3, StatusCode::CREATED);
+        let before = snapshot(&dir);
+        assert!(before.keys().any(|k| k.starts_with("deployments")), "setup: deployments on disk: {:?}", before.keys());
+        let _w = WasmtimeExecutor::new(wstore).expect("worker executor"); // worker builds
+        assert_eq!(snapshot(&dir), before, "building a worker executor must not change any store file");
+    }
+    let fresh: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap());
+    let st2 = rv3_state(fresh, imp); // restart
+    let (s, b) = get_as(&st2, "/v1/other:go", &alice).await;
+    assert!(s == StatusCode::OK && b.contains("OTHER"), "the parent's concurrent deploy survives a restart: {s} {b}");
+}
+
+/// RV3-F (off-root half). `{x}` deployed over HTTP, deleted through `{id}`: the verb stays gone
+/// after a restart.
+#[tokio::test]
+async fn delete_through_the_canonical_wildcard_name_removes_the_verb_across_restart() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        let alice = tok("alice");
+        {
+            let st = rv3_state(store.clone(), imp);
+            let (d, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+            assert_eq!(d, StatusCode::CREATED);
+            let x = delete_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
+            assert_eq!(x, StatusCode::NO_CONTENT, "{tag}: DELETE through {{id}}");
+            assert!(r279_routes(&store).is_empty(), "{tag}: nothing left in the store: {:?}", r279_routes(&store));
+        }
+        let st = rv3_state(store.clone(), imp); // restart
+        let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
+        assert!(s != StatusCode::OK && !b.contains("WILD"), "{tag}: the deleted verb is back after restart: {s} {b}");
+    }
+}
+
+/// RV3-G (green pin). Routes deployed over HTTP: canonicalisation never over-collapses: genuinely
+/// different routes keep answering at the same concrete paths, a DELETE removes
+/// only its own route, and a second boot changes nothing.
+#[tokio::test]
+async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let cases: [(&str, &str, &str); 6] = [
+        ("a/x:go", "LIT-X", "/v1/a/x:go"),
+        ("a/{x}:go", "WILD", "/v1/a/7:go"),
+        ("t/a{b}:v", "LIT-ABRACE", "/v1/t/a%7Bb%7D:v"),
+        ("t/{q}:v", "T-WILD", "/v1/t/9:v"),
+        ("a/{x}/b:go", "AXB", "/v1/a/1/b:go"),
+        ("a/{y}/c:go", "AYC", "/v1/a/1/c:go"),
+    ];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        let alice = tok("alice");
+        {
+            let st = rv3_state(store.clone(), imp);
+            for (r, s, _) in cases {
+                let (d, b) = c1_deploy(&st, &alice, r, "function", &format!(r#"function invoke(i){{ return "{s}"; }}"#)).await;
+                assert_eq!(d, StatusCode::CREATED, "{tag}: deploy '{r}': {b}");
+            }
+        }
+        let st = rv3_state(store.clone(), imp); // boot 1
+        let boot1 = r279_routes(&store);
+        for (r, s, u) in cases {
+            let (st_, b) = get_as(&st, u, &alice).await;
+            if !(st_ == StatusCode::OK && b.contains(s)) {
+                fails.push(format!("{tag}: '{r}' must answer {s} at {u}: {st_} {b}"));
+            }
+        }
+        let x = delete_as(&st, "/v1/a/%7Bid%7D:go/code", &alice).await;
+        if x != StatusCode::NO_CONTENT {
+            fails.push(format!("{tag}: DELETE a/{{id}}:go -> {x}"));
+        }
+        drop(st);
+        let st = rv3_state(store.clone(), imp); // boot 2
+        let boot2 = r279_routes(&store);
+        if boot2.len() + 1 != boot1.len() {
+            fails.push(format!("{tag}: the delete must remove exactly one record: {boot1:?} -> {boot2:?}"));
+        }
+        for (r, s, u) in cases {
+            let (st_, b) = get_as(&st, u, &alice).await;
+            let gone = r == "a/{x}:go";
+            let ok = if gone { !(st_ == StatusCode::OK && b.contains(s)) } else { st_ == StatusCode::OK && b.contains(s) };
+            if !ok {
+                fails.push(format!("{tag}: after delete+restart '{r}' at {u}: {st_} {b} (gone expected: {gone})"));
+            }
+        }
+        drop(st);
+        let _st3 = rv3_state(store.clone(), imp); // boot 3: idempotent
+        if r279_routes(&store) != boot2 {
+            fails.push(format!("{tag}: a further boot changed the store: {boot2:?} -> {:?}", r279_routes(&store)));
+        }
+    }
+    assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
+}
+
 // A data dir holding the pre-canonical deployment key layout refuses to boot.
 // The server executor never re-keys, merges or drops stored rows: it names what
 // it found and leaves the store as it was.
@@ -19939,6 +20300,12 @@ fn server_boot_refuses_a_stored_noncanonical_route_and_leaves_the_store_untouche
             store.put_deployment(&r5_raw_row("ok/{id}:fine", 1)).unwrap();
             store.put_deployment(&r5_raw_row(raw, 2)).unwrap();
             let before = r279_routes(&store);
+            let rows_json = |s: &Arc<dyn crate::store::Store>| {
+                let mut v: Vec<String> = s.deployments().unwrap().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+                v.sort();
+                v
+            };
+            let rows_before = rows_json(&store);
             let err = match r5_server_exec(store.clone()) {
                 Ok(_) => panic!("{tag}: a stored non-canonical route '{raw}' must refuse to boot, but the server executor was built"),
                 Err(e) => format!("{e:#}"),
@@ -19946,6 +20313,11 @@ fn server_boot_refuses_a_stored_noncanonical_route_and_leaves_the_store_untouche
             assert!(err.contains("refusing to boot"), "{tag}/{raw}: message must say it refuses to boot: {err}");
             assert!(err.contains(raw), "{tag}/{raw}: message must name the stored route: {err}");
             assert_eq!(r279_routes(&store), before, "{tag}/{raw}: the refused boot must not write the store");
+            // From disk too: a fresh Fs handle sees every deployment row exactly as seeded.
+            if let Some(g) = &_guard {
+                let reopened: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(g.path()).unwrap());
+                assert_eq!(rows_json(&reopened), rows_before, "{tag}/{raw}: a deployment row changed on disk");
+            }
         }
     }
 }
