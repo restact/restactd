@@ -101,14 +101,42 @@ impl OpenBaoSecretsBackend {
     }
 
     fn data_url(&self, key: &str) -> io::Result<String> {
-        self.dial_url(format!("{}/v1/{}/data/{}", self.base_url, self.mount, key))
+        self.key_url("data", key)
     }
 
     fn metadata_url(&self, key: &str) -> io::Result<String> {
-        self.dial_url(format!("{}/v1/{}/metadata/{}", self.base_url, self.mount, key))
+        self.key_url("metadata", key)
     }
 
-    /// The `url::Url` serialization of a request URL: the string ureq 3 dials, so
+    /// The request URL for `key` under `kind` (`data` / `metadata`). The URL is
+    /// built from the parsed origin with each path segment pushed individually,
+    /// so every reserved character in a key (`#`, `?`, `%`, space) is
+    /// percent-encoded and no segment is reinterpreted by URL parsing. A key
+    /// with an empty, `.` or `..` segment is refused outright: a URL parser or
+    /// the backend could resolve it to a different path.
+    fn key_url(&self, kind: &str, key: &str) -> io::Result<String> {
+        let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if key.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return Err(invalid("openbao: the secret key has an empty or relative path segment"));
+        }
+        let mut url = url::Url::parse(&self.base_url).map_err(|_| invalid("openbao: the request URL is not valid"))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| invalid("openbao: the request URL is not valid"))?;
+            segs.clear().push("v1");
+            for seg in self.mount.split('/').filter(|s| !s.is_empty()) {
+                segs.push(seg);
+            }
+            segs.push(kind);
+            for seg in key.split('/') {
+                segs.push(seg);
+            }
+        }
+        Ok(url.into())
+    }
+
+    /// The `url::Url` serialization of a fixed request URL: the string ureq 3 dials, so
     /// path encoding matches what ureq 2 (which used `url::Url`) put on the wire.
     fn dial_url(&self, raw: String) -> io::Result<String> {
         url::Url::parse(&raw)
@@ -864,6 +892,57 @@ mod tests {
             let s = unix_to_rfc3339(unix);
             assert_eq!(parse_rfc3339_to_unix(&s).unwrap(), unix, "round trip for {unix} via {s}");
         }
+    }
+
+    // --- Request-URL construction: every key segment is percent-encoded and
+    // none is reinterpreted by URL parsing. -----------------------------------
+
+    fn url_backend() -> OpenBaoSecretsBackend {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        OpenBaoSecretsBackend::open("http://127.0.0.1:8200/secret", &token_path).unwrap()
+    }
+
+    #[test]
+    fn key_urls_for_a_plain_key_are_unchanged() {
+        let b = url_backend();
+        assert_eq!(b.data_url("ws/w1/secrets/github").unwrap(), "http://127.0.0.1:8200/v1/secret/data/ws/w1/secrets/github");
+        assert_eq!(b.metadata_url("ws/w1/secrets/github").unwrap(), "http://127.0.0.1:8200/v1/secret/metadata/ws/w1/secrets/github");
+    }
+
+    #[test]
+    fn key_urls_encode_reserved_characters_per_segment() {
+        let b = url_backend();
+        let cases = [
+            ("ws/w1/secrets/x#z", "ws/w1/secrets/x%23z"),
+            ("ws/w1/secrets/x?version=1", "ws/w1/secrets/x%3Fversion=1"),
+            ("ws/w1/secrets/%2e%2e", "ws/w1/secrets/%252e%252e"),
+            ("ws/w1/secrets/%78", "ws/w1/secrets/%2578"),
+            ("ws/w1/secrets/a b", "ws/w1/secrets/a%20b"),
+        ];
+        for (key, enc) in cases {
+            assert_eq!(b.data_url(key).unwrap(), format!("http://127.0.0.1:8200/v1/secret/data/{enc}"), "{key}");
+            assert_eq!(b.metadata_url(key).unwrap(), format!("http://127.0.0.1:8200/v1/secret/metadata/{enc}"), "{key}");
+        }
+    }
+
+    #[test]
+    fn key_urls_refuse_empty_dot_and_dotdot_segments() {
+        let b = url_backend();
+        for key in ["ws/../secrets/x", "a/b/../../../../sys/mounts", "ws/./x", "ws//x", "/ws/x", "ws/x/", ".", "..", ""] {
+            let e = b.data_url(key).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{key}");
+            assert!(!e.to_string().contains("sys/mounts"), "{key}");
+            assert!(b.metadata_url(key).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn key_urls_keep_a_nested_mount_as_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        let b = OpenBaoSecretsBackend::open("http://127.0.0.1:8200/team/kv", &token_path).unwrap();
+        assert_eq!(b.data_url("a/b").unwrap(), "http://127.0.0.1:8200/v1/team/kv/data/a/b");
     }
 
     fn mock_backend() -> OpenBaoSecretsBackend {
