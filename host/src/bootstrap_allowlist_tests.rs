@@ -13,8 +13,8 @@ const ALLOWED: [&str; 8] =
 fn paths_over(docs: &std::path::Path, render: &std::path::Path) -> BootPaths {
     let mut p = BootPaths::from_env();
     p.examples = true;
-    p.docs_dir = docs.to_string_lossy().into_owned();
-    p.render_wasm = render.to_string_lossy().into_owned();
+    p.docs_dir = Some(docs.to_string_lossy().into_owned());
+    p.render_wasm = Some(render.to_string_lossy().into_owned());
     p
 }
 
