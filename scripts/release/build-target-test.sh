@@ -60,7 +60,7 @@ S
 bt() { # bt DIR ARGS... : runs the scratch build-target.sh; sets OUT ERR RC and the stub log
   local d="$1"; shift
   : > "$TMP/log"
-  OUT="$(cd "$d" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" RUNNERS_DIR="${RUNNERS_DIR-$d/runners}" FIXTURES_DIR="${FIXTURES_DIR-$d/fixtures}" OUT_DIR_UNUSED= OUT="$d/dist" scripts/release/build-target.sh "$@" 2>"$TMP/err")"; RC=$?
+  _o="$(cd "$d" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" RUNNERS_DIR="${RUNNERS_DIR-$d/runners}" FIXTURES_DIR="${FIXTURES_DIR-$d/fixtures}" OUT="$d/dist" scripts/release/build-target.sh "$@" 2>"$TMP/err")"; RC=$?
   ERR="$(cat "$TMP/err")"
 }
 
@@ -96,10 +96,10 @@ tar -tzf "$S2/dist/restactd-v$V-$HOST.tar.gz" | grep -q 'share/restactd/runners/
 
 # SKIP_SMOKE, a failing smoke, and a *-dev version.
 S3="$TMP/s3"; setup "$S3"
-: > "$TMP/log"; OUT="$(cd "$S3" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" RUNNERS_DIR="$S3/runners" FIXTURES_DIR="$S3/fixtures" OUT="$S3/dist" SKIP_SMOKE=1 scripts/release/build-target.sh "$HOST" "$V" 2>&1)"; RC=$?
+: > "$TMP/log"; _o="$(cd "$S3" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" RUNNERS_DIR="$S3/runners" FIXTURES_DIR="$S3/fixtures" OUT="$S3/dist" SKIP_SMOKE=1 scripts/release/build-target.sh "$HOST" "$V" 2>&1)"; RC=$?
 if [ "$RC" -eq 0 ] && ! grep -q '^smoke.sh' "$TMP/log"; then ok "SKIP_SMOKE=1 skips the smoke"; else bad "SKIP_SMOKE=1 skips the smoke" "rc=$RC"; fi
 S4="$TMP/s4"; setup "$S4"
-: > "$TMP/log"; OUT="$(cd "$S4" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" SMOKE_RC=1 RUNNERS_DIR="$S4/runners" FIXTURES_DIR="$S4/fixtures" OUT="$S4/dist" scripts/release/build-target.sh "$HOST" "$V" 2>&1)"; RC=$?
+: > "$TMP/log"; _o="$(cd "$S4" && PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" SMOKE_RC=1 RUNNERS_DIR="$S4/runners" FIXTURES_DIR="$S4/fixtures" OUT="$S4/dist" scripts/release/build-target.sh "$HOST" "$V" 2>&1)"; RC=$?
 [ "$RC" -ne 0 ] && ok "a failing smoke fails the script" || bad "a failing smoke fails the script"
 S5="$TMP/s5"; setup "$S5"
 bt "$S5" "$HOST" 0.0.0-dev
