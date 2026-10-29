@@ -168,6 +168,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 - [ ] `RESTACT_JWT_SECRET` (or OIDC / trusted-header) set — auth on.
 - [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy strips client copies. Prefer OIDC.
+- [ ] A filtering proxy that inspects request bodies reads them as restactd does: a data-plane write body carries a media type (`415` otherwise), JSON escapes are decoded, repeated member names get `400` (see `docs/operate/production.md`, "Running behind a filtering proxy").
 - [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.
 - [ ] `RESTACT_OBJECT_BINDING` at its authenticated-host default `strict` (or `auto-create`) wherever more than one principal deploys
