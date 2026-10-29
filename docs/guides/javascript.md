@@ -65,7 +65,7 @@ A verb is a function or an action. A function has no side effects, is called wit
    {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
    ```
 
-What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log LogLevel::Info] greeting Ada`.
+What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log info] greeting Ada`.
 
 ## Return structured data
 
@@ -270,7 +270,7 @@ Every invocation runs under per-request limits, which discovery reports under `d
 - A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.
 - Wall-clock overruns are `408`; memory overruns at the sandbox level are `507`.
 
-Source is parsed on every invocation, so keep hot scripts small. The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
+Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)). The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
 
 ## Editor completion and type checks
 
