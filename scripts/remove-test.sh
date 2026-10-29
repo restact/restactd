@@ -124,7 +124,9 @@ matrix() {
     code "[$p] removing an unset final property is a no-op" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/v1/$o"
     code "[$p] ...and it can still be set once" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":"first"}' "$B/v1/$o"
   else
-    echo "  (skip) final/ACL cells: js-runner not built"
+    # RESTACT_REQUIRE_JS=1 (CI) turns a missing runner into a failure, not a skip.
+    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then bad "[$p] JS runner missing ($JS_RUNNER) but RESTACT_REQUIRE_JS=1: build it with scripts/build-js-runner.sh"
+    else echo "  (skip) final/ACL cells: js-runner not built"; fi
   fi
 
   o="$p/pol"

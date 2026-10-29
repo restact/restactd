@@ -26691,6 +26691,29 @@ async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
     let _ = uri;
 }
 
+/// An ownerless legacy slot (attributes, no `$owner`) sent `$policy: null` is answered as `PUT {}`
+/// there: the owner-only birth policy lands, and the slot is hidden from an editor.
+#[tokio::test]
+async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy() {
+    let mut results = Vec::new();
+    for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
+        let (st, backend, alice, bob, store) = rv2_state(false).await;
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("notes".to_string(), "legacy".to_string());
+        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+        assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "control: planted ownerless");
+        let uri = format!("/v1/{MOUNT_PATH}");
+        let s = put_json_as(&st, &uri, &alice, body).await;
+        let after = store.get_attrs(MOUNT_PATH).unwrap();
+        let bob_read = get_as(&st, &uri, &bob).await.0;
+        assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "[{i}] no value was written to the backend");
+        results.push((s, after.contains_key("$policy"), after.get("$owner").cloned(), bob_read));
+    }
+    assert_eq!(results[0], results[1], "`$policy: null` is answered as `PUT {{}}` on an ownerless slot: {results:?}");
+    assert!(results[1].1 || results[1].0 != StatusCode::NO_CONTENT, "a success must leave the birth policy in place: {results:?}");
+    assert_ne!(results[1].3, StatusCode::OK, "an editor cannot read the slot afterwards: {results:?}");
+}
+
 /// `value` and `version` keep their rules beside a `null`.
 #[tokio::test]
 async fn pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored() {

@@ -465,6 +465,112 @@ async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
     }
 }
 
+/// A non-reader's `$policy: null` on an owner-only object is answered 404 (the A3 free-path
+/// answer) and changes nothing.
+#[tokio::test]
+async fn pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, false, None).await;
+        let o = fx.p("hidden-pol");
+        fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v","$policy":{OWNER_ONLY}}}"#)).await;
+        assert_eq!(fx.get(Some(&fx.bob), &o).await.status, StatusCode::NOT_FOUND, "[{n}] control: bob cannot read it");
+        for body in [r#"{"$policy":null}"#, r#"{"k":"x","$policy":null}"#] {
+            let r = fx.put(&fx.bob, &o, body).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {body}: {}", r.body);
+        }
+        assert_eq!(fx.members(&o).await, json!({"k":"v"}), "[{n}] unchanged");
+        assert!(fx.stored(&o).expect("stored").contains_key("$policy"), "[{n}] the policy stands");
+        assert_eq!(fx.get(Some(&fx.bob), &o).await.status, StatusCode::NOT_FOUND, "[{n}] still hidden from bob");
+    }
+}
+
+/// Authority is decided before the removal: bob may write the governed descendant, so a plain
+/// write lands, but the same write carrying `$policy: null` needs the anchor owner.
+#[tokio::test]
+async fn pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, false, None).await;
+        let t2 = fx.p("t2");
+        fx.must_put(&fx.alice, &t2, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#).await;
+        let d = format!("{t2}/d");
+        fx.must_put(&fx.bob, &d, r#"{"k":"v"}"#).await;
+        assert!(!fx.stored(&d).expect("stored").contains_key("$policy"), "[{n}] control: d has no policy of its own");
+        let rm = fx.put(&fx.bob, &d, r#"{"k":"v2","$policy":null}"#).await;
+        assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
+        assert_eq!(fx.members(&d).await, json!({"k":"v"}), "[{n}] the refused PUT wrote nothing");
+        let ok = fx.put(&fx.bob, &d, r#"{"k":"v2"}"#).await;
+        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] the same write without the null: {}", ok.body);
+        assert_eq!(fx.members(&d).await, json!({"k":"v2"}), "[{n}]");
+    }
+}
+
+/// At a free path a removal is authorized exactly as a write of that member: a declared write
+/// ACL that refuses the set refuses the removal, and an empty PUT is unaffected.
+#[tokio::test]
+async fn pn_a_declared_write_acl_refuses_a_removal_at_a_free_path() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
+        fx.declare(r#"[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}}]"#).await;
+        let (a, c, d) = (fx.p("free-a"), fx.p("free-b"), fx.p("free-c"));
+        let set = fx.put(&fx.bob, &a, r#"{"locked":"z"}"#).await;
+        assert_eq!(set.status, StatusCode::FORBIDDEN, "[{n}] control: the declared ACL refuses a set at a free path: {}", set.body);
+        let rm = fx.put(&fx.bob, &c, r#"{"locked":null}"#).await;
+        assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
+        assert_eq!(fx.get(Some(&fx.alice), &c).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
+        let empty = fx.put(&fx.bob, &d, "{}").await;
+        assert_eq!(empty.status, StatusCode::NO_CONTENT, "[{n}] control: an empty PUT creates: {}", empty.body);
+    }
+}
+
+/// On a governed-creation host a top-level marked anchor has no ancestor anchor, so removing
+/// its policy leaves nothing to govern it: refused. Rewriting it is fine.
+#[tokio::test]
+async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), true, true, None).await;
+        let top = fx.root.clone();
+        fx.must_put(&fx.alice, &top, r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+        let rm = fx.put(&fx.alice, &top, r#"{"$policy":null}"#).await;
+        assert_eq!(rm.status, StatusCode::FORBIDDEN, "[{n}] {}", rm.body);
+        assert!(fx.stored(&top).expect("stored").contains_key("$policy"), "[{n}] the anchor policy stands");
+        let rw = fx.put(&fx.alice, &top, r#"{"$policy":{}}"#).await;
+        assert_eq!(rw.status, StatusCode::NO_CONTENT, "[{n}] control: the owner may rewrite it: {}", rw.body);
+    }
+}
+
+/// The ADR's motivating case: removing an `inherit` property through the data plane makes the
+/// object fall back to the ancestor's value, and to the declared default where there is none.
+#[tokio::test]
+async fn pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::new(b.store.clone(), false, false, Some(&runner)).await;
+        let q = format!("verb={}:decl&kind=action&exec=public&lang=text/javascript&wall_ms=30000", fx.root);
+        let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("text/javascript"), r#"function invoke(i){ return "ok"; }"#).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.body);
+        let r = fx.put(&fx.alice, &format!("{}:decl/props", fx.root), r#"[{"name":"theme","inherit":true,"default":"D"}]"#).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] declare: {}", r.body);
+        fx.must_put(&fx.alice, &fx.root, r#"{"theme":"blue"}"#).await;
+        let c = fx.p("c1");
+        fx.must_put(&fx.alice, &c, r#"{"theme":"red","other":"x"}"#).await;
+        assert_eq!(fx.members(&c).await["theme"], "red", "[{n}] control: the local value wins");
+        assert_eq!(fx.put(&fx.alice, &c, r#"{"theme":null}"#).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        let m = fx.members(&c).await;
+        assert_eq!(m["theme"], "blue", "[{n}] falls back to the ancestor's value: {m}");
+        assert_eq!(m["other"], "x", "[{n}] {m}");
+        assert!(!fx.stored(&c).expect("stored").contains_key("theme"), "[{n}] no local value stored");
+        // With the ancestor's own value gone too, the declared default applies.
+        assert_eq!(fx.put(&fx.alice, &fx.root, r#"{"theme":null}"#).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(fx.members(&c).await["theme"], "D", "[{n}] falls back to the default");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // $policy (D4)
 // ---------------------------------------------------------------------------------------------
@@ -681,10 +787,10 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
 // Persistence
 // ---------------------------------------------------------------------------------------------
 
-/// A removal on one store handle is what another host state over the same store reads (the
-/// cross-node case on PostgreSQL).
+/// A removal through one host state is what a second host state sharing the same store handle
+/// reads. (One store Arc, so this does not exercise two nodes.)
 #[tokio::test]
-async fn pn_a_removal_is_seen_by_a_second_state_over_the_same_store() {
+async fn pn_a_removal_is_seen_by_a_second_state_sharing_one_store() {
     for b in backends() {
         let n = b.name;
         let a = Fx::new(b.store.clone(), false, false, None).await;
