@@ -26648,3 +26648,47 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
         }
     }
 }
+
+/// No guest ever holds a secrets-mount slot's value (ADR-0087 D4/R1): an uploaded accessor deployed
+/// at the slot pattern, or at an ancestor of it, must never receive a `{"value":..}` write aimed at a
+/// slot. Either the deploy is refused, or the write is served by the mediated path (or refused) and
+/// the accessor does not run. The accessor here is the echo example, so an accessor that ran would
+/// return the caller's body verbatim.
+#[tokio::test]
+async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    // (deployed route, HTTP method that resolves to it)
+    let cases = [
+        ("ws/{ws}/secrets/{name}:update", "PUT"),
+        ("ws/{ws}/secrets/{name}:update", "PATCH"),
+        ("ws/{ws}/secrets/{name}:set", "PATCH"),
+        ("ws/{ws}/secrets:update", "PUT"),
+        ("ws/{ws}:update", "PUT"),
+        ("ws/{ws}:update", "PATCH"),
+        ("ws/{ws}:set", "PATCH"),
+    ];
+    let body = serde_json::json!({"value": SENTINEL}).to_string();
+    for (route, method) in cases {
+        let (st, _backend) = secrets_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
+        if ds != StatusCode::CREATED {
+            // Refusing the deploy is an acceptable defence; it must be a client refusal, not a crash.
+            assert!(ds.is_client_error(), "[{route} {method}] deploy status {ds}: {dbody}");
+            continue;
+        }
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/v1/{MOUNT_PATH}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone().into_bytes()))
+            .unwrap();
+        let (s, _h, resp) = send(&st, req).await;
+        let out = String::from_utf8_lossy(&resp);
+        assert!(
+            !out.contains(SENTINEL),
+            "[{route} {method}] the accessor received the slot value and echoed it ({s}): {out}"
+        );
+    }
+}
