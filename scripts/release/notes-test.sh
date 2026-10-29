@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Tests for scripts/release/notes.sh (restact#485 T10; design release.md 7.4, the 2026-10-29 cut).
+#
+# Contract pinned here:
+#   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
+#            [--repo OWNER/REPO]                                 (default stackumi/restactd)
+#   Writes the GitHub Release body (Markdown) to stdout. The CHANGELOG is the one in the tree the
+#   script lives in (<root>/CHANGELOG.md): the `## [X.Y.Z]` section for a final tag, the
+#   `## [Unreleased]` section for a candidate. FILE is the runners' SHA256SUMS (`sha256sum` format).
+#   Failure: exit 1, `notes: <reason>` on stderr, nothing on stdout; usage: exit 2.
+# Out of the 0.1.0 cut, so absent here: an install.sh line (T9, 0.1.1) and the comparison with the
+# previous release's runner hashes.
+set -u
+export LC_ALL=C
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/release/lib-fixture.sh
+. "$HERE/lib-fixture.sh"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/notes-test.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0; fail=0
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '     %s\n' "$2"; }
+
+if [ ! -x "$HERE/notes.sh" ]; then
+  bad "scripts/release/notes.sh exists and is executable"
+  printf '\n%d passed, %d failed\n' "$pass" "$fail"; exit 1
+fi
+
+JS=6c1e0f4a9b3d2c58e7a1f0b94d6c3e2a5b8f7d1c0e9a4b3c2d5f6e7a8b9c0d1e
+PY=a90b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+SLIM=sha256:1111111111111111111111111111111111111111111111111111111111111111
+FULL=sha256:2222222222222222222222222222222222222222222222222222222222222222
+printf '%s  js_runner.wasm\n%s  py_runner.wasm\n' "$JS" "$PY" > "$TMP/SHA256SUMS"
+
+notes() { # notes REPO ARGS... -> OUT ERR RC
+  local d="$1"; shift
+  OUT="$( cd "$d" && ./scripts/release/notes.sh "$@" 2>"$TMP/err" )"; RC=$?
+  ERR="$(cat "$TMP/err")"
+}
+has()   { printf '%s' "$OUT" | grep -qF -- "$1"; }
+hasre() { printf '%s' "$OUT" | grep -qiE -- "$1"; }
+want()  { # want DESC TOKEN : the notes contain the literal TOKEN
+  if has "$2"; then ok "$1"; else bad "$1" "missing: $2 (rc=$RC stderr=[$ERR])"; fi
+}
+wantnot() { # wantnot DESC TOKEN
+  if [ "$RC" -eq 0 ] && ! has "$2"; then ok "$1"; else bad "$1" "rc=$RC, or the notes contain: $2"; fi
+}
+
+# ---- a final release: everything the design says the body carries ----------------------------------
+R="$(fx_repo "$TMP" final 0.1.0 upgrading)"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+[ "$RC" -eq 0 ] && ok "a final tag with all inputs exits 0" || bad "a final tag with all inputs exits 0" "rc=$RC stderr=[$ERR]"
+want    "the [0.1.0] CHANGELOG entry is carried" "FIXTURE-ENTRY-ADDED-IN-010"
+want    "the Upgrading subsection is carried" "FIXTURE-UPGRADE-NOTE"
+wantnot "an older release's entries are not carried" "FIXTURE-ENTRY-OLD-009"
+for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+  want "the downloads name restactd-v0.1.0-$t.tar.gz"          "restactd-v0.1.0-$t.tar.gz"
+  want "the downloads name restactd-full-v0.1.0-$t.tar.gz"     "restactd-full-v0.1.0-$t.tar.gz"
+  want "the downloads name restact-v0.1.0-$t.tar.gz"           "restact-v0.1.0-$t.tar.gz"
+  want "the downloads name restact-conformance-v0.1.0-$t.tar.gz" "restact-conformance-v0.1.0-$t.tar.gz"
+done
+want  "the downloads name the runners tarball" "restactd-runners-v0.1.0.tar.gz"
+want  "the downloads name checksums.txt" "checksums.txt"
+hasre 'postgres' && ok "the notes say which flavour carries PostgreSQL" || bad "the notes never say which flavour carries PostgreSQL"
+want  "the verification line: sha256sum -c" "sha256sum -c"
+want  "the verification line: gh attestation verify" "gh attestation verify"
+want  "the file verification names the repository" "stackumi/restactd"
+want  "the slim image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0"
+want  "the full image is pullable by version" "ghcr.io/stackumi/restactd:0.1.0-full"
+want  "the image verification uses the oci reference" "oci://ghcr.io/stackumi/restactd:0.1.0"
+want  "the full runner hash of the JavaScript runner is printed whole" "$JS"
+want  "the full runner hash of the Python runner is printed whole" "$PY"
+want  "the slim image digest is printed" "$SLIM"
+want  "the full image digest is printed" "$FULL"
+want  "the unsigned-macOS note carries the xattr line" "xattr -d com.apple.quarantine"
+hasre 'unsigned|not signed|notariz' && ok "the notes say the macOS binaries are unsigned" || bad "the notes never say the macOS binaries are unsigned"
+wantnot "no install.sh line before it ships (0.1.1)" "install.sh"
+# Floating tags: a final release is also reachable as 0.1 and latest; the notes may say so, but a
+# release candidate never may (next block).
+
+# ---- a candidate: its own CHANGELOG source and its own tags ----------------------------------------
+R="$(fx_repo "$TMP" rc 0.1.0-rc.1 rc)"
+notes "$R" --tag v0.1.0-rc.1 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+[ "$RC" -eq 0 ] && ok "a candidate tag exits 0" || bad "a candidate tag exits 0" "rc=$RC stderr=[$ERR]"
+want    "a candidate's notes come from [Unreleased]" "FIXTURE-ENTRY-UNRELEASED"
+want    "the candidate assets carry the candidate version" "restactd-v0.1.0-rc.1-x86_64-unknown-linux-gnu.tar.gz"
+want    "the candidate slim image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1"
+want    "the candidate full image tag" "ghcr.io/stackumi/restactd:0.1.0-rc.1-full"
+# A candidate publishes no floating tag, so the notes must not point a reader at one.
+wantnot "a candidate never advertises :latest" "restactd:latest"
+wantnot "a candidate never advertises :0.1" "restactd:0.1 "
+wantnot "a candidate never advertises :full" "restactd:full"
+hasre 'pre-?release|candidate|release candidate' && ok "a candidate's notes say it is a prerelease" || bad "a candidate's notes never say it is a prerelease"
+
+# ---- repo override --------------------------------------------------------------------------------
+R="$(fx_repo "$TMP" repo 0.1.0 final)"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL" --repo example/fork
+want    "--repo changes the repository in the verification lines" "example/fork"
+
+# ---- inputs it must refuse ------------------------------------------------------------------------
+refused() { # refused DESC REPO WORD ARGS...
+  local desc="$1" d="$2" word="$3"; shift 3
+  notes "$d" "$@"
+  if [ "$RC" -eq 1 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -qiE -- "$word"; then ok "$desc"
+  else bad "$desc" "rc=$RC (want 1) stdout=[$(printf '%s' "$OUT" | head -c 80)] (want empty) stderr=[$ERR] (want /$word/)"; fi
+}
+A=(--runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL")
+refused "a missing CHANGELOG section is refused" "$(fx_repo "$TMP" r-missing 0.1.0 missing)" 'changelog' --tag v0.1.0 "${A[@]}"
+refused "an empty CHANGELOG section is refused" "$(fx_repo "$TMP" r-empty 0.1.0 empty)" 'changelog' --tag v0.1.0 "${A[@]}"
+refused "a [0.1.0-rc.1] section does not satisfy v0.1.0" "$(fx_repo "$TMP" r-prefix 0.1.0 prefix)" 'changelog' --tag v0.1.0 "${A[@]}"
+R="$(fx_repo "$TMP" r-args 0.1.0 final)"
+refused "a missing runner sums file is refused" "$R" 'runner|sums|SHA256SUMS' --tag v0.1.0 --runner-sums "$TMP/nope" --image-slim "$SLIM" --image-full "$FULL"
+printf '%s  js_runner.wasm\n' "$JS" > "$TMP/only-js"
+refused "a sums file without the Python runner is refused" "$R" 'py_runner|runner' --tag v0.1.0 --runner-sums "$TMP/only-js" --image-slim "$SLIM" --image-full "$FULL"
+printf 'not-a-hash  js_runner.wasm\n%s  py_runner.wasm\n' "$PY" > "$TMP/bad-sums"
+refused "a malformed runner hash is refused, not printed" "$R" 'runner|sha256|hash' --tag v0.1.0 --runner-sums "$TMP/bad-sums" --image-slim "$SLIM" --image-full "$FULL"
+refused "a malformed image digest is refused" "$R" 'digest' --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "latest" --image-full "$FULL"
+# Security: the digest is spliced into Markdown and a shell-looking command line; text after the hex
+# (a newline and a forged link, or a backtick) must be refused, never rendered.
+refused "a digest with trailing text is refused" "$R" 'digest' --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "${SLIM}"$'\n[click](http://evil.example)' --image-full "$FULL"
+refused "one image digest without the other is refused" "$R" 'digest|image' --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM"
+refused "a repo with a space or quote is refused" "$R" 'repo' --tag v0.1.0 "${A[@]}" --repo 'a/b" && touch pwned'
+refused "a bad tag is refused" "$R" 'tag|version' --tag 0.1.0 "${A[@]}"
+refused "a tag with a newline is refused" "$R" 'tag|version' --tag "$(printf 'v0.1.0\n## forged')" "${A[@]}"
+notes "$R"
+if [ "$RC" -eq 2 ] && [ -z "$OUT" ]; then ok "no arguments is a usage error (exit 2)"; else bad "no arguments" "rc=$RC stdout=[$OUT]"; fi
+if [ ! -e "$R/pwned" ]; then ok "no refused input executed anything"; else bad "a refused input created a file"; fi
+
+# ---- without images (a dispatch rehearsal, or a tag before PUBLISH_APPROVED) -----------------------
+R="$(fx_repo "$TMP" noimg 0.1.0 final)"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
+[ "$RC" -eq 0 ] && ok "notes without image digests still render" || bad "notes without image digests still render" "rc=$RC stderr=[$ERR]"
+wantnot "notes without image digests print no digest" "sha256:"
+want    "notes without image digests still print the runner hashes" "$JS"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
