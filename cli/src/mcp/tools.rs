@@ -1107,7 +1107,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "value".to_string(),
         serde_json::json!({
             "type": "object",
-            "description": "Properties to write: a string sets the property, and a JSON null removes it (on a host advertising put-null-removes; others refuse null with 400)."
+            "description": "Properties to write: a string sets the property, and a JSON null removes it (on a host advertising put-null-removes; hosts without it refuse a null member)."
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));

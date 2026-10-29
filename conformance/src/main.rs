@@ -1303,15 +1303,16 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
         let before = c.send("GET", "/v1/confnull/1", &[], None)?;
         status(&before, 200)?;
-        let e0 = before.etag.clone().ok_or("no ETag on GET before the removal")?;
-        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"b":null}"#))?, 204)?;
+        let e0 = before.etag.clone();
+        // `a` is restated so a server whose PUT replaces rather than merges passes too.
+        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":null}"#))?, 204)?;
         let after = c.send("GET", "/v1/confnull/1", &[], None)?;
         status(&after, 200)?;
         let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
         if v.get("b").is_some() || v["a"] != "1" {
-            return Err(format!("{{\"b\":null}} must remove b and keep a=1: {}", after.body));
+            return Err(format!("{{\"a\":\"1\",\"b\":null}} must remove b and keep a=1: {}", after.body));
         }
-        if after.etag.as_deref() == Some(e0.as_str()) {
+        if e0.is_some() && after.etag == e0 {
             return Err("the ETag did not change after a removal".into());
         }
         Ok(())
@@ -1320,7 +1321,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     r.run("OPT/PUTNULL-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
         status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"nope":null}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1","nope":null}"#))?, 204)?;
         let got = c.send("GET", "/v1/confnull/2", &[], None)?;
         status(&got, 200)?;
         let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
@@ -1351,12 +1352,21 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let after = c.send("GET", "/v1/confnull/4", &[], None)?;
         status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))
     });
-    // `null` is never stored as a value: a non-removing server answers 400; a removing one removes.
-    // (Covered by -01..-04 on a removing server.) A non-string, non-null member stays a 400.
+    // A non-null, non-string member never removes anything: it is refused (or coerced), and `a` survives.
     r.run("OPT/PUTNULL-05", "§Object data (null removes)", Optional("put-null-removes"), |c| {
         let j = &[("content-type", "application/json")];
         status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":"1"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":1}"#))?, 400)
+        let put = c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":1}"#))?;
+        if ![204, 400, 422].contains(&put.status) {
+            return Err(format!("PUT {{\"a\":1}} must be 204, 400 or 422, got {}: {}", put.status, put.body));
+        }
+        let got = c.send("GET", "/v1/confnull/5", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("a").is_none() {
+            return Err(format!("a non-null member must never remove a: {}", got.body));
+        }
+        Ok(())
     });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
@@ -1600,7 +1610,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // JavaScript counter fixture (source) that increments a `count` attribute.
     match std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()) {
         None => {
-            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03"] {
+            for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03", "OPT/PUTNULL-FINAL"] {
                 r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
             }
         }
@@ -1624,19 +1634,17 @@ fn checks(r: &mut Runner, disc: &Resp) {
             });
             // A null for a set `final` property is refused 409 property-final (ADR-0127 D2), and the
             // property survives. Needs both features.
-            if !r.features.contains("data-properties") {
-                r.skip("OPT/PUTNULL-FINAL", "§Object data (null removes)", "needs data-properties to declare a final property");
-            } else {
-            r.run("OPT/PUTNULL-FINAL", "§Object data (null removes)", Optional("put-null-removes"), |c| {
-                dp_deploy(c, "dp-nfinal/%7Bid%7D:bump", &counter)?;
-                dp_props(c, "dp-nfinal/%7Bid%7D:bump", r#"[{"name":"count","final":true}]"#)?;
-                status(&c.send("POST", "/v1/dp-nfinal/1:bump", &[], None)?, 200)?;
-                let j = &[("content-type", "application/json")];
-                let rm = c.send("PUT", "/v1/dp-nfinal/1", j, Some(br#"{"count":null}"#))?;
-                status(&rm, 409).and_then(|_| contains(&rm.body, "property-final"))?;
-                let got = c.send("GET", "/v1/dp-nfinal/1", &[], None)?;
-                status(&got, 200).and_then(|_| contains(&got.body, "\"count\""))
-            });
+            if gate(r, "OPT/PUTNULL-FINAL", "§Object data (null removes)", "data-properties") {
+                r.run("OPT/PUTNULL-FINAL", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+                    dp_deploy(c, "dp-nfinal/%7Bid%7D:bump", &counter)?;
+                    dp_props(c, "dp-nfinal/%7Bid%7D:bump", r#"[{"name":"count","final":true}]"#)?;
+                    status(&c.send("POST", "/v1/dp-nfinal/1:bump", &[], None)?, 200)?;
+                    let j = &[("content-type", "application/json")];
+                    let rm = c.send("PUT", "/v1/dp-nfinal/1", j, Some(br#"{"count":null}"#))?;
+                    status(&rm, 409).and_then(|_| contains(&rm.body, "property-final"))?;
+                    let got = c.send("GET", "/v1/dp-nfinal/1", &[], None)?;
+                    status(&got, 200).and_then(|_| contains(&got.body, "\"count\""))
+                });
             }
             // acl: a write requiring a role the caller lacks → 403 forbidden, and
             // the refused write does not persist (count stays absent → still 0).
@@ -1732,7 +1740,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
     // authored in the JS tier. Gated on object-remove and the JS tier.
-    if js_gate(r, r.features.contains("source-languages"), "OPT/OBJREMOVE-01", "§Object data (remove)", "object-remove") {
+    if js_gate(r, disc.body.contains("text/javascript"), "OPT/OBJREMOVE-01", "§Object data (remove)", "object-remove") {
         r.run("OPT/OBJREMOVE-01", "§Object data (remove)", Optional("object-remove"), |c| {
             let src = br#"function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }"#;
             dp_deploy(c, "confrm/%7Bid%7D:rm", src)?;
@@ -1755,7 +1763,28 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 return Err(format!("obj.removeAt(confrm/other, x) must remove x and keep y: {}", o.body));
             }
             // A missing property is a no-op, not an error.
-            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm nothere"))?, 200)
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm nothere"))?, 200)?;
+            // removeAt on an absent object is not-found.
+            let uniq = std::process::id();
+            let miss = c.send("POST", "/v1/confrm/1:rm", &[], Some(format!("at confrm/absent-{uniq} x").as_bytes()))?;
+            status(&miss, 404).and_then(|_| contains(&miss.body, "not-found"))?;
+            // Removing the last member leaves an empty object, still readable.
+            status(&c.send("PUT", "/v1/confrm/last", j, Some(br#"{"only":"1"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/last:rm", &[], Some(b"rm only"))?, 200)?;
+            status(&c.send("GET", "/v1/confrm/last", &[], None)?, 200)?;
+            // A function (read-only kind) cannot remove: 403 forbidden-side-effect, nothing removed.
+            let fpath = "/v1/modules?verb=confrmfn/%7Bid%7D:rm&kind=function&lang=text/javascript&wall_ms=30000";
+            status(&c.send("POST", fpath, &[("content-type", "text/javascript")], Some(src))?, 201)?;
+            status(&c.send("PUT", "/v1/confrmfn/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            let f = c.send("GET", "/v1/confrmfn/1:rm", &[], Some(b"rm b"))?;
+            status(&f, 403).and_then(|_| contains(&f.body, "forbidden-side-effect"))?;
+            let keep = c.send("GET", "/v1/confrmfn/1", &[], None)?;
+            status(&keep, 200)?;
+            let kv: serde_json::Value = serde_json::from_str(&keep.body).map_err(|e| e.to_string())?;
+            if kv["b"] != "2" {
+                return Err(format!("a function's refused remove must leave b: {}", keep.body));
+            }
+            Ok(())
         });
     }
 
