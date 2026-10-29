@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [23, 33, 46]
 summary: >-
   A property can be removed: the object interface gains remove and remove-at (feature
@@ -10,8 +10,8 @@ summary: >-
 ---
 # ADR-0127 — Removing an object property (restactd #197)
 
-Proposed 2026-10-23. Chris approved the direction for restactd #197, a migration need from
-stackumi. Not implemented. Amends [ADR-0023](0023-object-data-capability.md) and
+Accepted 2026-10-29 (proposed 2026-10-23). Chris approved the direction for restactd #197, a migration need from
+stackumi. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).

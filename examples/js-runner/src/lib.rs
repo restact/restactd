@@ -18,7 +18,8 @@
 //! The user writes `function invoke(input) { ... }`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call

@@ -379,7 +379,7 @@ self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbo
 	./scripts/self-path-test.sh
 
 .PHONY: remove-test
-remove-test: build ## Removing an object property: a null PUT member removes it (authority, final, $policy, restart), both backends (ADR-0127)
+remove-test: build ## Removing an object property: a null PUT member and the verb tier remove/remove-at (Wasm, JS, Python) (authority, final, $policy, restart), both backends (ADR-0127)
 	./scripts/remove-test.sh
 
 .PHONY: object-parity-test

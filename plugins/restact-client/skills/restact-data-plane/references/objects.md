@@ -9,7 +9,8 @@ curl -gsS "$BASE/v1/docs/page"        # → {"title":"Hello","body":"…"}
 ```
 
 - `PUT` **merges** the string-valued fields you send into the object (it does
-  not replace the whole object). Values are **strings** — booleans/numbers you
+  not replace the whole object), and a `null` member **removes** that property
+  (feature `put-null-removes`; same authority as setting it). Values are **strings** — booleans/numbers you
   store come back as `"true"` / `"3"`.
 - `GET` returns the properties the caller may read; an object with no stored
   data is `404`.
