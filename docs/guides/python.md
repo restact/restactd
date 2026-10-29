@@ -58,13 +58,11 @@ A script that does not parse is refused at upload. Unsupported syntax is caught 
 
 ```sh
 curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
-    match i:
-        case "a":
-            return 1' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
+    yield i' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
 ```
 
 ```json
-{"detail":"Traceback (most recent call last):\n  File \"verb\", line 2, in <module>\n    match i:\n        case \"a\":\n            return 1\nNotImplementedError: The monty syntax parser does not yet support pattern matching (match statements)","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+{"detail":"Traceback (most recent call last):\n  File \"verb\", line 2, in <module>\n    yield i\n    ~~~~~~~\nNotImplementedError: The monty syntax parser does not yet support yield expressions","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
 ## What the Python subset supports
@@ -80,13 +78,14 @@ These work:
 - `eval()` and `exec()`, described below.
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
-- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock) and `random` (after `random.seed(n)`).
+- `match` statements and dataclass `field`.
+- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock), `random` (after `random.seed(n)`), `hashlib` (digests; not `file_digest` or `scrypt`), `csv`, `bisect`, `tomllib`, `decimal` and the string functions of `os.path`.
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
-- Generators (`yield`) and `match` statements: refused at upload.
-- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()` and other file access fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
-- `hashlib`, `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError` or fail the same way.
+- Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
+- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
 - `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
 
 `print()` does not reach the response; use `log()`.

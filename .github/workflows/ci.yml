@@ -808,8 +808,13 @@ jobs:
         run: cargo deny --manifest-path examples/js-runner/Cargo.toml --config deny.toml check
       # Likewise the py-runner (monty TCB, from crates.io since restact#208): its
       # advisories, licenses and sources are checked against the same deny.toml.
+      # Scoped to the targets the runner ships on (wasm32-wasip2) and builds on: a
+      # dependency gated to another target never enters the artifact or runs here.
+      # One run per target: cargo-deny 0.20 takes a single --target.
       - name: deny — py-runner TCB
-        run: cargo deny --manifest-path examples/py-runner/Cargo.toml --config deny.toml check
+        run: |
+          cargo deny --manifest-path examples/py-runner/Cargo.toml --target wasm32-wasip2 --config deny.toml check
+          cargo deny --manifest-path examples/py-runner/Cargo.toml --target x86_64-unknown-linux-gnu --config deny.toml check
       # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen
       # build-time tree against the same config so a future advisory ships flagged.
       - name: deny — restact-sdk

@@ -48,7 +48,7 @@ trusted shared runner component — `examples/py-runner/`, a `wasm32-wasip2` com
 **no new host mechanism** beyond registering a second runtime and lifting the hard-coded
 `"text/javascript"` media-type strings to per-language constants.
 
-The maturity risk of a young, single-maintainer dependency (crates.io `monty =1.1.0`) in the untrusted-code TCB (sub-decision 6) is
+The maturity risk of a young, single-maintainer dependency (crates.io `monty`, pinned exactly) in the untrusted-code TCB (sub-decision 6) is
 accepted, with the mitigations in that sub-decision.
 
 ### Sub-decisions
@@ -136,14 +136,15 @@ accepted, with the mitigations in that sub-decision.
 
 - The core `crates/monty` dependency tree is pure Rust and wasm-safe (no salsa, threads, tokio or
   rayon); it builds to a `wasm32-wasip2` component unpatched.
-- The runner's host-import surface is `wasi:cli/*`, `wasi:io/*` and `wasi:random/*` only (no clocks,
-  filesystem or sockets), all already provided and allow-listed by the host.
+- The runner's host-import surface is `wasi:cli/*`, `wasi:io/*`, `wasi:random/*` and `wasi:clocks/*`
+  (no filesystem or sockets), all provided and allow-listed by the host; the clocks are served coarse by
+  `verb_wasi_ctx`, and monty never reads them under the runner's `OsPolicy` (std links them).
 
 ## Consequences
 
 - New `examples/py-runner/` component (frame parse → `MontyRun` start/resume dispatch loop bridging the
   WIT imports → `MontyObject` ⇄ bytes coercion → a `ResourceTracker` impl → a validate mode), built by
-  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; monty pinned `=1.1.0` from crates.io). It is
+  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; monty pinned from crates.io to an exact version). It is
   **excluded from the Cargo workspace** like the other guests and `js-runner`.
 - New env vars **`RESTACT_PY_RUNNER_WASM`** (default
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
@@ -187,7 +188,23 @@ parse-only validation is the contract, consistent with ADR-0024.
   - Chris ruled on 2026-10-19: the `BlueOak-1.0.0` license (minicbor, via monty-types) is
     accepted in `deny.toml`, and the wider language monty 1.1.0 implements (classes, `%` and
     `str.format`, `collections`, `itertools`, `functools`, `time`, seeded `random`) is
-    accepted. The runner stays on `=1.1.0`; restact#453 tracks 1.2.x.
+    accepted. The runner stays on `=1.1.0` (superseded by the 2026-10-28 amendment below).
+- 2026-10-28: the runner moves to monty `=1.4.0`, with `monty-types`, `monty-alloc` and `monty-macros` at
+  the same exact version (monty requires `monty-macros` with a caret range, so it is pinned too), and
+  `scripts/build-py-runner.sh` builds with `--locked`. The 5-day minor cooldown was waived to 2 days
+  as a one-off. Chris ruled on 2026-10-28:
+  - The wider pure surface is accepted: `hashlib` (without `file_digest`/`scrypt`), the `os.path`
+    string functions, `csv`, `bisect`, `tomllib`, `match` statements, dataclass `field` and `decimal`.
+    `yield` and the other statements monty 1.4.0 refuses at parse (`del`, `yield from`, class
+    inheritance and metaclasses, method decorators, `async for`/`async with`, async
+    comprehensions, `try*`, t-strings) are still refused at upload.
+  - An unknown import is a catchable `ModuleNotFoundError`. The runner resumes only
+    `OsFunctionCall::Import`, answering with `on_no_handler()`; every other OS call, including any
+    variant a later monty adds, keeps the uncatchable `unsupported operation (os/filesystem)` abort.
+  - The runner's import list is unchanged. `eval`/`exec` are unchanged.
+  - The py-runner `cargo deny` step is scoped to `wasm32-wasip2` and `x86_64-unknown-linux-gnu`, and
+    the `atomic-polyfill` advisory ignore is removed, since it is gated out of both.
+  Operators who pin `RESTACT_PY_RUNNER_SHA` must re-pin; the build script prints the new hash.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md
