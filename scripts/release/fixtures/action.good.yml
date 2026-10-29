@@ -1,0 +1,16 @@
+name: Release build
+description: Build and package one release target.
+inputs:
+  target:
+    description: the Rust target triple
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        extra-target: ${{ inputs.target }}
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: scripts/release/build-target.sh "$TARGET"

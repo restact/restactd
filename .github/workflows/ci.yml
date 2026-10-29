@@ -209,6 +209,8 @@ jobs:
         run: make ci-classify-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
+      - name: release tooling static tests
+        run: make release-static
       - name: persistent workdir self-test
         run: make ci-workdir-test
       - name: bootstrap static check

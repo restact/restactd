@@ -248,13 +248,17 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on the build-only and tag paths
 	bash scripts/ci/test-image-check.sh
 
+.PHONY: release-static
+release-static: ## The release tooling's static tests (restact#485): preflight, notes and the release workflows' structure; no Docker, no network
+	@set -e; for t in scripts/release/*-test.sh; do echo "== $$t"; bash "$$t"; done
+
 .PHONY: image-release-mode-test
 image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)
 	bash scripts/ci/test-image-release-mode.sh
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test image-check-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test image-check-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static
 
 .PHONY: check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
