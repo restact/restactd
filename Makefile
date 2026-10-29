@@ -410,7 +410,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/object-parity/persistence/quota/isolation/egress/cli + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/remove/object-parity/persistence/quota/isolation/egress/cli + mcp black-box suites
 	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
@@ -429,7 +429,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
-	./scripts/remove-test.sh
+	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
 	./scripts/object-parity-test.sh
 	./scripts/py-parity-test.sh
 	./scripts/transport-test.sh

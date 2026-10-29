@@ -63,7 +63,7 @@ Gated. Reads and writes the data properties of the object the verb is bound to, 
 | `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
 | `get-at(path, name)` | Read a property of another object. | `object-data-access` |
 | `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
-| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds. Buffered and applied only if the invocation succeeds. | `object-remove` |
+| `remove(name)` | Remove a property of the bound object, under the authority `set` needs. Removing an unset property succeeds; `not-found` when the bound object holds no data. Buffered and applied only if the invocation succeeds. | `object-remove` |
 | `remove-at(path, name)` | Remove a property of another object. Allowed only if the caller could remove it through the data plane. `not-found` when no object is stored at `path`. | `object-remove` |
 | `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. | `object-cas` |
 | `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. | `object-data-access` |

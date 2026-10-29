@@ -70,7 +70,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   `$owner` — identical to `read_object`/`write_object_props_as` — so a verb bound to a foreign object can
   read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
   (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
-  `kind`; a `function` may not mutate observable state — `object.set`/`set-at` and `event.publish`
+  `kind`; a `function` may not mutate observable state — `object.set`/`set-at`/`remove`/`remove-at` and `event.publish`
   return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
   `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
   declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)

@@ -19,7 +19,7 @@ and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocati
 This ADR asks for standard changes, each needing Chris's approval: two functions added to
 `wit/object.wit` (additive under [ADR-0116](0116-wit-freeze-scope.md) D2), two feature tokens in the
 restact-specs registry and the `featureToken` enum of `openapi/x-restact-extension.schema.json`, and
-draft text listed under "Draft and registry changes".
+draft text listed under "Draft and registry changes". The restact-specs PR (#31) is still a draft.
 
 ## Context
 
@@ -182,11 +182,8 @@ shows its ancestor's value only to a caller who may read that ancestor, as today
 
 A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
 with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
-and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host checks
-imports by interface name only and does not yet refuse an unbound function
-([ADR-0116](0116-wit-freeze-scope.md) D4). restactd
-[#625](https://github.com/stackumi/restactd/issues/625) adds that refusal; until it lands, a
-reference host without the token accepts such a component, which fails at its first call.
+and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host refuses such a component at upload (restactd
+[#625](https://github.com/stackumi/restactd/issues/625)).
 
 A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
 Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse
@@ -279,9 +276,8 @@ A removal joins the invocation's write set like a `set` of the same name.
   or one removal of a property that is present in the fresh state. A removal of a property that is
   absent at commit has no effect. If every name in a commit was dropped or had no effect, nothing is
   stored, stamped, published or hooked (#612). A `set` followed by a `remove` on an object that did
-  not exist creates no object. This depends on the #612 fix landing first: the `admitted.is_empty()`
-  early return that restactd PR #615 adds to `persist_object_data` (`host/src/wasm_exec.rs`).
-  Without it, a bound commit whose every name was dropped is still stored and stamped.
+  not exist creates no object. This relies on the `admitted.is_empty()`
+  early return in `persist_object_data` (restactd #612, `host/src/wasm_exec.rs`).
 - **Size.** A removal only shrinks an object, so it never fails the size caps. A `PUT` that mixes
   sets and removals is checked on its result.
 
@@ -391,9 +387,9 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 ## Channel reach
 
 - **HTTP API:** D2 on `PUT /v1/<obj>`, and D1 through any deployed verb.
-- **restact-mcp bridge:** `put_object` passes `value` through unchanged (`mcp/src/tools.rs:1170`),
+- **restact-mcp bridge:** `put_object` passes `value` through unchanged (`cli/src/mcp/tools.rs:1170`),
   so `null` reaches the host; its description (`:1086`, "String-valued properties") gains the rule,
-  and `mcp/src/guide/authoring-js.md` and `authoring-core.md` list the new methods.
+  and `cli/src/mcp/guide/authoring-js.md` and `authoring-core.md` list the new methods.
 - **`restact` CLI:** `put_object` (`cli/src/host.rs:869`) passes the JSON through; docs only.
 - **Plugins:** `restact-client`'s `restact-data-plane/references/objects.md` and
   `restact-publish-verbs/references/script-verb-contract.md`; `restact-builder`'s
@@ -453,10 +449,7 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
 1. **Accidental widening on the data plane.** A client that builds merge patches by habit can send
    `"$policy": null` and widen access, within its own authority. D4's gates bound it to callers who
    could rewrite the policy anyway; nothing stops an authorized caller from doing it by mistake.
-2. **Deploy-time gap.** Until restactd [#625](https://github.com/stackumi/restactd/issues/625)
-   lands, a component importing `remove` deploys on a reference host without `object-remove`,
-   instead of getting D3's `403`, and fails at its first call with a misleading `500`.
-3. **Script verbs and runner builds.** A script verb is not import-checked: its runner is. A
+2. **Script verbs and runner builds.** A script verb is not import-checked: its runner is. A
    JavaScript or Python verb that calls `obj.remove` deploys on any host with that tier, and if its
    runner lacks the method the call fails with a script error, not at deploy. That happens on a host
    without `object-remove`, and on a host with the token whose runner file is an older build, since

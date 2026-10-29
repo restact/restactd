@@ -172,8 +172,8 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   from another object (feature `object-remove`). Each is authorized exactly as the matching
   `set`, so a verb cannot remove what its caller could not write. Removing a property that is not
   set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
-  `not-found` when no object is stored at `path`. `remove` is held until the verb returns, and
-  `remove-at` commits when it is called.
+  `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
+  `remove-at` commits when it is called (buffered under `atomic-invocation`).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the invokable verb names. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
