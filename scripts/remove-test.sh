@@ -15,8 +15,9 @@
 #   (5) `$policy: null` removes the policy (the default then applies) and needs a rewrite's authority;
 #   (6) a removal survives a host restart over the same data directory.
 #
-# Phase C adds the JS and Python verb-tier probes (obj.remove / obj.removeAt, feature
-# `object-remove`) where marked below.
+# Phase B, the verb tier (feature `object-remove`): the obj-remove-probe wasm verb drives
+# `object.remove` / `object.remove-at` over HTTP (verb_cells below). Phase C adds the JS and Python
+# runners' obj.remove / obj.removeAt cells.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,6 +67,77 @@ start_host() {
 
 A=(-H "Authorization: Bearer $(mint alice)")
 BOB=(-H "Authorization: Bearer $(mint bob)")
+
+# The verb-tier cells (feature `object-remove`): obj-remove-probe is a wasm verb that runs a
+# one-command-per-line script (set/get/rm/setat/getat/rmat/fail) through the object capability and
+# answers one result line per command, `ERR:<code>:<message>` for a refused call. The JS and Python
+# runners get their own cells when they expose obj.remove (phase C).
+PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
+run_probe() { # <who-header> <path> <script>
+  curl -gs -X POST -H "$1" -H 'Content-Type: text/plain' --data-binary "$3" "$B/v1/$2:wrun"
+}
+want() { # <description> <wanted substring> <got>
+  case "$3" in *"$2"*) ok "$1";; *) bad "$1 - wanted *$2*, got '$3'";; esac
+}
+etag_of() { curl -gsI "${@}" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}'; }
+verb_cells() {
+  local p="$1" o other g c e1 e2 AH BH pol
+  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
+  pol='"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}'
+  body "[$p] discovery advertises object-remove" '"object-remove"' "$B/.well-known/restact"
+  if [ ! -f "$PROBE" ]; then
+    if [ -f examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm ]; then
+      bad "[$p] $PROBE is not built although the other example verbs are: it needs object.remove in wit/object.wit (scripts/build-examples.sh)"
+    else echo "  (skip) verb-tier cells: example verbs not built"; fi
+    return
+  fi
+  code "[$p] deploy the probe as $p/{id}:wrun" 201 -H "$AH" -X POST -H 'Content-Type: application/wasm' --data-binary @"$PROBE" "$B/v1/modules?verb=$p/%7Bid%7D:wrun&kind=action&exec=public&object=allow&$WALL"
+
+  o="$p/v1"; other="$p/v1-other"
+  code "[$p] seed $o" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",\"b\":\"2\",$pol}" "$B/v1/$o"
+  code "[$p] seed $other" 204 -H "$AH" -X PUT -H "$JA" -d "{\"x\":\"1\",\"y\":\"2\",$pol}" "$B/v1/$other"
+  g="$(run_probe "$BH" "$o" $'rm a\nget a\nget b')"
+  want  "[$p] rm answers ok and the read sees it gone" $'ok\n<none>\n2' "$g"
+  nbody "[$p] a is gone from the stored object" '"a"' -H "$AH" "$B/v1/$o"
+  body  "[$p] b is untouched" '"b":"2"' -H "$AH" "$B/v1/$o"
+  g="$(run_probe "$BH" "$o" 'rm nosuch')"
+  want  "[$p] removing an unset property succeeds" 'ok' "$g"
+
+  g="$(run_probe "$BH" "$o" "rmat $other x")"
+  want  "[$p] rmat removes a property of another object" 'ok' "$g"
+  nbody "[$p] x is gone from the other object" '"x"' -H "$AH" "$B/v1/$other"
+  g="$(run_probe "$BH" "$o" "rmat $p/never-created x")"
+  want  "[$p] rmat on a free path is not-found" 'ERR:not-found' "$g"
+  code  "[$p] ...and creates nothing" 404 -H "$AH" "$B/v1/$p/never-created"
+  g="$(run_probe "$BH" "$o" $'rm $policy\nrmat '"$other"' $owner')"
+  want  "[$p] policy removal is refused to a verb" 'ERR:forbidden' "$g"
+  body  "[$p] ...the stored policy is intact" '"write"' -H "$AH" "$B/v1/$o?meta=policy"
+
+  # Authority: a reader without write is forbidden; a non-reader gets the free-path answer.
+  code "[$p] seed $p/ro (public read, owner write)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/ro"
+  code "[$p] seed $p/hidden (owner only)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
+  g="$(run_probe "$BH" "$o" "rmat $p/ro a")"
+  want  "[$p] a reader without write is forbidden" 'ERR:forbidden' "$g"
+  g="$(run_probe "$BH" "$o" "rmat $p/hidden a")"
+  want  "[$p] a non-reader gets not-found" 'ERR:not-found' "$g"
+  body  "[$p] ...nothing was removed from hidden" '"a":"1"' -H "$AH" "$B/v1/$p/hidden"
+  body  "[$p] ...nor from ro" '"a":"1"' -H "$AH" "$B/v1/$p/ro"
+
+  # Default level: a buffered remove is discarded on a trap, a foreign remove-at is not.
+  code "[$p] seed $p/t1" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t1"
+  code "[$p] seed $p/t2" 204 -H "$AH" -X PUT -H "$JA" -d "{\"a\":\"1\",$pol}" "$B/v1/$p/t2"
+  c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: text/plain' --data-binary $'rm a\nrmat '"$p/t2"$' a\nfail' "$B/v1/$p/t1:wrun")"
+  case "$c" in 2??) bad "[$p] a script ending in fail must not answer success (got $c)";; *) ok "[$p] a script ending in fail is an error (HTTP $c)";; esac
+  body  "[$p] the buffered bound remove was discarded" '"a":"1"' -H "$AH" "$B/v1/$p/t1"
+  nbody "[$p] the foreign remove-at survived the trap" '"a"' -H "$AH" "$B/v1/$p/t2"
+
+  # An effective removal is a change (the ETag moves), never a delete.
+  e1="$(etag_of -H "$AH" "$B/v1/$o")"
+  run_probe "$BH" "$o" 'rm b' >/dev/null
+  e2="$(etag_of -H "$AH" "$B/v1/$o")"
+  if [ -n "$e1" ] && [ "$e1" != "$e2" ]; then ok "[$p] an effective removal moves the ETag"; else bad "[$p] the ETag did not move ($e1 -> $e2)"; fi
+  code "[$p] removing the last data member keeps the object" 200 -H "$AH" "$B/v1/$o"
+}
 
 # The data-plane cells. $1 is a label; paths are namespaced by it so the two backends do not collide.
 matrix() {
@@ -139,10 +211,7 @@ matrix() {
   code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
   code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
 
-  # TODO(phase C): JS and Python verb-tier probes. Deploy a JS and a Python verb calling
-  # obj.remove(name) and obj.removeAt(path, name) / obj.remove_at(path, name), and assert
-  # the same removals through them, under this same matrix label. Gate on the
-  # `object-remove` token in discovery.
+  verb_cells "$p"
 }
 
 say "In-process backend"

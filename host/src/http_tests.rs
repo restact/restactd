@@ -26753,3 +26753,56 @@ async fn pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal(
     assert!(b.contains("connector-birth-ungoverned"), "{b}");
     assert_eq!(get_as(&st, "/v1/ws/1/connectors/free-null", &alice).await.0, StatusCode::NOT_FOUND, "nothing created");
 }
+
+/// ADR-0127 D1 step 3: on a secrets-mount path a verb may not remove the mount-reserved names
+/// `value` and `version`, bound or by path, any more than it may set them. The refusal is the same
+/// `forbidden` a `set` gets, and the slot is untouched.
+#[test]
+fn verb_remove_refuses_the_mount_reserved_names() {
+    use crate::store::Store;
+    let store = Arc::new(MemStore::new());
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("$owner".to_string(), "alice".to_string());
+    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string());
+    seed.insert("notes".to_string(), "n".to_string());
+    store.put_attrs(MOUNT_PATH, &seed).unwrap();
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        let mut codes = serde_json::Map::new();
+        let code = |r: Result<(), crate::InvocationError>| r.err().map(|e| e.code).unwrap_or_else(|| "ok".to_string());
+        for name in ["value", "version"] {
+            codes.insert(format!("set-at {name}"), code(ctx.set_at(MOUNT_PATH, name, "x")).into());
+            codes.insert(format!("remove-at {name}"), code(ctx.remove_at(MOUNT_PATH, name)).into());
+            codes.insert(format!("set {name}"), code(ctx.set(name, "x")).into());
+            codes.insert(format!("remove {name}"), code(ctx.remove(name)).into());
+        }
+        Ok(serde_json::to_vec(&codes).unwrap_or_default())
+    });
+    for route in ["ws/{ws}/pages/{id}:rm", "ws/{ws}/secrets/{name}:rm"] {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb(route, spec, handler.clone());
+    }
+    for target in ["ws/w1/secrets/stripe-key:rm", "ws/w1/pages/p1:rm"] {
+        let out = exec
+            .invoke(target, Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new())
+            .expect("the script itself succeeds");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        for name in ["value", "version"] {
+            assert_eq!(v[format!("remove-at {name}")], "forbidden", "{target}: remove-at {name}: {v}");
+            assert_eq!(v[format!("remove-at {name}")], v[format!("set-at {name}")], "{target}: parity with set-at {name}: {v}");
+        }
+        if target.contains("secrets") {
+            for name in ["value", "version"] {
+                assert_eq!(v[format!("remove {name}")], "forbidden", "{target}: bound remove {name}: {v}");
+                assert_eq!(v[format!("remove {name}")], v[format!("set {name}")], "{target}: parity with set {name}: {v}");
+            }
+        }
+    }
+    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap(), seed, "the slot is untouched");
+}

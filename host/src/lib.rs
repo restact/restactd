@@ -179,6 +179,9 @@ mod http_tests;
 // ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
 #[cfg(test)]
 mod put_null_tests;
+// ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
+#[cfg(test)]
+mod object_remove_tests;
 #[cfg(test)]
 mod transport_guard_tests;
 #[cfg(test)]
