@@ -246,9 +246,9 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest crate-metadata-test
 
-.PHONY: release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test
+.PHONY: release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
 	bash scripts/ci/test-actions-pinned.sh
 
@@ -257,6 +257,21 @@ check-image-pins-test: ## Self-test of the image-pin guard, then the guard on th
 
 check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
 	bash scripts/check-toolchain-pin-selftest.sh
+
+check-host-wit: ## T4: host/wit is a byte-identical copy of wit/ in both directions (a packaged restactd cannot read ../wit)
+	bash scripts/check-host-wit.sh
+
+check-host-wit-selftest: ## T4: self-test of check-host-wit.sh (edited, missing and extra files), plus the real-tree vendoring
+	bash scripts/check-host-wit-selftest.sh
+
+package-check: ## T4: package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
+	bash scripts/release/package-check.sh
+
+package-check-test: ## T4: fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
+	bash scripts/release/package-check-test.sh
+
+crate-metadata-test: ## T4: crates.io publish metadata on every publishable crate (repository, readme, keywords, categories, include)
+	bash scripts/release/crate-metadata-test.sh
 
 release-runners: ## Build the JS + Python runner components from the pinned inputs in release/versions.env (Docker); OUT=dist/runners
 	bash scripts/release/build-runners.sh $(OUT)
@@ -281,7 +296,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members sdk-doc sdk-package-check host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

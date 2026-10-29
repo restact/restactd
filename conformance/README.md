@@ -9,7 +9,7 @@ integration tests.
 1. Fetches the server's `/.well-known/restact` discovery document.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
-   advertised optional features" model ([ADR-0015](../spec/decisions/0015-conformance-minimal-core.md)).
+   advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
 3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a draft reference, and exits
    non-zero on any failure.
 
@@ -23,7 +23,7 @@ ADR-0054).
 
 - **Core:** addressing grammar + `404` resolution; **verb resolution** up the hierarchy, `{id}`
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
-  deterministically on every call ([ADR-0029](../spec/decisions/0029-resolution-most-specific-match.md)),
+  deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the resource-limit triad (wall-clock `408`, compute
   `429`, memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
@@ -54,7 +54,7 @@ ADR-0054).
 ```
 
 builds the host + runner + fixtures and runs the suite against **both** Executor backends — the
-in-process executor and the process-isolation worker ([ADR-0019](../spec/decisions/0019-process-isolation-backend.md))
+in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
 Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),

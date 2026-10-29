@@ -19,6 +19,7 @@ edition = "2021"
 # Provisional license — conventional Rust dual-license. Confirm before any
 # public release / RFC submission (see /spec/decisions).
 license = "Apache-2.0 OR MIT"
+repository = "https://github.com/stackumi/restactd"
 rust-version = "1.99"
 
 # Exact requirements on the lockstep crates, so a published crate can only build against the

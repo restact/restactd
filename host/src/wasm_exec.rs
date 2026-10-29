@@ -109,7 +109,7 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
-    path: "../wit",
+    path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error. This import, and only it, is trappable.
     imports: { "rest-act:plugin/object.query": trappable },
