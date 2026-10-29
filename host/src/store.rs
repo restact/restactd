@@ -2349,7 +2349,18 @@ impl FsStore {
 
     /// `open`, with a per-owner object cap fixed for the store's life (`None`: no cap).
     pub fn open_with_object_cap(root: impl Into<PathBuf>, object_cap: Option<u64>) -> io::Result<Self> {
-        let root = root.into();
+        Self::open_inner(root.into(), object_cap, false)
+    }
+
+    /// `open_with_object_cap` for an isolation worker. The boot refusal on a damaged `objects.json`
+    /// belongs to the server alone: a worker logs it once to stderr and starts with an empty write-path
+    /// hint. The hint only gates the lock-free fast path, so every write then takes the slow path, which
+    /// reads the index fresh under the lock and refuses; list and query read it fresh too and error.
+    pub fn open_for_worker(root: impl Into<PathBuf>, object_cap: Option<u64>) -> io::Result<Self> {
+        Self::open_inner(root.into(), object_cap, true)
+    }
+
+    fn open_inner(root: PathBuf, object_cap: Option<u64>, tolerate_damaged_index: bool) -> io::Result<Self> {
         let blobs_dir = root.join("blobs");
         let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
@@ -2438,13 +2449,20 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
-        let objects = read_object_index(&objects_path)
-            .map_err(|e| {
-                io::Error::new(
+        let objects = match read_object_index(&objects_path) {
+            Ok(v) => v,
+            Err(e) if tolerate_damaged_index => {
+                // stderr only: a worker's stdout carries nothing but its response.
+                eprintln!("warning: {e}; this worker starts with an empty object hint and refuses requests that need the index");
+                BTreeSet::new()
+            }
+            Err(e) => {
+                return Err(io::Error::new(
                     e.kind(),
                     format!("refusing to open the store: {e}. Restore objects.json from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
-                )
-            })?;
+                ));
+            }
+        };
         Ok(Self {
             blobs_dir,
             manifest_path,
@@ -2603,29 +2621,29 @@ impl FsStore {
     /// write). On return `idx` matches what is on disk.
     fn index_add_with(&self, object_path: &str, idx: &mut BTreeSet<String>) -> io::Result<()> {
         let mut cached = self.objects.lock_safe();
-        if !cached.contains(object_path) {
-            if idx.insert(object_path.to_string()) {
-                // A BTreeSet serializes in sorted order — no explicit sort needed.
-                let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
-                #[cfg(test)]
-                if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
-                    idx.remove(object_path);
-                    return Err(io::Error::other("injected index write failure"));
-                }
-                if let Err(e) = write_atomic(&self.objects_path, &json) {
-                    idx.remove(object_path);
-                    return Err(e);
-                }
+        // Decide on the fresh set, never on the per-process hint: another handle may have
+        // deleted the path since the hint was filled.
+        if idx.insert(object_path.to_string()) {
+            // A BTreeSet serializes in sorted order — no explicit sort needed.
+            let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
+            #[cfg(test)]
+            if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
+                idx.remove(object_path);
+                return Err(io::Error::other("injected index write failure"));
             }
-            // The read cache must not outlive this write (ADR-0077 amendment 2).
-            // Bump first, then hand the merged truth we already hold straight to the
-            // cache, so the next read is served without a re-parse.
-            let generation = self.bump_index_gen();
-            self.install_index(generation, idx.clone());
-            // Refresh the cache from the merged on-disk truth so future repeat
-            // writes (to this path, or any another process added) skip index I/O.
-            *cached = idx.clone();
+            if let Err(e) = write_atomic(&self.objects_path, &json) {
+                idx.remove(object_path);
+                return Err(e);
+            }
         }
+        // The read cache must not outlive this write (ADR-0077 amendment 2).
+        // Bump first, then hand the merged truth we already hold straight to the
+        // cache, so the next read is served without a re-parse.
+        let generation = self.bump_index_gen();
+        self.install_index(generation, idx.clone());
+        // Refresh the hint from the merged on-disk truth so future repeat writes (to this
+        // path, or any another process added) skip index I/O.
+        *cached = idx.clone();
         Ok(())
     }
 

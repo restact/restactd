@@ -1116,7 +1116,10 @@ fn configure_host() -> HostBuilder {
             let (rows, _next) = rc
                 .exec
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
-                .map_err(|e| RouteError::new(500, e.to_string()))?;
+                .map_err(|e| match e {
+                    crate::PageTokenError::StoreUnavailable => RouteError::new(503, e.to_string()),
+                    _ => RouteError::new(500, e.to_string()),
+                })?;
             let body = serde_json::json!({
                 "subject": resource,
                 "objectCount": rows.len(),
@@ -3177,7 +3180,7 @@ fn build_worker_executor(
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
     })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_with_object_cap(&dir, object_cap)?);
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(&dir, object_cap)?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
