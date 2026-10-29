@@ -224,6 +224,47 @@ auth: OIDC/JWKS verification enabled (issuer 'https://idp.example.test', aud 're
 
 Tokens pass through the same checks as HS256 ones. A token with a damaged signature answers `401` with `OIDC token verification failed`. When OIDC and HS256 are both configured, an OIDC token is tried first, and a token that is not an OIDC token falls through to HS256 so service tokens keep working. Keep the two sets of subject names apart, because both produce plain subjects and the same name is the same person.
 
+## Hand out a path-scoped sub-token
+
+A sub-token lets you give someone, or a browser page, read access to one part of the object tree without handing over your own credential. It is signed with the HS256 secret, so it exists only on a host that has `RESTACT_JWT_SECRET` set; an OIDC-only or trusted-header host has none. Discovery lists the feature as `path-scoped-tokens`, and `RESTACT_SUB_TOKENS=off` removes the route.
+
+Any authenticated caller can mint one, with their own token or one from `restactd token mint`. An anonymous caller gets `401`. A sub-token cannot mint another, and neither can a principal acting through a delegated grant or the actor of a live grant it has exchanged, even with its own bearer token (`403`). On a host without `RESTACT_JWT_SECRET`, the route is mounted but an authenticated OIDC or trusted-header caller gets `503`.
+
+The prefix has to be an object that exists, so create it first if it does not:
+
+```sh
+curl -s -X PUT http://localhost:8080/v1/notes/shared \
+  -H "Authorization: Bearer $ALICE" \
+  -H 'Content-Type: application/json' \
+  -d '{"title": "shared notes"}'
+
+curl -s -X POST http://localhost:8080/v1/tokens/sub \
+  -H "Authorization: Bearer $ALICE" \
+  -H 'Content-Type: application/json' \
+  -d '{"prefix": "notes/shared", "ttl_seconds": 600}'
+```
+
+```json
+{"token": "eyJ…", "expires_at": 1793000000, "prefix": "notes/shared", "read_only": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `prefix` | Required, a non-empty object path. The token covers that object and everything below it, matched on whole path segments: `notes/shared` covers `notes/shared/a` but not `notes/shared-old`. |
+| `ttl_seconds` | Optional. Defaults to 300 and is clamped to between 1 and 900. |
+
+You can mint a token only for a prefix that exists and that you can read yourself. A prefix that is absent and one you cannot read both answer `403`. A caller may make 30 mint requests a minute, counted in a fixed 60-second window per host process. A request counts once it passes body and prefix validation, so the read-check `403` and the no-secret `503` count, while a `401`, `400` or delegation `403` does not; past that the host answers `429` with `Retry-After: 60`.
+
+The token does one thing: a `GET` or `HEAD` of the stored value of an object under the prefix. It cannot invoke a verb, read `?meta=` or a verb's management pages, subscribe to events, list collections, write, deploy, or reach any route an embedding application adds. Outside the prefix the answer is `403`.
+
+```sh
+SUB=eyJ…   # the "token" value from the mint response
+curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/shared/todo   # 200 if that object exists
+curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/private/diary # 403
+```
+
+A page running in a sandboxed frame sends `Origin: null`. When `RESTACT_CORS_ALLOW_ORIGIN` is set, the host accepts that origin for a valid sub-token on a plain `GET` or `HEAD`, so such a page can read the object; with CORS off, browsers block the read. The route is listed in the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens).
+
 ## Run behind an authenticating proxy
 
 If a proxy such as oauth2-proxy, Authelia or a cloud access gateway has already authenticated the user, restactd can take the identity from a header:
