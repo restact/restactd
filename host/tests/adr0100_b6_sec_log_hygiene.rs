@@ -883,9 +883,10 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_an
     assert_refused_at_the_call_and_unlogged(&host, status, &body, "ctl:go", Some((ID_HEADER, "bob")));
 }
 
-/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` writes the
-/// state file, then its index `write_atomic` rename onto a non-empty
-/// directory fails -- as root too (a `chmod` fixture would not).
+/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` reads the
+/// index before it writes anything, and that read fails (EISDIR) -- as root
+/// too (a `chmod` fixture would not) -- so the write is refused and nothing
+/// lands.
 fn block_the_object_index(data_dir: &Path) {
     let oj = data_dir.join("objects.json");
     if oj.exists() {

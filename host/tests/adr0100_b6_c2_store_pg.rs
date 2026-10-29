@@ -9,9 +9,9 @@
 //! ## Site inventory (grep at cluster-2 dispatch HEAD, `48bc3d7` after cluster
 //! 1 landed; line numbers may drift but the message text is what's pinned)
 //!
-//! `store.rs` (the `FsStore`/fs backend — 3 production sites; the fatal
-//! server-open refusal below is driven for real, process-level, exactly
-//! like cluster 1):
+//! `store.rs` (the `FsStore`/fs backend — 3 tracing sites, pinned in the site
+//! table; the first bullet is `lib.rs`'s fatal server-open refusal, driven for
+//! real, process-level, exactly like cluster 1):
 //! - A damaged `objects.json` is no longer a warn-and-start-empty site. A
 //!   server-role `FsStore::open` refuses (`read_object_index` returns an
 //!   error naming the file), and `lib.rs`'s `fatal_cannot_open_data_dir`
