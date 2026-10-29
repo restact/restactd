@@ -21,11 +21,8 @@ PRIVATE_FILES=(
   'ws_budgetCharge\.js'
 )
 
-SCOPE=(host cli conformance scripts sdk examples)
-# Temporary: the vendored SDK WIT and the runner bindings generated from it still carry task ids until the
-# comment-only WIT rewording lands; drop these two excludes (and add wit/ to SCOPE) when it does.
-EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh'
-  ':(exclude,glob)sdk/rust/wit/**' ':(exclude,glob)examples/*/src/bindings.rs')
+SCOPE=(host cli conformance scripts sdk examples wit)
+EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh')
 
 cd "$(git rev-parse --show-toplevel)" || exit 2
 
