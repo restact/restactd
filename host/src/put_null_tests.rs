@@ -919,9 +919,8 @@ async fn pn_null_on_a_top_level_member_removes_it() {
 /// a `null` PUT at an existing object as at a free path, inside and outside its prefix, so the
 /// answer does not reveal whether the object exists.
 ///
-/// DEPENDS ON A RULING: ADR-0127 D1 puts the credential-bounds check after the existence check at
-/// the verb tier, while the draft's non-reader rule has it before. This test pins only that the two
-/// answers are EQUAL, not the order of the checks.
+/// The bounds are decided before existence (ADR-0127 D1 step 3, ruled 2026-10-29), so the two
+/// answers are equal.
 #[tokio::test]
 async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object() {
     for b in backends() {

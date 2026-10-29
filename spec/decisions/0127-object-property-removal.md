@@ -79,6 +79,10 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    ([ADR-0087](0087-secrets-backend-and-mediated-mount.md) R1). Verbs stay policy-blind
    ([ADR-0062](0062-prefix-inherited-object-policy.md) R2), so no verb removes `$policy`.
    A foreign `remove-at` also refuses a `shared`-scoped property, as a foreign `set-at` does.
+   The credential's own bounds ([ADR-0092](0092-path-scoped-sub-tokens.md),
+   [ADR-0109](0109-delegated-tokens.md)) are checked here too, with that bound's own refusal. It is
+   decided from the call and the credential alone, so it is the same whether or not an object is
+   stored at the path.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound
@@ -88,8 +92,7 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    object, so neither `this` nor the shared state has to exist; a shared state that does not hold
    the name is left alone at step 7.
 5. Authority, exactly as for `set` of that name: the object's `write` grant, the property's declared
-   write ACL ([ADR-0112](0112-property-acl-only-narrows.md)), and the credential's own bounds
-   ([ADR-0092](0092-path-scoped-sub-tokens.md), [ADR-0109](0109-delegated-tokens.md)). For a
+   write ACL ([ADR-0112](0112-property-acl-only-narrows.md)). For a
    `shared`-scoped name no object grant applies, as for `set`: the declared write ACL decides, with
    `owner` meaning the declaration's owner, and a verb cannot remove another verb's shared state. A
    refused caller who may read the object gets `forbidden`. One who may not gets `not-found`, the
@@ -101,7 +104,14 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    the call still succeeds.
 
 Authority is decided before `final` and before the property's presence, so neither answer depends
-on what is stored for a caller who lacks authority.
+on what is stored for a caller who lacks authority. The credential's bounds are decided before
+existence, like every refusal that does not depend on stored state
+([ADR-0023](0023-object-data-capability.md) A4, ADR-0109 D5, and the draft's non-reader rule), so a
+bounded caller cannot use a removal to learn whether an object outside its bounds exists (Chris,
+2026-10-29).
+
+The WIT doc comments land without the "ADR-0127, " prefix shown above, since `wit/` carries no
+ADR ids.
 
 **Not included: `remove-at-if`.** No consumer asked for a conditional removal, and both #197 cases
 are one-time migrations. It would be refused at `atomic-invocation` as `set-at-if` is, for the same
@@ -120,9 +130,11 @@ On a server advertising `put-null-removes`, a member whose value is JSON `null` 
 `PUT /v1/<obj>` body removes that property, the meaning a JSON merge patch gives `null`
 (RFC 7396). The other members keep today's rule: a string sets the property, anything else is `400`.
 
-- **Authority.** A `null` member is authorized exactly as a write of that member: the object's
-  `write` policy, the member's declared write ACL, the credential's bounds, and the `shared`-scope
-  refusal (`403`). A set `final` member gives `409` `property-final`. The non-reader rule applies
+- **Authority.** The credential's bounds are decided first, from the request and the credential
+  alone, as for any `PUT`. A `null` member is then authorized exactly as a write of that member: the
+  object's `write` policy, the member's declared write ACL, and the `shared`-scope refusal (`403`).
+  This holds at a free path too: a `null` for a member whose declared write ACL refuses the caller
+  is refused there, although `PUT {}` would succeed. A set `final` member gives `409` `property-final`. The non-reader rule applies
   unchanged, and authority is decided before `final` and preconditions.
 - **One write.** A `PUT` stays one write however its members mix sets and removals: one authority
   decision, one critical section, one provenance stamp, one change event, one `onChange`. Any
@@ -197,7 +209,9 @@ rewriting `$policy` needs:
   ([ADR-0062](0062-prefix-inherited-object-policy.md) Q3);
 - a marked anchor's own policy: its own owner
   ([ADR-0064](0064-manage-gated-anchor-policy-rewrite.md)). Removing it also ungoverns the anchor's
-  descendants that have no policy of their own.
+  descendants that have no policy of their own. On a host with governed creation, a marked anchor
+  that no ancestor anchor reaches gets the governed-creation refusal below, because the removal
+  would leave it without a policy; its owner can rewrite the policy to `{}` instead.
 
 The host refuses the removal where it requires an object to carry a policy of its own, because
 removal would make an object the host would not have let anyone create:
@@ -226,7 +240,9 @@ At a free path there is no policy to remove. A `PUT` whose only member is `"$pol
   (`check_creation_gate`) and the manage gates then judge the request as carrying that policy, as
   they judge `PUT {}` there. If they admit it, it creates an empty slot owned by the caller, with
   the birth policy and no value. So on the mount the answer depends on what is stored: `422` at an
-  existing slot, a create at a free one. Neither leaves a policy-less slot.
+  existing slot, a create at a free one. Neither leaves a policy-less slot. A legacy slot that holds
+  attributes but no `$owner` is judged as a creating write, as `PUT {}` is there: it gets the
+  owner-only birth policy.
 - Elsewhere it runs the creation gate with no `$policy` of its own and no manage gate, and it
   creates an empty object owned by the caller, with no policy of its own.
 
