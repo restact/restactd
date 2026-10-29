@@ -39,7 +39,7 @@ Use it when untrusted tenants share the host, and skip it when the verbs come fr
 
 ## Default ceilings
 
-An uploaded verb gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory unless it asks for more, and the operator's ceilings cap what it can ask for. A binary value is limited to 8 MiB by default. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering) and [Storage and scaling](../operate/storage.md#limits-that-bound-storage-and-load).
+An uploaded verb gets 200,000,000 fuel units, 2 seconds of wall clock and 32 MiB of memory unless it asks for more, and the operator's ceilings cap what it can ask for. A large JavaScript or Python source can use up the default fuel just loading, so it needs a higher `?fuel=`. A binary value is limited to 8 MiB by default. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering) and [Storage and scaling](../operate/storage.md#limits-that-bound-storage-and-load).
 
 ## Outbound calls
 
