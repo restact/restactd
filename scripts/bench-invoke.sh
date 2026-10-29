@@ -16,6 +16,9 @@
 #
 # Usage:  ./scripts/bench-invoke.sh [requests] [concurrency] [runs]   (defaults 20000 8 3)
 # Env:    BENCH_OUT=<file>   raw tab-separated results (default: a temp file, path printed)
+#         BENCH_WORKDIR=<dir> data dir, compile cache and scratch files (default: mktemp -d, which is
+#                            tmpfs on many systems; point it at a real disk to measure disk effects)
+#         BENCH_ONLY=lat|cold|mem   run one section only
 #         BENCH_SKIP_BUILD=1 use the existing target/release/restactd
 set -u
 
@@ -30,7 +33,8 @@ done
 N="${1:-20000}"
 C="${2:-8}"
 RUNS="${3:-3}"
-WORK="$(mktemp -d)"
+if [ -n "${BENCH_WORKDIR:-}" ]; then WORK="$BENCH_WORKDIR"; mkdir -p "$WORK"; OWN_WORK=''; else WORK="$(mktemp -d)"; OWN_WORK=1; fi
+want() { [ -z "${BENCH_ONLY:-}" ] || [ "$BENCH_ONLY" = "$1" ]; }
 OUT="${BENCH_OUT:-$WORK/results.tsv}"
 RUST_WASM=examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm
 HOST_BIN=target/release/restactd
@@ -58,33 +62,38 @@ stop_host() {
   test_host_kill_port >/dev/null 2>&1
   HOST=''
 }
-trap 'stop_host; [ -z "${BENCH_OUT:-}" ] || rm -rf "$WORK"' EXIT
+trap 'stop_host; [ -z "$OWN_WORK" ] || [ -z "${BENCH_OUT:-}" ] || rm -rf "$WORK"' EXIT
 
 load1() { cut -d' ' -f1 /proc/loadavg; }
 rec() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(load1)" >> "$OUT"; }
 
-# start_host MODE CACHE_DIR  (MODE: inproc|process; CACHE_DIR may be "off")
-start_host() {
+# launch MODE CACHE_DIR: start a host on the shared data dir and wait until it answers, polling every
+# 10 ms. Then check that the process answering is ours: a host some other session left on the port
+# would otherwise be benchmarked, and our verbs deployed into it.
+launch() {
   local mode="$1" cache="$2"
-  rm -rf "$WORK/data"; mkdir -p "$WORK/data"
   local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
   [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
   env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 600); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
-  echo "host did not start"; exit 2
+  local up='' _ l
+  for _ in $(seq 1 3000); do
+    kill -0 "$HOST" 2>/dev/null || { echo "host exited during start (see $WORK/host.log)"; exit 2; }
+    curl -sf "$B/healthz" >/dev/null 2>&1 && { up=1; break; }
+    sleep 0.01
+  done
+  [ -n "$up" ] || { echo "host did not start"; exit 2; }
+  for l in $(test_host_listeners "$RESTACT_TEST_PORT"); do
+    [ "$l" = "$HOST" ] && return 0
+    [ "$(ps -o ppid= -p "$l" 2>/dev/null | tr -d ' ')" = "$HOST" ] && return 0
+  done
+  echo "port $RESTACT_TEST_PORT is answered by a process that is not the host this script started; not benchmarking it"
+  exit 2
 }
+# start_host MODE CACHE_DIR  (MODE: inproc|process; CACHE_DIR may be "off"), on an empty data dir
+start_host() { rm -rf "$WORK/data"; mkdir -p "$WORK/data"; launch "$1" "$2"; }
 # restart_host MODE CACHE_DIR: same data dir, so the deployed verbs survive
-restart_host() {
-  local mode="$1" cache="$2"
-  stop_host
-  local env=(RESTACT_DATA_DIR="$WORK/data" RESTACT_COMPILE_CACHE_DIR="$cache" RESTACT_EXAMPLES=0)
-  [ "$mode" = process ] && env+=(RESTACT_ISOLATION=process)
-  env "${env[@]}" "$HOST_BIN" >"$WORK/host.log" 2>&1 &
-  HOST=$!
-  for _ in $(seq 1 600); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
-  echo "host did not restart"; exit 2
-}
+restart_host() { stop_host; launch "$1" "$2"; }
 
 JS_SRC='function invoke(input) { return String(input.trim().split(/\s+/).length); }'
 PY_SRC='def invoke(input):
@@ -103,15 +112,15 @@ deploy() {
             --data-binary "$PY_SRC$extra" "$B/v1/modules?verb=$verb&kind=action&lang=text/x-python" ;;
   esac
 }
-# now_ms: monotonic milliseconds with a fraction
-now_ms() { python3 -c 'import time;print(f"{time.monotonic()*1000:.1f}")'; }
+# now_us: wall-clock microseconds (bash 5 $EPOCHREALTIME; no process spawn in the timed region)
+now_us() { echo "${EPOCHREALTIME/./}"; }
 # call_ms VERB: one POST, wall milliseconds
 call_ms() {
   curl -gs -o /dev/null -w '%{time_total}' -X POST -H 'Content-Type: application/octet-stream' \
     --data-binary @"$BODY" "$B/v1/$1" | awk '{printf "%.2f", $1*1000}'
 }
 rss_kb() { awk '/^VmRSS/{print $2}' "/proc/$1/status" 2>/dev/null; }
-# tree_rss_kb: host plus every descendant (isolation workers)
+# tree_rss_kb: host plus its direct children (isolation workers)
 tree_rss_kb() {
   local total=0 p kb
   for p in $HOST $(pgrep -P "$HOST" 2>/dev/null); do kb="$(rss_kb "$p")"; total=$((total + ${kb:-0})); done
@@ -123,12 +132,13 @@ TIERS=(rust)
 [ -f "$RESTACT_PY_RUNNER_WASM" ] && TIERS+=(py) || echo "skip py: no runner at $RESTACT_PY_RUNNER_WASM"
 
 # ---- 1. latency and throughput ------------------------------------------------------------------
+if want lat; then
 for mode in inproc process; do
   echo "== latency/throughput: $mode, $N requests, concurrency $C, $RUNS runs"
   start_host "$mode" "$CACHE"
   for t in "${TIERS[@]}"; do
     code="$(deploy "bench:$t" "$t")"
-    [ "$code" = 201 ] || { echo "deploy $t -> $code"; continue; }
+    [ "$code" = 201 ] || { echo "deploy $t -> $code"; exit 2; }
     # warm up: touch the verb enough that pools and caches are in steady state
     oha -n 500 -c "$C" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/v1/bench:$t" >/dev/null 2>&1
     for r in $(seq 1 "$RUNS"); do
@@ -143,12 +153,15 @@ for mode in inproc process; do
   stop_host
 done
 
+fi
+
 # ---- 2. cold paths ------------------------------------------------------------------------------
 # A unique trailing custom section makes every upload new bytes (a new content hash), so the
 # measurement is a real compile, not a repeat of one the host already holds.
 custom_section() { # N -> wasm custom section named "bench" holding a distinct payload
   python3 -c 'import sys;n=sys.argv[1].encode();name=b"bench";body=bytes([len(name)])+name+n;sys.stdout.buffer.write(bytes([0,len(body)])+body)' "$1"
 }
+if want cold; then
 for mode in inproc process; do
   for cache in on off; do
     cdir="$WORK/cold-cache-$mode"; [ "$cache" = off ] && cdir=off
@@ -157,18 +170,18 @@ for mode in inproc process; do
     start_host "$mode" "$cdir"
     for r in $(seq 1 "$RUNS"); do
       custom_section "$r-$mode-$cache" > "$WORK/suffix.bin"
-      s="$(now_ms)"; code="$(deploy "cold:rust$r" rust "$WORK/suffix.bin")"; e="$(now_ms)"
-      [ "$code" = 201 ] || echo "cold deploy rust -> $code"
-      rec cold "$mode/$cache" rust "$r" upload_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", b-a}')"
+      s="$(now_us)"; code="$(deploy "cold:rust$r" rust "$WORK/suffix.bin")"; e="$(now_us)"
+      [ "$code" = 201 ] || { echo "cold deploy rust -> $code"; exit 2; }
+      rec cold "$mode/$cache" rust "$r" upload_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", (b-a)/1000}')"
       rec cold "$mode/$cache" rust "$r" first_call_ms "$(call_ms "cold:rust$r")"
       rec cold "$mode/$cache" rust "$r" second_call_ms "$(call_ms "cold:rust$r")"
       for t in js py; do
         case " ${TIERS[*]} " in *" $t "*) ;; *) continue ;; esac
         cm='//'; [ "$t" = py ] && cm='#'
-        s="$(now_ms)"; code="$(deploy "cold:$t$r" "$t" "
-$cm $r $mode $cache")"; e="$(now_ms)"
-        [ "$code" = 201 ] || echo "cold deploy $t -> $code"
-        rec cold "$mode/$cache" "$t" "$r" upload_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", b-a}')"
+        s="$(now_us)"; code="$(deploy "cold:$t$r" "$t" "
+$cm $r $mode $cache")"; e="$(now_us)"
+        [ "$code" = 201 ] || { echo "cold deploy $t -> $code"; exit 2; }
+        rec cold "$mode/$cache" "$t" "$r" upload_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", (b-a)/1000}')"
         rec cold "$mode/$cache" "$t" "$r" first_call_ms "$(call_ms "cold:$t$r")"
         rec cold "$mode/$cache" "$t" "$r" second_call_ms "$(call_ms "cold:$t$r")"
       done
@@ -176,10 +189,10 @@ $cm $r $mode $cache")"; e="$(now_ms)"
     # host restart: boot to healthy, then the first call of a stored verb
     for r in $(seq 1 "$RUNS"); do
       stop_host
-      s="$(now_ms)"
+      s="$(now_us)"
       restart_host "$mode" "$cdir"
-      e="$(now_ms)"
-      rec cold "$mode/$cache" - "$r" restart_to_healthy_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", b-a}')"
+      e="$(now_us)"
+      rec cold "$mode/$cache" - "$r" restart_to_healthy_ms "$(awk -v a="$s" -v b="$e" 'BEGIN{printf "%.1f", (b-a)/1000}')"
       for t in "${TIERS[@]}"; do
         rec cold "$mode/$cache" "$t" "$r" first_call_after_restart_ms "$(call_ms "cold:${t}1")"
       done
@@ -188,11 +201,14 @@ $cm $r $mode $cache")"; e="$(now_ms)"
   done
 done
 
+fi
+
 # ---- 3. memory ----------------------------------------------------------------------------------
 # A fresh host per sample, because the host keeps what it grew to. Idle RSS is read after the verb
 # is deployed and called once. Peak RSS is sampled every 20 ms while oha holds C connections open
 # for 6 s; per-call memory is (peak at C - peak at 1) / (C - 1). Under process isolation the
 # workers' RSS is added.
+if want mem; then
 for mode in inproc process; do
   echo "== memory: $mode"
   start_host "$mode" "$CACHE"; sleep 1
@@ -202,7 +218,8 @@ for mode in inproc process; do
     for conc in 1 8 64; do
       for r in $(seq 1 "$RUNS"); do
         start_host "$mode" "$CACHE"
-        deploy "mem:$t" "$t" >/dev/null; call_ms "mem:$t" >/dev/null; sleep 1
+        code="$(deploy "mem:$t" "$t")"; [ "$code" = 201 ] || { echo "mem deploy $t -> $code"; exit 2; }
+        call_ms "mem:$t" >/dev/null; sleep 1
         rec mem "$mode" "$t" "$r" "idle_rss_mb_c$conc" "$(awk -v k="$(tree_rss_kb)" 'BEGIN{printf "%.1f", k/1024}')"
         oha -z 6s -c "$conc" -m POST -T application/octet-stream -D "$BODY" --no-tui "http://$B/v1/mem:$t" >/dev/null 2>&1 &
         LG=$!
@@ -218,7 +235,11 @@ for mode in inproc process; do
   done
 done
 
+fi
+
 echo "raw results: $OUT"
+echo "data dir and compile cache: $WORK (tmpfs when this is under /tmp on a tmpfs mount)"
+grep -P "^lat.*\tok_of_n\t" "$OUT" | cut -f2,3,4,6 | sed "s/^/ok_of_n  /"
 python3 - "$OUT" <<'PY'
 import collections, statistics, sys
 rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])][1:]
