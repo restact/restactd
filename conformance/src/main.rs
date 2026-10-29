@@ -361,7 +361,13 @@ fn js_gate(r: &mut Runner, has_js: bool, id: &'static str, draft: &'static str, 
 
 /// Publish a burst on a fresh topic, then resume from the first event's id: the frames a lagging
 /// subscriber gets. The first element is the `gap` frame, when the server sent one.
+/// The burst runs once per process; the signal and frame checks share its result.
 fn evt_gap_probe(c: &Client) -> Result<Option<client::SseFrame>, String> {
+    static PROBE: std::sync::OnceLock<Result<Option<client::SseFrame>, String>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| evt_gap_probe_run(c)).clone()
+}
+
+fn evt_gap_probe_run(c: &Client) -> Result<Option<client::SseFrame>, String> {
     evt_deploy(
         c,
         "confevtg:burst",
@@ -659,59 +665,69 @@ fn event_integrity_checks(r: &mut Runner, has_js: bool) {
     // payload with its `$publisher` member. The target records its raw input, which the check
     // reads without assuming the input's shape: any value under `$publisher` counts, and the
     // delivery is picked by a mark it carries.
-    if gate(r, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "event-subscriptions") && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "verb-subscriptions") {
-        let lifecycle = r.features.contains("targeted-invalidation");
-        r.run("REG/SUBSCRIPTION-PUBLISHER", SUBS, Level::Optional("verb-subscriptions"), move |c| {
-            let e = evt_setup(c, "confsubp")?;
-            let hj = [("content-type", "application/json")];
-            evt_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
-            let reg = c.send("POST", "/v1/subscriptions", &hj, Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()))?;
-            status(&reg, 201)?;
-            let sub_id = serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
-            let out = (|| -> Result<(), String> {
-                // The target's recorded input, once it holds `needle`. `again` republishes about
-                // once a second, since a server may space deliveries.
-                let wait_for = |needle: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
-                    for n in 0..300 {
-                        if let Some(f) = again {
-                            if n % 10 == 0 {
-                                f()?;
-                            }
+    // Both subscription checks register a subscription on a fresh topic whose target records its
+    // raw input; `sub_run` is the shared body. The verb half needs only subscriptions and events;
+    // the lifecycle half also needs the server to auto-publish, so it has its own id and gate.
+    fn sub_run(c: &Client, lifecycle: bool) -> Result<(), String> {
+        let e = evt_setup(c, "confsubp")?;
+        let hj = [("content-type", "application/json")];
+        evt_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
+        let reg = c.send("POST", "/v1/subscriptions", &hj, Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()))?;
+        status(&reg, 201)?;
+        let sub_id = serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
+        let out = (|| -> Result<(), String> {
+            // The target's recorded input, once it holds `needle`. `again` republishes about
+            // once a second, since a server may space deliveries.
+            let wait_for = |needle: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
+                for n in 0..300 {
+                    if let Some(f) = again {
+                        if n % 10 == 0 {
+                            f()?;
                         }
-                        let g = c.send("GET", "/v1/confsubp", &[], None)?;
-                        if let Some(input) = serde_json::from_str::<serde_json::Value>(&g.body).ok().and_then(|o| o.get("input").and_then(|s| s.as_str().map(String::from))) {
-                            if input.contains(needle) {
-                                return Ok(serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input)));
-                            }
+                    }
+                    let g = c.send("GET", "/v1/confsubp", &[], None)?;
+                    if let Some(input) = serde_json::from_str::<serde_json::Value>(&g.body).ok().and_then(|o| o.get("input").and_then(|s| s.as_str().map(String::from))) {
+                        if input.contains(needle) {
+                            return Ok(serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input)));
                         }
-                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    Err(format!("the subscription target never received a delivery carrying '{needle}' within 30s"))
-                };
-                if lifecycle {
-                    // A lifecycle event from a data-plane write is the server's.
-                    status(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?, 204)?;
-                    let input = wait_for(&e.topic, None)?;
-                    let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
-                    if pub_kind(&p) != "host" {
-                        return Err(format!("a delivered lifecycle event must carry kind host, got {p}"));
-                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                let mark = format!("subpub-{}", run_uid());
-                let data = format!(r#"{{"m":"{mark}"}}"#);
-                let again = || status(&evt_publish(c, &e, "ping", &data)?, 200);
-                let input = wait_for(&mark, Some(&again))?;
+                Err(format!("the subscription target never received a delivery carrying '{needle}' within 30s"))
+            };
+            if lifecycle {
+                // A lifecycle event from a data-plane write is the server's.
+                status(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?, 204)?;
+                let input = wait_for(&e.topic, None)?;
                 let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
-                if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
-                    return Err(format!("a delivered verb event must carry kind verb and the pattern {:?}, got {p}", e.pattern));
+                if pub_kind(&p) != "host" {
+                    return Err(format!("a delivered lifecycle event must carry kind host, got {p}"));
                 }
-                Ok(())
-            })();
-            if let Some(id) = sub_id {
-                let _ = c.send("DELETE", &format!("/v1/subscriptions/{id}"), &[], None);
+                return Ok(());
             }
-            out
-        });
+            let mark = format!("subpub-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let again = || status(&evt_publish(c, &e, "ping", &data)?, 200);
+            let input = wait_for(&mark, Some(&again))?;
+            let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
+            if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
+                return Err(format!("a delivered verb event must carry kind verb and the pattern {:?}, got {p}", e.pattern));
+            }
+            Ok(())
+        })();
+        if let Some(id) = sub_id {
+            let _ = c.send("DELETE", &format!("/v1/subscriptions/{id}"), &[], None);
+        }
+        out
+    }
+    if gate(r, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "event-subscriptions") && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "verb-subscriptions") {
+        r.run("REG/SUBSCRIPTION-PUBLISHER", SUBS, Level::Optional("verb-subscriptions"), |c| sub_run(c, false));
+    }
+    if gate(r, "REG/SUBSCRIPTION-PUBLISHER-HOST", SUBS, "event-subscriptions")
+        && gate(r, "REG/SUBSCRIPTION-PUBLISHER-HOST", SUBS, "targeted-invalidation")
+        && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER-HOST", SUBS, "verb-subscriptions")
+    {
+        r.run("REG/SUBSCRIPTION-PUBLISHER-HOST", SUBS, Level::Optional("verb-subscriptions"), |c| sub_run(c, true));
     }
 }
 
