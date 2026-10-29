@@ -110,16 +110,13 @@ export default defineConfig({
           exclude: ['/start/quickstart', '/concepts/overview', '/start/quickstart/', '/concepts/overview/'],
         }),
         /* Emits llms.txt, llms-small.txt and llms-full.txt, rendered from the content collection, not
-           from the built pages. The files repeat the docs text, so the leak scan covers them. The
-           troubleshooting page quotes server messages verbatim with their decision ids. llms-small
-           leaves that page out through `exclude`, as it does the 404 page. llms-full still repeats it,
-           because `exclude` reaches only llms-small, so the three embargo.json allow entries cover
-           llms-full.txt as well, until #425 lands. `customSelectors` drops the heading anchors' hidden
+           from the built pages. The files repeat the docs text, so the leak scan covers them. llms-small
+           leaves the 404 page out through `exclude`. `customSelectors` drops the heading anchors' hidden
            "Section titled" text from both files. */
         starlightLlmsTxt({
           projectName: 'restactd',
           description: SITE_DESCRIPTION,
-          exclude: ['operate/troubleshooting', '404'],
+          exclude: ['404'],
           customSelectors: { all: ['.sl-anchor-link'] },
         }),
       ],

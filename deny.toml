@@ -5,9 +5,9 @@
 # Cargo workspace, so a root-level run does NOT see its dependency tree:
 #
 #   cargo deny check                                                          # host + conformance
-#   cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml   # the runner/TCB
+#   cargo deny --manifest-path examples/js-runner/Cargo.toml --config deny.toml check   # the runner/TCB
 #
-# (For the runner pass --config explicitly: it's workspace-excluded and has no
+# (cargo-deny 0.20 takes --manifest-path and --config before `check`. For the runner pass --config explicitly: it's workspace-excluded and has no
 # deny.toml of its own, so cargo-deny would otherwise fall back to its defaults.)
 #
 # NOTE: RustSec advisories cover the Rust crates, NOT the QuickJS *C* source
@@ -24,18 +24,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # Security advisories (vulnerabilities/unsound) error by default. Add an entry
 # here only with a written justification when a fix is genuinely unavailable.
 ignore = [
-    # UNMAINTAINED (not a vulnerability), pulled in only by the Python runner's
-    # TCB tree: monty 1.1.0 → postcard → heapless 0.7 → atomic-polyfill. We do
-    # not control monty's transitive deps; this clears when monty bumps
-    # heapless to ≥0.8 (which drops atomic-polyfill for portable-atomic). The
-    # wasmtime sandbox contains any runner defect to the guest. Tracked with the
-    # monty advisory watch, restact#208 (ADR-0025). Revisit on each monty
-    # version bump (restact#453 tracks 1.2.x) — drop this once the dependency is gone. NOTE: because this
-    # config is shared across scopes, the WORKSPACE run reports this entry as
-    # `advisory-not-detected` — that warning is expected and does NOT mean the
-    # entry is stale; it is matched by the py-runner scope
-    # (`cargo deny --manifest-path examples/py-runner/Cargo.toml check`).
-    "RUSTSEC-2023-0089",
     # NOT APPLICABLE to our usage. The Marvin Attack is an RSA *private-key
     # decryption* timing sidechannel in the pure-Rust `rsa` crate (no patched
     # release yet). It is pulled in only by `jsonwebtoken`'s `rust_crypto` backend

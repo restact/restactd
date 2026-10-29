@@ -1,0 +1,3 @@
+[tools]
+cargo-no-such-tool = "1.0.0"
+gitleaks = "8.30.1"

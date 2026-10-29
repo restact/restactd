@@ -36,7 +36,7 @@ one.
   truth; `rust-toolchain.toml`'s `channel` mirrors it for rustup-only callers and CI, and the
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
-  **Bumping Rust = edit all three together**, fix whatever the new clippy reports, and re-run
+  **Bumping Rust = edit all four together** (the fourth is the Dockerfile builder stage's tag and digest), fix whatever the new clippy reports, and re-run
   `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
@@ -71,8 +71,8 @@ one.
 - **The Python tier** (ADR-0025) is the same shape: the trusted **monty** runner component
   (`examples/py-runner/`) is built once with `scripts/build-py-runner.sh` (needs `cargo-component`;
   pure Rust — no WASI SDK / C — but fetches the pinned `monty` crate). monty comes from crates.io, pinned
-  to an exact version (`=1.1.0` in `examples/py-runner/Cargo.toml`, with `monty-types` and
-  `monty-alloc` at the same version, + committed `Cargo.lock`). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
+  to an exact version (`=1.4.0` in `examples/py-runner/Cargo.toml`, with `monty-types`,
+  `monty-alloc` and `monty-macros` at the same version, + committed `Cargo.lock`). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
   415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
   (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
   `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
