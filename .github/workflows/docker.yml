@@ -103,6 +103,15 @@ jobs:
             *) echo "expected 'restactd dev commit=${GITHUB_SHA:0:12} ' in the --version line" >&2; exit 1 ;;
           esac
 
+      # The image's runtime contract (restact#525): the distroless structure (numeric uid, no shell,
+      # readable artifacts, owned /data) and a live boot (persistence, docs bootstrap, compile
+      # cache, both runner tiers on both executor backends, exec token mint).
+      - name: Image structure and boot smoke
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        run: |
+          bash scripts/ci/image-structure.sh restactd-check:default
+          bash scripts/ci/image-boot-smoke.sh restactd-check:default
+
       # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is
       # built WITHOUT the `postgres` feature, so it refuses to start when
       # RESTACT_DATABASE_URL is set (restact#477). Publish a
@@ -162,3 +171,13 @@ jobs:
               *) echo "expected 'restactd ${want} commit=${GITHUB_SHA:0:12} ' from $img" >&2; exit 1 ;;
             esac
           done
+
+      # The pushed default image honours the same runtime contract as the build-only one.
+      - name: Image structure and boot smoke (pushed image)
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          img="${REGISTRY}/${IMAGE_NAME}:${TAG#v}"
+          bash scripts/ci/image-structure.sh "$img"
+          bash scripts/ci/image-boot-smoke.sh "$img"
