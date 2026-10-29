@@ -75,6 +75,7 @@ mod grants;
 mod guest_log;
 mod http_util;
 mod invoke;
+mod runner_pin;
 // ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
 // resolves + validates the D2 connector record, builds the
 // `anthropic-messages/v1` wire request, and sends it through `egress`'s own
