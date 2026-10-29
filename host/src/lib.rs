@@ -4540,14 +4540,11 @@ async fn handle_v1_inner(
             // unconditionally — an in-scope GET always falls through to the raw
             // stored-representation read below instead.
             //
-            // NEVER for a write on a secrets-mount path (ADR-0087 D4/R1): no guest
-            // ever holds a slot's value, so PUT/PATCH/DELETE (and POST) on a mount
-            // path skip accessor dispatch, including an ancestor's accessor, and are
-            // served by the data plane's mediated slot write. GET stays dispatchable:
-            // a slot's stored attributes never hold the value.
-            let mount_write = method != Method::GET
-                && state.secrets_mount.as_deref().is_some_and(|pat| crate::secrets::mount_matches(pat, &path));
-            if state.accessor_dispatch && principal.sub_scope.is_none() && !mount_write {
+            // NEVER on a secrets-mount path, for any method (ADR-0087 D4/R1): no
+            // guest holds a slot's value and the visible surface is the native one,
+            // so an accessor deployed at the slot pattern or at an ancestor is not
+            // consulted and the data plane serves the request.
+            if state.accessor_dispatch && principal.sub_scope.is_none() && !crate::secrets::is_mount_path(&state, &path) {
                 if let Some((kind, candidates)) = accessor_for_method(&method) {
                     // Try each candidate accessor in preference order; the first one
                     // DEPLOYED (ancestry walk) handles the request (ADR-0031/ADR-0037).

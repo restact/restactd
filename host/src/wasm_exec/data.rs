@@ -904,6 +904,9 @@ filled: delete and recreate the slot as the anchor owner"
             if stamp_policy {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
+            // The value lives only in the backend: drop any `value` member stored before the
+            // mount was configured.
+            fresh.remove("value");
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1241,6 +1244,7 @@ impl ExecCtx {
                 // Order value from RAW attrs so ordering + cursor stay consistent
                 // even if `order_by` names a property this caller can't read.
                 let order_value = match order_by {
+                    Some(col) if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &row.path, col) => String::new(),
                     Some(col) => row.attrs.get(col).cloned().unwrap_or_default(),
                     None => row.path.clone(),
                 };
@@ -1484,6 +1488,11 @@ impl ExecCtx {
         // declaring verb's owner.
         let acl_owner = acl_owner_of(attrs, None);
         for (name, value) in attrs {
+            // A mount slot's value lives only in the backend: a `value` member stored
+            // before the mount was configured is never returned.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name) {
+                continue;
+            }
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
             // the representation (concepts §13 / ADR-0023 / ADR-0031) — EXCEPT
             // the founding `$create_time`/`$update_time` OUTPUT-ONLY system
@@ -2236,7 +2245,10 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         pending_create: bool,
     ) -> Option<String> {
-        if !is_addressable_object_path(path) || is_reserved_property(name) {
+        if !is_addressable_object_path(path)
+            || is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
@@ -2345,7 +2357,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<String> {
-        if is_reserved_property(name) {
+        if is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
