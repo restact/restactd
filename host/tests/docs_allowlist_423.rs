@@ -105,13 +105,17 @@ fn the_site_docs_viewer_names_exactly_the_allowlisted_pages() {
     let body = &html[at + "const DOCS = [".len()..];
     let end = body.find("];").expect("DOCS array is not closed");
     let mut names = BTreeSet::new();
-    for line in body[..end].lines() {
-        let line = line.trim_start();
-        if line.starts_with('[') {
-            if let Some(n) = quoted(line).into_iter().next() {
-                names.insert(n);
+    // Every row start `["name"` in the array body, however the rows are laid out across lines.
+    let arr = &body[..end];
+    let mut from = 0;
+    while let Some(i) = arr[from..].find('[') {
+        let after = arr[from + i + 1..].trim_start();
+        if let Some(q) = after.strip_prefix('"') {
+            if let Some(b) = q.find('"') {
+                names.insert(q[..b].to_string());
             }
         }
+        from += i + 1;
     }
     assert_eq!(names, want, "{}", diff("site/docs.html DOCS", &want, &names));
 }

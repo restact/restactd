@@ -23,7 +23,7 @@ const MEDIA_PY: &str = "text/x-python";
 const MEDIA_WASM: &str = "application/wasm";
 
 /// The docs pages the bootstrap seeds as `docs/<stem>` objects: top-level files of the docs
-/// directory, by stem. Nothing else in that directory is served, whatever `RESTACT_DOCS_DIR`
+/// directory, by stem. Nothing else in that directory is seeded, whatever `RESTACT_DOCS_DIR`
 /// points at. `site/docs.html` (its `DOCS` array) and `scripts/seed-docs.sh` name the same
 /// pages; this const is the source of truth and a test fails when they drift.
 pub(crate) const SEEDED_DOCS: &[&str] = &["README", "architecture", "authoring-verbs", "building-applications", "cli", "configuration", "development", "http-api"];
@@ -543,7 +543,7 @@ fn doc_title(md: &str, stem: &str) -> String {
 }
 
 /// Dogfood the object-data capability (ADR-0023): load the project's own
-/// `docs/*.md` as object data under `docs/<name>` and deploy the markdown
+/// the listed docs pages (`SEEDED_DOCS`) as object data under `docs/<name>` and deploy the markdown
 /// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
 /// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
 /// sandboxed REST:ACT verb (resolved on `docs` via the inheritance walk).

@@ -26,7 +26,7 @@ Configuration is by environment variable (all optional):
 | `RESTACT_ISOLATION=process` | Run each invocation in an isolated worker subprocess ([ADR-0019]); requires `RESTACT_DATA_DIR`. |
 | `RESTACT_DEMO_WASM` | Path to a demo component bootstrapped on startup. |
 | `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
-| `RESTACT_DOCS_DIR`, `RESTACT_RENDER_WASM` | `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm is present (ADR-0023); else skipped. |
+| `RESTACT_DOCS_DIR`, `RESTACT_RENDER_WASM` | `bootstrap_docs` seeds the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data and deploys `docs:renderHTML` if the renderer wasm is present (ADR-0023); else skipped. |
 | `RESTACT_SITE_DIR` | Static-site root (default `site`) — where the site's files are read from when it's on, and where the example-verb bootstrap finds `examples/` in every mode. |
 | `RESTACT_BUILTIN_SITE` | Set `1`/`true` to mount the built-in static site + the `repo_doc` in-repo-docs fallback ([ADR-0106]). Off by default; stock binary only — an embedding binary uses `HostBuilder::with_builtin_site()` instead. |
 | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |

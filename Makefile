@@ -469,7 +469,7 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 
 ##@ Docs
 .PHONY: seed-docs
-seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
+seed-docs: ## Over REST: PUT the listed docs pages (SEEDED_DOCS) as object data + deploy docs:renderHTML (needs a running host)
 	./scripts/seed-docs.sh
 
 .PHONY: adr-index-test

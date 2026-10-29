@@ -8922,7 +8922,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
     assert_eq!(s, StatusCode::OK);
     let _ = demo; // keep artifact gate above
 
-    // bootstrap_docs seeds docs/*.md as object data and deploys docs:renderHTML.
+    // bootstrap_docs seeds the SEEDED_DOCS pages as object data and deploys docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
     let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
     let docs = artifact("scripts/fixtures/docs");

@@ -19,8 +19,7 @@ open http://localhost:8080/                 # landing page → "Open the playgro
 
 The site is off by default (`RESTACT_BUILTIN_SITE`). The playground panels and the docs page also call the
 example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` and return 404 without it. Run
-`make build-all` first for the JavaScript and Python tiers. `make docs-site-check` and
-`node --test site/play.test.mjs` are the site's checks.
+`make build-all` first for the JavaScript and Python tiers. `make js-test` (`node --test site/play.test.mjs`) checks the site.
 
 The host serves only a fixed list of pages and assets from `RESTACT_SITE_DIR` (default `site/`), so
 there is no path traversal. The in-repo links (`../openapi`, `../examples`, …) resolve when the site is browsed from

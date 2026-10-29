@@ -106,9 +106,9 @@ cargo_fallback() {
   local args=(install --git "https://github.com/$REPO" --root "$root")
   if [ -n "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
     args+=(--tag "$RESTACT_MCP_RELEASE_TAG")
-    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — a first build compiles Wasmtime and takes several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
+    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
   else
-    log "cargo install --git (HEAD, no release tag yet) — a first build compiles Wasmtime and takes several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
+    log "cargo install --git (HEAD, no release tag yet) — a first build compiles restact and its dependencies from source and can take several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
   fi
   args+=(restact)
 

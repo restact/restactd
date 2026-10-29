@@ -41,7 +41,7 @@ script resolves a `restact` binary.
 
 **Cold start:** the first launch on a machine with no pinned release
 available for its platform (or before the project's first `v*` release) falls
-back to `cargo install --git`. A first build compiles Wasmtime and takes
+back to `cargo install --git`. A first build compiles restact and its dependencies from source and can take
 **several minutes**, so build ahead of time (see "Intel Macs" in
 [`../README.md`](../README.md)) and point `RESTACT_MCP_BOOTSTRAP_BIN` at the result.
 Claude Code's MCP connection attempt may time out during that window; the
