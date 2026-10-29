@@ -30,9 +30,10 @@
 #   docs/*.md          skippable. Every suite host seeds scripts/fixtures/docs (scripts/lib/test-host.sh
 #                       exports RESTACT_DOCS_DIR; the few suites that do not source it set it themselves)
 #                       and the site disclosure test serves a fixture tree, so no heavy job reads live
-#                       prose (restact#372). The bootstrap seeds a fixed list of pages, so a rename or
-#                       removal of a listed page is caught by `make check-seeded-docs` in the always-running
-#                       static job, not by the heavy cargo tests. Only .md files: any other top-level docs/
+#                       prose (restact#372). A rename or removal of a page the bootstrap seeds
+#                       (SEEDED_DOCS) is caught by `make check-seeded-docs` in the always-running static
+#                       job; the heavy cargo test that also checks it does not run on a docs-only change.
+#                       Only .md files: any other top-level docs/
 #                       file stays heavy.
 #   spec/decisions/README.md   skippable, same reason.
 # Deliberately HEAVY, because a heavy job reads them:

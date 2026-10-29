@@ -294,6 +294,10 @@ cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, ex
 check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_* (restact#589)
 	python3 scripts/check-env-namespaces.py
 
+.PHONY: check-env-namespaces-selftest
+check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
+	./scripts/check-env-namespaces-selftest.sh
+
 .PHONY: check-seeded-docs
 check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
 	python3 scripts/check-seeded-docs.py
@@ -301,10 +305,6 @@ check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, an
 .PHONY: check-seeded-docs-selftest
 check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
 	./scripts/check-seeded-docs-selftest.sh
-
-.PHONY: check-env-namespaces-selftest
-check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
-	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-cli-buildinfo
 check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)

@@ -6,7 +6,7 @@
 # Interface the gate must keep: `python3 scripts/check-seeded-docs.py [REPO_ROOT]` reads SEEDED_DOCS
 # from REPO_ROOT/host/src/bootstrap.rs, the DOCS rows of REPO_ROOT/site/docs.html and the `for ... in`
 # list of REPO_ROOT/scripts/seed-docs.sh. Exit 0 clean, 1 on a defect (named on stderr), 2 on a
-# layout error (a file or list that cannot be found).
+# layout error (a file or list that cannot be found, an empty list, or a usage error).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 g="$here/check-seeded-docs.py"
@@ -60,6 +60,14 @@ expect_fail "a seed-docs.sh loop missing a page" http-api
 
 fixture; echo 'fn main() {}' > "$t/host/src/bootstrap.rs"
 rc=$(run); [ "$rc" = 2 ] || bad "no SEEDED_DOCS must exit 2, got $rc"
+
+fixture
+printf '%s\n' 'pub(crate) const SEEDED_DOCS: &[&str] = &[];' > "$t/host/src/bootstrap.rs"
+printf '    const DOCS = [\n    ];\n' > "$t/site/docs.html"
+sed -i 's|^for name in .*; do|for name in ; do|' "$t/scripts/seed-docs.sh"
+rc=$(run); [ "$rc" = 2 ] || bad "an empty SEEDED_DOCS must exit 2, not pass vacuously; got $rc"
+
+rc=$(python3 "$g" "$t" extra >/dev/null 2>&1; echo $?); [ "$rc" = 2 ] || bad "an extra argument must exit 2, got $rc"
 
 rc=$(python3 "$g" "$here/.." >"$t/out" 2>"$t/err"; echo $?)
 [ "$rc" = 0 ] || bad "the real tree must pass, got $rc: $(cat "$t/err")"

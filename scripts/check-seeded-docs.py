@@ -13,9 +13,10 @@ Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error.
 import pathlib
 import re
 import sys
+from typing import NoReturn
 
 
-def layout(msg: str) -> "None":
+def layout(msg: str) -> NoReturn:
     print(f"check-seeded-docs: {msg}", file=sys.stderr)
     sys.exit(2)
 
@@ -78,6 +79,9 @@ def seed_loop(root: pathlib.Path) -> set[str]:
 
 
 def main() -> int:
+    if len(sys.argv) > 2:
+        print("usage: check-seeded-docs.py [REPO_ROOT]", file=sys.stderr)
+        return 2
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
     want = the_const(root)
     bad = []
@@ -96,4 +100,5 @@ def main() -> int:
     return 1 if bad else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())
