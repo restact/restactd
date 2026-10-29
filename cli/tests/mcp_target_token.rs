@@ -1099,7 +1099,10 @@ fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
 #[test]
 fn a_credentialed_openapi_url_is_never_printed() {
     let r = probe(
-        &[("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret")],
+        &[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_OPENAPI", "http://u:pw-secret@127.0.0.1:1/openapi.json?k=pw-secret"),
+        ],
         true,
     );
     // Listen mode keeps the bridge up, so a URL failure is told from a startup refusal.
@@ -1168,7 +1171,7 @@ fn an_openapi_url_the_parser_accepts_is_a_url_whatever_its_spelling() {
         "\thttp://u:pw-secret@127.0.0.1:1/openapi.json",
         "https:/u:pw-secret@127.0.0.1:1/openapi.json",
     ] {
-        let r = probe(&[("RESTACT_MCP_OPENAPI", value)], true);
+        let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", value)], true);
         assert_eq!(r.0, None, "{value:?}: the bridge must keep running: {}", r.2);
         assert!(
             r.2.contains("fetching/parsing OpenAPI document"),
@@ -1212,7 +1215,7 @@ fn host_supplied_openapi_text_cannot_inject_escapes_or_forged_lines() {
         r#"{"paths":{"/ws/{id}:a\u001b[31m\nrestact mcp: FORGED":{"get":{"x-restact-verb":{"kind":"action"}}}}}"#,
     )
     .unwrap();
-    let r = probe(&[("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
+    let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
     assert!(r.2.contains("x-restact-verb declares"), "the warning must fire: {}", r.2);
     assert!(!r.2.contains('\u{1b}'), "an ESC byte reached stderr: {:?}", r.2);
     assert!(
@@ -1264,7 +1267,7 @@ async fn a_credentialed_discovery_advertised_openapi_url_is_never_printed() {
 
 #[test]
 fn the_unparsable_openapi_url_message_names_its_variable() {
-    let r = probe(&[("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], true);
+    let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", "http://pw-secret@[::1")], true);
     assert!(r.2.contains("RESTACT_MCP_OPENAPI"), "{}", r.2);
     assert!(!r.2.contains("pw-secret"), "{}", r.2);
     let r = probe(
@@ -1339,7 +1342,7 @@ fn every_openapi_document_warning_cleans_a_hostile_path_key() {
     }})
     .to_string();
     std::fs::write(&doc, body).unwrap();
-    let r = probe(&[("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
+    let r = probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", doc.to_str().unwrap())], true);
     assert!(r.2.contains("unresolvable"), "{}", r.2);
     assert!(r.2.contains("not a JSON object"), "{}", r.2);
     assert_clean("document warnings", &r.2);
@@ -1392,7 +1395,7 @@ async fn a_hostile_openapi_body_cannot_split_the_error_warning_across_lines() {
 
     let env_url = format!("{base}/oa");
     let named = tokio::task::spawn_blocking(move || {
-        probe(&[("RESTACT_MCP_OPENAPI", env_url.as_str())], true)
+        probe(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_OPENAPI", env_url.as_str())], true)
     })
     .await
     .unwrap();

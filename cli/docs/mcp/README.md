@@ -166,7 +166,7 @@ one-time local setup cost, not a per-push one.
   parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
   acknowledgement; hostnames are rejected (no resolver). With it set, the selected `restact`
   context supplies the URL only: neither its stored token nor `RESTACT_TOKEN` becomes the
-  default identity (only an explicit `RESTACT_MCP_BEARER` does).
+  default identity (only an explicit `RESTACT_MCP_BEARER` does). The bridge also **refuses to start** (exit 2, naming `RESTACT_URL` and `RESTACT_MCP_HOST_URL`) when no server was chosen, because each HTTP client's own `Authorization` would be forwarded to the unchosen built-in `http://127.0.0.1:8080`. A bad `RESTACT_MCP_LISTEN` value is reported first.
 
 **Host(s)**
 

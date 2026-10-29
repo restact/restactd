@@ -108,7 +108,7 @@ The target comes from the first of these that is set:
 3. `RESTACT_URL`
 4. `RESTACT_CONTEXT`
 5. the config file's `current-context`
-6. `http://127.0.0.1:8080`
+6. `http://127.0.0.1:8080`, which gets no environment token (`RESTACT_TOKEN`, `RESTACT_MCP_BEARER`); `restact mcp` with `RESTACT_MCP_LISTEN` refuses to start on it
 
 A **context** is a name for a URL, with an optional stored token:
 
@@ -172,7 +172,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 | Variable | Meaning |
 |---|---|
 | `RESTACT_URL` | Server URL, below `--url` and `--context` in precedence. A target set this way gets no stored token. |
-| `RESTACT_TOKEN` | Bearer token. Beats the stored token. |
+| `RESTACT_TOKEN` | Bearer token. Beats the stored token. Not sent to the built-in default `http://127.0.0.1:8080`; set `RESTACT_URL` to send it. |
 | `RESTACT_CONTEXT` | Context name, below `--url`, `--context` and `RESTACT_URL`. |
 | `RESTACT_CONFIG` | Path of `config.toml`. `credentials.toml` sits next to it. |
 | `RESTACT_MCP_*` | The bridge's settings, listed in the [bridge README](../cli/docs/mcp/README.md#configuration). |
@@ -185,7 +185,7 @@ The client reads these. The server's own `RESTACT_*` variables are in [Configura
 
 The bridge checks its configuration before it serves anything. A bad target URL, listen address, number, switch or local OpenAPI file exits 2 with nothing on stdout, and a message that never repeats a credential. The five switches (`RESTACT_MCP_ALLOW_PLAINTEXT`, `RESTACT_MCP_ALLOW_DEPLOY`, `RESTACT_MCP_ALLOW_DATA_WRITES`, `RESTACT_MCP_ALLOW_VERB_ADMIN`, `RESTACT_MCP_ALLOW_REGISTRATIONS`) take `1`, `true`, `on` or `yes` to turn on and `0`, `false`, `off` or `no` to turn off, in any case; any other value is an error. `RESTACT_MCP_FILE_ROOT` is not checked at startup.
 
-Each log and warning line the bridge writes to stderr starts with `restact mcp:`. A refusal prints `restact: <reason>` and exits with the CLI's usual code, like every other command. The bridge ignores the global `--json`, `--timeout` and `--max-bytes`: stdout is the MCP wire, and `RESTACT_MCP_REQUEST_TIMEOUT_SECS` sets the request timeout.
+Each log and warning line the bridge writes to stderr starts with `restact mcp:`. A bridge refusal prints `restact mcp: <reason>` and exits with the CLI's usual code, like every other command. The bridge ignores the global `--json`, `--timeout` and `--max-bytes`: stdout is the MCP wire, and `RESTACT_MCP_REQUEST_TIMEOUT_SECS` sets the request timeout.
 
 The MCP server still reports its name as `restact-mcp`, and the `restact-mcp:` resource URIs keep that prefix.
 

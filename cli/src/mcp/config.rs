@@ -168,7 +168,10 @@ impl Config {
         // An explicit target variable keeps today's meaning: the context supplies nothing then.
         let explicit_target = explicit_target_var(get).is_some();
         let default = if explicit_target { None } else { default };
-        let bearer = if default.as_ref().is_some_and(|d| d.is_default) {
+        // Nothing named a server: the target is the built-in default address, which takes no
+        // environment bearer, and which a listening bridge may not forward client tokens to.
+        let no_host_chosen = !explicit_target && default.as_ref().is_none_or(|d| d.is_default);
+        let bearer = if no_host_chosen {
             None
         } else {
             get("RESTACT_MCP_BEARER").or_else(|| default.as_ref().and_then(|d| d.bearer.clone()))
@@ -284,6 +287,14 @@ impl Config {
                 Some(addr)
             }
         };
+
+        if listen.is_some() && no_host_chosen {
+            anyhow::bail!(
+                "RESTACT_MCP_LISTEN needs a chosen host: each HTTP client's own Authorization is \
+                 forwarded to the target, and none was chosen (the built-in {DEFAULT_HOST_URL} is \
+                 only a fallback). Set RESTACT_URL or RESTACT_MCP_HOST_URL"
+            );
+        }
 
         Ok(Config {
             explicit_target,
@@ -776,7 +787,11 @@ mod tests {
 
     #[test]
     fn single_host_bearer_still_uses_global_fallback() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_BEARER", "global-token")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
         assert_eq!(config.hosts[0].bearer.as_deref(), Some("global-token"));
     }
 
@@ -790,7 +805,11 @@ mod tests {
 
     #[test]
     fn listen_valid_socket_addr_parses() {
-        let config = Config::from_vars(&vars(&[("RESTACT_MCP_LISTEN", "127.0.0.1:9310")])).unwrap();
+        let config = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "127.0.0.1:9310"),
+        ]))
+        .unwrap();
         assert_eq!(config.listen, Some("127.0.0.1:9310".parse().unwrap()));
     }
 
@@ -812,7 +831,10 @@ mod tests {
     const ACK: &str = "RESTACT_MCP_ALLOW_NONLOOPBACK";
 
     fn listen_result(addr: &str, ack: bool) -> anyhow::Result<Option<std::net::SocketAddr>> {
-        let mut pairs = vec![("RESTACT_MCP_LISTEN".to_string(), addr.to_string())];
+        let mut pairs = vec![
+            ("RESTACT_MCP_HOST_URL".to_string(), "http://127.0.0.1:8080".to_string()),
+            ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
+        ];
         if ack {
             pairs.push((ACK.to_string(), "1".to_string()));
         }
@@ -845,6 +867,7 @@ mod tests {
 
     fn listen_with_ack(addr: &str, value: &str) -> anyhow::Result<Option<std::net::SocketAddr>> {
         Config::from_vars(&vars_owned(vec![
+            ("RESTACT_MCP_HOST_URL".to_string(), "http://127.0.0.1:8080".to_string()),
             ("RESTACT_MCP_LISTEN".to_string(), addr.to_string()),
             (ACK.to_string(), value.to_string()),
         ]))

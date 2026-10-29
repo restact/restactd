@@ -300,6 +300,7 @@ fn main() -> ExitCode {
     };
     // stdout of `restact mcp` is the MCP wire: its startup errors never print the envelope there.
     let json = cli.json && !matches!(cli.command, Cmd::Mcp);
+    let is_mcp = matches!(cli.command, Cmd::Mcp);
     match run(cli) {
         Ok(()) => ExitCode::from(exit::OK),
         Err(e) => {
@@ -310,7 +311,8 @@ fn main() -> ExitCode {
                     out(&format!("{}\n", json_text(&e.envelope(), true)));
                 }
             } else {
-                eprintln!("restact: {}", sanitize(&e.message));
+                let who = if is_mcp { "restact mcp" } else { "restact" };
+                eprintln!("{who}: {}", sanitize(&e.message));
             }
             ExitCode::from(e.exit)
         }
@@ -428,7 +430,7 @@ fn connect(cli: &Cli, env: &Env) -> Result<Client, CliError> {
     };
     let token = resolve_token(&target, env_token, &creds);
     if target.is_default && env_token.is_some() {
-        eprintln!("{}", restact::config::held_back_hint("RESTACT_TOKEN"));
+        eprintln!("restact: {}", restact::config::held_back_hint("RESTACT_TOKEN"));
     }
     // Any token sent to a URL that came from the config needs a trusted config file.
     if let (Some(_), Some(_), Some(p)) = (&token, &target.context, &cfg_path) {

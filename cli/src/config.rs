@@ -460,11 +460,11 @@ pub fn resolve_token(
         .map(|t| (t.to_string(), TokenSource::Stored))
 }
 
-/// The stderr line printed when `var` held a token that was not sent because no server was
-/// chosen. Never goes to stdout.
+/// The stderr text (without the caller's `restact: ` or `restact mcp: ` prefix) printed when `var`
+/// held a token that was not sent because no server was chosen. Never goes to stdout.
 pub fn held_back_hint(var: &str) -> String {
     format!(
-        "restact: {var} is set but was not sent: no server was chosen, so the built-in {DEFAULT_URL} was used. Set RESTACT_URL to send it to a server."
+        "{var} is set but was not sent: no server was chosen, so the built-in {DEFAULT_URL} was used. Set RESTACT_URL to send it to a server."
     )
 }
 

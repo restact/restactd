@@ -111,7 +111,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         }
     })?;
     if let Some(var) = held_back {
-        eprintln!("{}", restact::config::held_back_hint(var));
+        eprintln!("restact mcp: {}", restact::config::held_back_hint(var));
     }
     if verbose {
         let how = match (mcp_bearer.is_some(), source) {

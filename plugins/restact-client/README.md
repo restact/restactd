@@ -28,7 +28,7 @@ required. The bridge picks its host in this order:
 
 Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token (per host under `RESTACT_MCP_HOSTS`:
 `RESTACT_MCP_BEARER_<NAME>`); `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
-context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds.
+context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
 local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and
