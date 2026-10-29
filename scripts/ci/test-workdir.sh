@@ -428,7 +428,7 @@ repo = pathlib.Path(sys.argv[1])
 wf = yaml.safe_load((repo / ".github/workflows/ci.yml").read_text())
 errs = []
 def norm(s): return re.sub(r"\s+", " ", str(s).replace("${{", "").replace("}}", "")).strip()
-heavy = {n: j for n, j in wf["jobs"].items() if j.get("runs-on") == "arc-restact"}
+heavy = {n: j for n, j in wf["jobs"].items() if "arc-restact" in str(j.get("runs-on"))}
 want = {"lint-test", "suites", "plugins-e2e", "postgres", "otel"}
 if set(heavy) != want:
     errs.append(f"arc-restact jobs are {sorted(heavy)}, expected {sorted(want)}")
