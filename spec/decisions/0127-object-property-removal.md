@@ -82,7 +82,8 @@ A call runs these steps in order. Steps 1, 2, 3, 5 and 6 are the checks `set` an
    The credential's own bounds ([ADR-0092](0092-path-scoped-sub-tokens.md),
    [ADR-0109](0109-delegated-tokens.md)) are checked here too, with that bound's own refusal. It is
    decided from the call and the credential alone, so it is the same whether or not an object is
-   stored at the path.
+   stored at the path. No bounded credential can invoke a verb today, so the host has no verb-tier
+   bounds check yet; this fixes where one goes.
 4. For an instance-scoped or undeclared name, an object is stored at the target in the invocation's
    view (committed state plus this invocation's buffered writes), else `not-found`. The target is the
    instance: `this` for `remove`, `path` for `remove-at`, never the definition object. A bound

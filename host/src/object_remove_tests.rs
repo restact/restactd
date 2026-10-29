@@ -694,12 +694,13 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let (hidden, free) = (fx.p("bnr-hidden"), fx.p("bnr-free"));
             fx.seed_raw_policy(&hidden, json!({"locked":"x","a":"1"}), OWNER_ONLY);
-            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a");
-            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a");
+            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt\nrm lockcnt");
+            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt\nrm lockcnt");
             let blank = |s: &str, p: &str| s.replace(p, "<P>");
             assert_eq!(code(&at_hidden[0]), "not-found", "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}");
             assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
-            for i in 0..2 {
+            // Lines 2-3 are the verb's own shared names: the shared ACL decides, the same at both paths.
+            for i in 0..4 {
                 assert_eq!(blank(&at_hidden[i], &hidden), blank(&at_free[i], &free), "[{n}] line {i}: status, code and message equal a free path's");
             }
             assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");

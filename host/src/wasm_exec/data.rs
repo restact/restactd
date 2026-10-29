@@ -2681,12 +2681,15 @@ impl ExecCtx {
         // losing the write at commit (the commit-time recheck stays as the race
         // backstop). Only an OWNED mount object (born through the mediated PUT or
         // a stamped write) may be written by a bound `set`.
-        if self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
+        let resolved = self.registry.resolve_property(object_path, name);
+        // Shared state writes no object, so the mount's birth rule does not reach it.
+        let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
+        if !shared_name && self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
                 "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
             )));
         }
-        match self.registry.resolve_property(object_path, name) {
+        match resolved {
             Some((p, decl_owner, p_def_path)) => {
                 if p.scope == PropScope::Shared && p_def_path != def_path {
                     // A verb may not write another verb's component-private shared
