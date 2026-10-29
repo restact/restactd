@@ -300,4 +300,4 @@ Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details
 
 ## License
 
-*No license has been chosen yet.*
+*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*
