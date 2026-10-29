@@ -8625,20 +8625,20 @@ async fn wasm_proposal_surface_is_pinned() {
     let probes: [(&str, &str); 9] = [
         (
             "gc",
-            "(component (core module (func (result anyref) unreachable)))",
+            "(core module (func (result anyref) unreachable))",
         ),
         (
             "function-references",
-            "(component (core module (type $t (func)) (func (result (ref null $t)) unreachable)))",
+            "(core module (type $t (func)) (func (result (ref null $t)) unreachable))",
         ),
         (
             "exception-handling",
-            "(component (core module (tag (param i32))))",
+            "(core module (tag (param i32)))",
         ),
         // Wasmtime 49 flipped wide-arithmetic ON by default.
         (
             "wide-arithmetic",
-            "(component (core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128)))",
+            "(core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128))",
         ),
         // Wasmtime 50 adds four more proposals/encodings to wasmparser. None may enter by
         // dependency bump (ADR-0082). Each probe below validates cleanly with its own feature
@@ -8650,35 +8650,46 @@ async fn wasm_proposal_surface_is_pinned() {
         // Compact import section: one module name shared by a group of items.
         (
             "compact-imports",
-            r#"(component (core module (import "m" (item "a" (func)) (item "b" (func)))))"#,
+            r#"(core module (import "m" (item "a" (func)) (item "b" (func))))"#,
         ),
         // Component-model canonical names: a `(version-suffix ...)` on an import name.
         (
             "cm-canon-names",
-            r#"(component (import "foo:bar/baz@1" (version-suffix ".2.3") (instance)))"#,
+            r#"(import "foo:bar/baz@1" (version-suffix ".2.3") (instance))"#,
         ),
         // Component-model accessors: a `[get]` annotation on a function name.
         (
             "cm-accessors",
-            r#"(component (import "[get]x" (func (result u32))))"#,
+            r#"(import "[get]x" (func (result u32)))"#,
         ),
         // Component-model `implements`: an arbitrary import label naming the interface it
         // implements ("named imports").
         (
             "cm-implements",
-            r#"(component (import "lbl" (implements "foo:bar/baz@1.0.0") (instance)))"#,
+            r#"(import "lbl" (implements "foo:bar/baz@1.0.0") (instance))"#,
         ),
         // Named imports carrying an `external-id`, gated on the same feature.
         (
             "cm-implements-external-id",
-            r#"(component (import "lbl" (external-id "x") (instance)))"#,
+            r#"(import "lbl" (external-id "x") (instance))"#,
         ),
     ];
-    for (proposal, wat_src) in probes {
-        let bytes = wat::parse_str(wat_src).expect(proposal);
+    // Every probe is a complete verb (it exports `invoke`) apart from the feature under test.
+    // Without that, each would be refused 400 `invalid-component` for lacking the verb world's
+    // export whether or not the feature pin held (restact#625), a vacuous pass.
+    let (s, body) = upload(
+        &st,
+        "verb=pinprobe:x",
+        Some("application/wasm"),
+        &crate::link_at_deploy_tests::verb_component(""),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "control: a plain verb with no proposal feature must deploy: {body}");
+    for (proposal, extra) in probes {
+        let bytes = crate::link_at_deploy_tests::verb_component(extra);
         let (s, body) = upload(
             &st,
-            "verb=pinprobe:x",
+            "verb=pinprobe:y",
             Some("application/wasm"),
             &bytes,
         )
@@ -8691,6 +8702,14 @@ async fn wasm_proposal_surface_is_pinned() {
         assert!(
             body.contains("invalid-component"),
             "{proposal} refusal should be invalid-component: {body}"
+        );
+        assert!(
+            !body.contains("does not implement the verb world"),
+            "{proposal} was refused for a missing `invoke` export, not for the feature: {body}"
+        );
+        assert!(
+            body.contains("failed to parse") || body.contains("failed to compile"),
+            "{proposal} refusal should be a parse/compile failure: {body}"
         );
     }
 }
