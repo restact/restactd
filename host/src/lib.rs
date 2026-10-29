@@ -187,6 +187,8 @@ mod ownership_tests;
 mod ijson_tests;
 #[cfg(test)]
 mod ancestry_guard_tests;
+#[cfg(test)]
+mod secret_slot_path_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
