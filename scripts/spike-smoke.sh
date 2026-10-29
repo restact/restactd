@@ -479,7 +479,7 @@ if [ -f "$RUNNER" ]; then
   # taking down the host. The security property is "bounded + host survives", which
   # the follow-up liveness check asserts.
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
-  check_code_any "js deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_code_any "js deep recursion bounded -> 507" "507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS HEAP BOMB is contained and the host survives it. Until now nothing
   # asserted this for the SCRIPT tier at all — the "memory bomb denied -> 507"
