@@ -186,6 +186,8 @@ Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `REST
 
 With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
+A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index (a listing, a query, a write of a new object, a delete) with a `503` `unavailable` problem, leaving the file as it is. A verb's `obj.query` fails the same way instead of returning an empty page. Under process isolation, any verb write is refused while the index is damaged, not only a write of a new object. Under `RESTACT_CONSISTENCY=atomic-invocation`, a verb's write set is discarded and the failure logged, as that mode already does for a failed commit. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
+
 ### Filesystem store: restore
 
 Stop the host first. `restactd restore` refuses to run while a server or another restactd command holds the data directory (exit 6).
@@ -215,7 +217,7 @@ docker run --rm -v restact-data:/data restactd:dev restore --from /data/snapshot
 docker start restactd
 ```
 
-On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 10001 (see [Run with Docker](docker.md#run-it)).
+On Kubernetes, scale the Deployment to zero, run a Job that mounts the same PersistentVolumeClaim and runs `restactd restore --from /data/snapshots/<name>`, then scale back up. The image entrypoint is `restactd`, so the Job needs only `args: ["restore", "--from", "/data/snapshots/<name>"]`. A running pod can be checkpointed with `kubectl exec -i <pod> -- restactd checkpoint --token-stdin`, provided the pod has `RESTACT_ADMIN_CHECKPOINT` set and you pipe a bearer token in if it uses authentication. A bind mount must be writable by uid 65532 (see [Run with Docker](docker.md#run-it)).
 
 A stopping host finishes a checkpoint that is already copying, with no cap, and starts no new interval checkpoint. If the grace period is shorter than the copy, the container is killed mid-copy: that snapshot is lost, the store is untouched, and the next boot removes the `.partial-*` directory. Size the grace period for your store: `docker stop -t <seconds>`, Compose `stop_grace_period`, or Kubernetes `terminationGracePeriodSeconds`.
 

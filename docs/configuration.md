@@ -677,10 +677,8 @@ operator does not own the verb; everyone else is unchanged. This is the clean-up
 planted earlier; `/admin/reset` wipes the whole host and is not the remedy. **A delegated request is never the operator**, even when its grant's subject matches `RESTACT_ADMIN_RESET`: it is an ordinary caller at the four operator paths (deploy via `POST /v1/modules`, `PUT :verb/code` and rollback, root `PUT :verb/props`, and the operator root `DELETE`). To find a planted root-scope verb,
 read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
 own, so it cannot be used for this). Deployments are stored under their canonical route (an empty segment
-is dropped and every `{name}` is spelled `{id}`). A record stored under a non-canonical spelling is
-re-keyed to its canonical route when the server boots. When several stored spellings share one canonical
-route, with or without a record already under the canonical spelling, the most recently deployed record (code or policy; a props write keeps the stamp) wins, ties going to the lexicographically smallest stored spelling,
-and the others are deleted with a warning. `DELETE` by the canonical route removes every stored spelling. To switch a planted registration off while you remove it,
+is dropped and every `{name}` is spelled `{id}`). A server that finds a record stored under a non-canonical spelling, with or without a row already under the canonical
+spelling, refuses to boot, names the route and leaves the store untouched. To switch a planted registration off while you remove it,
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
 disables lifecycle hooks (`RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks).
 
@@ -824,7 +822,8 @@ docker run -d -p 8080:8080 \
   restactd:dev
 ```
 
-> A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (uid 10001), or the container **refuses to boot** (an
+> A **bind-mounted** data dir (`-v ./data:/data`), or a named volume that already holds files owned by
+> another uid, must be writable by the image's non-root user (uid 65532), or the container **refuses to boot** (an
 > unwritable `RESTACT_DATA_DIR` is a fatal error, never a silent fallback to in-memory). A
-> **named volume** (`-v restact-data:/data`, as above) inherits the right ownership automatically.
+> fresh, empty **named volume** (`-v restact-data:/data`, as above) gets the right ownership automatically.
+> Fix the others as in [Run with Docker](operate/docker.md#run-it).
