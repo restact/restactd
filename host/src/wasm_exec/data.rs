@@ -1581,18 +1581,9 @@ impl ExecCtx {
         // A removal is authorized exactly as a write of the same name (ADR-0127 D2), so the
         // authority gates below see each removed name as a member being written. The creation
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
-        let with_removals = |sets: &BTreeMap<String, String>, drop_policy: bool| {
-            let mut all = sets.clone();
-            for name in removals {
-                if !(drop_policy && name == "$policy") {
-                    all.entry(name.clone()).or_default();
-                }
-            }
-            all
-        };
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
-        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, false))?;
+        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, removals, false))?;
         let mut fresh = self
             .store
             .get_attrs(object_path)
@@ -1633,7 +1624,7 @@ impl ExecCtx {
         // What the same write presents at an absent path: a secrets-mount object is born with its
         // own `$policy` whatever the body, so a refusal for a stored object the caller may not
         // read is decided against that same presentation.
-        let mut hide_incoming = with_removals(&incoming, true);
+        let mut hide_incoming = with_removals(&incoming, &removals, true);
         if !hide_incoming.contains_key("$policy") && self.is_secret_mount_path(object_path) {
             hide_incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
         }
@@ -1680,7 +1671,7 @@ impl ExecCtx {
             object_path,
             principal,
             &fresh,
-            &with_removals(&incoming, false),
+            &with_removals(&incoming, &removals, false),
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
@@ -3757,6 +3748,22 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         e.to_string(),
     ));
     InvokeError::Unavailable(format!("the object store could not be {}", if op == "read" { "read" } else { "written" }))
+}
+
+/// `sets` with each name in `removals` added as an empty member, so the authority gates see a
+/// removal as a write of that name (ADR-0127 D2). `drop_policy` leaves `$policy` out.
+fn with_removals(
+    sets: &BTreeMap<String, String>,
+    removals: &BTreeSet<String>,
+    drop_policy: bool,
+) -> BTreeMap<String, String> {
+    let mut all = sets.clone();
+    for name in removals {
+        if !(drop_policy && name == "$policy") {
+            all.entry(name.clone()).or_default();
+        }
+    }
+    all
 }
 
 /// The two caller-resolved facts [`check_object_write`] cannot derive from its
