@@ -3,8 +3,9 @@
 #
 # Runs the image as its operators do and asserts what only a live container shows:
 #   - boots, answers /healthz and the HEALTHCHECK reaches healthy;
-#   - persistence: a PUT object survives a container restart on the same named volume (so /data
-#     is writable by the runtime uid);
+#   - persistence: a PUT object survives the container being REMOVED, read back from a NEW container
+#     on the same named volume (so /data is writable by the runtime uid and is where the data goes;
+#     a restart would keep the writable layer and prove nothing);
 #   - docs bootstrap: docs:renderHTML was deployed (RESTACT_EXAMPLES=1; an unreadable wasm
 #     artifact skips it silently);
 #   - the compile cache is live under /home/nonroot/.cache/restactd (HOME resolves, is writable);
@@ -47,7 +48,15 @@ bad() { echo "FAIL - $1"; fail=1; }
 start() {
   local name="$1" vol="$2"; shift 2
   CS+=("$name")
-  docker volume inspect "$vol" >/dev/null 2>&1 || { docker volume create "$vol" >/dev/null; VOLS+=("$vol"); }
+  # A volume left by an earlier run would carry stale data and permissions: recreate it, unless a
+  # container still uses it (then refuse).
+  # A volume this run created itself (in VOLS) is reused as is: that is the persistence leg.
+  if [[ " ${VOLS[*]:-} " == *" $vol "* ]]; then :
+  elif docker volume inspect "$vol" >/dev/null 2>&1; then
+    if [ -n "$(docker ps -aq --filter "volume=$vol")" ]; then echo "volume $vol is in use by a container" >&2; exit 2; fi
+    docker volume rm "$vol" >/dev/null 2>&1 || { echo "cannot remove stale volume $vol" >&2; exit 2; }
+  fi
+  if [[ " ${VOLS[*]:-} " != *" $vol "* ]]; then docker volume create "$vol" >/dev/null; VOLS+=("$vol"); fi
   docker run -d --name "$name" -p "127.0.0.1:$PORT:8080" -v "$vol:/data" \
     -e RESTACT_JWT_SECRET="$SECRET" -e RESTACT_EXAMPLES=1 "$@" "$IMAGE" >/dev/null
 }
@@ -108,15 +117,20 @@ if printf '%s' "$L" | grep -q 'bootstrapped docs (docs:renderHTML)'; then ok "[i
 else bad "[in-process] no 'bootstrapped docs (docs:renderHTML)' line (unreadable render_html.wasm?)"; fi
 
 exercise in-process "$C1"
+L="$(logs "$C1")"
+printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[in-process] the log has a 'compile cache disabled' warning after invoke" || ok "[in-process] no 'compile cache disabled' warning after invoke"
 
 TOK="$(docker exec "$C1" restactd token mint --sub smoke --ttl 1h 2>/dev/null)"
 c="$(code -H "Authorization: Bearer $TOK" -X PUT -H 'Content-Type: application/json' --data '{"persisted":"yes-77"}' "$B/v1/smoke-persist/one")"
 case "$c" in 200|201|204) ok "[persist] PUT object accepted ($c)" ;; *) bad "[persist] PUT object answered $c" ;; esac
-docker restart "$C1" >/dev/null 2>&1
-if wait_healthy "$C1"; then ok "[persist] container healthy again after restart"; else bad "[persist] not healthy after restart"; fi
-body="$(curl -s "$B/v1/smoke-persist/one")"
-case "$body" in *yes-77*) ok "[persist] object survived the restart on the same volume" ;; *) bad "[persist] object lost after restart: $(printf '%s' "$body" | head -c 200)" ;; esac
+# The writable layer dies with the container, so only data on the volume can come back.
 docker rm -f "$C1" >/dev/null 2>&1
+C1B="$TAG-a2"
+start "$C1B" "$V1"
+if wait_healthy "$C1B"; then ok "[persist] a NEW container on the same volume is healthy"; else bad "[persist] new container not healthy"; logs "$C1B" | tail -15; fi
+body="$(curl -s "$B/v1/smoke-persist/one")"
+case "$body" in *yes-77*) ok "[persist] object survived container removal on the same volume" ;; *) bad "[persist] object lost after the container was replaced: $(printf '%s' "$body" | head -c 200)" ;; esac
+docker rm -f "$C1B" >/dev/null 2>&1
 
 # ---- run 2: process-isolation executor on a fresh volume ---------------------------------------
 V2="$TAG-iso"; C2="$TAG-b"
@@ -130,5 +144,8 @@ printf '%s' "$L" | grep -q 'compile cache: /home/nonroot/.cache/restactd' && ok 
   || bad "[process] no 'compile cache: /home/nonroot/.cache/restactd' line"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning" || ok "[process] no 'compile cache disabled' warning"
 exercise process "$C2"
+# A worker re-exec during invoke can warn about the cache only after boot: read the log again.
+L="$(logs "$C2")"
+printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning after invoke" || ok "[process] no 'compile cache disabled' warning after invoke"
 
 exit "$fail"

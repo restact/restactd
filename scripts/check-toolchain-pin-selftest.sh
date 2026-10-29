@@ -22,7 +22,7 @@ tree() {
   printf '[tools]\nrust = { version = "1.99.1", components = "rustfmt,clippy" }\n' > "$D/mise.toml"
   printf '[toolchain]\nchannel = "1.99.1"\n' > "$D/rust-toolchain.toml"
   printf '[workspace.package]\nrust-version = "1.99"\n' > "$D/Cargo.toml"
-  printf '%s\nRUN cargo install cargo-component --locked --version %s\nFROM debian:bookworm-slim@%s AS runtime\n' "$1" "${CC_DF:-0.21.1}" "$DG" > "$D/Dockerfile"
+  printf '%s\n%s\nRUN cargo install cargo-component --locked --version %s\nFROM %s AS runtime\n' "${RT_ARG:-}" "$1" "${CC_DF:-0.21.1}" "${RT_FROM:-debian:bookworm-slim@$DG}" > "$D/Dockerfile"
   mkdir -p "$D/.github/workflows"
   printf 'jobs:\n  a:\n    steps:\n      - with:\n          tool: cargo-component@%s\n  b:\n    steps:\n      - with:\n          tool: %s\n' \
     "${CC_CI:-0.21.1}" "${CC_CI2:-cargo-component@0.21.1}" > "$D/.github/workflows/ci.yml"
@@ -59,6 +59,25 @@ CC_DF=0.21.0 cc_case fail "cargo-component: Dockerfile 0.21.0 vs ci.yml 0.21.1"
 CC_CI=0.21.2 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: ci.yml 0.21.2 vs Dockerfile 0.21.1"
 CC_CI2=cargo-component cc_case fail "cargo-component: a floating install in ci.yml"
 CC_CI2=cargo-component@0.21.2 cc_case fail "cargo-component: second ci.yml install differs from the first"
+
+# Builder/runtime release pairing: the builder's Debian release (`rust:X-<codename>`) must be the release the
+# distroless runtime (`cc-debian<N>`) is built from (trixie = 13, bookworm = 12, bullseye = 11), so the
+# binary's glibc and libssl match the base it runs on. Expected to name `cc-debian` and exit non-zero on a
+# mismatch; check-toolchain-pin.sh gains this rule (restact#525).
+pair_case() { # want label builder-codename runtime-release-number
+  RT_ARG="ARG RUNTIME_BASE=gcr.io/distroless/cc-debian$4:nonroot@$DG" RT_FROM='${RUNTIME_BASE}' \
+    tree "FROM rust:1.99.1-$3@$DG AS builder"; run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qi 'cc-debian'; then ok "$2: refused, names cc-debian"
+    else bad "$2: wanted non-zero naming cc-debian; rc=$RC out: $OUT"; fi
+  fi
+}
+pair_case pass "builder trixie + runtime cc-debian13" trixie 13
+pair_case fail "builder bookworm + runtime cc-debian13" bookworm 13
+pair_case fail "builder forky + runtime cc-debian13" forky 13
+pair_case fail "builder trixie + runtime cc-debian12" trixie 12
 
 # The real tree: the guard passes only while mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder stage agree.
 OUT="$("$real/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
