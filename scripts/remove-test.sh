@@ -38,6 +38,7 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+same() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; [ "$g" = "$w" ] && ok "$d" || bad "$d — wanted '$w', got '$g'"; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
@@ -152,10 +153,11 @@ PY_RM='def invoke(i):
     obj.remove_at(w[1], w[2])
     return "ok"'
 runner_cells() { # <label> <js|py>
-  local p="$1/$2" t="$2" lang runner src AH BH pol o other
-  if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; src="$JS_RM"; else lang=text/x-python; runner="$PY_RUNNER"; src="$PY_RM"; fi
+  local p="$1/$2" t="$2" lang runner src req AH BH pol o other
+  if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; src="$JS_RM"; req="${RESTACT_REQUIRE_JS:-0}"
+  else lang=text/x-python; runner="$PY_RUNNER"; src="$PY_RM"; req="${RESTACT_REQUIRE_PY:-0}"; fi
   if [ ! -f "$runner" ]; then
-    if [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$p] $runner missing but RESTACT_REQUIRE_JS/PY=1"
+    if [ "$req" = 1 ]; then bad "[$p] $runner missing but the $t tier is required (RESTACT_REQUIRE_JS / RESTACT_REQUIRE_PY)"
     else echo "  (skip) [$p] $t runner not built"; fi
     return
   fi
@@ -169,13 +171,14 @@ runner_cells() { # <label> <js|py>
   code "[$p] seed $p/hidden (owner only)" 204 -H "$AH" -X PUT -H "$JA" -d '{"a":"1","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$p/hidden"
   code "[$p] declare once final" 204 -H "$AH" -X PUT -H "$JA" -d '[{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:rm/props"
 
-  body  "[$p] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/v1/$o:rm"
+  same  "[$p] remove of a set property answers ok" 'ok' -H "$BH" -X POST -d 'rm a' "$B/v1/$o:rm"
   nbody "[$p] ...and a later GET shows it gone" '"a"' -H "$AH" "$B/v1/$o"
   body  "[$p] ...b is untouched" '"b":"2"' -H "$AH" "$B/v1/$o"
-  body  "[$p] remove-at of a foreign object answers ok" 'ok' -H "$BH" -X POST -d "rmat $other x" "$B/v1/$o:rm"
+  same  "[$p] remove-at of a foreign object answers ok" 'ok' -H "$BH" -X POST -d "rmat $other x" "$B/v1/$o:rm"
   nbody "[$p] ...x is gone from the other object" '"x"' -H "$AH" "$B/v1/$other"
   body  "[$p] ...y is untouched" '"y":"2"' -H "$AH" "$B/v1/$other"
   code  "[$p] a non-reader's remove-at is not-found" 404 -H "$BH" -X POST -d "rmat $p/hidden a" "$B/v1/$o:rm"
+  body  "[$p] ...named not-found" '"restact_code":"not-found"' -H "$BH" -X POST -d "rmat $p/hidden a" "$B/v1/$o:rm"
   body  "[$p] ...nothing was removed from hidden" '"a":"1"' -H "$AH" "$B/v1/$p/hidden"
   body  "[$p] a function verb is forbidden-side-effect" 'forbidden-side-effect' -H "$BH" -X GET "$B/v1/$o:fn?input=rm%20b"
   body  "[$p] ...and b survived" '"b":"2"' -H "$AH" "$B/v1/$o"
