@@ -8934,14 +8934,14 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             pdf.to_str().unwrap(),
         );
         // A seeded doc is readable as the noun and renderable through the verb.
-        let (s, b) = get(&st, "/v1/docs/render-sample").await;
+        let (s, b) = get(&st, "/v1/docs/README").await;
         assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
         assert!(b.contains("document"), "{b}");
         let (s, h, body) = send(
             &st,
             Request::builder()
                 .method("GET")
-                .uri("/v1/docs/render-sample:renderHTML")
+                .uri("/v1/docs/README:renderHTML")
                 .body(Body::empty())
                 .unwrap(),
         )

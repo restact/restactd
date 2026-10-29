@@ -151,8 +151,8 @@ core_smoke() {
   code "[$m] data-plane DELETE -> 204"  204 -X DELETE "$B/v1/cobj"
   code "[$m] GET deleted -> 404"        404 -X GET "$B/v1/cobj"
   if curl -gs "$B/.well-known/restact" | grep -q 'docs:renderHTML'; then
-    hdr  "[$m] renderHTML is text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
-    body "[$m] renderHTML produces h1"  "<h1" -X GET "$B/v1/docs/render-sample:renderHTML"
+    hdr  "[$m] renderHTML is text/html" "text/html" -X GET "$B/v1/docs/README:renderHTML"
+    body "[$m] renderHTML produces h1"  "<h1" -X GET "$B/v1/docs/README:renderHTML"
   else
     echo "  (skip) [$m] docs:renderHTML not bootstrapped (renderer/docs unavailable)"
   fi

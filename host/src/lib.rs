@@ -139,6 +139,8 @@ mod wasm_exec;
 #[cfg(test)]
 mod require_artifact;
 #[cfg(test)]
+mod bootstrap_allowlist_tests;
+#[cfg(test)]
 mod grants_tests;
 #[cfg(test)]
 mod schedule_delete_tests;
