@@ -29,6 +29,33 @@ assert '!(github.event_name' in bo[0].split('run:')[0]
 PY
 }
 
+# pg_ok FILE: the build-only path checks the structure of the loaded pg image.
+pg_ok() { grep -q 'scripts/ci/image-structure.sh restactd-check:pg' "$1"; }
+# pull_ok FILE: the tag-path structure/boot step pulls the pushed image before it checks it.
+pull_ok() {
+  python3 -I - "$1" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+steps = re.split(r'\n      - name: ', t)
+tag = [s for s in steps if 'image-structure.sh "$img"' in s]
+assert len(tag) == 1
+run = tag[0].split('run:', 1)[1]
+p = run.find('docker pull "$img"')
+assert p >= 0
+assert p < run.find('image-structure.sh "$img"') and p < run.find('image-boot-smoke.sh "$img"')
+PY
+}
+# pushed_pg_ok FILE: a tag-guarded step runs image-structure on the pushed -pg image too.
+pushed_pg_ok() {
+  python3 -I - "$1" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+steps = re.split(r'\n      - name: ', t)
+tag = [s for s in steps if "github.ref_type == 'tag' }}" in s.split('run:')[0] and 'image-structure.sh' in s]
+assert tag and any('-pg' in s.split('run:', 1)[1] for s in tag)
+PY
+}
+
 for s in image-structure image-boot-smoke; do
   f=scripts/ci/$s.sh
   [ -x "$f" ] || { bad "$f is missing or not executable"; continue; }
@@ -66,4 +93,19 @@ if mutant bo-guard-wrong "s/if: \${{ !(github.event_name == 'push' \&\& github.r
   guards_ok "$tmp/bo-guard-wrong.yml" 2>/dev/null && bad "an unguarded build-only step was accepted" \
     || ok "a build-only step with a wrong event guard is rejected"
 fi
+pg_ok "$W" && ok "docker.yml checks the structure of restactd-check:pg" || bad "docker.yml does not run image-structure.sh restactd-check:pg"
+if mutant no-pg-structure '/scripts\/ci\/image-structure.sh restactd-check:pg/d'; then
+  pg_ok "$tmp/no-pg-structure.yml" && bad "a workflow missing the pg structure step was accepted" \
+    || ok "a workflow missing the pg structure step is rejected"
+fi
+
+pull_ok "$W" 2>/dev/null && ok "the tag path pulls the pushed image before its structure and boot checks" \
+  || bad "the tag path does not run docker pull before image-structure and image-boot-smoke"
+if mutant no-pull '/docker pull "\$img"/d'; then
+  pull_ok "$tmp/no-pull.yml" 2>/dev/null && bad "a tag path with no docker pull was accepted" \
+    || ok "a tag path with no docker pull is rejected"
+fi
+
+pushed_pg_ok "$W" 2>/dev/null && ok "the tag path runs image-structure on the pushed pg image" \
+  || bad "the tag path never runs image-structure.sh on the pushed -pg image"
 exit "$fail"

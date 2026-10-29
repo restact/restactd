@@ -79,6 +79,33 @@ pair_case fail "builder bookworm + runtime cc-debian13" bookworm 13
 pair_case fail "builder forky + runtime cc-debian13" forky 13
 pair_case fail "builder trixie + runtime cc-debian12" trixie 12
 
+# The same rule on the CURRENT Dockerfile shape: a header comment that mentions cc-debian, `ARG RUNTIME_BASE=runtime-base`,
+# literal cc-debian<N> FROM lines for runtime-base and runtime-debug-base, and `FROM ${RUNTIME_BASE} AS runtime`.
+# A comment must never decide the pairing, and each runtime base stage must agree with the builder.
+real_pair_case() { # want label builder-codename base-n debug-n comment-n
+  tree "FROM rust:1.99.1-$3@$DG AS builder"
+  {
+    printf '# syntax=docker/dockerfile:1.7\n#\n# runtime  gcr.io/distroless/cc-debian%s:nonroot, same glibc as the builder\n\n' "$6"
+    printf 'ARG RUNTIME_BASE=runtime-base\n\n'
+    printf 'FROM gcr.io/distroless/cc-debian%s:nonroot@%s AS runtime-base\n' "$4" "$DG"
+    printf 'FROM gcr.io/distroless/cc-debian%s:debug-nonroot@%s AS runtime-debug-base\n\n' "$5" "$DG"
+    printf 'FROM rust:1.99.1-%s@%s AS builder\n' "$3" "$DG"
+    printf 'RUN cargo install cargo-component --locked --version 0.21.1\n'
+    printf 'FROM ${RUNTIME_BASE} AS runtime\n'
+  } > "$D/Dockerfile"
+  run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qi 'cc-debian'; then ok "$2: refused, names cc-debian"
+    else bad "$2: wanted non-zero naming cc-debian; rc=$RC out: $OUT"; fi
+  fi
+}
+real_pair_case pass "real shape: trixie, both stages 13, comment says 12" trixie 13 13 12
+real_pair_case fail "real shape: trixie builder, both runtime stages cc-debian12" trixie 12 12 13
+real_pair_case fail "real shape: bookworm builder, stages 13, comment edited to 12" bookworm 13 13 12
+real_pair_case fail "real shape: trixie builder, only runtime-debug-base cc-debian12" trixie 13 12 13
+
 # The real tree: the guard passes only while mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder stage agree.
 OUT="$("$real/scripts/check-toolchain-pin.sh" 2>&1)"; RC=$?
 if [ "$RC" -ne 0 ] || ! printf '%s' "$OUT" | grep -q 'ok'; then
