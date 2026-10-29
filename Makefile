@@ -524,9 +524,9 @@ docker-run-d: ## Run the image detached, with the built-in site
 docker-logs: ## Tail logs of the running container
 	docker logs -f $(CONTAINER)
 
-.PHONY: docker-shell
-docker-shell: ## Open a shell in a throwaway container (debug the image contents)
-	docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)
+.PHONY: docker-build-debug
+docker-build-debug: ## Build a LOCAL-ONLY debug variant ($(IMAGE):$(TAG)-debug, distroless debug-nonroot with busybox; never published): docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)-debug
+	docker build $(DOCKER_COMMIT_ARG) --build-arg RUNTIME_BASE=gcr.io/distroless/cc-debian13:debug-nonroot@sha256:1b89bf5fd2bce2d4bd25bcf083c6da90178d2cd06bfb75dc3a66bc5c3eb6c3e7 -t $(IMAGE):$(TAG)-debug .
 
 .PHONY: docker-stop
 docker-stop: ## Stop + remove the running container
