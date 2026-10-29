@@ -1,0 +1,70 @@
+# Release build container (restactd release cut, T5). Today one stage:
+#   runners  - the two trusted runner components (QuickJS JS tier, monty Python tier) built from
+#              pinned inputs: the Rust image by digest (the FROM line below), cargo-component and a
+#              WASI SDK checked against a sha256 (release/versions.env). Dependencies are `--locked`; the
+#              sources sit at the fixed path /src, so two builds give identical bytes.
+# The `linux-x86_64` and `linux-aarch64` stages are the toolchains for the Linux release binaries: manylinux_2_28 (glibc 2.28,
+# so the binaries run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
+# dist toolchain itself runs on glibc 2.17). Nothing compiles in the image: scripts/release/build-linux.sh runs the
+# cargo builds in a container of it over a bind mount. `fixtures` builds the conformance wasm fixtures on top of `runners`.
+# Build it with scripts/release/build-runners.sh (make release-runners), which passes versions.env
+# as build args and --platform linux/amd64 (the runner wasm is always the x86_64 build; the aarch64 stage builds only host binaries, natively); the ARG defaults below mirror it (scripts/check-toolchain-pin.sh keeps them equal).
+# The Rust image is a literal FROM so check-image-pins, check-toolchain-pin and Dependabot all see it.
+FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS runners
+ARG CARGO_COMPONENT_VERSION=0.21.1
+ARG WASI_SDK_VERSION=24.0
+ARG WASI_SDK_SHA256_X86_64=c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5
+
+RUN rustup target add wasm32-wasip2
+RUN cargo install cargo-component --locked --version "${CARGO_COMPONENT_VERSION}"
+
+# The WASI SDK, verified before it is unpacked. WASI_SDK makes rquickjs-sys use it and never download.
+RUN curl -fsSL -o /tmp/wasi-sdk.tar.gz \
+        "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz" \
+    && echo "${WASI_SDK_SHA256_X86_64}  /tmp/wasi-sdk.tar.gz" | sha256sum -c - \
+    && mkdir /opt/wasi-sdk && tar -xzf /tmp/wasi-sdk.tar.gz -C /opt/wasi-sdk --strip-components 1 \
+    && rm /tmp/wasi-sdk.tar.gz
+ENV WASI_SDK=/opt/wasi-sdk
+
+WORKDIR /src
+COPY wit ./wit
+COPY examples/js-runner ./examples/js-runner
+COPY examples/py-runner ./examples/py-runner
+RUN cd examples/js-runner && cargo component build --locked --release --target wasm32-wasip2
+RUN cd examples/py-runner && cargo component build --locked --release --target wasm32-wasip2
+RUN mkdir /out \
+    && cp examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
+          examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm /out/ \
+    && cd /out && sha256sum js_runner.wasm py_runner.wasm > SHA256SUMS
+
+# Conformance fixtures (the conformance tarball's share/restact-conformance/fixtures): on top of the runners stage's toolchain.
+FROM runners AS fixtures
+RUN rustup target add wasm32-wasip1
+COPY examples/demo ./examples/demo
+COPY examples/word-count ./examples/word-count
+COPY examples/netizen ./examples/netizen
+COPY scripts/release/fixtures-inner.sh /usr/local/bin/fixtures-inner.sh
+RUN fixtures-inner.sh /fixtures
+
+FROM scratch AS fixtures-export
+COPY --from=fixtures /fixtures/ /
+
+# The Rust toolchain source for the linux stage: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
+FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS rust-toolchain
+
+FROM quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff AS linux-x86_64
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+
+# The rust-toolchain digest is a multi-arch index, so `--platform linux/arm64` resolves the arm64 toolchain.
+FROM quay.io/pypa/manylinux_2_28_aarch64:2026.10.22-0@sha256:270a5e59af09f02dfc07fe4bb2cb2c5625c76d085cfa47f87dd93d9026eacc75 AS linux-aarch64
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+
+# Only the artifacts leave the build: `docker build --target runners-export --output type=local,dest=DIR`.
+FROM scratch AS runners-export
+COPY --from=runners /out/ /

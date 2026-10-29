@@ -186,7 +186,8 @@ features and runs against any compliant server.
   public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
   comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
-  SDK and its vendored copy, both runners, the examples, conformance, docs and cheat-sheets, plus a
+  SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
+  `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
   restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host

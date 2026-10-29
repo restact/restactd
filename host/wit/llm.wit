@@ -1,0 +1,127 @@
+package rest-act:plugin@0.1.0;
+
+// REST:ACT `llm` typed-connector capability (ADR-0095, part 1 of the
+// typed-connector framework ADR-0095 D1 re-dispositions `rest-act:plugin/egress`
+// into: one bounded, synchronous, TEXT-ONLY model completion per call, executed
+// BY THE HOST through a governed connector object the caller names by path
+// (ADR-0094's connector record, D2). The guest never sees a socket, a raw
+// request, or a raw response, and never names or sees the model credential
+// (host-spliced, ADR-0094 D7).
+//
+// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+// package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the existing
+// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
+// world.wit keep their contract, so already-compiled components keep linking.
+// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
+// reach it.
+//
+// D4 (purity): `llm.complete` is EFFECTFUL BY CONSTRUCTION — it spends money, is
+// non-deterministic, and leaves the prompt with a counterparty. A `function`
+// frame that calls it receives `forbidden-side-effect`; deploy REJECTS (400) a
+// `function` whose world imports `llm` — the connector's own `purity` member
+// (ADR-0095 D2) can never make this operation safe. See host/src/wasm_exec.rs's
+// `llm::Host::complete` and host/src/wasm_exec/deploy.rs's
+// `validate_function_llm_purity` (T24b.70).
+//
+// D7 (execution locus): a credentialed call has ONE execution locus, the server
+// process (mirroring ADR-0094 D2.2) — an isolation worker (`RESTACT_ISOLATION=
+// process`) never resolves a secret value, so `complete` refuses
+// `typed-call-unavailable-under-isolation` under a worker rather than running
+// there.
+interface llm {
+    use types.{invocation-error};
+
+    /// One turn of the completion's message list. `role` is `"user"` or
+    /// `"assistant"` (ADR-0095 D3) — the host does not further constrain the
+    /// string here; an unrecognized role is a provider-adapter concern
+    /// (T24b.71).
+    record message {
+        role: string,
+        content: string,
+    }
+
+    /// One bounded completion request (ADR-0095 D3). `connector` is the object
+    /// path of a connector of kind `"llm"` (ADR-0095 D2); the caller's `read` in
+    /// that connector's OWN explicit `$policy` is the use-grant (D1 rule 3) — the
+    /// connector is never a grant band or a provider namespace. `model`, when
+    /// present, must be in the connector's `models.allowed` (D2) if that member
+    /// is set; `max-output-tokens` is clamped to the host ceiling, never raised
+    /// past it (D3's normative limits).
+    record completion-request {
+        connector: string,
+        system: option<string>,
+        messages: list<message>,
+        model: option<string>,
+        max-output-tokens: option<u32>,
+        temperature: option<f32>,
+    }
+
+    /// Token accounting for one completion (ADR-0095 D3/D5). `estimated-usd-
+    /// micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
+    /// host never knows true billing (D5/D6) — and is `none` at meter tier 0/1
+    /// or when the connector carries no `pricing`. `meter-tier` names which rung
+    /// of the D5 metering ladder produced the usd figure: `0` (host-observed
+    /// bounds only, never a usd figure), `1` (the connector's own
+    /// `estimateUsdMicrosPerCall` reservation), or `2` (the counterparty's own
+    /// reported usage reconciled against `pricing`).
+    record usage {
+        input-tokens: u64,
+        output-tokens: u64,
+        cache-read-tokens: u64,
+        estimated-usd-micros: option<u64>,
+        meter-tier: u8,
+    }
+
+    /// The result of one completion (ADR-0095 D3). `text` is the assistant
+    /// turn's TEXT CONTENT ONLY — opaque untrusted data to the verb and to
+    /// everything downstream; the host never interprets, parses, or executes it,
+    /// and a verb that renders it does so under the same presentation-catalog
+    /// rules as any other string (D3, and its 2026-09-02 amendment item 5: the
+    /// host stamps no provenance/taint marking on it). `stop-reason` is
+    /// protocol-normalized (`"end"` | `"max-tokens"` | `"stop-sequence"` |
+    /// `"other"`) by the provider adapter (T24b.71) — normalization loses
+    /// counterparty nuance by design (D3's "Consequences if accepted", residual
+    /// iv). `model` is the model the counterparty reports having actually used.
+    record completion {
+        text: string,
+        stop-reason: string,
+        model: string,
+        usage: usage,
+    }
+
+    /// Perform ONE bounded, synchronous, text-only completion (ADR-0095 D3).
+    /// GATED — linked and granted only for a verb whose world imports `llm`,
+    /// attenuated down a composition tree like `compose`/`object`/`event` (D1
+    /// rule 2), and additionally refused for a `function` frame (D4) and under
+    /// process isolation (D7). Every refusal is a structured `invocation-error`
+    /// carrying a stable code (D8) — NEVER a trap — so a verb can degrade.
+    complete: func(req: completion-request) -> result<completion, invocation-error>;
+}
+
+/// The minimal `plugin` world plus the gated `llm` typed-connector capability —
+/// a verb that performs bounded model completions but touches no object data
+/// and does not compose (ADR-0095 D1 rule 1's world-table pattern, mirroring
+/// `plugin-compose`/`plugin-object`).
+world plugin-llm {
+    include plugin;
+    import llm;
+}
+
+/// `plugin-object` plus the gated `llm` capability — a verb that reads/writes
+/// its object's data AND performs bounded model completions (e.g. summarizing a
+/// row into one of its own properties), with no composition.
+world plugin-object-llm {
+    include plugin-object;
+    import llm;
+}
+
+/// The full superset the reference host binds: object data, gated `compose`,
+/// ambient `identity`, gated `event` publish, AND the gated `llm` typed
+/// connector. Wasmtime links only the imports a component actually declares, so
+/// a verb built against any narrower world (including the pre-ADR-0095
+/// `plugin-object-compose-event`, and every world above) still instantiates
+/// against this superset.
+world plugin-object-compose-event-llm {
+    include plugin-object-compose-event;
+    import llm;
+}

@@ -2,7 +2,7 @@
 # Guard: every external container image reference is `name:tag@sha256:<64 hex>` (tag for the
 # reader, digest for immutability; Dependabot's docker ecosystem bumps both).
 #
-# Scans, under ROOT: Dockerfile* (FROM, with the default of any ARG a FROM uses, and the image of
+# Scans, under ROOT: Dockerfile* and *.Dockerfile (a `# syntax=` frontend line, FROM, with the default of any ARG a FROM uses, and the image of
 # `COPY|ADD --from=` or `--mount ...from=` unless it names a stage), docker-compose*.yml /
 # compose*.yml (image:), .github/workflows/*.yml and .github/actions/*/action.yml (image:,
 # container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
@@ -62,6 +62,10 @@ def dockerfile(rel, text):
     stages, args = set(), {}
     for n, line in logical_lines(text):
         if MARK in line:
+            continue
+        sx = re.match(r"\s*#\s*syntax\s*=\s*(\S+)", line, re.I)
+        if sx:
+            check(rel, n, sx.group(1))
             continue
         a = re.match(r"\s*ARG\s+(.*)$", line, re.I)
         if a:
@@ -137,7 +141,7 @@ for d, dirs, files in os.walk(root):
             continue
         if rel == SELFTEST:
             continue
-        if f.startswith("Dockerfile"):
+        if f.startswith("Dockerfile") or f.endswith(".Dockerfile"):
             dockerfile(rel, text)
         elif re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f):
             compose(rel, text)

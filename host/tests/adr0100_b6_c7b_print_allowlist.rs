@@ -179,10 +179,18 @@ const STDERR_ALLOWLIST: &[Entry] = &[
 /// none is reachable on the `RESTACT_WORKER` path except the response
 /// writer itself (rule 6: that path's stdout carries ONLY the response).
 const STDOUT_RESIDUAL_D3: &[Entry] = &[
-    // -- bootstrap.rs (6): bootstrap success summaries, serve() only --
+    // -- bootstrap.rs (7): bootstrap success summaries, serve() only --
     ("src/bootstrap.rs", r#"println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other")"#, "D3 residual: demo bootstrap success summary"),
-    ("src/bootstrap.rs", r#"println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())])"#, "D3 residual: JS runtime registration success"),
-    ("src/bootstrap.rs", r#"println!("registered Python runtime: {}…", &sha[..12.min(sha.len())])"#, "D3 residual: Python runtime registration success"),
+    // Install layout and runner lookup (restact#485, release design 5.5). The `registered … runtime`
+    // sites are gone; one site per boot-line shape replaces them. The fragments below are the
+    // T1 expectation: T2 may adapt the exact call text to its code (keeping one site per shape and
+    // the line formats the black-box test `install_layout_boot.rs` pins), but not add sites.
+    ("src/lib.rs", r#"println!("layout: installed (share {})", share.display())"#, "D3 residual: install layout posture (installed)"),
+    ("src/lib.rs", r#"println!("layout: checkout (cwd {})", cwd.display())"#, "D3 residual: install layout posture (checkout)"),
+    ("src/bootstrap.rs", r#"println!("{}: {} sha256 {}… (pin: {})", tier.label(), path, &actual[..12], source)"#, "D3 residual: script runner registered, pinned"),
+    ("src/bootstrap.rs", r#"println!("{}: {} sha256 {}…", tier.label(), path, &actual[..12])"#, "D3 residual: script runner registered, no pin"),
+    ("src/bootstrap.rs", r#"println!("{}: off ({})", tier.label(), reason)"#, "D3 residual: script runner off, with the reason"),
+    ("src/bootstrap.rs", r#"println!("{}: stored runner kept ({})", tier.label(), reason)"#, "D3 residual: script runner not registered from a file, the stored runner still serves the tier"),
     ("src/bootstrap.rs", r#"println!("bootstrapped JavaScript examples: {}", done.join(", "))"#, "D3 residual: JS examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
@@ -896,7 +904,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 46, "the D3 residual is 35 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 50, "the D3 residual is 39 println! sites + the build line + clap output + the two token mint outputs + the four checkpoint and restore outputs + the audit output + the reown output writer + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────
