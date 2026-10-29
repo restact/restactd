@@ -55,8 +55,8 @@ if mutant no-smoke '/scripts\/ci\/image-boot-smoke.sh "\$img"/d'; then
     || bad "a workflow missing the tag-path smoke step was accepted"
 fi
 if mutant no-structure '/scripts\/ci\/image-structure.sh restactd-check:default/d'; then
-  [ "$(runs_count "$tmp/no-structure.yml" image-structure)" -lt 2 ] && ok "a workflow missing the build-only structure step is rejected" \
-    || bad "a workflow missing the build-only structure step was accepted"
+  guards_ok "$tmp/no-structure.yml" 2>/dev/null && bad "a workflow missing the build-only structure step was accepted" \
+    || ok "a workflow missing the build-only structure step is rejected"
 fi
 if mutant tag-guard-wrong "s/if: \${{ github.event_name == 'push' \&\& github.ref_type == 'tag' }}/if: \${{ github.event_name == 'push' }}/"; then
   guards_ok "$tmp/tag-guard-wrong.yml" 2>/dev/null && bad "a tag-path step guarded to every push was accepted" \
