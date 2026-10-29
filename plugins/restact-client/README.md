@@ -43,7 +43,8 @@ script resolves a `restact` binary.
 available for its platform (or before the project's first `v*` release) falls
 back to `cargo install --git`. A first build compiles restact and its dependencies from source and can take
 **several minutes**, so build ahead of time (see "Intel Macs" in
-[`../README.md`](../README.md)) and point `RESTACT_MCP_BOOTSTRAP_BIN` at the result.
+[`../README.md`](../README.md)); the bootstrap reuses a binary installed into its cache, and
+`RESTACT_MCP_BOOTSTRAP_BIN` is only for a binary you built somewhere else.
 Claude Code's MCP connection attempt may time out during that window; the
 binary keeps building in the background and the *next* `/mcp` reconnect (or
 tool call) picks up the now-cached binary instantly. Raise the client-side

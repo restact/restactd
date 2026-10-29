@@ -1,6 +1,6 @@
 //! restact#423: the docs bootstrap seeds one explicit list of pages, never "every `.md` file of the
 //! docs directory". Whatever `RESTACT_DOCS_DIR` points at, a page that is not on the list is not
-//! seeded, so a stray internal note in the directory is not seeded by an example host.
+//! seeded, so a stray internal note in the directory never becomes a `docs/<page>` object on an example host.
 //!
 //! The list is spelled out here on purpose: the test pins the behaviour, and the drift test in
 //! `host/tests/docs_allowlist_423.rs` keeps the production const, the site viewer and the seed

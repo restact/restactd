@@ -246,7 +246,7 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-seeded-docs check-seeded-docs-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 
 .PHONY: check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
@@ -293,6 +293,14 @@ cli-test: ## The `restact` CLI: context, discover, deploy/call/ls/get/put/rm, ex
 .PHONY: check-env-namespaces
 check-env-namespaces: ## Guard: the host and the client crate read disjoint RESTACT_* names, and the host reads no RESTACT_MCP_* (restact#589)
 	python3 scripts/check-env-namespaces.py
+
+.PHONY: check-seeded-docs
+check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
+	python3 scripts/check-seeded-docs.py
+
+.PHONY: check-seeded-docs-selftest
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
+	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-env-namespaces-selftest
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)

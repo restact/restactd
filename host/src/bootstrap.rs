@@ -542,8 +542,7 @@ fn doc_title(md: &str, stem: &str) -> String {
     format!("{stem} — REST:ACT")
 }
 
-/// Dogfood the object-data capability (ADR-0023): load the project's own
-/// the listed docs pages (`SEEDED_DOCS`) as object data under `docs/<name>` and deploy the markdown
+/// Dogfood the object-data capability (ADR-0023): load the listed docs pages (`SEEDED_DOCS`) as object data under `docs/<name>` and deploy the markdown
 /// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
 /// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
 /// sandboxed REST:ACT verb (resolved on `docs` via the inheritance walk).
