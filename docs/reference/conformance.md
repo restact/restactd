@@ -38,7 +38,7 @@ The runner deploys fixture verbs through `POST /v1/modules` before it checks any
 | `RESTACT_BASE_URL` | The server to test. Default `http://127.0.0.1:8080`. |
 | `RESTACT_CONFORMANCE_TOKEN` | A bearer token for the default client, which deploys the fixtures and drives most checks. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | Set to `1` to skip fixture deployment and use verbs already deployed. |
-| `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. A check that needs one exits with status 2 if the variable is unset or the file is unreadable. |
+| `RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET` | Paths to the fixture components. With none of the `RESTACT_FIX_*` variables set, the runner reads its fixtures from `../share/restact-conformance/fixtures/` next to its binary (the layout of the release tarball); a variable that is set always wins. A check that needs one exits with status 2 if the variable is unset (with no such directory) or the file is unreadable. |
 | `RESTACT_FIX_COUNTER` | A JavaScript fixture. Checks that need it are skipped without it. |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | A comma-separated list of feature tokens. A listed feature that the server does not advertise fails instead of being skipped. |
 

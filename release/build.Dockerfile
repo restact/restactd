@@ -3,12 +3,12 @@
 #              pinned inputs: the Rust image by digest (the FROM line below), cargo-component and a
 #              WASI SDK checked against a sha256 (release/versions.env). Dependencies are `--locked`; the
 #              sources sit at the fixed path /src, so two builds give identical bytes.
-# The `linux` stage is the toolchain for the Linux release binaries: manylinux_2_28 (glibc 2.28, so the binaries
-# run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
+# The `linux-x86_64` and `linux-aarch64` stages are the toolchains for the Linux release binaries: manylinux_2_28 (glibc 2.28,
+# so the binaries run on anything from RHEL 8 / Debian 10 up) with the Rust toolchain of the pinned rust image copied in (rustup's
 # dist toolchain itself runs on glibc 2.17). Nothing compiles in the image: scripts/release/build-linux.sh runs the
 # cargo builds in a container of it over a bind mount. `fixtures` builds the conformance wasm fixtures on top of `runners`.
 # Build it with scripts/release/build-runners.sh (make release-runners), which passes versions.env
-# as build args and --platform linux/amd64; the ARG defaults below mirror it (scripts/check-toolchain-pin.sh keeps them equal).
+# as build args and --platform linux/amd64 (the runner wasm is always the x86_64 build; the aarch64 stage builds only host binaries, natively); the ARG defaults below mirror it (scripts/check-toolchain-pin.sh keeps them equal).
 # The Rust image is a literal FROM so check-image-pins, check-toolchain-pin and Dependabot all see it.
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS runners
 ARG CARGO_COMPONENT_VERSION=0.21.1
@@ -52,7 +52,14 @@ COPY --from=fixtures /fixtures/ /
 # The Rust toolchain source for the linux stage: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS rust-toolchain
 
-FROM quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff AS linux
+FROM quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff AS linux-x86_64
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+
+# The rust-toolchain digest is a multi-arch index, so `--platform linux/arm64` resolves the arm64 toolchain.
+FROM quay.io/pypa/manylinux_2_28_aarch64:2026.10.22-0@sha256:270a5e59af09f02dfc07fe4bb2cb2c5625c76d085cfa47f87dd93d9026eacc75 AS linux-aarch64
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup \

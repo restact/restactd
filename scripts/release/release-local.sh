@@ -7,6 +7,9 @@
 # then smoke-tests the two server tarballs with the conformance tarball (scripts/release/smoke.sh).
 #   Linux x86_64:  binaries are built in the pinned manylinux_2_28 container (needs Docker) and every ELF is
 #                  checked against the glibc 2.28 floor. Runners and fixtures come from Docker builds too.
+#   Linux aarch64: binaries are built natively in the aarch64 manylinux_2_28 container (no emulation, no cross build) with the
+#                  same glibc floor. Runners and fixtures are x86_64 builds (the runner wasm bytes are the x86_64-built ones), so
+#                  name them as on macOS: RUNNERS_TARBALL or RUNNERS_DIR, and FIXTURES_DIR.
 #   macOS:         binaries are built natively (`cargo build --profile dist`), no Docker. Fixtures build natively
 #                  too when cargo-component is installed. Runners are built on Linux only, so name them: RUNNERS_TARBALL=<restactd-runners-v*.tar.gz> (or RUNNERS_DIR=<dir
 #                  with js_runner.wasm py_runner.wasm SHA256SUMS>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
@@ -29,6 +32,7 @@ OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 os="$(uname -s)"; arch="$(uname -m)"
 case "$os:$arch" in
   Linux:x86_64) T=x86_64-unknown-linux-gnu ;;
+  Linux:aarch64|Linux:arm64) T=aarch64-unknown-linux-gnu ;;
   Darwin:arm64) T=aarch64-apple-darwin ;;
   Darwin:x86_64) T=x86_64-apple-darwin ;;
   *) echo "release-local: unsupported build host $os $arch" >&2; exit 2 ;;
@@ -45,11 +49,14 @@ if [ -n "${RUNNERS_TARBALL:-}" ]; then
   for d in "$RUNNERS_DIR"/x/*/share/restactd/runners; do mv "$d"/* "$RUNNERS_DIR/"; done
   rm -rf "$RUNNERS_DIR/x"
 elif [ -z "${RUNNERS_DIR:-}" ]; then
-  [ "$os" = Linux ] || { echo "release-local: on $os set RUNNERS_TARBALL or RUNNERS_DIR (runners are built on Linux)" >&2; exit 2; }
+  [ "$os:$arch" = Linux:x86_64 ] || { echo "release-local: on $os $arch set RUNNERS_TARBALL or RUNNERS_DIR (runners are built on Linux x86_64)" >&2; exit 2; }
   step "runners (Docker)"; bash scripts/release/build-runners.sh "$OUT/runners"; RUNNERS_DIR="$OUT/runners"
 fi
 for f in js_runner.wasm py_runner.wasm SHA256SUMS; do [ -s "$RUNNERS_DIR/$f" ] || { echo "release-local: $RUNNERS_DIR/$f missing" >&2; exit 1; }; done
 # ---- fixtures ------------------------------------------------------------------------------------
+if [ -z "${FIXTURES_DIR:-}" ] && [ "$os" = Linux ] && [ "$arch" != x86_64 ]; then
+  echo "release-local: on Linux $arch set FIXTURES_DIR (fixtures are built on Linux x86_64; unpack a conformance tarball's share/restact-conformance/fixtures)" >&2; exit 2
+fi
 if [ -z "${FIXTURES_DIR:-}" ]; then step "conformance fixtures"; bash scripts/release/build-fixtures.sh "$OUT/fixtures"; FIXTURES_DIR="$OUT/fixtures"; fi
 # ---- binaries ------------------------------------------------------------------------------------
 BIN="$OUT/bin"; rm -rf "$BIN"; mkdir -p "$BIN"

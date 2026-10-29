@@ -47,7 +47,7 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; without it the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
-| `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
+| `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). With no `RESTACT_FIX_*` variable set, the runner reads the fixtures from `../share/restact-conformance/fixtures/` next to its binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |

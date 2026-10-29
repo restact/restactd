@@ -280,6 +280,7 @@ package-test: ## T6: package.sh (names, layout, modes, determinism, fail-closed)
 	bash scripts/release/package-test.sh
 	bash scripts/release/check-glibc-floor-test.sh
 	bash scripts/release/smoke-test.sh
+	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
 release-local: ## T6: build the release tarballs + SHA256SUMS into dist/ and smoke them (Linux x86_64: Docker manylinux_2_28; macOS: native); VERSION=x.y.z (or x.y.z-dev)

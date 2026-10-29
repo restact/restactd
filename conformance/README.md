@@ -70,6 +70,8 @@ their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` f
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
 with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
 checks); without them they SKIP.
+With no `RESTACT_FIX_*` variable set, the runner finds its fixtures in `../share/restact-conformance/fixtures/`
+next to its binary (the release tarball layout); a variable that is set always wins.
 A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
 makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
 discovery is compliant. `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
