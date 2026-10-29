@@ -48,17 +48,23 @@ def need(path, what):
     if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
         die(f"missing or empty {what}: {path or '(not given)'}")
     return path
+if product in ("restactd", "restactd-full", "restactd-runners") and not runners:
+    die("--runners DIR is required for " + product)
+if product == "restact-conformance" and not fixtures:
+    die("--fixtures DIR is required for " + product)
+if product != "restactd-runners" and not docs:
+    die("--docs DIR is required for " + product)
 if product in BIN:
     files["bin/" + BIN[product]] = (need(binf, "--bin binary"), 0o755)
 if product in ("restactd", "restactd-full", "restactd-runners"):
     for f in ("js_runner.wasm", "py_runner.wasm", "SHA256SUMS"):
-        files["share/restactd/runners/" + f] = (need(os.path.join(runners or "", f), "runner " + f), 0o644)
+        files["share/restactd/runners/" + f] = (need(os.path.join(runners, f), "runner " + f), 0o644)
 if product == "restact-conformance":
     for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "counter.js"):
-        files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures or "", f), "fixture " + f), 0o644)
-if docs or product != "restactd-runners":
+        files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures, f), "fixture " + f), 0o644)
+if docs:
     for f in ("README.md", "CHANGELOG.md"):
-        files[f] = (need(os.path.join(docs or "", f), "doc " + f), 0o644)
+        files[f] = (need(os.path.join(docs, f), "doc " + f), 0o644)
     for f in sorted(os.listdir(docs)):
         if f.startswith("LICENSE") and os.path.isfile(os.path.join(docs, f)):
             files[f] = (os.path.join(docs, f), 0o644)

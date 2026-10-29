@@ -18,19 +18,37 @@ bad() { echo "FAIL - $1"; fail=1; }
 if [ ! -f "$SMOKE" ]; then bad "scripts/release/smoke.sh exists"; echo "smoke-test: FAIL"; exit 1; fi
 export RESTACT_TEST_PORT=9351
 
-mk() { # name version features -> tarball path; stub logs cwd + RESTACT_BIND + argv, then fails to boot
-  local n="$1" ver="$2" feat="$3" top="restactd-v$2-x86_64-unknown-linux-gnu"
+# mk NAME VERSION FEATURES [REPORTED_VERSION] [COMMIT] -> tarball path. VERSION names the tarball; the stub reports
+# REPORTED_VERSION (default VERSION) and COMMIT (default a valid 7 hex), the shipped runners and their matching
+# js-runner=/py-runner= tokens, so a row fails only on the check it targets. The stub logs cwd + RESTACT_BIND + argv,
+# then fails to boot.
+mk() {
+  local n="$1" feat="$3" rep="${4:-$2}" com="${5:-abc123f}" top="restactd-v$2-x86_64-unknown-linux-gnu"
+  local jsh pyh
   mkdir -p "$tmp/$n/$top/bin" "$tmp/$n/$top/share/restactd/runners"
+  printf 'js\n' >"$tmp/$n/$top/share/restactd/runners/js_runner.wasm"; printf 'py\n' >"$tmp/$n/$top/share/restactd/runners/py_runner.wasm"
+  jsh="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/$n/$top/share/restactd/runners/js_runner.wasm")"
+  pyh="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/$n/$top/share/restactd/runners/py_runner.wasm")"
   cat >"$tmp/$n/$top/bin/restactd" <<S
 #!/bin/sh
 { echo "argv=\$*"; echo "cwd=\$PWD"; echo "bind=\${RESTACT_BIND:-}"; } >>"$tmp/$n.log"
-case "\$1" in --version) echo "restactd $ver commit=abc123abc123 target=x86_64-unknown-linux-gnu profile=release features=$feat"; exit 0 ;; esac
+case "\$1" in --version) echo "restactd $rep commit=$com target=x86_64-unknown-linux-gnu profile=release features=$feat js-runner=$jsh py-runner=$pyh"; exit 0 ;; esac
 echo "stub: refusing to boot" >&2; exit 1
 S
-  chmod 0755 "$tmp/$n/$top/bin/restactd"; printf 'js\n' >"$tmp/$n/$top/share/restactd/runners/js_runner.wasm"
+  chmod 0755 "$tmp/$n/$top/bin/restactd"
   tar -czf "$tmp/$n.tar.gz" -C "$tmp/$n" "$top"; echo "$tmp/$n.tar.gz"
 }
-rc() { ( cd "$tmp" && timeout 120 bash "$SMOKE" "$@" >"$tmp/out" 2>&1 ); echo $?; }
+# run a command with a 120 s limit without GNU timeout (macOS lacks it): a background watchdog kills the job
+limited() { # outfile cmd...: exit status of cmd, 124 on timeout
+  local o="$1"; shift
+  "$@" >"$o" 2>&1 & local p=$!
+  ( sleep 120; kill "$p" 2>/dev/null ) >/dev/null 2>&1 & local w=$!
+  wait "$p" 2>/dev/null; local c=$?
+  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  [ "$c" -lt 128 ] || c=124
+  return "$c"
+}
+rc() { local c=0; ( cd "$tmp" && limited "$tmp/out" bash "$SMOKE" "$@" ) || c=$?; echo "$c"; }
 
 [ "$(rc)" = 2 ] && ok "no arguments exits 2" || bad "no arguments must exit 2"
 t="$(mk good 0.1.0 none)"
@@ -51,15 +69,25 @@ else bad "stub log absent: smoke never executed bin/restactd"; fi
 # flavour/feature mismatch is caught by --version alone
 t2="$(mk wrongfeat 0.1.0 openbao,otel,postgres)"
 c="$(rc "$t2" --flavour slim)"; [ "$c" != 0 ] && ok "slim tarball reporting full features fails" || bad "feature mismatch must fail"
-grep -qi 'features' "$tmp/out" && ok "the failure names features" || bad "failure output does not mention features: $(tail -3 "$tmp/out")"
-t3="$(mk wrongver 9.9.9 none)"
+grep -q '^FAIL - features=' "$tmp/out" && ok "the failure is the features check" || bad "no 'FAIL - features=' line: $(tail -3 "$tmp/out")"
+t3="$(mk wrongver 0.1.0 none 9.9.9)"
 c="$(rc "$t3" --flavour slim)"; [ "$c" != 0 ] && ok "a version token that differs from the tarball name fails" || bad "version mismatch must fail"
-grep -qi 'version' "$tmp/out" && ok "the failure names the version" || bad "failure output does not mention version"
+grep -q '^FAIL - version token' "$tmp/out" && ok "the failure is the version-token check" || bad "no 'FAIL - version token' line: $(tail -3 "$tmp/out")"
+grep -q '^FAIL - commit=' "$tmp/out" && bad "the version row also failed the commit check" || ok "the version row passes the commit check"
+t4="$(mk badcommit 0.1.0 none 0.1.0 NOTHEX1)"
+c="$(rc "$t4" --flavour slim)"; [ "$c" != 0 ] && ok "a non-hex commit= on a release version fails" || bad "bad commit must fail"
+grep -q "^FAIL - commit='NOTHEX1' is not 7 lowercase hex" "$tmp/out" && ok "the failure is the commit-format check" || bad "no commit-format FAIL line: $(tail -3 "$tmp/out")"
+c="$(rc "$t" --flavour slim --commit 1234567)"; [ "$c" != 0 ] && ok "--commit that differs from commit= fails" || bad "--commit mismatch must fail"
+grep -q '^FAIL - commit=.*differs from the expected 1234567' "$tmp/out" && ok "the failure is the --commit equality check" || bad "no --commit FAIL line"
+t5="$(mk shortcommit 0.1.0 none 0.1.0 abc123abc123)"
+c="$(rc "$t5" --flavour slim)"; [ "$c" != 0 ] && grep -q '^FAIL - commit=' "$tmp/out" && ok "a 12-hex commit= fails the 7-hex rule" || bad "12-hex commit must fail"
+# the good stub passes every --version check (only the unbootable host fails)
+rc "$t" --flavour slim >/dev/null; grep -q '^FAIL - \(commit\|version\|features\|runner\|js-\|py-\)' "$tmp/out" && bad "the good stub fails a --version check: $(grep '^FAIL' "$tmp/out" | head -3)" || ok "the good stub passes every --version check"
 
 # portability: no sha256sum on PATH (macOS) must not turn the run into a tool-missing crash (127) or message
 nb="$tmp/nobin"; mkdir -p "$nb"
 for d in /usr/bin /bin; do for f in "$d"/*; do b="${f##*/}"; [ "$b" = sha256sum ] || [ -e "$nb/$b" ] || ln -s "$f" "$nb/$b" 2>/dev/null || true; done; done
-c="$( ( cd "$tmp" && PATH="$nb" timeout 120 /usr/bin/env bash "$SMOKE" "$t" --flavour slim >"$tmp/out2" 2>&1 ); echo $? )"
+c="$( ( cd "$tmp" && PATH="$nb" /usr/bin/env bash "$SMOKE" "$t" --flavour slim >"$tmp/out2" 2>&1 ); echo $? )"
 [ "$c" = 1 ] && ok "without sha256sum on PATH the smoke still fails cleanly (exit 1)" || bad "no-sha256sum run exited $c"
 grep -qi 'sha256sum.*not found' "$tmp/out2" && bad "smoke depends on sha256sum" || ok "no 'sha256sum: not found' in the output"
 

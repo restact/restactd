@@ -17,9 +17,9 @@ done
 [ -n "$out" ] && [ -n "$runners" ] || { echo "usage: build-linux.sh --out DIR --runners DIR [--commit HEX] [--release-version X.Y.Z] [--work DIR]" >&2; exit 2; }
 mkdir -p "$out" "$work/target" "$work/cargo" "$work/home"
 out="$(cd "$out" && pwd)"; runners="$(cd "$runners" && pwd)"; work="$(cd "$work" && pwd)"
-img="restact-release-linux:local"
 echo "==> docker build (stage linux)"
-DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --file "$ROOT/release/build.Dockerfile" --target linux --tag "$img" "$ROOT/release" >/dev/null
+# Run by image id, not a fixed tag: concurrent checkouts must not race on a shared local name.
+img="$(DOCKER_BUILDKIT=1 docker build -q --platform linux/amd64 --file "$ROOT/release/build.Dockerfile" --target linux "$ROOT/release")"
 args=(--out /out --runners /runners)
 [ -z "$commit" ] || args+=(--commit "$commit")
 [ -z "$relver" ] || args+=(--release-version "$relver")

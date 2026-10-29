@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Smoke-test a REAL restactd release tarball (and optionally the conformance tarball), release.md 9.5.
-#   smoke.sh <restactd tarball> --flavour slim|full [<conformance tarball>]
+#   smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]
 # Exit 0: every check passed. 1: a check failed. 2: usage error (also a busy port).
 # Extracts to a scratch prefix and runs bin/restactd from a cwd that is neither the repo nor the prefix,
 # bound to 127.0.0.1:$RESTACT_TEST_PORT (default 9351). Checks:
-#   --version: the version token equals the tarball's, features=none|openbao,otel,postgres, runner tokens
+#   --version: the version token equals the tarball's, commit= is 7 lowercase hex (equal to --commit when given; a *-dev
+#     version is exempt from the format), features=none|openbao,otel,postgres, runner tokens
 #     equal the shipped SHA256SUMS; boot: layout line `installed`, both tiers on with
 #     `(pin: this release build)`, /healthz, /readyz, a JavaScript and a Python verb deploy and invoke;
 #   a tampered runner: `javascript: off` and a JavaScript deploy gets 415;
@@ -15,11 +16,12 @@
 # Portable to macOS: bash 3.2, POSIX tools, sha256 through python3, never pkill: only the pids started here are killed.
 set -u
 
-usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [<conformance tarball>]" >&2; exit 2; }
-tarball=""; conf=""; flavour=""
+usage() { echo "usage: smoke.sh <restactd tarball> --flavour slim|full [--commit HEX] [<conformance tarball>]" >&2; exit 2; }
+tarball=""; conf=""; flavour=""; want_commit=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --flavour) [ $# -ge 2 ] || usage; flavour="$2"; shift 2 ;;
+    --commit) [ $# -ge 2 ] || usage; want_commit="$2"; shift 2 ;;
     -*) usage ;;
     *) if [ -z "$tarball" ]; then tarball="$1"; elif [ -z "$conf" ]; then conf="$1"; else usage; fi; shift ;;
   esac
@@ -75,6 +77,14 @@ vtok="$(printf '%s\n' "$vline" | awk '{print $2}')"
 want_tok="$version"
 case "$version" in *-dev) want_tok=dev ;; esac
 if [ "$vtok" = "$want_tok" ]; then ok "version token is $want_tok"; else bad "version token '$vtok' differs from the tarball's $version (want $want_tok)"; fi
+got_commit="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^commit=//p')"
+case "$version" in
+  *-dev) ok "commit=$got_commit (a -dev build: format not checked)" ;;
+  *) if printf '%s\n' "$got_commit" | grep -Eq '^[0-9a-f]{7}$'; then ok "commit=$got_commit is 7 lowercase hex"; else bad "commit='$got_commit' is not 7 lowercase hex"; fi ;;
+esac
+if [ -n "$want_commit" ]; then
+  if [ "$got_commit" = "$want_commit" ]; then ok "commit equals the expected $want_commit"; else bad "commit='$got_commit' differs from the expected $want_commit"; fi
+fi
 case "$flavour" in slim) want_feat=none ;; full) want_feat=openbao,otel,postgres ;; esac
 got_feat="$(printf '%s\n' "$vline" | tr ' ' '\n' | sed -n 's/^features=//p')"
 if [ "$got_feat" = "$want_feat" ]; then ok "features=$want_feat"; else bad "features=$got_feat, want $want_feat for the $flavour flavour"; fi
@@ -168,7 +178,7 @@ else
     ! grep -q 'built without the `postgres` feature' "$curlog"; chk $? "full is not refused for lacking the postgres feature"
   fi
 fi
-pids=""
+kill "$cur" 2>/dev/null; wait "$cur" 2>/dev/null; pids=""
 
 # ---- slim: no libpq or ssl ----------------------------------------------------------------------
 if [ "$flavour" = slim ] && [ "$(uname -s)" = Linux ] && command -v ldd >/dev/null 2>&1; then

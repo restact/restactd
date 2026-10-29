@@ -225,6 +225,8 @@ fn fix_path(var: &str) -> Option<std::path::PathBuf> {
         _ => return None,
     };
     let exe = std::env::current_exe().ok()?;
+    // Resolve a symlinked binary to its real location so the fixtures beside it are found.
+    let exe = exe.canonicalize().unwrap_or(exe);
     let p = exe.parent()?.join("..").join("share/restact-conformance/fixtures").join(file);
     p.is_file().then_some(p)
 }

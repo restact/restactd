@@ -88,8 +88,8 @@ opt-level = 1
 debug = "line-tables-only"
 
 # The release tarballs (release.md 4.1, scripts/release/): `cargo build --profile dist --locked`.
-# Release plus thin LTO and stripped symbols; panic stays unwind (the host catches guest panics).
+# Release plus thin LTO and stripped debuginfo (symbol names stay for backtraces); panic stays unwind (the host catches guest panics).
 [profile.dist]
 inherits = "release"
 lto = "thin"
-strip = "symbols"
+strip = "debuginfo"

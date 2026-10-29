@@ -62,6 +62,12 @@ for p in restactd restactd-full restact restact-conformance restactd-runners; do
   chk "$p tarball is named $name.tar.gz" test -f "$tb"
   [ -f "$tb" ] || continue
   chk "$p: only that tarball is left in --out" test "$(ls "$o" | wc -l)" = 1
+  if python3 -I - "$tb" <<'PY'
+import sys
+h = open(sys.argv[1], "rb").read(10)
+sys.exit(0 if h[:2] == b"\x1f\x8b" and (h[3] & 8) == 0 and h[4:8] == bytes(4) else 1)
+PY
+  then ok "$p: gzip header has no FNAME and mtime 0"; else bad "$p: gzip header carries a name or a time"; fi
   L="$(lst "$tb")"
   tops="$(printf '%s\n' "$L" | cut -d' ' -f1 | cut -d/ -f1 | sort -u)"
   [ "$tops" = "$name" ] && ok "$p: a single top dir $name" || bad "$p: top dir is '$tops'"
@@ -117,5 +123,18 @@ o="$tmp/fc2"; mv "$in/fix/netizen.wasm" "$save"; rm -rf "$o"
 if run restact-conformance "$o" 022 >/dev/null 2>&1; then bad "missing fixture must exit non-zero"; else ok "missing fixture exits non-zero"; fi
 [ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing fixture leaves nothing" || bad "partial output after missing fixture"
 mv "$save" "$in/fix/netizen.wasm"
+
+# a flag a product needs must not silently fall back to the cwd
+nf() { # label product extra-args...: package with one required flag left out
+  local l="$1" p="$2"; shift 2; local o="$tmp/nf"; rm -rf "$o"; mkdir -p "$o"
+  if ( cd "$in/docs" && bash "$PKG" --product "$p" --version "$V" --out "$o" --mtime "$MT" "$@" ) >"$tmp/nf.log" 2>&1; then bad "$l must exit non-zero"
+  else grep -q 'is required' "$tmp/nf.log" && ok "$l: refused with a clear message" || bad "$l: refused without the 'is required' message: $(tail -2 "$tmp/nf.log")"; fi
+  [ -z "$(ls -A "$o")" ] || bad "$l left output behind"
+}
+nf "restactd without --runners" restactd --target "$T" --bin "$in/restactd" --docs "$in/docs"
+nf "restactd with an empty --runners" restactd --target "$T" --bin "$in/restactd" --docs "$in/docs" --runners ""
+nf "restactd-runners without --runners" restactd-runners
+nf "restact-conformance without --fixtures" restact-conformance --target "$T" --bin "$in/restact-conformance" --docs "$in/docs"
+nf "restact without --docs" restact --target "$T" --bin "$in/restact"
 
 [ "$fail" = 0 ] && echo "package-test: PASS" || { echo "package-test: FAIL"; exit 1; }
