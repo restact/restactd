@@ -41,6 +41,12 @@ mk "$TMP/m"; rm "$TMP/m/c-v1.tar.gz"; refused "a listed file that is missing is 
 mk "$TMP/n"; rm "$TMP/n/checksums.txt"; refused "a missing checksums.txt is refused" "$TMP/n" checksums.txt
 mk "$TMP/p"; sed -i 's#  a-v1#  ../a-v1#' "$TMP/p/checksums.txt"; refused "a listed name that is a path is refused" "$TMP/p" '\.\./'
 mk "$TMP/h"; printf '.hidden\n' > "$TMP/h/.hidden"; refused "a hidden extra file is refused" "$TMP/h" hidden
+mk "$TMP/b"; sed -i 's/^[0-9a-f]\{64\}  b-v1/b-v1/' "$TMP/b/checksums.txt"
+run "$TMP/b"; [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'asset-names:' && ok "a checksums line with no hash is refused, nothing printed" || bad "a checksums line with no hash is refused, nothing printed" "rc=$RC out=[$OUT] err=[$ERR]"
+mk "$TMP/b2"; printf 'b-v1.tar.gz\n' > "$TMP/b2/checksums.txt"; sed -n 1p "$TMP/g/checksums.txt" >> "$TMP/b2/checksums.txt"
+run "$TMP/b2"; [ "$RC" -ne 0 ] && [ -z "$OUT" ] && ok "a bare name next to a valid line is refused" || bad "a bare name next to a valid line is refused" "rc=$RC out=[$OUT]"
+mk "$TMP/b3"; printf 'not a checksum line\n' >> "$TMP/b3/checksums.txt"
+run "$TMP/b3"; [ "$RC" -ne 0 ] && [ -z "$OUT" ] && ok "a line that is not hash-space-name is refused" || bad "a line that is not hash-space-name is refused" "rc=$RC out=[$OUT]"
 run; [ "$RC" -eq 2 ] && ok "no argument: usage, exit 2" || bad "no argument: usage, exit 2" "rc=$RC"
 run "$TMP/nonexistent"; [ "$RC" -eq 1 ] && ok "a missing directory is refused" || bad "a missing directory is refused" "rc=$RC"
 

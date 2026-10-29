@@ -5,6 +5,7 @@
 #   ci-make-targets-test.sh [WORKFLOWS_DIR]      default .github/workflows
 set -u
 export LC_ALL=C
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/../.." || exit 2
 
 pass=0; fail=0
@@ -27,11 +28,16 @@ check_dir() { # check_dir DIR : prints one line per missing target
   done
 }
 
-miss="$(check_dir .github/workflows)"
+DIR=.github/workflows
+miss="$(check_dir "$DIR")"
 if [ -z "$miss" ]; then ok "every make target a workflow runs exists in the Makefile"; else bad "a workflow runs a make target the Makefile lacks" "$miss"; fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ci-make-targets.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+if [ $# -eq 0 ]; then   # the argument is honoured: a directory holding a missing target is refused (no recursion below)
+  mkdir "$TMP/d"; printf 'jobs:\n  a:\n    steps:\n      - run: make no-such-target-r3\n' > "$TMP/d/w.yml"
+  if bash "$SELF" "$TMP/d" >/dev/null 2>&1; then bad "WORKFLOWS_DIR is honoured: a directory with a missing target is refused"; else ok "WORKFLOWS_DIR is honoured: a directory with a missing target is refused"; fi
+fi
 printf 'jobs:\n  a:\n    steps:\n      - name: x\n        run: make check-version\n      - run: make no-such-target-r2\n' > "$TMP/w.yml"
 m2="$(check_dir "$TMP")"
 case "$m2" in *"make no-such-target-r2"*) ok "a missing target is refused" ;; *) bad "a missing target is refused" "reported: ${m2:-nothing}" ;; esac

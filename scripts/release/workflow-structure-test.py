@@ -700,6 +700,53 @@ R2_MUTANTS = [
 ]
 
 
+def check_release_r3(t, d):
+    """The r3 code-review rules (2026-10-29): the state gate by EXECUTION. Filled in by the fix commit."""
+    return []
+
+
+_is_sumc = lambda x: 'sha256sum -c' in x.get('run', '')
+_is_public = lambda x: '--draft=false' in x.get('run', '')
+
+
+def _move_before_push(d):
+    ss = d['jobs']['publish']['steps']
+    i = next(i for i, x in enumerate(ss) if _is_public(x))
+    x = ss.pop(i)
+    ss.insert(next(j for j, y in enumerate(ss) if _is_push(y)), x)
+
+
+def _set_key(job, pred, key, val):
+    for x in job['steps']:
+        if pred(x):
+            x[key] = val
+            return
+    return False
+
+
+def _digest_if(d):
+    return _set_key(d['jobs']['publish'], _is_digest, 'if', "${{ env.PUBLISH_APPROVED == 'nope' }}")
+
+
+R3_MUTANTS = [
+    ('create: state swallowed (|| state=draft)', lambda d: _step_sub(d['jobs']['publish'], _is_create, 'state="$(scripts/release/release-state.sh "$TAG")"', 'state="$(scripts/release/release-state.sh "$TAG")" || state=draft'), 'R43-STATE-EXEC'),
+    ('create: the state result ignored', lambda d: _step_sub(d['jobs']['publish'], _is_create, 'if [ "$state" = draft ]; then', 'if true; then'), 'R43-STATE-EXEC'),
+    ('push: --require-draft || true', lambda d: _step_sub(d['jobs']['publish'], _is_push, '"$TAG" > /dev/null', '"$TAG" > /dev/null || true'), 'R43-STATE-EXEC'),
+    ('push: --require-draft removed', lambda d: _step_sub(d['jobs']['publish'], _is_push, 'scripts/release/release-state.sh --require-draft "$TAG" > /dev/null\n', ''), 'R43-STATE-EXEC'),
+    ('upload: $(ls) instead of the listed names', lambda d: _step_sub(d['jobs']['publish'], _is_upload, '"${files[@]}"', '$(ls)'), 'R43-STATE-EXEC'),
+    ('continue-on-error on create', lambda d: _set_key(d['jobs']['publish'], _is_create, 'continue-on-error', True), 'R44-COE'),
+    ('continue-on-error on the digest step', lambda d: _set_key(d['jobs']['publish'], _is_digest, 'continue-on-error', True), 'R44-COE'),
+    ('continue-on-error on the push step', lambda d: _set_key(d['jobs']['publish'], _is_push, 'continue-on-error', True), 'R44-COE'),
+    ('continue-on-error on the publish job', lambda d: d['jobs']['publish'].__setitem__('continue-on-error', True), 'R44-COE'),
+    ('the digest step narrowed to another if:', _digest_if, 'R45-IF-EQ'),
+    ('the image download narrowed to another if:', lambda d: _set_key(d['jobs']['publish'], _is_dl_img, 'if', "${{ false }}"), 'R45-IF-EQ'),
+    ('--draft=false moved before the push', _move_before_push, 'R46-LAST-WRITE'),
+    ('--draft=false followed by another write step', lambda d: _add_step(d['jobs']['publish'], {'run': 'gh release edit "$TAG" --notes-file notes.md'}), 'R46-LAST-WRITE'),
+    ('sha256sum -c without --strict', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, ' --strict', ''), 'R47-STRICT'),
+    ('pins: only the x86_64 target compared', lambda d: _step_sub(d['jobs']['verify'], _is_pins, 'for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do', 'for target in x86_64-unknown-linux-gnu; do'), 'R41-PINS-EXEC'),
+]
+
+
 CHECKS = {'release': check_release, 'docker': check_docker, 'action': check_action}
 
 
@@ -820,6 +867,19 @@ def main():
         hit = [x for x in mv if x.split()[0] == rule]
         clean = not [x for x in r2 if x.split()[0] == rule]
         row(bool(hit) and clean, f'r2: [{name}] is rejected as {rule}',
+            ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    r3 = check_release_r3(rt, rd)
+    row(not r3, 'the real release.yml satisfies every r3 rule', '\n'.join(r3))
+    for name, mut, rule in R3_MUTANTS:
+        md = copy.deepcopy(rd)
+        if not apply_if_present(md, mut):
+            row(False, f'r3 mutant [{name}] applies', 'the mutation target is absent from the real file')
+            continue
+        mt = yaml.safe_dump(md)
+        mv = check_release_r3(mt, md) + check_release_r2(mt, md) + check_release_r1(mt, md) + check_release(mt, md)
+        hit = [x for x in mv if x.split()[0] == rule]
+        clean = not [x for x in r3 + r2 if x.split()[0] == rule]
+        row(bool(hit) and clean, f'r3: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + '. ' if not clean else '') + 'reported: ' + (' | '.join(mv) or 'nothing'))
     md = copy.deepcopy(rd)
     md['jobs']['image']['steps'].append({'run': 'scripts/release/notes.sh --tag v1.0.0 --runner-sums x --no-images > /dev/null'})

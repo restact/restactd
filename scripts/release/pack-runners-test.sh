@@ -28,6 +28,18 @@ mksrc "$TMP/src2"; run "$S" "$TMP/src2" "$TMP/out2" "$V"
 a="$(sha256sum < "$TMP/out1/$T")"; b="$(sha256sum < "$TMP/out2/$T" 2>/dev/null)"
 [ -n "$b" ] && [ "$a" = "$b" ] && ok "the same input gives the same sha" || bad "the same input gives the same sha" "$a vs $b"
 
+# The sha does not depend on the packer's umask (modes and ownership are normalised).
+shas=""
+for u in 022 002 077; do
+  rm -rf "$TMP/srcu" "$TMP/ou-$u"
+  ( umask "$u"; mksrc "$TMP/srcu"; "$S" "$TMP/srcu" "$TMP/ou-$u" "$V" >/dev/null 2>&1 )
+  shas="$shas $(sha256sum < "$TMP/ou-$u/$T" 2>/dev/null | cut -d' ' -f1)"
+done
+set -- $shas
+[ $# -eq 3 ] && [ -n "$1" ] && [ "$1" = "$2" ] && [ "$2" = "$3" ] && ok "umask 022, 002 and 077 give one sha" || bad "umask 022, 002 and 077 give one sha" "$shas"
+modes="$(tar -tvzf "$TMP/ou-077/$T" 2>/dev/null | awk '{print $1, $2}' | sort -u | tr '\n' ';')"
+case "$modes" in *"drwxr-xr-x 0/0"*"-rw-r--r-- 0/0"*) ok "modes are normalised (dirs 755, files 644, owner 0/0)" ;; *) bad "modes are normalised" "$modes" ;; esac
+
 # Fake tools that fail. The fake sits first on PATH; everything else is real.
 fake() { # fake NAME BODY
   mkdir -p "$TMP/fake-$1"; printf '#!/usr/bin/env bash\n%s\n' "$2" > "$TMP/fake-$1/$1"; chmod +x "$TMP/fake-$1/$1"
