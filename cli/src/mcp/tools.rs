@@ -1107,7 +1107,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "value".to_string(),
         serde_json::json!({
             "type": "object",
-            "description": "String-valued properties to write."
+            "description": "Properties to write: a string sets the property, and a JSON null removes it (on a host advertising put-null-removes; others refuse null with 400)."
         }),
     );
     properties.insert("if_match".to_string(), if_match_property("the write"));
@@ -1122,7 +1122,8 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
              upsert-MERGE, not a replace: `value`'s string-valued fields are merged into \
              the object's existing stored properties, honoring each property's write ACL \
              and any `final` declaration — properties already stored but absent from \
-             `value` are left untouched. Creates the object (and its ownership) if it \
+             `value` are left untouched. A field whose value is JSON null REMOVES that \
+             property (a null for an absent property changes nothing). Creates the object (and its ownership) if it \
              doesn't exist yet. The object's expected fields, when documented, are in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape."

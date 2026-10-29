@@ -1296,6 +1296,68 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         Ok(())
     });
+    // Property removal on the data plane (ADR-0127 D2, restact#197): a JSON `null` member in a
+    // PUT body removes that property. Gated on the put-null-removes feature.
+    r.run("OPT/PUTNULL-01", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+        let before = c.send("GET", "/v1/confnull/1", &[], None)?;
+        status(&before, 200)?;
+        let e0 = before.etag.clone().ok_or("no ETag on GET before the removal")?;
+        status(&c.send("PUT", "/v1/confnull/1", j, Some(br#"{"b":null}"#))?, 204)?;
+        let after = c.send("GET", "/v1/confnull/1", &[], None)?;
+        status(&after, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&after.body).map_err(|e| e.to_string())?;
+        if v.get("b").is_some() || v["a"] != "1" {
+            return Err(format!("{{\"b\":null}} must remove b and keep a=1: {}", after.body));
+        }
+        if after.etag.as_deref() == Some(e0.as_str()) {
+            return Err("the ETag did not change after a removal".into());
+        }
+        Ok(())
+    });
+    // A null for an absent member is a no-op write: still 204, nothing else changes.
+    r.run("OPT/PUTNULL-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/2", j, Some(br#"{"nope":null}"#))?, 204)?;
+        let got = c.send("GET", "/v1/confnull/2", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("nope").is_some() || v["a"] != "1" {
+            return Err(format!("a null for an absent member must change nothing: {}", got.body));
+        }
+        Ok(())
+    });
+    // A PUT mixing a set and a removal is one write: one request, both effects.
+    r.run("OPT/PUTNULL-03", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/3", j, Some(br#"{"a":"9","b":null,"c":"3"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/confnull/3", &[], None)?;
+        status(&got, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+        if v.get("b").is_some() || v["a"] != "9" || v["c"] != "3" {
+            return Err(format!("mixed PUT must set a=9, c=3 and remove b: {}", got.body));
+        }
+        Ok(())
+    });
+    // Ownership is fixed: a null `$owner` is refused, and the refused write leaves the object alone.
+    r.run("OPT/PUTNULL-04", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/4", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        let got = c.send("PUT", "/v1/confnull/4", j, Some(br#"{"$owner":null,"a":"2"}"#))?;
+        status(&got, 400)?;
+        let after = c.send("GET", "/v1/confnull/4", &[], None)?;
+        status(&after, 200).and_then(|_| contains(&after.body, "\"a\":\"1\""))
+    });
+    // `null` is never stored as a value: a non-removing server answers 400; a removing one removes.
+    // (Covered by -01..-04 on a removing server.) A non-string, non-null member stays a 400.
+    r.run("OPT/PUTNULL-05", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        let j = &[("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":"1"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confnull/5", j, Some(br#"{"a":1}"#))?, 400)
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {
@@ -1560,6 +1622,22 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let second = c.send("POST", "/v1/dp-final/1:bump", &[], None)?;
                 status(&second, 409).and_then(|_| contains(&second.body, "property-final"))
             });
+            // A null for a set `final` property is refused 409 property-final (ADR-0127 D2), and the
+            // property survives. Needs both features.
+            if !r.features.contains("data-properties") {
+                r.skip("OPT/PUTNULL-FINAL", "§Object data (null removes)", "needs data-properties to declare a final property");
+            } else {
+            r.run("OPT/PUTNULL-FINAL", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+                dp_deploy(c, "dp-nfinal/%7Bid%7D:bump", &counter)?;
+                dp_props(c, "dp-nfinal/%7Bid%7D:bump", r#"[{"name":"count","final":true}]"#)?;
+                status(&c.send("POST", "/v1/dp-nfinal/1:bump", &[], None)?, 200)?;
+                let j = &[("content-type", "application/json")];
+                let rm = c.send("PUT", "/v1/dp-nfinal/1", j, Some(br#"{"count":null}"#))?;
+                status(&rm, 409).and_then(|_| contains(&rm.body, "property-final"))?;
+                let got = c.send("GET", "/v1/dp-nfinal/1", &[], None)?;
+                status(&got, 200).and_then(|_| contains(&got.body, "\"count\""))
+            });
+            }
             // acl: a write requiring a role the caller lacks → 403 forbidden, and
             // the refused write does not persist (count stays absent → still 0).
             r.run("OPT/DATAPROP-03", "§Data Properties", Optional("data-properties"), |c| {
@@ -1651,6 +1729,35 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
     });
+
+    // Verb-tier removal (ADR-0127 D1): a bound `obj.remove` and a cross-object `obj.removeAt`,
+    // authored in the JS tier. Gated on object-remove and the JS tier.
+    if js_gate(r, r.features.contains("source-languages"), "OPT/OBJREMOVE-01", "§Object data (remove)", "object-remove") {
+        r.run("OPT/OBJREMOVE-01", "§Object data (remove)", Optional("object-remove"), |c| {
+            let src = br#"function invoke(i){ var w = i.split(" "); if (w[0] === "rm") { obj.remove(w[1]); return "ok"; } obj.removeAt(w[1], w[2]); return "ok"; }"#;
+            dp_deploy(c, "confrm/%7Bid%7D:rm", src)?;
+            let j = &[("content-type", "application/json")];
+            status(&c.send("PUT", "/v1/confrm/1", j, Some(br#"{"a":"1","b":"2"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm b"))?, 200)?;
+            let got = c.send("GET", "/v1/confrm/1", &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            if v.get("b").is_some() || v["a"] != "1" {
+                return Err(format!("obj.remove(b) must remove b and keep a: {}", got.body));
+            }
+            // removeAt on another object.
+            status(&c.send("PUT", "/v1/confrm/other", j, Some(br#"{"x":"1","y":"2"}"#))?, 204)?;
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"at confrm/other x"))?, 200)?;
+            let o = c.send("GET", "/v1/confrm/other", &[], None)?;
+            status(&o, 200)?;
+            let ov: serde_json::Value = serde_json::from_str(&o.body).map_err(|e| e.to_string())?;
+            if ov.get("x").is_some() || ov["y"] != "2" {
+                return Err(format!("obj.removeAt(confrm/other, x) must remove x and keep y: {}", o.body));
+            }
+            // A missing property is a no-op, not an error.
+            status(&c.send("POST", "/v1/confrm/1:rm", &[], Some(b"rm nothere"))?, 200)
+        });
+    }
 
     // Lifecycle hooks + event subscriptions (ADR-0039). The hook fixtures are JS
     // source, so they need a JS runtime; gate the hook block on that, and each
