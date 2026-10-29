@@ -2253,31 +2253,24 @@ pub struct FsStore {
 /// never cached. Disk is authoritative (review OPS-1); every write's
 /// read-merge-write comes straight here, and a read reaches it only on a cache
 /// miss (`FsStore::index_for_read`).
-/// A missing file is an empty index; a corrupt or unreadable file
-/// degrades to empty **with a warning** rather than failing — the object *data*
-/// under `state/` is intact, and entries re-appear as each object is next written
-/// (review OPS-2). A `tracing::warn!` event (ADR-0100 B.6, `restact.store`
-/// target, stderr-only) keeps the worker stdout path clean, same as the raw
-/// stderr print it replaced.
-fn read_object_index(path: &Path) -> BTreeSet<String> {
+/// A missing file is an empty index (a fresh store). A file that exists but cannot be
+/// read or parsed is an error naming it, never an empty index: reading it as empty would
+/// list no objects, and the next write would replace the file with a one-entry index and
+/// drop every other object from it. The damaged file is never rewritten; the operator
+/// repairs or restores it.
+fn read_object_index(path: &Path) -> io::Result<BTreeSet<String>> {
     match fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_STORE,
-                "warning: {} is corrupt ({e}); object listing starts empty until objects are re-written",
-                path.display()
-            );
-            BTreeSet::new()
+        Ok(data) => serde_json::from_slice(&data).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is corrupt ({e}); the object index cannot be read and the file was left untouched", path.display()),
+            )
         }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(e) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_STORE,
-                "warning: could not read {} ({e}); object listing starts empty",
-                path.display()
-            );
-            BTreeSet::new()
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("{} cannot be read ({e}); the file was left untouched", path.display()),
+        )),
     }
 }
 
@@ -2419,7 +2412,8 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
-        let objects = read_object_index(&objects_path);
+        let objects = read_object_index(&objects_path)
+            .map_err(|e| io::Error::new(e.kind(), format!("refusing to open the store: {e}")))?;
         Ok(Self {
             blobs_dir,
             manifest_path,
@@ -2482,21 +2476,21 @@ impl FsStore {
     /// store was at `g` — never staler — and any mutation strictly after `g` forces
     /// a re-parse. Writers deliberately do NOT come through here (see
     /// `put_attrs`/`delete_attrs`: their read-merge-write must see the file itself).
-    fn index_for_read(&self) -> Arc<BTreeSet<String>> {
+    fn index_for_read(&self) -> io::Result<Arc<BTreeSet<String>>> {
         let generation = self.index_gen.load(std::sync::atomic::Ordering::Acquire);
         if let Some((cached_gen, idx)) = self.index_cache.lock_safe().as_ref() {
             if *cached_gen == generation {
-                return idx.clone();
+                return Ok(idx.clone());
             }
         }
         #[cfg(test)]
         self.index_parses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let idx = Arc::new(read_object_index(&self.objects_path));
+        let idx = Arc::new(read_object_index(&self.objects_path)?);
         let mut slot = self.index_cache.lock_safe();
         if self.index_gen.load(std::sync::atomic::Ordering::Acquire) == generation {
             *slot = Some((generation, idx.clone()));
         }
-        idx
+        Ok(idx)
     }
 
     /// Take the exclusive index lock (`locks/object-index.lock`), held until the guard drops.
@@ -2575,7 +2569,7 @@ impl FsStore {
     fn index_add_locked(&self, object_path: &str) -> io::Result<()> {
         let mut cached = self.objects.lock_safe();
         if !cached.contains(object_path) {
-            let mut idx = read_object_index(&self.objects_path);
+            let mut idx = read_object_index(&self.objects_path)?;
             if idx.insert(object_path.to_string()) {
                 // A BTreeSet serializes in sorted order — no explicit sort needed.
                 let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
@@ -3038,6 +3032,7 @@ impl Store for FsStore {
     }
     fn delete_attrs(&self, object_path: &str) -> io::Result<()> {
         let _guard = self.index_lock()?;
+        read_object_index(&self.objects_path)?; // a damaged index refuses before anything is removed
         let owner = self.stored_owner(object_path);
         // Remove the per-object state file (a missing file is a no-op — the path
         // may have been indexed without data, or already deleted).
@@ -3059,7 +3054,7 @@ impl Store for FsStore {
         // a hash of the path, so without this prune the path would linger in
         // `objects.json` and `GET /v1` would list a deleted object.
         let mut cached = self.objects.lock_safe();
-        let mut idx = read_object_index(&self.objects_path);
+        let mut idx = read_object_index(&self.objects_path)?;
         if idx.remove(object_path) {
             let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
             write_atomic(&self.objects_path, &json)?;
@@ -3096,7 +3091,7 @@ impl Store for FsStore {
         // Served from the generation-stamped cache: a completed isolation-worker
         // write always bumps the stamp (review OPS-1; see the comment above
         // `read_object_index`). Sorted (BTreeSet).
-        Ok(self.index_for_read().iter().cloned().collect())
+        Ok(self.index_for_read()?.iter().cloned().collect())
     }
 
     /// Ordered query over the sorted `objects.json` index. A path-ordered
@@ -3111,7 +3106,7 @@ impl Store for FsStore {
     /// that stays freshness-safe under process isolation. `finish_query` gives
     /// identical rows/ordering to every backend.
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
-        let index = self.index_for_read();
+        let index = self.index_for_read()?;
         query_over_index(&index, q, |p| self.get_attrs(p))
     }
     /// Reads `objects.json` fresh from disk (never the process cache), so a commit by another
@@ -3188,7 +3183,9 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
                 *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
             }
-            *objects = read_object_index(&self.objects_path);
+            if let Ok(v) = read_object_index(&self.objects_path) {
+                *objects = v;
+            }
             let _ = self.recount_locked();
             return Err(e);
         }
@@ -5562,7 +5559,7 @@ mod tests {
         // Pre-stamp stores (every deployment before ADR-0048) are adopted, not
         // refused — refusing would brick them. The stamp is written on adoption.
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("objects.json"), "{}").unwrap(); // pre-stamp data
+        fs::write(dir.path().join("objects.json"), "[]").unwrap(); // pre-stamp data
         let _s = FsStore::open(dir.path()).unwrap();
         assert!(dir.path().join("format.json").is_file());
     }

@@ -144,7 +144,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   object means owning an object above it or, under a coupled mode, a definition anchored above it.
   Once an object exists, the set of principals with ancestor authority over it grows only by that
   object's owner's own act, or by an operator act on a direct request. The only exceptions are
-  H7b, a descendant committed between X's probe and X's commit, and H8 on Fs while it stands.
+  H7b, a descendant committed between X's probe and X's commit.
   Under a coupled mode, deletion and reown never leave a definition holding authority its anchor
   no longer grants (D6). Creating an object under an existing ancestor accepts that ancestor's
   owner as a class owner, the class/instance model of ADR-0029 and ADR-0079.
@@ -210,8 +210,8 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   type. Every store overrides it (the trait has no default walk, so a new store fails closed); Mem and Fs implement it as a paged `query(X/)` walk with early exit. PostgreSQL overrides
   it with the bounded statement below, whose results map one to one: no row is `None`, an
   `is_foreign` row is `Foreign`, and the `n = $4` row is `BoundReached`. The override also returns
-  the foreign row's path and owner for the log line. Fs reads the write path's fresh index, and the
-  `objects.json` gaps are fixed in the store or named as a residual (H8). K is a host constant
+  the foreign row's path and owner for the log line. Fs reads the write path's fresh index, and an
+  unreadable or corrupt `objects.json` is an error, never an empty index. K is a host constant
   (10,000), validated by the bench, and the visited count goes on the write span.
   - **Errors.** A probe error refuses the write as a store error (503, as restact#205 renders store
     errors). It is never read as "no foreign descendant".
@@ -834,11 +834,7 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   The window is one write's duration. Audit item 1 reports such objects. Closing it needs an
   ancestor intention lock, which phase 1 does not take. The window gives a creator nothing beyond
   H2, because creating X earlier, which D1 always allows, reaches the same state; no ancestor lock
-  is taken. D1's invariant names H7b, with H8, as its exceptions.
-- **H8, the Fs index gaps** (until the store fixes `objects.json`, #230). On Fs the index can miss
-  a committed object after a concurrent first write under process isolation (`store.rs:2412`), or
-  after a crash between an object's state write and its index write, in any isolation mode. The
-  probe misses it until that path's next write.
+  is taken. D1's invariant names H7b as its exception.
 
 ## Downstream
 

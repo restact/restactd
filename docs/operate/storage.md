@@ -186,6 +186,8 @@ Snapshots land in `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. Set `REST
 
 With the host stopped, copying the data directory (or the store files in it: `blobs/`, `state/`, `deployments.json`, `objects.json`, `registrations.json`, `grants.json` and `format.json`) gives you a valid snapshot. Do not copy a running host's directory with `cp` or `rsync`: the copy races every write.
 
+A damaged `objects.json` is never read as an empty index. The host refuses to start on one and names the file, and a running host answers any request that needs the index with a `5xx` problem, leaving the file as it is. Restore the file from a snapshot, or repair it, before starting the host again. A missing `objects.json` is an empty index.
+
 ### Filesystem store: restore
 
 Stop the host first. `restactd restore` refuses to run while a server or another restactd command holds the data directory (exit 6).
