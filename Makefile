@@ -287,7 +287,7 @@ package-test: ## T6: package.sh (names, layout, modes, determinism, fail-closed)
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## T6: build the release tarballs + SHA256SUMS into dist/ and smoke them (Linux x86_64: Docker manylinux_2_28; macOS: native); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## T6: build the release tarballs + SHA256SUMS into dist/ and smoke them (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native); VERSION=x.y.z (or x.y.z-dev)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
 	bash scripts/release/release-local.sh "$(VERSION)"
 

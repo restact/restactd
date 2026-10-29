@@ -24,7 +24,7 @@ mkdir -p "$out" "$work/target" "$work/cargo" "$work/home"
 out="$(cd "$out" && pwd)"; runners="$(cd "$runners" && pwd)"; work="$(cd "$work" && pwd)"
 echo "==> docker build (stage linux-$arch, $plat)"
 # Run by image id, not a fixed tag: concurrent checkouts must not race on a shared local name.
-img="$(DOCKER_BUILDKIT=1 docker build -q --platform $plat --file "$ROOT/release/build.Dockerfile" --target linux-$arch "$ROOT/release")"
+img="$(DOCKER_BUILDKIT=1 docker build -q --platform "$plat" --file "$ROOT/release/build.Dockerfile" --target "linux-$arch" "$ROOT/release")"
 args=(--out /out --runners /runners)
 [ -z "$commit" ] || args+=(--commit "$commit")
 [ -z "$relver" ] || args+=(--release-version "$relver")
