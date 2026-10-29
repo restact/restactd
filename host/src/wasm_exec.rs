@@ -2193,20 +2193,6 @@ impl HostState {
 }
 
 impl HostState {
-    /// The names this invocation has buffered a removal of on object `path`: written, and
-    /// absent from the buffered view (ADR-0127 D5). `shape` and `query` hide them, so a
-    /// removal reads like a property never set.
-    pub(super) fn buffered_removals(&self, path: &str) -> Vec<String> {
-        let Some(d) = self.data.as_ref() else { return Vec::new() };
-        if d.object_path == path {
-            return d.wrote_instance.iter().filter(|n| !d.instance_attrs.contains_key(*n)).cloned().collect();
-        }
-        match d.foreign.get(path) {
-            Some(b) => b.wrote.iter().filter(|n| !b.attrs.contains_key(*n)).cloned().collect(),
-            None => Vec::new(),
-        }
-    }
-
     /// Buffer a FOREIGN `remove-at` under atomic-invocation (ADR-0127 D5): the same early
     /// gates and write-authorization core as [`Self::buffer_foreign_set`], run against the
     /// buffered snapshot; the removal is recorded as a tombstone (written, absent from the
@@ -2279,7 +2265,13 @@ impl HostState {
         // a free path, which for a removal is `not-found`.
         {
             let effective = ctx.effective_object_policy(&path, &buf.stored);
-            let checked = effective.require_resolved().and_then(|()| {
+            // The creation gate `buffer_foreign_set` runs at the call (ADR-0062 rule 5/ADR-0085): an
+            // ownerless legacy object under a non-admitting anchor is refused here, as `set-at`
+            // answers, rather than discarding the whole write set at the commit gate.
+            let checked = ctx
+                .check_creation_gate(&path, &buf.stored, &self.principal, false)
+                .and_then(|()| effective.require_resolved())
+                .and_then(|()| {
                 data::check_object_write(
                     &ctx.registry,
                     &path,
@@ -2619,16 +2611,37 @@ impl rest_act::plugin::object::Host for HostState {
             if !own_shared && !in_view {
                 return Err(ie("not-found", "object not found".into()));
             }
-            // D1 step 5: the authority a `set` of the same name needs.
-            self.ctx.buffered_prop_write_check(
-                &d.object_path,
-                &d.stored_instance,
-                &d.shared_attrs,
-                &d.def_path,
-                &self.principal,
-                &name,
-                d.pending_create,
-            )
+            // D1 step 5: the authority a `set` of the same name needs. At an existing object
+            // the caller may not read, a removal's free-path answer is always `not-found`
+            // (step 4), so EVERY refusal maps to it; the verb's own `shared` names keep the
+            // authority decision itself, which is the same at both paths.
+            let hidden_existing = !own_shared
+                && !d.pending_create
+                && d.stored_instance.contains_key("$owner")
+                && !self.ctx.effective_object_policy(&d.object_path, &d.stored_instance).allows_read(&self.principal);
+            if hidden_existing {
+                self.ctx
+                    .buffered_prop_write_decide(
+                        &d.object_path,
+                        &d.stored_instance,
+                        &d.shared_attrs,
+                        &d.def_path,
+                        &self.principal,
+                        &name,
+                        d.pending_create,
+                    )
+                    .map_err(|_| Deny::Refused { code: "not-found".to_string(), detail: "object not found".to_string() })
+            } else {
+                self.ctx.buffered_prop_write_check(
+                    &d.object_path,
+                    &d.stored_instance,
+                    &d.shared_attrs,
+                    &d.def_path,
+                    &self.principal,
+                    &name,
+                    d.pending_create,
+                )
+            }
         };
         let d = match self.data.as_mut() {
             Some(d) => d,
@@ -2758,9 +2771,7 @@ impl rest_act::plugin::object::Host for HostState {
             Some(d) => d.object_path.clone(),
             None => return empty_object_shape(),
         };
-        let mut shape = self.ctx.object_shape(&object_path, &self.principal);
-        let gone = self.buffered_removals(&object_path);
-        shape.properties.retain(|p| !gone.contains(p));
+        let shape = self.ctx.object_shape(&object_path, &self.principal);
         object_shape_to_wit(shape)
     }
 
@@ -2768,9 +2779,7 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data || !is_addressable_object_path(&path) {
             return empty_object_shape();
         }
-        let mut shape = self.ctx.object_shape(&path, &self.principal);
-        let gone = self.buffered_removals(&path);
-        shape.properties.retain(|p| !gone.contains(p));
+        let shape = self.ctx.object_shape(&path, &self.principal);
         object_shape_to_wit(shape)
     }
 
@@ -2841,13 +2850,6 @@ impl rest_act::plugin::object::Host for HostState {
         Ok(rest_act::plugin::object::QueryPage {
             objects: rows
                 .into_iter()
-                .map(|mut o| {
-                    // A buffered removal reads as a property never set (ADR-0127 D5).
-                    for n in self.buffered_removals(&o.path) {
-                        o.readable.remove(&n);
-                    }
-                    o
-                })
                 .map(|o| rest_act::plugin::object::QueryObject {
                     path: o.path,
                     // `BTreeMap` iteration order — the pairs cross the boundary sorted

@@ -196,15 +196,6 @@ impl NativeCtx {
                 cursor,
                 &self.inner.principal,
             )
-            .map(|(mut rows, next)| {
-                // A buffered removal reads as a property never set (ADR-0127 D5).
-                for row in &mut rows {
-                    for n in self.inner.buffered_removals(&row.path) {
-                        row.readable.remove(&n);
-                    }
-                }
-                (rows, next)
-            })
             .map_err(|e| match e {
                 crate::PageTokenError::Refused => InvocationError {
                     code: "invalid-input".into(),

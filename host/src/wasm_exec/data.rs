@@ -2552,7 +2552,7 @@ impl ExecCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn buffered_prop_write_decide(
+    pub(crate) fn buffered_prop_write_decide(
         &self,
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,

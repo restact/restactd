@@ -205,22 +205,27 @@ struct Trace {
 
 impl Fx {
     async fn new(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>) -> Fx {
-        Fx::build(store, atomic, runner, None, true).await
+        Fx::build(store, atomic, runner, None, true, false).await
     }
     /// A second state over the same store that serves the first fixture's routes.
     async fn sharing_root(store: Arc<dyn Store>, first: &Fx) -> Fx {
-        Fx::build(store, false, None, Some(first.root.clone()), true).await
+        Fx::build(store, false, None, Some(first.root.clone()), true, false).await
     }
     /// A fixture whose native verbs declare no properties, so a deployed probe may declare its own
     /// on the same route pattern.
     async fn for_probe(store: Arc<dyn Store>, atomic: bool) -> Fx {
-        Fx::build(store, atomic, None, None, false).await
+        Fx::build(store, atomic, None, None, false, false).await
     }
-    async fn build(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>, root: Option<String>, native_props: bool) -> Fx {
+    /// A fixture with the governed-creation gate on.
+    async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
+        Fx::build(store, atomic, None, None, true, true).await
+    }
+    async fn build(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>, root: Option<String>, native_props: bool, governed: bool) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
+        exec.set_governed_creation(governed);
         let tag: String = uniq("vr").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
         let root = root.unwrap_or_else(|| format!("vr{tag}"));
         let granted = |kind: VerbKind, data: bool, child: bool| {
@@ -293,6 +298,9 @@ impl Fx {
     /// Store an object directly (owner alice, the OPEN policy), for members the data plane would refuse
     /// to write, such as one behind a write ACL nobody satisfies.
     fn seed_raw(&self, path: &str, members: Value) {
+        self.seed_raw_policy(path, members, OPEN)
+    }
+    fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
         let mut m: std::collections::BTreeMap<String, String> = members
             .as_object()
             .expect("object")
@@ -300,7 +308,7 @@ impl Fx {
             .map(|(k, v)| (k.clone(), v.as_str().expect("string member").to_string()))
             .collect();
         m.insert("$owner".into(), "alice".into());
-        m.insert("$policy".into(), OPEN.into());
+        m.insert("$policy".into(), policy.into());
         self.st.store.put_attrs(path, &m).expect("raw seed");
     }
     async fn get(&self, who: Option<&str>, path: &str) -> Resp {
@@ -676,6 +684,49 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
     }
 }
 
+/// A bound removal by a non-reader never reveals that the object exists: every refusal at an
+/// existing hidden object is the free path's `not-found`, whatever the declared write ACL says.
+#[tokio::test]
+async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal() {
+    for atomic in [false, true] {
+        for b in backends() {
+            let n = format!("{} atomic={atomic}", b.name);
+            let fx = Fx::new(b.store.clone(), atomic, None).await;
+            let (hidden, free) = (fx.p("bnr-hidden"), fx.p("bnr-free"));
+            fx.seed_raw_policy(&hidden, json!({"locked":"x","a":"1"}), OWNER_ONLY);
+            let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a");
+            let at_free = fx.run("bob", "run", &free, "rm locked\nrm a");
+            let blank = |s: &str, p: &str| s.replace(p, "<P>");
+            assert_eq!(code(&at_hidden[0]), "not-found", "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}");
+            assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
+            for i in 0..2 {
+                assert_eq!(blank(&at_hidden[i], &hidden), blank(&at_free[i], &free), "[{n}] line {i}: status, code and message equal a free path's");
+            }
+            assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");
+        }
+    }
+}
+
+/// Under atomic invocation a foreign `remove-at` runs the creation gate at the call, as `set-at`
+/// does: an ownerless legacy object under no governing anchor is refused at the call with the
+/// same answer, not accepted and then lost when the commit gate discards the write set.
+#[tokio::test]
+async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
+    for b in backends() {
+        let n = b.name;
+        let fx = Fx::governed(b.store.clone(), true).await;
+        let (home, legacy) = (fx.p("cg-home"), fx.p("cg-legacy"));
+        fx.seed(&home, json!({"k":"0"})).await;
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("a".to_string(), "1".to_string());
+        fx.st.store.put_attrs(&legacy, &m).expect("ownerless seed");
+        let out = fx.run("bob", "run", &home, &format!("setat {legacy} a 9\nrmat {legacy} a"));
+        assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set-at is refused by the creation gate: {out:?}");
+        assert_eq!(out[0], out[1], "[{n}] remove-at gets the same answer at the call: {out:?}");
+        assert_eq!(fx.st.store.get_attrs(&legacy).expect("attrs"), m, "[{n}] nothing removed");
+    }
+}
+
 /// Authority is decided before `final` and before presence: a caller without authority learns nothing
 /// about what is stored.
 #[tokio::test]
@@ -1022,16 +1073,19 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn vr_query_sees_a_buffered_bound_removal() {
+async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     for atomic in [false, true] {
         for b in backends() {
             let n = format!("{} atomic={atomic}", b.name);
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let o = fx.p("q-obj");
             fx.seed(&o, json!({"a":"1","b":"2"})).await;
-            let out = fx.run("bob", "run", &o, &format!("query {o}\nrm a\nquery {o}"));
-            assert_eq!(out[0], format!("{o}=a,b"), "[{n}] control: the row before the removal: {out:?}");
-            assert_eq!(out[2], format!("{o}=b"), "[{n}] the buffered removal is visible to query, as a buffered set is: {out:?}");
+            let out = fx.run("bob", "run", &o, &format!("query {o}\nset c 3\nrm a\nquery {o}"));
+            assert_eq!(out[0], format!("{o}=a,b"), "[{n}] control: the row before the writes: {out:?}");
+            assert_eq!(out[3], format!("{o}=a,b"), "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}");
+            assert_eq!(fx.members(&o).await, json!({"b":"2","c":"3"}), "[{n}] and both commit with the invocation");
+            let out = fx.run("bob", "run", &o, &format!("query {o}"));
+            assert_eq!(out[0], format!("{o}=b,c"), "[{n}] a later invocation's query sees the committed state: {out:?}");
         }
     }
 }
@@ -1312,7 +1366,7 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
 }
 
 #[tokio::test]
-async fn vrw_shape_treats_a_buffered_removal_like_a_buffered_set() {
+async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
         let n = b.name;
@@ -1320,8 +1374,9 @@ async fn vrw_shape_treats_a_buffered_removal_like_a_buffered_set() {
         fx.deploy_probe(&wasm, "wrun", "action", None).await;
         let o = fx.p("w5");
         fx.seed(&o, json!({"a":"1","b":"2"})).await;
-        let out = fx.probe("bob", "wrun", VerbKind::Action, &o, "shape\nrm a\nshape").expect("invoke");
+        let out = fx.probe("bob", "wrun", VerbKind::Action, &o, "shape\nset c 3\nrm a\nshape").expect("invoke");
         assert!(out[0].contains('a') && out[0].contains('b'), "[{n}] control: {out:?}");
-        assert!(out[2].contains('b') && !out[2].split(',').any(|p| p.trim_start_matches("props=[").trim_end_matches(']') == "a"), "[{n}] shape drops the removed name: {out:?}");
+        assert_eq!(out[0], out[3], "[{n}] shape is unchanged by a buffered set and a buffered removal: {out:?}");
+        assert!(!out[3].contains('c'), "[{n}] the buffered set is invisible: {out:?}");
     }
 }
