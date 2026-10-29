@@ -270,7 +270,7 @@ pub(crate) fn data_plane_op(
                 return problem(
                     StatusCode::BAD_REQUEST,
                     "invalid-input",
-                    "a secrets mount path may not contain control characters, spaces or any of ':?#%\\', or an empty, '.' or '..' segment".into(),
+                    "a secrets mount path must be printable ASCII with no space or any of ':?#%\\', and no empty, '.' or '..' segment".into(),
                     object_path,
                 );
             }

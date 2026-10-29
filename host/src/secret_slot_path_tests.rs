@@ -19,7 +19,8 @@ async fn put(st: &Arc<AppState>, who: &str, uri_tail: &str, body: &str) -> (Stat
 
 #[tokio::test]
 async fn an_unnameable_slot_path_is_refused_400_and_creates_nothing() {
-    let cases: [(&str, &str); 4] = [
+    let cases: [(&str, &str); 5] = [
+        ("caf%C3%A9", "caf\u{e9}"),
         ("git%09hub", "git\thub"),
         ("a%3Fb", "a?b"),
         ("a%23b", "a#b"),
@@ -37,6 +38,9 @@ async fn an_unnameable_slot_path_is_refused_400_and_creates_nothing() {
                 assert!(!exists(&st, &format!("ws/{t}/secrets/{raw_name}")), "[{n}] {enc}: nothing stored");
             }
         }
+        let (status, text) = put(&st, "alice", &format!("ws/{t}/secrets/%2e%2e"), r#"{"note":"x"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "[{n}] ..: {text}");
+        assert!(!exists(&st, &format!("ws/{t}/secrets/..")), "[{n}] ..: nothing stored");
         // Control: a nameable slot still works.
         let (status, text) = put(&st, "alice", &format!("ws/{t}/secrets/ok"), r#"{"value":"s3cret"}"#).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "[{n}] control: {text}");

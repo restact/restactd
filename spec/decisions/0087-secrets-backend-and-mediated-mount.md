@@ -186,9 +186,6 @@ R1. **The `value` member is never persisted** — in any store, any log, any eve
     value path, and the refusal lives in the shared write core so in-process and
     `RESTACT_ISOLATION=process` behave identically; a **non-JSON (blob) PUT** on a mount path is
     refused — a blob is content-addressed stored bytes, i.e. a persisted value.
-    A mount slot's path must satisfy the connector reference character rule (no control
-    characters, spaces or any of `:?#%\`, and no empty, `.` or `..` segment), or a PUT to it is
-    refused `400` before anything is stored.
     **`version` is mediation-owned**, the second reserved member on mount paths: a non-value
     PUT naming `version`, and any verb-tier write naming it, is refused — otherwise any
     write-granted principal could PUT `{"version":"99"}`, desyncing the reference from the
@@ -233,7 +230,11 @@ R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
 R7. **Backend key derivation is mechanical and not user-visible**: the reference object's full
-    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`).
+    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`,
+    encoded segment by segment so OpenBao's single decode yields exactly that path). A mount
+    slot's path must satisfy the connector reference rule (printable ASCII with no space or any
+    of `:?#%\`, and no empty, `.` or `..` segment), or a `PUT` to it is refused `400` before
+    anything is stored.
 
 What this buys over a bespoke route family: ACL-filtered listing with no existence oracle,
 policy evaluation, governed creation, lifecycle events, Problem Details, and `OPTIONS`
