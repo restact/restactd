@@ -37,7 +37,7 @@ additions rather than a version bump or a sibling package.
   Wasmtime wires only the imports a component declares, deny-by-default falls out for free: a
   verb that never imports `compose` can never reach it.
 - **`object`** — `get`/`set` the bound object's declared data properties, plus `get-at`/`set-at`/
-  `set-at-if`, `shape`/`shape-at`, `get-bytes`/`get-bytes-at`, `query` and `path`; **gated** the same way. ACL-,
+  `set-at-if`, `remove`/`remove-at`, `shape`/`shape-at`, `get-bytes`/`get-bytes-at`, `query` and `path`; **gated** the same way. ACL-,
   scope- (`instance`/`shared`), and `final`-aware, evaluated against the runs-as-caller principal. The first member of the
   "world"/object-graph capability tier.
 - **`identity`** — read-only view of the runs-as-caller principal (`subject`/`is-anonymous`/

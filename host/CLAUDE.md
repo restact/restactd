@@ -57,7 +57,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
   bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
   capability (ADR-0023 +
-  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, plus ADR-0127's `remove`/`remove-at`, deadlock-safe snapshot+merge; the read/write
   core lives on `ExecCtx` — `read_object`/`write_object_props_as`/`object_shape` — shared by the data plane
   and the capability; the write-authorization core is the factored `check_object_write`/
   `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
