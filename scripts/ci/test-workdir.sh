@@ -452,6 +452,7 @@ for n, j in wf["jobs"].items():
                       or "workflow_dispatch" in c) for c in clauses))
     if bad_if:
         errs.append(f"{n}: attach step if: must AND github.event_name == 'pull_request' and name no push/main/ref/OR (got {cond!r})")
+    if "runner.environment == 'self-hosted'" not in clauses: errs.append(f"{n}: attach step must require runner.environment == 'self-hosted'")
     if "dependabot" not in cond: errs.append(f"{n}: attach step must exclude dependabot PRs")
     if "attach" not in str(s["run"]): errs.append(f"{n}: step must run `workdir.sh attach`")
     if s.get("id") != "ws": errs.append(f"{n}: attach step must have id: ws")

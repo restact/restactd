@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Guard: no workflow job reachable from a pull request can land on a self-hosted (ARC) runner
-for a fork or public-repo PR. Usage: check-runner-routing.py [WORKFLOW_DIR]. Exit 1 on a finding.
+"""Guard: every workflow job runs on a GitHub-hosted label or the routed expression. Usage:
+check-runner-routing.py [WORKFLOW_DIR]. Exit 1 on a finding.
 
-Rules, over every .github/workflows/*.yml:
-  * a workflow that triggers on pull_request_target is refused (it would run with secrets);
-  * a job of a workflow with a pull_request trigger whose runs-on names an arc-* label must use
-    the routed expression (the PR-origin predicate below, hosted when it is true), and must open
-    with the self-hosted refusal step carrying the same predicate;
-  * a workflow without a pull_request trigger may name arc-* labels freely (push, schedule,
-    workflow_dispatch are not reachable from a fork).
+This is a hygiene check on the trusted branch, NOT a security control: a pull request runs its own
+copy of the workflows, so it can edit this away. The control is outside the repo (the ARC runners
+are not registered to the public repository). The guard keeps our own edits honest.
+
+Allowlist, over every .github/workflows/*.y*ml:
+  * runs-on is a literal GitHub-hosted label (ubuntu-*, macos-*, windows-*), `${{ matrix.os }}` whose
+    every value is such a label, or exactly the routed expression for an arc-* label;
+  * a routed job's first step is the fail-closed refusal step;
+  * self-hosted, `vars.*` labels, labels from any other expression and reusable-workflow jobs
+    (`uses:` at job level) are refused, and so is a pull_request_target trigger.
 """
 import re, sys, pathlib
 import yaml
 
-PRED = ("github.event_name == 'pull_request' && (github.event.repository.private == false "
-        "|| github.event.pull_request.head.repo.full_name != github.repository)")
+HOSTED = re.compile(r"(ubuntu|macos|windows)-[a-z0-9.-]+")
+ROUTED = re.compile(r"\$\{\{ github\.event\.repository\.private == true && '(arc-[a-z]+)' \|\| 'ubuntu-latest' \}\}")
+GUARD_IF = "${{ runner.environment != 'github-hosted' && github.event.repository.private != true }}"
 
 def norm(s): return re.sub(r"\s+", " ", str(s)).strip()
 
@@ -25,23 +29,27 @@ def check(path):
     errs = []
     if "pull_request_target" in trig:
         errs.append(f"{path}: pull_request_target is not allowed (it runs with secrets)")
-    if "pull_request" not in trig:
-        return errs
     for name, job in wf["jobs"].items():
-        ro = norm(job.get("runs-on", ""))
-        if "arc-" not in ro:
+        who = f"{path}: job {name}"
+        if "uses" in job:
+            errs.append(f"{who}: reusable-workflow jobs are not allowed (their runners are not checked)")
             continue
-        m = re.fullmatch(r"\$\{\{ \((.*)\) && 'ubuntu-latest' \|\| '(arc-[a-z]+)' \}\}", ro)
-        if not m or norm(m.group(1)) != PRED:
-            errs.append(f"{path}: job {name}: runs-on is not the routed expression ({ro!r})")
-        steps = job.get("steps") or []
-        want = norm("${{ runner.environment == 'self-hosted' && %s }}" % PRED)
-        if not steps or norm(steps[0].get("if", "")) != want or "exit 1" not in str(steps[0].get("run", "")):
-            errs.append(f"{path}: job {name}: first step must be the self-hosted refusal step")
+        ro = norm(job.get("runs-on", ""))
+        if ro == "${{ matrix.os }}":
+            vals = [i.get("os") for i in (job.get("strategy", {}).get("matrix", {}).get("include") or [])]
+            if not vals or not all(isinstance(v, str) and HOSTED.fullmatch(v) for v in vals):
+                errs.append(f"{who}: matrix.os values are not all GitHub-hosted labels ({vals})")
+        elif ROUTED.fullmatch(ro):
+            steps = job.get("steps") or []
+            if not steps or norm(steps[0].get("if", "")) != GUARD_IF or "exit 1" not in str(steps[0].get("run", "")):
+                errs.append(f"{who}: first step must be the fail-closed refusal step")
+        elif not HOSTED.fullmatch(ro):
+            errs.append(f"{who}: runs-on {ro!r} is neither a hosted label nor the routed expression")
     return errs
 
 d = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".github/workflows")
-errs = [e for p in sorted(d.glob("*.yml")) for e in check(p)]
+files = sorted(set(d.glob("*.yml")) | set(d.glob("*.yaml")))
+errs = [e for p in files for e in check(p)]
 for e in errs: print("check-runner-routing:", e, file=sys.stderr)
 if not errs: print("check-runner-routing: ok")
 sys.exit(1 if errs else 0)

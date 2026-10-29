@@ -198,19 +198,20 @@ Test locally with `make ci` and the suites that cover your change, then mark the
 with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
 first, then restactd's own tests and the black-box suites. Each later push runs them again.
 
-Pull requests from a fork run only on GitHub-hosted runners. The self-hosted runners that run
-pushes to `main` and manual runs are never offered to a pull request once the repository is public,
-whoever opened it, because a pull request runs the author's code and the PostgreSQL job runs a
-privileged Docker daemon. Each job in [`ci.yml`](../.github/workflows/ci.yml) picks its runner from
-the repository's visibility and the pull request's origin, and every self-hosted job opens with a
-step that fails if it was ever given a public-repository or fork pull request.
-`make check-runner-routing` holds this in place. The hosted runners are smaller than the
-self-hosted ones, so a timing-sensitive test can fail on a hosted run where it passes locally;
-re-run once before treating it as a regression.
+Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and
+manual runs, and pull requests, forks included. The self-hosted runners serve the repository only
+while it is private, and they are not registered to the public one. That registration is the
+control; the workflow files enforce nothing, because a pull request runs its own copy of them. The
+`runs-on` expression in [`ci.yml`](../.github/workflows/ci.yml) only picks the runner for cost and
+speed, each self-hosted job opens with a step that fails if it finds itself on a non-hosted runner
+of a public repository (a guard against our own misconfiguration), and `make check-runner-routing`
+keeps the expression and that step in place. The hosted runners are smaller than the self-hosted
+ones, so a timing-sensitive test can fail on a hosted run where it passes locally; re-run once
+before treating it as a regression.
 
-A workflow run from a first-time contributor's fork waits for a maintainer to approve it. Read the
-diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run executes
-that code on a GitHub-hosted runner with a read-only token and no secrets.
+A workflow run from a fork waits for a maintainer to approve it, for every outside collaborator.
+Read the diff, including `.github/`, `scripts/` and `Makefile`, before approving: an approved run
+executes that code on a GitHub-hosted runner with a read-only token and no secrets.
 
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
