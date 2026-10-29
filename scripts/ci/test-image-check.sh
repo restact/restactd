@@ -100,10 +100,10 @@ if mutant no-pg-structure '/scripts\/ci\/image-structure.sh restactd-check:pg/d'
 fi
 
 pull_ok "$W" 2>/dev/null && ok "the tag path pulls the pushed image before its structure and boot checks" \
-  || bad "the tag path does not run docker pull before image-structure and image-boot-smoke"
+  || bad "the tag path does not pull the pushed image before image-structure and image-boot-smoke"
 if mutant no-pull '/docker pull "\$img"/d'; then
-  pull_ok "$tmp/no-pull.yml" 2>/dev/null && bad "a tag path with no docker pull was accepted" \
-    || ok "a tag path with no docker pull is rejected"
+  pull_ok "$tmp/no-pull.yml" 2>/dev/null && bad "a tag path that never pulls the pushed image was accepted" \
+    || ok "a tag path that never pulls the pushed image is rejected"
 fi
 
 pushed_pg_ok "$W" 2>/dev/null && ok "the tag path runs image-structure on the pushed pg image" \
