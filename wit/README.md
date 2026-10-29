@@ -65,7 +65,8 @@ Targeting `plugin-compose` is therefore the composition declaration itself (it p
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition).
 
 Deny-by-default: there is no `wasi:filesystem` or `wasi:sockets` in any world. New capabilities
-are added as separate, individually-gated interfaces behind feature tokens, so a verb's world
+are added as separate interfaces behind feature tokens (gated unless they grant no
+authority, like `identity`), so a verb's world
 stays an exact, auditable capability manifest.
 
 ## Validate / inspect

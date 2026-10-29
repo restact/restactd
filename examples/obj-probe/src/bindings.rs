@@ -1993,11 +1993,10 @@ pub mod rest_act {
             /// authority-switched frames, hooks fired by a delegated write, firings of
             /// registrations made under delegation, and asynchronous operations started
             /// under one; and present in any frame of code installed under a
-            /// delegation, whoever triggered it. None under the
-            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
-            /// actor's subject, or `client:<random>`): never the delegating subject.
-            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
-            /// feature.
+            /// delegation, whoever triggered it. None under the actor's own bearer
+            /// elsewhere. Discloses the actor id only (a principal actor's subject, or
+            /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
+            /// grant. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]

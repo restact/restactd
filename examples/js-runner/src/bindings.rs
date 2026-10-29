@@ -235,7 +235,7 @@ pub mod rest_act {
             /// connector is never a grant band or a provider namespace. `model`, when
             /// present, must be in the connector's `models.allowed` if that member
             /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
-            /// past it. The draft's §Model Completion sets the other bounds: at most 64
+            /// past it. The draft's §Model Completion includes these bounds: at most 64
             /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
             #[derive(Clone)]
             pub struct CompletionRequest {
@@ -261,11 +261,11 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
-            /// host never knows true billing — and is `none` at meter tier 0/1
-            /// or when the connector carries no `pricing`. `meter-tier` names which rung
-            /// of the metering ladder produced the usd figure: `0` (host-observed
-            /// bounds only, never a usd figure), `1` (the connector's own
+            /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's
+            /// `pricing` member — the host never knows true billing — and is `none` at
+            /// meter tier 0/1 or when the connector carries no `pricing`. `meter-tier`
+            /// names which rung of the metering ladder produced the usd figure: `0`
+            /// (host-observed bounds only, never a usd figure), `1` (the connector's own
             /// `estimateUsdMicrosPerCall` reservation), or `2` (the counterparty's own
             /// reported usage reconciled against `pricing`).
             #[repr(C)]
@@ -296,11 +296,10 @@ pub mod rest_act {
             /// everything downstream; the host never interprets, parses, or executes it,
             /// and a verb that renders it does so under the same presentation-catalog
             /// rules as any other string (the host stamps no provenance/taint marking
-            /// on it). `stop-reason` is
-            /// protocol-normalized (`"end"` | `"max-tokens"` | `"stop-sequence"` |
-            /// `"other"`) by the provider adapter — normalization loses
-            /// counterparty nuance by design. `model` is the model the counterparty
-            /// reports having actually used.
+            /// on it). `stop-reason` is protocol-normalized (`"end"` | `"max-tokens"` |
+            /// `"stop-sequence"` | `"other"`) by the provider adapter — normalization
+            /// loses counterparty nuance by design. `model` is the model the
+            /// counterparty reports having actually used.
             #[derive(Clone)]
             pub struct Completion {
                 pub text: _rt::String,
@@ -2563,11 +2562,10 @@ pub mod rest_act {
             /// authority-switched frames, hooks fired by a delegated write, firings of
             /// registrations made under delegation, and asynchronous operations started
             /// under one; and present in any frame of code installed under a
-            /// delegation, whoever triggered it. None under the
-            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
-            /// actor's subject, or `client:<random>`): never the delegating subject.
-            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
-            /// feature.
+            /// delegation, whoever triggered it. None under the actor's own bearer
+            /// elsewhere. Discloses the actor id only (a principal actor's subject, or
+            /// `client:<random>`): never the delegating subject. Ambient: no deploy-time
+            /// grant. Advertised as the `identity-actor` feature.
             pub fn actor() -> Option<_rt::String> {
                 unsafe {
                     #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
