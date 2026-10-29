@@ -255,6 +255,14 @@ def published_if(d):
             f"&& github.repository_id != '{private_id(d)}' && !github.event.repository.private && !cancelled() && !failure()")
 
 
+def packs_runners(text):
+    """True when the text (or a release/ci script it calls) PACKS the runners tarball: it runs
+    pack-runners.sh, or a `tar` command line that produces restactd-runners-*. Merely naming the file
+    (the release notes, the checksums set) is not packing."""
+    full = text + referenced_scripts(text)
+    return 'scripts/release/pack-runners.sh' in text or re.search(r'(?m)(^|[\s;&|(])tar\s[^\n]*restactd-runners-', full) is not None
+
+
 def check_release_r1(t, d):
     """The r1 code-review rules (2026-10-29). Run on the REAL release.yml only; the unit of mutation is
     a deep copy of the real parsed file (see REAL_MUTANTS), so every rule is also proven to bite."""
@@ -288,13 +296,13 @@ def check_release_r1(t, d):
             elif 'version' in w and '${{' in str(w['version']) and w['version'] != '${{ needs.preflight.outputs.version }}':
                 out.append(f'R26-VERSION-SRC {n}: a version input from {w["version"]!r}')
     # The runners tarball is packed exactly once, by runners or verify, never per build leg.
-    packers = [n for n, j in jobs.items() if re.search(r'restactd-runners-', '\n'.join(runs(j)) + referenced_scripts('\n'.join(runs(j))))]
+    packers = [n for n, j in jobs.items() if packs_runners('\n'.join(runs(j)))]
     if len(packers) != 1 or packers[0] not in ('runners', 'verify'):
         out.append(f'R28-RUNNERS-TARBALL restactd-runners-v<VERSION>.tar.gz must be packed by exactly one of runners/verify, found in {packers}')
     act = os.path.join(ROOT, '.github/actions/release-build/action.yml')
     if os.path.exists(act):
         at = open(act).read()
-        if 'restactd-runners-' in at + referenced_scripts(at):
+        if packs_runners(at):
             out.append('R28-RUNNERS-TARBALL the release-build action (a per-leg step) must not pack the runners tarball')
     # Thin workflow.
     for n, job in jobs.items():
@@ -457,6 +465,7 @@ REAL_MUTANTS = [
     ('verify: an inline sha256sum', lambda d: _add_step(d['jobs']['verify'], {'run': 'sha256sum assets/* > assets/checksums.txt'}), 'R29-THIN'),
     ('image: an inline image build loop', lambda d: _add_step(d['jobs']['image'], {'run': 'for flavour in slim full; do docker buildx build .; done'}), 'R29-THIN'),
     ('verify: branching on PUBLISH_APPROVED', lambda d: _add_step(d['jobs']['verify'], {'if': "${{ vars.PUBLISH_APPROVED == 'true' }}", 'run': 'true'}), 'R32-APPROVED'),
+    ('a second job packing the runners tarball through the script', lambda d: _add_step(d['jobs']['image'], {'run': 'scripts/release/pack-runners.sh runners assets 1.0.0'}), 'R28-RUNNERS-TARBALL'),
     ('a build leg packing the runners tarball', lambda d: _add_step(d['jobs']['build-hosted'], {'run': 'tar -czf dist/restactd-runners-v1.tar.gz dist/runners'}), 'R28-RUNNERS-TARBALL'),
 ]
 
@@ -569,6 +578,10 @@ def main():
         row(bool(hit) and clean, f'real release.yml: [{name}] is rejected as {rule}',
             ('the unmutated real file already violates ' + rule + ', so the mutant is not distinguishable. ' if not clean else '')
             + 'reported: ' + (' | '.join(mv) or 'nothing'))
+    md = copy.deepcopy(rd)
+    md['jobs']['image']['steps'].append({'run': 'scripts/release/notes.sh --tag v1.0.0 --runner-sums x --no-images > /dev/null'})
+    nv = [x for x in check_release_r1(yaml.safe_dump(md), md) if x.split()[0] == 'R28-RUNNERS-TARBALL']
+    row(not nv, 'R28: a job that only NAMES the runners tarball (runs notes.sh) is not a packer', '\n'.join(nv))
     v = check_scripts_and_make()
     row(not v, 'the release scripts exist and the Makefile runs each release test once', '\n'.join(v))
     print(f'\n{ok} passed, {bad} failed')

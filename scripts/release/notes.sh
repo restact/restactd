@@ -102,9 +102,7 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   for t in $TARGETS; do
     printf '| `restact-conformance-%s-%s.tar.gz` | the conformance runner |\n' "$TAG" "$t"
   done
-  # Built from parts: the runners tarball is packed by one job only, and the structure test finds
-  # that by the full name in the scripts a job calls (publish and verify call this one).
-  printf '| `restactd-%s-%s.tar.gz` | the JavaScript and Python runner components |\n' runners "$TAG"
+  printf '| `restactd-runners-%s.tar.gz` | the JavaScript and Python runner components |\n' "$TAG"
   printf '| `checksums.txt` | SHA-256 of every archive above |\n\n'
   printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
