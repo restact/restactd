@@ -2994,6 +2994,9 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
         return match trap {
             wasmtime::Trap::Interrupt => InvokeError::Timeout,
             wasmtime::Trap::OutOfFuel => InvokeError::OutOfFuel,
+            // The wasm stack is bounded guest memory: unbounded recursion is the verb
+            // exhausting its memory, answered `memory-limit` (507) like a heap overrun.
+            wasmtime::Trap::StackOverflow => InvokeError::OutOfMemory,
             _ => InvokeError::Trap(format!("{trap:?}")),
         };
     }

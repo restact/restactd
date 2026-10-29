@@ -1,6 +1,6 @@
 //! A guest that recurses without bound overflows its wasm stack. That is the verb's fault, not
 //! the host's: the caller gets a resource-limit problem from the existing registry
-//! (`memory-limit` 507, or `cpu-budget` 429), never `500 trap`. The host keeps serving.
+//! (`memory-limit` 507), never `500 trap`. The host keeps serving.
 //!
 //! The fixture is a component whose `invoke` calls itself and adds to the result, so the call
 //! cannot be turned into a loop. Each leg runs on both executor backends (in-process, and the
@@ -58,12 +58,16 @@ fn opts(kind: VerbKind) -> DeployOptions {
     }
 }
 
-fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Option<tempfile::TempDir>)> {
-    let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store.clone()).expect("executor"));
+fn executors() -> Vec<(&'static str, Arc<dyn Executor>, Option<tempfile::TempDir>)> {
+    let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    // The worker opens the same data directory as its own store, so the parent executor
+    // must deploy into that directory too.
     let dir = tempfile::tempdir().expect("tempdir");
+    let fs = Arc::new(FsStore::open(dir.path()).expect("fs store"));
+    fs.page_token_key(&[7u8; 32]).expect("page-token key");
+    let store: Arc<dyn Store> = fs;
     let inner = WasmtimeExecutor::new(store).expect("executor");
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
-    FsStore::open(dir.path()).expect("worker store").page_token_key(&[7u8; 32]).expect("page-token key");
     pe.set_exe(crate::delegation_stamp_tests::host_binary().expect("restactd binary"));
     let process: Arc<dyn Executor> = Arc::new(pe);
     vec![("in-process", inproc, None), ("process-isolation", process, Some(dir))]
@@ -73,20 +77,15 @@ fn executors(store: Arc<dyn Store>) -> Vec<(&'static str, Arc<dyn Executor>, Opt
 fn a_guest_stack_overflow_is_a_resource_limit_not_a_500_trap() {
     let bytes = wat::parse_str(RECURSE).expect("fixture is valid WAT");
     for kind in [VerbKind::Function, VerbKind::Action] {
-        for (backend, exec, _keep) in executors(Arc::new(MemStore::new())) {
+        for (backend, exec, _keep) in executors() {
             exec.deploy("so:recurse", &bytes, opts(kind)).unwrap_or_else(|e| panic!("{backend}: deploy: {e:?}"));
             let err = match exec.invoke("so:recurse", Some(kind), &Principal::anonymous(), Vec::new()) {
                 Err(e) => e,
                 Ok(_) => panic!("{backend}/{kind:?}: unbounded recursion cannot succeed"),
             };
             let (status, code, detail) = crate::http_util::invoke_error_parts(err);
-            assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{backend}/{kind:?}: a stack overflow is not a server fault: {code}: {detail}");
-            assert_ne!(code, "trap", "{backend}/{kind:?}: must not surface as a generic trap: {detail}");
-            match code.as_str() {
-                "memory-limit" => assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{backend}/{kind:?}"),
-                "cpu-budget" => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{backend}/{kind:?}"),
-                other => panic!("{backend}/{kind:?}: expected an existing resource-limit code (memory-limit or cpu-budget), got {other} ({status}): {detail}"),
-            }
+            assert_eq!(code, "memory-limit", "{backend}/{kind:?}: the wasm stack is bounded guest memory: {detail}");
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{backend}/{kind:?}");
             // The host is unharmed: the same verb answers the same way again.
             assert!(exec.invoke("so:recurse", Some(kind), &Principal::anonymous(), Vec::new()).is_err(), "{backend}/{kind:?}: second call");
         }

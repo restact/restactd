@@ -474,12 +474,12 @@ if [ -f "$RUNNER" ]; then
   check_code "deploy jb:loop (while(true))"          201 -X POST -H "$JS" --data-binary 'function invoke(i){ while(true){} }' "$M?verb=jb:loop&kind=function&lang=text/javascript"
   check_code_any "js infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/jb:loop?input=x"
   # Unbounded recursion is bounded by the stack ceiling and CONTAINED: it fails the
-  # request (a wasm StackOverflow trap -> 500, since QuickJS's own stack check does
+  # request (a wasm StackOverflow trap -> 507 memory-limit, since QuickJS's own stack check does
   # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
   # taking down the host. The security property is "bounded + host survives", which
   # the follow-up liveness check asserts.
   check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
-  check_code_any "js deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/jr:rec?input=x"
+  check_code_any "js deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS HEAP BOMB is contained and the host survives it. Until now nothing
   # asserted this for the SCRIPT tier at all — the "memory bomb denied -> 507"
@@ -579,13 +579,13 @@ if [ -f "$PYRUNNER" ]; then
         pass' "$M?verb=pb:loop&kind=function&lang=text/x-python"
   check_code_any "py infinite loop bounded -> 408|429" "408|429" --max-time 10 "$B/v1/pb:loop?input=x"
   # Unbounded recursion is bounded and CONTAINED. Unlike the JS runner (a wasm
-  # StackOverflow trap -> 500), monty's own recursion limit raises a catchable
-  # RecursionError first, so this surfaces as script-error (422) — still 422|500.
+  # StackOverflow trap -> 507), monty's own recursion limit raises a catchable
+  # RecursionError first, so this surfaces as script-error (422) — still 422|507.
   check_code "deploy pr:rec (unbounded recursion)"   201 -X POST -H "$PY" --data-binary 'def invoke(i):
     def r(n):
         return r(n+1)+1
     return r(0)' "$M?verb=pr:rec&kind=function&lang=text/x-python&$WALL"
-  check_code_any "py deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/pr:rec?input=x"
+  check_code_any "py deep recursion bounded -> 422|507" "422|507" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGPY="${TMPDIR:-/tmp}/restact-big.py"
