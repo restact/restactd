@@ -45,3 +45,7 @@ jobs:
       # The image's runtime contract (restact#525): the distroless structure and a live boot.
       - run: scripts/ci/image-structure.sh restactd-check:default
       - run: scripts/ci/image-boot-smoke.sh restactd-check:default
+      # The release mode of the two image scripts (restact#485 T8): scratch fixture images and a fake docker. It needs a
+      # docker daemon, which no always-on job has; this build-only run is where it executes.
+      - name: release mode of the image scripts
+        run: make image-release-mode-test

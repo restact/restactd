@@ -199,8 +199,7 @@ for case_ in "1 false" "1.0 false" "1 true" "0.1.0-rc.1 false" "0.1.0 true" "0.1
   set -- $case_; push "$1" "$2"
   if [ "$good_ok" -eq 1 ] && [ "$RC" -ne 0 ] && [ -z "$(tags)" ]; then ok "refused, nothing pushed: version $1 with PRERELEASE=$2"; else bad "refused, nothing pushed: version $1 with PRERELEASE=$2" "rc=$RC pushed [$(tags)] (needs the plain-login push to pass first)"; fi
 done
-bare="$( (push 1 false; tags) | tr ' ' '\n' | grep -xE '1|1-full|0|0-full' || true)"
-[ "$good_ok" -eq 1 ] && [ -z "$bare" ] && ok "never a bare-major tag" || bad "never a bare-major tag" "pushed [$bare]"
+# (No separate "never a bare-major tag" row: the exact tag-set rows above are the guard, and a refused push proves nothing about tags.)
 
 # ======================================================================================================
 # D. pins and the workflow

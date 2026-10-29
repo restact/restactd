@@ -2,13 +2,14 @@ name: Release build
 description: >
   Build and package one release target (restact#485). Runs the release scripts, so a local run
   (make release-local) and a CI run execute the same code. Must run after actions/checkout, and
-  after the pinned runners are downloaded to dist/runners (the build bakes their hashes in).
+  after the runners are downloaded to dist/runners (the build bakes their hashes in) and the conformance
+  fixtures to dist/fixtures; scripts/release/build-target.sh builds, packages and smokes the target.
 inputs:
   target:
     description: the Rust target triple
     required: true
   version:
-    description: the release version (no leading v), stamped into the binaries as RESTACT_RELEASE_VERSION
+    description: the release version (no leading v), stamped into the binaries
     required: true
 runs:
   using: composite
@@ -16,22 +17,11 @@ runs:
     - uses: ./.github/actions/rust-toolchain
       with:
         extra-target: ${{ inputs.target }}
-    - name: build
+    - name: build, package and smoke
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
-        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
-        RESTACT_BUILD_COMMIT: ${{ github.sha }}
-      run: scripts/release/build-target.sh "$TARGET"
-    - name: package
-      shell: bash
-      env:
-        TARGET: ${{ inputs.target }}
-        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
-      run: scripts/release/package.sh "$TARGET"
-    - name: smoke the tarball
-      shell: bash
-      env:
-        TARGET: ${{ inputs.target }}
-        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
-      run: scripts/release/smoke.sh "$TARGET"
+        VERSION: ${{ inputs.version }}
+        RUNNERS_DIR: dist/runners
+        FIXTURES_DIR: dist/fixtures
+      run: scripts/release/build-target.sh "$TARGET" "$VERSION"

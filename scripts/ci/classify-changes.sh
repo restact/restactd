@@ -42,6 +42,8 @@
 #                       `scripts/installer.sh`, `scripts/ci/release.sh`), the other workflows and
 #                       .github/actions/release-build/ stay heavy.
 # Deliberately HEAVY, because a heavy job reads them:
+#   scripts/release/package-check.sh, package-check-test.sh   the heavy lint-test job runs `make package-check` and
+#                                                            `make package-check-test` (a warm CARGO_HOME), which `make release-static` skips
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
 # and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
@@ -53,6 +55,7 @@ skippable() {
     spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
     spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
     docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/...
+    scripts/release/package-check*) return 1 ;;               # run by the heavy lint-test job (make package-check, package-check-test)
     scripts/release/?*|release/?*|scripts/install.sh|scripts/install-test.sh|.github/workflows/release.yml) return 0 ;;   # restact#485
     docs/*.md|spec/decisions/README.md) return 0 ;;
     */*) return 1 ;;                                       # any other nested path is heavy

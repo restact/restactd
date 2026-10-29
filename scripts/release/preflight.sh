@@ -53,6 +53,12 @@ fi
 # engines; reject any control character first so nothing can reach stdout or a message unvetted.
 case "$VERSION" in *[![:print:]]*) die "the $WHAT is not a version" ;; esac
 [[ "$VERSION" =~ $VER_RE ]] || die "the $WHAT is not a valid version (want X.Y.Z or X.Y.Z-pre, no v prefix for a dispatch input)"
+# A tag publishes: push-images.sh pushes only X.Y.Z and X.Y.Z-rc.N, so refuse any other prerelease now, not after the build.
+if [ "$MODE" = --tag ]; then
+  case "$VERSION" in
+    *-*) [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.(0|[1-9][0-9]*)$ ]] || die "the tag's prerelease must be -rc.N (got $VERSION): only X.Y.Z and X.Y.Z-rc.N are published" ;;
+  esac
+fi
 
 WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
 [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"

@@ -3,8 +3,11 @@
 #   release-local.sh VERSION      VERSION is the crate version (e.g. 0.1.0) or a `*-dev` label (e.g. 0.0.0-dev)
 # Writes into dist/ (override: OUT=dir):
 #   restactd-vV-T.tar.gz  restactd-full-vV-T.tar.gz  restact-vV-T.tar.gz  restact-conformance-vV-T.tar.gz
-#   restactd-runners-vV.tar.gz  SHA256SUMS
-# then smoke-tests the two server tarballs with the conformance tarball (scripts/release/smoke.sh).
+#   restactd-runners-vV.tar.gz  checksums.txt  assets/ (the tarballs hard-linked, where the verify stage runs)
+# The per-target build is scripts/release/build-target.sh (binaries, the four tarballs, the smoke), the same script the
+# release workflow's build legs run. Then the verify stage runs the scripts the workflow's verify job runs: checksums.sh
+# (the exact asset set, written as checksums.txt; Linux x86_64 only, the one target a local run can complete),
+# notes.sh (the release notes render) and update-restact-pins.sh --checksums-file, the pins parse (only when all three targets are present, which a local run never has).
 #   Linux x86_64:  binaries are built in the pinned manylinux_2_28 container (needs Docker) and every ELF is
 #                  checked against the glibc 2.28 floor. Runners and fixtures come from Docker builds too.
 #   Linux aarch64: binaries are built natively in the aarch64 manylinux_2_28 container (no emulation, no cross build) with the
@@ -22,13 +25,6 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 V="${1:-}"
 case "$V" in ''|v*|*[!0-9A-Za-z.+-]*) echo "usage: release-local.sh VERSION   (no leading v, e.g. 0.1.0 or 0.0.0-dev)" >&2; exit 2 ;; esac
-crate="$(awk '/^\[workspace.package\]/{p=1;next} /^\[/{p=0} p&&/^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,"",$0); print; exit}' Cargo.toml)"
-relver=""
-case "$V" in
-  *-dev) ;;
-  "$crate") relver="$V" ;;
-  *) echo "release-local: VERSION $V is neither the crate version ($crate) nor a *-dev label" >&2; exit 2 ;;
-esac
 OUT="${OUT:-$ROOT/dist}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"
 os="$(uname -s)"; arch="$(uname -m)"
 case "$os:$arch" in
@@ -38,8 +34,7 @@ case "$os:$arch" in
   Darwin:x86_64) T=x86_64-apple-darwin ;;
   *) echo "release-local: unsupported build host $os $arch" >&2; exit 2 ;;
 esac
-commit="$(git rev-parse HEAD 2>/dev/null | cut -c1-7 || true)"
-[ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] || commit="${commit}-dirty"
+bash scripts/release/build-target.sh --check "$T" "$V" || exit $?   # a bad VERSION fails now, not after the runners build
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"; export SOURCE_DATE_EPOCH
 step() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -59,37 +54,30 @@ if [ -z "${FIXTURES_DIR:-}" ] && [ "$os" = Linux ] && [ "$arch" != x86_64 ]; the
   echo "release-local: on Linux $arch set FIXTURES_DIR (fixtures are built on Linux x86_64; unpack a conformance tarball's share/restact-conformance/fixtures)" >&2; exit 2
 fi
 if [ -z "${FIXTURES_DIR:-}" ]; then step "conformance fixtures"; bash scripts/release/build-fixtures.sh "$OUT/fixtures"; FIXTURES_DIR="$OUT/fixtures"; fi
-# ---- binaries ------------------------------------------------------------------------------------
-BIN="$OUT/bin"; rm -rf "$BIN"; mkdir -p "$BIN"
-step "binaries for $T (dist profile, --locked)"
-if [ "$os" = Linux ]; then
-  command -v docker >/dev/null 2>&1 || { echo "release-local: Docker is required on Linux" >&2; exit 2; }
-  bash scripts/release/build-linux.sh --out "$BIN" --runners "$RUNNERS_DIR" --commit "$commit" ${relver:+--release-version "$relver"}
-else
-  bash scripts/release/build-binaries.sh --out "$BIN" --runners "$RUNNERS_DIR" --commit "$commit" ${relver:+--release-version "$relver"}
-fi
-# ---- packages ------------------------------------------------------------------------------------
-step "tarballs"
+# ---- binaries, the four per-target tarballs, the smoke ---------------------------------------------
 find "$OUT" -maxdepth 1 -name '*.tar.gz' -delete
-pk() { bash scripts/release/package.sh --version "v$V" --out "$OUT" --docs "$ROOT" "$@" >/dev/null; }
-pk --product restactd --target "$T" --bin "$BIN/restactd" --runners "$RUNNERS_DIR"
-pk --product restactd-full --target "$T" --bin "$BIN/restactd-full" --runners "$RUNNERS_DIR"
-pk --product restact --target "$T" --bin "$BIN/restact"
-pk --product restact-conformance --target "$T" --bin "$BIN/restact-conformance" --fixtures "$FIXTURES_DIR"
-pk --product restactd-runners --runners "$RUNNERS_DIR"
-( cd "$OUT" && python3 -I - *.tar.gz <<'PY'
-import hashlib, sys
-for f in sorted(sys.argv[1:]):
-    print(hashlib.sha256(open(f, "rb").read()).hexdigest() + "  " + f)
-PY
-) >"$OUT/SHA256SUMS"
-cat "$OUT/SHA256SUMS"
-# ---- smoke ---------------------------------------------------------------------------------------
-if [ -z "${SKIP_SMOKE:-}" ]; then
-  export RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-9351}"
-  conf="$OUT/restact-conformance-v$V-$T.tar.gz"
-  step "smoke: restactd (slim)"; bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" "$conf"
-  step "smoke: restactd-full"; bash scripts/release/smoke.sh "$OUT/restactd-full-v$V-$T.tar.gz" --flavour full --commit "$commit"
+rm -rf "$OUT/assets" "$OUT/SHA256SUMS"
+export RUNNERS_DIR FIXTURES_DIR OUT
+bash scripts/release/build-target.sh "$T" "$V"
+# ---- the runners tarball (packed once, whatever the targets) ----------------------------------------
+step "runners tarball"
+bash scripts/release/package.sh --product restactd-runners --version "v$V" --out "$OUT" --runners "$RUNNERS_DIR" >/dev/null
+# ---- verify: the workflow's verify job, through the same scripts --------------------------------------
+step "verify"
+mkdir -p "$OUT/assets"
+for f in "$OUT"/*.tar.gz; do ln -f "$f" "$OUT/assets/$(basename "$f")" 2>/dev/null || cp "$f" "$OUT/assets/$(basename "$f")"; done
+if [ "$T" = x86_64-unknown-linux-gnu ]; then
+  bash scripts/release/checksums.sh --x86-only "$OUT/assets" "$V"
+  cp "$OUT/assets/checksums.txt" "$OUT/checksums.txt"
+  cat "$OUT/checksums.txt"
+else
+  echo "release-local: checksums.sh needs the whole asset set of a target; only x86_64-unknown-linux-gnu can complete one locally (skipped on $T)"
+fi
+bash scripts/release/notes.sh --tag "v$V" --runner-sums "$RUNNERS_DIR/SHA256SUMS" --no-images --dispatch >/dev/null
+if [ -f "$OUT/assets/checksums.txt" ] && [ "$(ls "$OUT"/assets/restact-v"${V}"-*.tar.gz 2>/dev/null | wc -l)" -eq 3 ]; then
+  plugins/tools/update-restact-pins.sh "v$V" --checksums-file "$OUT/assets/checksums.txt" --pins-file "$OUT/restact-pins.env"
+else
+  echo "release-local: the pins parse (update-restact-pins.sh) needs checksums.txt and the restact tarball of all three targets (skipped)"
 fi
 if [ -n "${IMAGES:-}" ]; then
   [ "$OUT" = "$ROOT/dist" ] || { echo "release-local: IMAGES=1 needs OUT=dist" >&2; exit 2; }

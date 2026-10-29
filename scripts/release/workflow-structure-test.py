@@ -236,6 +236,7 @@ def check_build_target(text):
     out = []
     if not text:
         return ['A04-SMOKE scripts/release/build-target.sh is missing']
+    text = '\n'.join(l for l in text.split('\n') if not l.lstrip().startswith('#'))   # comments may name what they describe
     pk = [m.start() for m in re.finditer(r'package\.sh', text)]
     sm = [m.start() for m in re.finditer(r'smoke\.sh', text)]
     for prod in ('restactd', 'restactd-full', 'restact', 'restact-conformance'):
@@ -613,10 +614,10 @@ def check_scripts_and_make():
             out.append(f'S05-STATIC ci.yml runs make {g}, which release-static already covers')
     # make release-local runs the same verify the workflow runs, through the same scripts.
     rl = open(os.path.join(ROOT, 'scripts/release/release-local.sh')).read()
-    for need in ('scripts/release/build-target.sh', 'scripts/release/checksums.sh', 'scripts/release/notes.sh', 'scripts/release/verify-pins.sh'):
+    for need in ('scripts/release/build-target.sh', 'scripts/release/checksums.sh', 'scripts/release/notes.sh', 'plugins/tools/update-restact-pins.sh'):
         if need not in rl:
             out.append(f'S06-LOCAL release-local.sh must run {need}')
-    if 'hashlib' in rl or 'SHA256SUMS' in rl.replace('RUNNERS_DIR/SHA256SUMS', '').replace('runners-in', '').replace('/SHA256SUMS', ''):
+    if 'hashlib' in rl or re.search(r'>\s*"?\$OUT/SHA256SUMS', rl):
         out.append('S06-LOCAL release-local.sh must not hash the tarballs itself (checksums.sh writes checksums.txt)')
     bt = os.path.join(ROOT, 'scripts/release/build-target.sh')
     out += check_build_target(open(bt).read() if os.path.isfile(bt) else '')

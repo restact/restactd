@@ -68,7 +68,7 @@ mk_img() {
     runners-owned) run_chown='--chown=65532:65532' ;;
     bin-owned) bin_chown='--chown=65532:65532' ;;
     runner-writable) chmod 0666 "$c/runners/js_runner.wasm" ;;
-    runners-dir-0644) chmod 0754 "$c/runners" ;;   # owner rwx so the build can read it; other has no x
+    runners-dir-0644) run_chown='--chmod=0644' ;;   # COPY --chmod also sets the mode of the directories it creates
     no-source) lbl_src="x.test/none=1" ;;
     bad-revision) rev=main ;;
     *) echo "mk_img: unknown mutation $mut" >&2; return 2 ;;
@@ -116,7 +116,7 @@ struct_bad no-py          'py_runner|runners|exactly' "release mode rejects a ru
 struct_bad runners-owned  'root|owner|writable'       "release mode rejects runners owned by the runtime user"
 struct_bad bin-owned      'root|owner|writable'       "release mode rejects a restactd binary owned by the runtime user"
 # The directories: not enterable (a 0644 directory hides the runners) and owned by the runtime user (it could swap the files).
-struct_bad runners-dir-0644 'directory /usr/local/share/restactd/runners' "release mode rejects a runners directory the runtime user cannot enter (no x for others)"
+struct_bad runners-dir-0644 'directory /usr/local/share/restactd/runners' "release mode rejects a runners directory the runtime user cannot enter (mode 0644)"
 struct_bad runners-owned  'directory /usr/local/share/restactd/runners must be root-owned' "release mode rejects a runners DIRECTORY owned by the runtime user (named as the directory, not only its files)"
 struct_bad runner-writable 'writable|mode|permission' "release mode rejects a world-writable runner"
 struct_bad no-source      'source'                    "release mode rejects an image with no source label"

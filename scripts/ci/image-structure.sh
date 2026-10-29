@@ -98,12 +98,17 @@ if [ "$REL" = 1 ]; then
   want="SHA256SUMS js_runner.wasm py_runner.wasm "
   [ "$got" = "$want" ] && ok "release: $rdir holds exactly SHA256SUMS, js_runner.wasm, py_runner.wasm" \
     || bad "release: $rdir must hold exactly SHA256SUMS js_runner.wasm py_runner.wasm, got: $got"
-  # The runtime user must be able to enter the directories (a 0644 directory hides the runners).
+  # The runtime user must be able to enter the directories (a 0644 directory hides the runners), yet neither own
+  # them nor be able to write them (it could swap a runner file for its own): root-owned, no group/other write.
   for d in usr/local/share/restactd usr/local/share/restactd/runners; do
-    dl="$(awk -v d="$d/" '$6==d {print $1}' "$tmp/list.txt" | head -1)"
+    dl="$(awk -v d="$d/" '$6==d {print $1, $2}' "$tmp/list.txt" | head -1)"
     case "$dl" in
-      d??????r?x) ok "release: /$d is enterable by the runtime user" ;;
-      *) bad "release: /$d is not readable and enterable by the runtime user (mode '$dl')" ;;
+      d??????r?x" "*) ok "release: directory /$d is enterable by the runtime user" ;;
+      *) bad "release: directory /$d is not readable and enterable by the runtime user ('$dl')" ;;
+    esac
+    case "$dl" in
+      d????-??-?" 0/"*) ok "release: directory /$d is root-owned and not writable by the runtime user" ;;
+      *) bad "release: directory /$d must be root-owned (0/*) and not group/other-writable ('$dl')" ;;
     esac
   done
   # Root-owned and neither group- nor other-writable: the binary, the runners directory and each runner file.

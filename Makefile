@@ -240,8 +240,8 @@ image-check-test: ## Static check of the image scripts' contract and that docker
 	bash scripts/ci/test-image-check.sh
 
 .PHONY: release-static
-release-static: ## The release tooling's static tests (restact#485): preflight, notes and the release workflows' structure; no Docker, no network
-	@rc=0; for t in scripts/release/*-test.sh; do echo "== $$t"; bash "$$t" || rc=1; done; exit $$rc
+release-static: ## The release tooling's static tests (restact#485): every scripts/release/*-test.sh except package-check-test.sh (it needs the heavy job's warm CARGO_HOME; `make package-check-test`); no Docker, no network
+	@rc=0; for t in scripts/release/*-test.sh; do case "$$t" in */package-check*) continue ;; esac; echo "== $$t"; bash "$$t" || rc=1; done; exit $$rc
 
 .PHONY: image-release-mode-test
 image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)
@@ -249,7 +249,7 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static release-runners-test package-test check-host-wit check-host-wit-selftest crate-metadata-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest
 
 .PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA

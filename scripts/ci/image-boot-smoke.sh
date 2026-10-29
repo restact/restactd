@@ -210,7 +210,7 @@ if [ -n "$RELEASE" ]; then
     else bad "[database] the slim refusal does not name the -full image"; fi
   else
     if printf '%s' "$DL" | grep -q 'without the `postgres` feature'; then bad "[database] the full image refused RESTACT_DATABASE_URL as built without postgres"
-    elif printf '%s' "$DL" | grep -qiE 'connect'; then ok "[database] the full image fails on the connection to the unreachable database"
+    elif printf '%s' "$DL" | grep -qF 'fatal: cannot connect to RESTACT_DATABASE_URL'; then ok "[database] the full image fails on the connection to the unreachable database"
     else bad "[database] the full image exited without a connection error: $(printf '%s' "$DL" | tail -2 | tr '\n' '|')"; fi
   fi
 fi

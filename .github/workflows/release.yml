@@ -17,8 +17,8 @@
 # provenance names a hosted runner (`gh attestation verify --deny-self-hosted-runners` accepts it).
 #
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
-# what a pull request could have written. Every artifact is kept for seven days, so a re-run of a
-# failed publish still finds them.
+# what a pull request could have written. Every artifact is kept for seven days in the public repository, so a
+# re-run of a failed publish still finds them, and for one day in the private one (a dry run only).
 #
 # The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
 # Verify an asset with
@@ -92,12 +92,21 @@ jobs:
           persist-credentials: false
       # Builds the two runner components from the pinned inputs in release/versions.env (T5).
       - run: scripts/release/build-runners.sh dist/runners
+      # The conformance fixtures are built once, here, and every build leg packs them: the hosted legs
+      # (aarch64 Linux, macOS) have no toolchain for them.
+      - run: scripts/release/build-fixtures.sh dist/fixtures
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runners
           path: dist/runners
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixtures
+          path: dist/fixtures
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   build-linux-x86_64:
     name: build (x86_64-unknown-linux-gnu)
@@ -117,6 +126,10 @@ jobs:
         with:
           name: runners
           path: dist/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixtures
+          path: dist/fixtures
       - uses: ./.github/actions/release-build
         with:
           target: x86_64-unknown-linux-gnu
@@ -126,7 +139,7 @@ jobs:
           name: build-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   # No ARC node is aarch64 or macOS, so these two legs are hosted (free in a public repository). In the
   # private repository they are skipped and the dry run covers the x86_64 legs only.
@@ -152,6 +165,10 @@ jobs:
         with:
           name: runners
           path: dist/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixtures
+          path: dist/fixtures
       - uses: ./.github/actions/release-build
         with:
           target: ${{ matrix.target }}
@@ -161,7 +178,7 @@ jobs:
           name: build-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   # Two images (slim and full) from the tarball binaries, each built twice with a fresh builder and
   # compared (the #525 ruling), then smoked from the same bytes. Nothing runs on the target platform,
@@ -194,7 +211,11 @@ jobs:
           pattern: build-*
           path: dist/tarballs
           merge-multiple: true
+      # stage-images.sh creates its own fresh builders; this step only makes sure buildx is installed, and its
+      # builder is pinned to the same BuildKit image (scripts/release/stage-images.sh BUILDKIT_IMAGE) so none floats.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
       # Stages the binaries, builds each image twice, compares and smokes: scripts/release/stage-images.sh.
       - id: build
         env:
@@ -210,7 +231,7 @@ jobs:
           name: image-oci
           path: a-*.tar
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   verify:
     name: assemble checksums and notes
@@ -243,7 +264,8 @@ jobs:
           PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -eu
-          scripts/release/pack-runners.sh runners assets "$VERSION"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
+          scripts/release/package.sh --product restactd-runners --version "v$VERSION" --out assets --runners runners
           flag=()
           if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
           scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
@@ -278,7 +300,7 @@ jobs:
           name: release-assets
           path: assets
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   # The only job that writes: it creates the release as a draft, uploads, attests, pushes the images
   # when a maintainer has approved publishing, and only then makes the release public. A hosted

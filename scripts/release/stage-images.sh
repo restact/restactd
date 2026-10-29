@@ -28,9 +28,22 @@ case "${3:-}" in
 esac
 [[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "the commit is not a full sha"
+# BuildKit itself is pinned: a `docker-container` builder otherwise pulls moby/buildkit:buildx-stable-1, which floats.
+# v0.34.1 (2026-10-20); the digest is the multi-platform index's. The setup-buildx step in release.yml carries the same ref.
+BUILDKIT_IMAGE=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
 SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122
 
 exec 3>&1 1>&2   # fd 3 is the real stdout; every command below writes to stderr
+
+# Builder names carry the pid, so concurrent runs on one daemon never share one; whatever this run created is removed on exit.
+BUILDERS=""
+cleanup() { for b in $BUILDERS; do docker buildx rm "$b" >/dev/null 2>&1 || true; done; BUILDERS=""; }
+trap cleanup EXIT
+new_builder() { # new_builder NAME : a fresh docker-container builder from the pinned BuildKit image
+  docker buildx create --name "$1" --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" >/dev/null || die "buildx create failed"
+  BUILDERS="$BUILDERS $1"
+}
+drop_builder() { docker buildx rm "$1" >/dev/null 2>&1 || true; BUILDERS="${BUILDERS/ $1/}"; }
 
 # Every tarball this run needs must exist before anything is unpacked or built.
 for product in restactd restactd-full; do
@@ -77,12 +90,13 @@ archive_amd64_config() {
 for flavour in slim full; do
   common=(-f release/image.Dockerfile --build-arg "FLAVOUR=$flavour" --build-arg "RESTACT_RELEASE_VERSION=$VERSION"
           --build-arg "RESTACT_BUILD_COMMIT=$COMMIT" --platform "$PLATFORMS" --sbom=false --provenance=false)
-  docker buildx create --name "rel-a-$flavour" --driver docker-container >/dev/null || die "buildx create failed"
-  docker buildx build --builder "rel-a-$flavour" "${common[@]}" --output "type=oci,dest=a-$flavour.tar,rewrite-timestamp=true" . || die "the first $flavour build failed"
-  docker buildx rm "rel-a-$flavour"
-  docker buildx create --name "rel-b-$flavour" --driver docker-container >/dev/null || die "buildx create failed"
-  docker buildx build --builder "rel-b-$flavour" "${common[@]}" --output "type=oci,dest=b-$flavour.tar,rewrite-timestamp=true" . || die "the second $flavour build failed"
-  docker buildx rm "rel-b-$flavour"
+  ba="rel-a-$flavour-$$" bb="rel-b-$flavour-$$"
+  new_builder "$ba"
+  docker buildx build --builder "$ba" "${common[@]}" --output "type=oci,dest=a-$flavour.tar,rewrite-timestamp=true" . || die "the first $flavour build failed"
+  drop_builder "$ba"
+  new_builder "$bb"
+  docker buildx build --builder "$bb" "${common[@]}" --output "type=oci,dest=b-$flavour.tar,rewrite-timestamp=true" . || die "the second $flavour build failed"
+  drop_builder "$bb"
   # Byte-identical OCI index, hence identical per-platform manifest digests.
   cmp <(tar -xOf "a-$flavour.tar" index.json) <(tar -xOf "b-$flavour.tar" index.json) || die "the two $flavour builds differ"
   digest="$(tar -xOf "a-$flavour.tar" index.json | jq -r '.manifests[0].digest')"

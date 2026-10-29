@@ -9,7 +9,7 @@
 #   restactd-v<V>-<T>.tar.gz  restactd-full-v<V>-<T>.tar.gz  restact-v<V>-<T>.tar.gz
 #   restact-conformance-v<V>-<T>.tar.gz     for the three targets (x86_64-unknown-linux-gnu,
 #                                           aarch64-unknown-linux-gnu, aarch64-apple-darwin)
-#   restactd-runners-v<V>.tar.gz            (packed once, by pack-runners.sh)
+#   restactd-runners-v<V>.tar.gz            (packed once, by package.sh --product restactd-runners)
 # --x86-only expects the x86_64 linux archives and the runners only: the private repository's dry run,
 # where the aarch64 and macOS legs are skipped. A checksums.txt from an earlier run is replaced.
 # Failure: exit 1, `checksums: <reason>` on stderr, no checksums.txt written. Usage: exit 2.
