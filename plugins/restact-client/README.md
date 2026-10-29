@@ -41,7 +41,9 @@ script resolves a `restact` binary.
 
 **Cold start:** the first launch on a machine with no pinned release
 available for its platform (or before the project's first `v*` release) falls
-back to `cargo install --git`, which can take on the order of **30 seconds**.
+back to `cargo install --git`. A first build compiles Wasmtime and takes
+**several minutes**, so build ahead of time (see "Intel Macs" in
+[`../README.md`](../README.md)) and point `RESTACT_MCP_BOOTSTRAP_BIN` at the result.
 Claude Code's MCP connection attempt may time out during that window; the
 binary keeps building in the background and the *next* `/mcp` reconnect (or
 tool call) picks up the now-cached binary instantly. Raise the client-side

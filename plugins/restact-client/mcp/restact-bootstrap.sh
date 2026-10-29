@@ -63,6 +63,16 @@ detect_target() {
     Darwin)
       case "$arch" in
         arm64) printf 'aarch64-apple-darwin' ;;
+        x86_64)
+          # A shell translated by Rosetta on Apple silicon reports x86_64;
+          # the machine can run the arm64 prebuilt. Any sysctl failure or
+          # other answer means a real Intel Mac.
+          if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+            printf 'aarch64-apple-darwin'
+          else
+            return 1
+          fi
+          ;;
         *) return 1 ;;
       esac
       ;;
@@ -78,7 +88,7 @@ cargo_fallback() {
   local reason="$1"
   log "$reason"
   if ! command -v cargo >/dev/null 2>&1; then
-    log "cargo not found — install Rust (https://rustup.rs) to build restact, or wait for a released binary and retry"
+    log "cargo not found — install Rust (https://rustup.rs), or pre-build restact and set RESTACT_MCP_BOOTSTRAP_BIN to the binary"
     exit 1
   fi
 
@@ -96,9 +106,9 @@ cargo_fallback() {
   local args=(install --git "https://github.com/$REPO" --root "$root")
   if [ -n "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
     args+=(--tag "$RESTACT_MCP_RELEASE_TAG")
-    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — this can take ~30s on a cold build"
+    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — a first build compiles Wasmtime and takes several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
   else
-    log "cargo install --git (HEAD, no release tag yet) — this can take ~30s on a cold build"
+    log "cargo install --git (HEAD, no release tag yet) — a first build compiles Wasmtime and takes several minutes; build ahead of time and set RESTACT_MCP_BOOTSTRAP_BIN to skip it"
   fi
   args+=(restact)
 
