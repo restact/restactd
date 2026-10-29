@@ -156,5 +156,18 @@ notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS"
 wantnot "notes without image digests print no digest" "sha256:"
 want    "notes without image digests still print the runner hashes" "$JS"
 
+# ---- --no-images: PUBLISH_APPROVED off, nothing was pushed, so no image is named -------------------
+R="$(fx_repo "$TMP" noimgflag 0.1.0 final)"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL" --no-images
+[ "$RC" -eq 0 ] && ok "--no-images with digests given still renders" || bad "--no-images with digests given still renders" "rc=$RC stderr=[$ERR]"
+wantnot "--no-images prints no image digest" "sha256:1111"
+wantnot "--no-images names no ghcr.io image" "ghcr.io"
+wantnot "--no-images has no oci verify line" "oci://"
+wantnot "--no-images has no Images section" "## Images"
+want    "--no-images keeps the archive verify line" "gh attestation verify <archive>"
+want    "--no-images keeps the runner hashes" "$JS"
+notes "$R" --tag v0.1.0 --runner-sums "$TMP/SHA256SUMS" --image-slim "$SLIM" --image-full "$FULL"
+want    "without --no-images the image section is unchanged" "ghcr.io/stackumi/restactd:0.1.0-full"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

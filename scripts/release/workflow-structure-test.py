@@ -356,6 +356,16 @@ def check_release_r1(t, d):
                  or re.search(r'scripts/release/\S*pins\S*\.sh', s.get('run', ''))]
     if not pin_steps or '--pins-file' not in vt or not cmp_steps:
         out.append('R34-PINS-SHA verify: after update-restact-pins.sh writes the temp pins file, compare its three SHA256_* values with `sha256sum` of the restact tarballs')
+    # Notes are written by publish (the only job that knows whether images were pushed).
+    pn = [x for x in steps(pub) if 'notes.sh' in x.get('run', '')]
+    if not pn or not any('--no-images' in x['run'] and 'PUBLISH_APPROVED' in x['run'] + str(x.get('env', {})) for x in pn):
+        out.append('R35-NOTES publish: must run notes.sh and pass --no-images based on PUBLISH_APPROVED')
+    for x in steps(jobs['verify']):
+        if 'notes.sh' in x.get('run', '') and 'assets' in x['run']:
+            out.append('R35-NOTES verify: must not write notes into assets/ (publish produces the final notes)')
+    for x in steps(jobs['verify']):
+        if str(x.get('uses', '')).startswith('actions/upload-artifact@') and 'notes' in str((x.get('with') or {}).get('path')):
+            out.append('R35-NOTES verify: must not upload notes')
     return out
 
 
@@ -437,6 +447,8 @@ REAL_MUTANTS = [
     ('the checksums attestation step given an if:', _attest_if, 'R25-ATTEST-IF'),
     ('a build version from github.ref_name', lambda d: _build_version(d, '${{ github.ref_name }}'), 'R26-VERSION-SRC'),
     ('a build version from github.event.inputs.version', lambda d: _build_version(d, '${{ github.event.inputs.version }}'), 'R26-VERSION-SRC'),
+    ('publish: notes without --no-images', lambda d: _sub_runs(d['jobs']['publish'], '--no-images', ''), 'R35-NOTES'),
+    ('verify: writing notes into assets', lambda d: _add_step(d['jobs']['verify'], {'run': 'scripts/release/notes.sh > assets/notes.md'}), 'R35-NOTES'),
     ('permissions: write-all on a job is a rule violation, not a crash', lambda d: d['jobs']['build-hosted'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
     ('permissions: write-all on publish', lambda d: d['jobs']['publish'].__setitem__('permissions', 'write-all'), 'R09-PRIV'),
     ('publish: gh release upload without --clobber', lambda d: _sub_runs(d['jobs']['publish'], ' --clobber', ''), 'R31-RERUN'),

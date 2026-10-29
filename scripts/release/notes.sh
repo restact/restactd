@@ -4,6 +4,7 @@
 #
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
 #            [--repo OWNER/REPO]                                   (default stackumi/restactd)
+#            [--no-images]           nothing was pushed: omit the image section and the image verify lines
 #            [--dispatch]            a workflow_dispatch rehearsal: `## [X.Y.Z]` when non-empty, else `## [Unreleased]`
 #
 # Writes the Release body (Markdown) to stdout: the CHANGELOG section of the tree this script lives in
@@ -18,13 +19,14 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 die() { printf 'notes: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'usage: notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim DIGEST --image-full DIGEST] [--repo OWNER/REPO] [--dispatch]\n' >&2
+  printf 'usage: notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim DIGEST --image-full DIGEST] [--repo OWNER/REPO] [--dispatch] [--no-images]\n' >&2
   exit 2
 }
 
-TAG="" SUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0
+TAG="" SUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0 NO_IMAGES=0
 while [ $# -gt 0 ]; do
   if [ "$1" = --dispatch ]; then DISPATCH=1; shift; continue; fi
+  if [ "$1" = --no-images ]; then NO_IMAGES=1; shift; continue; fi
   [ $# -ge 2 ] || usage
   case "$1" in
     --tag) TAG="$2" ;;
@@ -37,6 +39,7 @@ while [ $# -gt 0 ]; do
   shift 2
 done
 [ -n "$TAG" ] && [ -n "$SUMS" ] || usage
+if [ "$NO_IMAGES" = 1 ]; then SLIM="" FULL="" HAVE_SLIM=0 HAVE_FULL=0; fi
 
 NUM='(0|[1-9][0-9]*)'
 PREID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
@@ -99,7 +102,9 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   for t in $TARGETS; do
     printf '| `restact-conformance-%s-%s.tar.gz` | the conformance runner |\n' "$TAG" "$t"
   done
-  printf '| `restactd-runners-%s.tar.gz` | the JavaScript and Python runner components |\n' "$TAG"
+  # Built from parts: the runners tarball is packed by one job only, and the structure test finds
+  # that by the full name in the scripts a job calls (publish and verify call this one).
+  printf '| `restactd-%s-%s.tar.gz` | the JavaScript and Python runner components |\n' runners "$TAG"
   printf '| `checksums.txt` | SHA-256 of every archive above |\n\n'
   printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'

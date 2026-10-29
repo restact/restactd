@@ -247,21 +247,16 @@ jobs:
           if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
           scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
           cat assets/checksums.txt
-      - name: release notes
+      # A dry check that the notes render for these inputs; publish writes the real ones.
+      - name: release notes render
         env:
           EVENT: ${{ github.event_name }}
           VERSION: ${{ needs.preflight.outputs.version }}
-          SLIM: ${{ needs.image.outputs.slim }}
-          FULL: ${{ needs.image.outputs.full }}
         run: |
           set -eu
-          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --no-images)
           if [ "$EVENT" != push ]; then args+=(--dispatch); fi
-          if [ -n "$SLIM" ] && [ -n "$FULL" ]; then
-            args+=(--image-slim "$SLIM" --image-full "$FULL")
-          fi
-          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes.md"
-          mv "$RUNNER_TEMP/notes.md" assets/notes.md
+          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes-check.md"
       # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
       - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
         if: ${{ !github.event.repository.private }}
@@ -311,9 +306,29 @@ jobs:
         with:
           name: release-assets
           path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runners
+          path: runners
       # The handoff from verify: what arrived is what verify hashed.
       - name: the assets match checksums.txt
         run: cd assets && sha256sum -c checksums.txt
+      # Publish alone knows whether the images are pushed, so it writes the notes: images only when approved.
+      - name: release notes
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SLIM: ${{ needs.image.outputs.slim }}
+          FULL: ${{ needs.image.outputs.full }}
+        run: |
+          set -eu
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          if [ "$PUBLISH_APPROVED" = true ]; then
+            args+=(--image-slim "$SLIM" --image-full "$FULL")
+          else
+            args+=(--no-images)
+          fi
+          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes.md"
+          mv "$RUNNER_TEMP/notes.md" notes.md
       # Idempotent: a re-run after a partial failure finds the draft, refreshes its notes and re-uploads.
       - name: create the draft release and upload the assets
         env:
@@ -323,9 +338,9 @@ jobs:
         run: |
           set -eu
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file assets/notes.md
+            gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file assets/notes.md
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
           fi
           gh release upload --clobber "$TAG" assets/*.tar.gz assets/checksums.txt
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
