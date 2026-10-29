@@ -79,8 +79,8 @@ the executor's script runners, so discovery omits the language and a new deploy 
   component, or its hash fails the pin;
 - a pin is in force and the file fails it or is absent at the default path.
 
-A default path that is simply absent with no pin is the one case that keeps the runner an earlier boot
-stored (a source build whose runner file has gone). Already-deployed script verbs are never touched:
+A default path whose file is absent or cannot be registered, with no pin, is the one case that keeps
+the runner an earlier boot stored (a source build whose runner file has gone or is broken). Already-deployed script verbs are never touched:
 each keeps the runner hash it was deployed with (ADR-0024's deploy-time binding), on both executor
 backends, and the process-isolation workers, which never bootstrap, execute them as before. Turning a
 tier off stops new code and does not break running applications. Rebinding or stopping such verbs is

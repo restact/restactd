@@ -384,7 +384,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
 /// gates its sha256, and a runner that is not registered from a file at this boot is withdrawn
 /// when the tier is `Off`, when the operator named an unreadable file, or when any pin is in force
 /// (a runner re-affirmed from a stored verb must not stand in for it). With no pin and a default
-/// file that is simply absent the re-affirmed runner stays, as in a source build. Returns whether
+/// file that is absent or cannot be registered the re-affirmed runner stays, as in a source build. Returns whether
 /// a runner was registered from a file.
 pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice, pin: &Pin) -> bool {
     let (kind, tier_name, wasm_var, media) = (tier.kind(), tier.tier_name(), tier.wasm_var(), tier.media());
