@@ -46,6 +46,16 @@ esac
 STUB
 chmod +x "$STUBBIN/uname"
 
+# sysctl: only `-n sysctl.proc_translated` matters (Rosetta detection). Prints
+# $FAKE_SYSCTL_OUT (nothing when unset) and exits $FAKE_SYSCTL_RC (default 0),
+# so a test can model 1, 0, a missing key (empty + failure) or a broken sysctl.
+cat >"$STUBBIN/sysctl" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${FAKE_SYSCTL_OUT:-}" ] && printf '%s\n' "$FAKE_SYSCTL_OUT"
+exit "${FAKE_SYSCTL_RC:-0}"
+STUB
+chmod +x "$STUBBIN/sysctl"
+
 # curl: never touches the network. Honors "-o <path>" by writing
 # $CURL_FIXTURE_CONTENT there; records every invocation to $CURL_LOG; fails
 # with a curl-like exit code when $CURL_SHOULD_FAIL=1 (simulated download
@@ -216,6 +226,11 @@ if [ -f "$CURL_LOG2" ]; then
 else
   pass "empty-tag cargo fallback: curl was never invoked"
 fi
+if grep -q 'several minutes' "$TMP/s2.err" && ! grep -q '30s' "$TMP/s2.err"; then
+  pass "cargo fallback warns a cold build takes several minutes"
+else
+  fail "cargo fallback should say 'several minutes' (not ~30s), stderr: $(cat "$TMP/s2.err")"
+fi
 if [ -f "$CARGO_LOG2" ] && ! grep -q -- '--tag' "$CARGO_LOG2"; then
   pass "empty-tag cargo fallback: cargo install omits --tag (plain HEAD)"
 else
@@ -331,6 +346,59 @@ else
 fi
 
 # ============================================================================
+# 4c. Darwin x86_64 under Rosetta (sysctl.proc_translated = 1) is really Apple
+#     silicon: it takes the aarch64-apple-darwin prebuilt. Any other answer
+#     (0, missing key, failing or absent sysctl) stays x86_64 -> cargo fallback.
+# ============================================================================
+run_darwin_x86() { # <name> [env VAR=VAL ...]; leaves stderr in $TMP/<name>.err, logs in $TMP/<name>-{gh,cargo}.log
+  local name="$1"; shift
+  local s; s="$(scratch_bootstrap "$name")"
+  write_pins "$(dirname "$s")" "v1.2.3" "deadbeef"
+  env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$(fresh_cache_home "$name")" \
+    GH_LOG="$TMP/$name-gh.log" CARGO_LOG="$TMP/$name-cargo.log" \
+    FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 "$@" \
+    "$s" mcp >/dev/null 2>"$TMP/$name.err"
+}
+
+run_darwin_x86 s4c-rosetta FAKE_SYSCTL_OUT=1 || true
+if grep -q 'unsupported platform' "$TMP/s4c-rosetta.err" \
+  || ! grep -q 'restact-v1.2.3-aarch64-apple-darwin.tar.gz' "$TMP/s4c-rosetta-gh.log" 2>/dev/null; then
+  fail "Rosetta (proc_translated=1): expected the aarch64-apple-darwin download, gh log: $(cat "$TMP/s4c-rosetta-gh.log" 2>/dev/null), stderr: $(cat "$TMP/s4c-rosetta.err")"
+else
+  pass "Darwin x86_64 under Rosetta selects aarch64-apple-darwin"
+fi
+
+for cell in "s4c-zero:FAKE_SYSCTL_OUT=0" "s4c-missing:FAKE_SYSCTL_RC=1" "s4c-broken:FAKE_SYSCTL_OUT=garbage FAKE_SYSCTL_RC=2"; do
+  name="${cell%%:*}"
+  # shellcheck disable=SC2086
+  run_darwin_x86 "$name" ${cell#*:} || true
+  if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/$name.err" && [ ! -e "$TMP/$name-gh.log" ]; then
+    pass "Darwin x86_64, native ($name): stays x86_64, cargo fallback"
+  else
+    fail "Darwin x86_64 native ($name): expected the unsupported-platform fallback, stderr: $(cat "$TMP/$name.err")"
+  fi
+done
+
+# No sysctl on PATH at all (not even the host's): same answer. Symlink only the
+# tools the script needs into a private bin dir.
+NOSYSCTL_BIN="$TMP/nosysctl-bin"
+mkdir -p "$NOSYSCTL_BIN"
+cp "$STUBBIN/uname" "$STUBBIN/curl" "$STUBBIN/cargo" "$STUBBIN/gh" "$NOSYSCTL_BIN/"
+for t in bash env awk tr head mkdir rm cat dirname sha256sum tar chmod mktemp mv; do
+  p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$NOSYSCTL_BIN/$t"
+done
+S4D="$(scratch_bootstrap s4d-nosysctl)"
+write_pins "$(dirname "$S4D")" "v1.2.3" "deadbeef"
+env -i PATH="$NOSYSCTL_BIN" HOME="$TMP" XDG_CACHE_HOME="$(fresh_cache_home s4d-nosysctl)" \
+  CARGO_LOG="$TMP/s4d-cargo.log" FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 \
+  "$S4D" mcp >/dev/null 2>"$TMP/s4d.err" || true
+if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4d.err"; then
+  pass "Darwin x86_64 with no sysctl on PATH: stays x86_64, cargo fallback"
+else
+  fail "Darwin x86_64, sysctl absent: expected the unsupported-platform fallback, stderr: $(cat "$TMP/s4d.err")"
+fi
+
+# ============================================================================
 # 5. Cache hit (a previously-verified extract already sits in the cache) ->
 #    execs straight from cache, skipping curl AND cargo entirely.
 # ============================================================================
@@ -383,6 +451,11 @@ else
     pass "no cargo on PATH: clear stderr diagnostic + nonzero exit"
   else
     fail "expected a 'cargo not found' diagnostic, got: $(cat "$TMP/s6.err")"
+  fi
+  if grep -q 'RESTACT_MCP_BOOTSTRAP_BIN' "$TMP/s6.err" && ! grep -q 'wait for a released binary' "$TMP/s6.err"; then
+    pass "no cargo on PATH: the message names RESTACT_MCP_BOOTSTRAP_BIN, no 'wait for a released binary'"
+  else
+    fail "no-cargo message should point at RESTACT_MCP_BOOTSTRAP_BIN and not say to wait for a release, got: $(cat "$TMP/s6.err")"
   fi
 fi
 
