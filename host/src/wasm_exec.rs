@@ -1755,7 +1755,15 @@ impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
         let escaped_message = crate::egress::escape_for_audit(&message);
         let escaped_route = crate::egress::escape_field(&self.route_pattern);
-        let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
+        // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
+        let level = match level {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
+        let line = format!("[guest {escaped_route} log {level}] {escaped_message}");
         let tenant = self.invoker.label();
         match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
             crate::guest_log::GuestLogAdmit::Admitted => {
