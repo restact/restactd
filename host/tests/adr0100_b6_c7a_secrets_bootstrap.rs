@@ -2489,45 +2489,31 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_GUEST_AUDIT_SECRETS",
         args: "crate::store::now_unix()",
     },
-    // -- bootstrap.rs (11 sites) --
+    // -- bootstrap.rs (9 sites) --
     site_pin::SitePin {
         file: "src/bootstrap.rs",
-        fragment: "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)",
+        fragment: "warning: {kind} runner file {path} named by {wasm_var} cannot be read: {e}; {tier_name} tier off",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
     },
     site_pin::SitePin {
         file: "src/bootstrap.rs",
-        fragment: "warning: could not register JS runtime from {path}: {e}",
+        fragment: "warning: {kind} runner file {path} not found but {pin_note}; {tier_name} tier withdrawn",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
     },
     site_pin::SitePin {
         file: "src/bootstrap.rs",
-        fragment: "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)",
+        fragment: "warning: {kind} runner at {path} sha256 is {actual} but {source} pins {expected}; refusing to register ({tier_name} tier disabled){hint}",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
     },
     site_pin::SitePin {
         file: "src/bootstrap.rs",
-        fragment: "warning: could not register Python runtime from {path}: {e}",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: JS runner file {path} not found but RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: Python runner file {path} not found but RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn",
+        fragment: "warning: could not register {kind} runtime from {path}: {e}",
         level: "warn",
         target: "TARGET_BOOT",
         args: "",
@@ -2573,9 +2559,11 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c7a_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        20,
-        "cluster 7a's own re-inventory names 20 converted sites: 9 in secrets.rs, 11 in \
-         bootstrap.rs"
+        18,
+        "cluster 7a's re-inventory named 20 converted sites (9 in secrets.rs, 11 in \
+         bootstrap.rs); restact#485 folded the six JS and Python runner sites into four in one \
+         parameterized function, one of them new (an unreadable explicit path), so bootstrap.rs \
+         has 9 and the table has 18"
     );
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(

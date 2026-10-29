@@ -74,7 +74,9 @@ mod grants;
 // `HostState::log`.
 mod guest_log;
 mod http_util;
+mod install_layout;
 mod invoke;
+mod runner_pin;
 // ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
 // resolves + validates the D2 connector record, builds the
 // `anthropic-messages/v1` wire request, and sends it through `egress`'s own
@@ -86,6 +88,8 @@ mod object_list;
 mod origin_guard;
 mod page_token;
 mod preconditions;
+#[cfg(test)]
+mod install_layout_tests;
 #[cfg(test)]
 mod page_token_tests;
 #[cfg(test)]
@@ -340,7 +344,7 @@ struct Backends {
 /// The refusal for `RESTACT_DATABASE_URL` on a binary built without the `postgres` feature
 /// (restact#477), without its `fatal: ` prefix. The server's boot and `restactd checkpoint` and
 /// `restore` all word it this way.
-pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL";
+pub(crate) const NO_POSTGRES_MESSAGE: &str = "RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the `restactd-full` download or the `-full` image, or build with `--features postgres`, or unset RESTACT_DATABASE_URL";
 
 /// Where snapshots go: `RESTACT_CHECKPOINT_DIR`, else `<data-dir>/snapshots` (an in-memory store
 /// dumps under the temp dir, diagnostics only). The server and `restactd checkpoint` share it.
@@ -1234,6 +1238,9 @@ pub fn run_default() -> anyhow::Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
+    // Resolve the install layout (release.md 5.1) before anything else, so an executable that is
+    // deleted or replaced later cannot flip an installed host to a checkout.
+    let _ = install_layout::layout();
     // ADR-0100 D1: install the process's one `tracing` subscriber first
     // thing — before the worker/server split below — so an embedder that
     // never calls `telemetry::init` itself still gets it (and one that
@@ -1986,6 +1993,18 @@ async fn serve(
         // field, so the advert can never drift from the behavior.
         egress,
     });
+
+    // The install layout (release.md 5.1) is fixed for the process; say which one this is before
+    // the bootstrap reads it through `BootPaths::from_env`.
+    match install_layout::layout() {
+        install_layout::Layout::Installed { share } => println!("layout: installed (share {})", share.display()),
+        install_layout::Layout::Checkout { cwd, why } => {
+            println!("layout: checkout (cwd {})", cwd.display());
+            if let Some(why) = why {
+                tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: install layout is checkout: {why}");
+            }
+        }
+    }
 
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
