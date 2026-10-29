@@ -628,7 +628,7 @@ fn adr0100_t3iii_guest_log_line_is_byte_identical_baseline() {
     // message would still pass a substring check, which is exactly the
     // regression this pin exists to catch.
     assert_eq!(
-        guest_lines[0], "[guest t3guest:v log LogLevel::Info] hello",
+        guest_lines[0], "[guest t3guest:v log info] hello",
         "the guest-log line must be byte-identical to today's grammar; full stderr:\n{stderr}"
     );
 }

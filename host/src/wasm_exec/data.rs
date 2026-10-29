@@ -1212,17 +1212,17 @@ impl ExecCtx {
                 match query_result {
                     Ok(r) => r,
                     Err(e) => {
-                        // A transient store error yields a short page (fail-closed), but is
-                        // logged rather than silently swallowed (review M2). Stdout is sacred
-                        // on the worker path, so this is a `tracing` event on stderr
-                        // (conditional on `RESTACT_LOG`), never stdout.
+                        // A store error is an error, not a short page: a first page with no rows
+                        // and no token cannot be told apart from an empty listing. It is logged
+                        // with its cause. Stdout is sacred on the worker path, so this is a
+                        // `tracing` event on stderr (conditional on `RESTACT_LOG`), never stdout.
                         tracing::error!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
                             "{} store_error plane={} err={e}",
                             crate::telemetry::facade::LOG_QUERY,
                             plane_label
                         );
-                        break 'fetch;
+                        return Err(PageTokenError::StoreUnavailable);
                     }
                 }
             };
@@ -3701,7 +3701,14 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
         e.to_string(),
     ));
-    InvokeError::Unavailable(format!("the object store could not be {}", if op == "read" { "read" } else { "written" }))
+    let what = if op == "read" { "read" } else { "written" };
+    if crate::store::is_object_index_fault(e) {
+        // Names the damaged file, never its host path.
+        return InvokeError::Unavailable(format!(
+            "the object store could not be {what}: its index (objects.json) is damaged or unreadable"
+        ));
+    }
+    InvokeError::Unavailable(format!("the object store could not be {what}"))
 }
 
 /// The two caller-resolved facts [`check_object_write`] cannot derive from its
