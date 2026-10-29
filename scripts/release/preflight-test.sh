@@ -72,6 +72,10 @@ if [ -z "$(cd "$R" && git status --porcelain)" ]; then ok "preflight leaves the 
 R="$(fx_repo "$TMP" shape 0.1.0 final)"
 expect_refused "a tag without the v prefix is refused" "$R" 'tag|v' --tag 0.1.0
 expect_refused "a non-version tag is refused" "$R" 'tag|version' --tag vnext
+# push-images.sh publishes only X.Y.Z and X.Y.Z-rc.N: a tag run must not accept any other prerelease and fail late (PR-3 review M5).
+for badpre in 0.1.0-beta.1 0.1.0-rc 0.1.0-rc.1.2 0.1.0-alpha; do
+  expect_refused "a tag with the prerelease $badpre is refused (only -rc.N publishes)" "$(fx_repo "$TMP" "pre-$badpre" "$badpre" rc)" 'rc|prerelease' --tag "v$badpre"
+done
 expect_refused "a leading-zero version is refused" "$R" 'tag|version' --tag v01.1.0
 expect_refused "a two-part version is refused" "$R" 'tag|version' --tag v0.1
 expect_refused "an empty tag is refused" "$R" 'tag|version' --tag v

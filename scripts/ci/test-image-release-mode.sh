@@ -68,6 +68,7 @@ mk_img() {
     runners-owned) run_chown='--chown=65532:65532' ;;
     bin-owned) bin_chown='--chown=65532:65532' ;;
     runner-writable) chmod 0666 "$c/runners/js_runner.wasm" ;;
+    runners-dir-0644) chmod 0754 "$c/runners" ;;   # owner rwx so the build can read it; other has no x
     no-source) lbl_src="x.test/none=1" ;;
     bad-revision) rev=main ;;
     *) echo "mk_img: unknown mutation $mut" >&2; return 2 ;;
@@ -114,6 +115,9 @@ struct_bad no-py          'py_runner|runners|exactly' "release mode rejects a ru
 # Security: a runtime-uid-writable binary or runner lets a compromised verb replace the TCB.
 struct_bad runners-owned  'root|owner|writable'       "release mode rejects runners owned by the runtime user"
 struct_bad bin-owned      'root|owner|writable'       "release mode rejects a restactd binary owned by the runtime user"
+# The directories: not enterable (a 0644 directory hides the runners) and owned by the runtime user (it could swap the files).
+struct_bad runners-dir-0644 'directory /usr/local/share/restactd/runners' "release mode rejects a runners directory the runtime user cannot enter (no x for others)"
+struct_bad runners-owned  'directory /usr/local/share/restactd/runners must be root-owned' "release mode rejects a runners DIRECTORY owned by the runtime user (named as the directory, not only its files)"
 struct_bad runner-writable 'writable|mode|permission' "release mode rejects a world-writable runner"
 struct_bad no-source      'source'                    "release mode rejects an image with no source label"
 struct_bad bad-revision   'revision'                  "release mode rejects a revision label that is not a commit hash"
@@ -201,6 +205,7 @@ smoke_bad "a slim image that boots with RESTACT_DATABASE_URL set is reported"  '
 smoke_bad "a slim image that tries to connect (postgres compiled in) is reported" 'database|postgres|refus' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=connect-fail
 smoke_bad "a slim refusal that does not point at -full is reported" 'full' slim "$SLIM_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse-nohint
 smoke_bad "a full image that refuses the database url (postgres not compiled in) is reported" 'database|postgres' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=refuse
+smoke_bad "a full image whose log merely mentions a connection is not a database failure" 'database|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=noise
 smoke_bad "a full image that ignores the database url is reported" 'database|postgres|connect' full "$FULL_V" FAKE_LAYOUT=installed FAKE_DOCS=0 FAKE_DB=ignore
 
 # -- usage ----------------------------------------------------------------------------------------------

@@ -15,6 +15,7 @@ import yaml
 
 ROUTED = "${{ github.repository_id == '1255628624' && '%s' || 'ubuntu-latest' }}"
 PIN = re.compile(r'^[^@\s]+@[0-9a-f]{40}$')
+RETENTION = '${{ github.event.repository.private && 1 || 7 }}'
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
@@ -160,8 +161,8 @@ def check_release(t, d):
         out.append('R21-SKOPEO publish: skopeo must run from a digest-pinned container')
     for n, job in jobs.items():
         for s in steps(job):
-            if str(s.get('uses', '')).startswith('actions/upload-artifact@') and retention((s.get('with') or {}).get('retention-days')) < 7:
-                out.append(f'R16-RETENTION {n}: upload-artifact must set retention-days >= 7 (a re-run after a failed publish needs them)')
+            if str(s.get('uses', '')).startswith('actions/upload-artifact@') and (s.get('with') or {}).get('retention-days') != RETENTION:
+                out.append(f'R16-RETENTION {n}: upload-artifact must set retention-days to [{RETENTION}] (7 days in the public repository, where a re-run after a failed publish needs them; 1 in the private one)')
     for n in ('build-linux-x86_64', 'build-hosted'):
         if './.github/actions/release-build' not in uses(jobs[n]):
             out.append(f'R17-BUILD {n}: must call ./.github/actions/release-build')
@@ -207,16 +208,43 @@ def check_action(t, d):
     if r.get('using') != 'composite':
         out.append('A01-COMPOSITE release-build must be a composite action')
     body = '\n'.join(s.get('run', '') for s in r.get('steps', []))
-    if 'scripts/release/build-target.sh' not in body:
-        out.append('A01-COMPOSITE release-build must run scripts/release/build-target.sh')
-    if 'scripts/release/smoke.sh' not in body or not 0 <= body.find('scripts/release/package.sh') < body.find('scripts/release/smoke.sh'):
-        out.append('A04-SMOKE release-build must run scripts/release/smoke.sh on the packaged tarball, after package.sh')
+    if not re.search(r'scripts/release/build-target\.sh "\$TARGET" "\$VERSION"', body):
+        out.append('A01-COMPOSITE release-build must run scripts/release/build-target.sh "$TARGET" "$VERSION" (the script builds, packages and smokes)')
+    for m in unresolved_scripts(body):
+        out.append(f'A05-SCRIPTS release-build runs {m}, which does not exist or is not executable')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
         u = s.get('uses', '')
         if u and not u.startswith('./') and not PIN.match(u):
             out.append(f'A03-PIN release-build: action not pinned: {u}')
+    return out
+
+
+def unresolved_scripts(text):
+    """Every repo script (scripts/ or plugins/ ... .sh|.py) the text names that is missing or, for a .sh, not executable."""
+    out = []
+    for m in sorted(set(re.findall(r'(?<![\w/.-])((?:scripts|plugins)/[A-Za-z0-9_./-]+\.(?:sh|py))\b', text))):
+        f = os.path.join(ROOT, m)
+        if not os.path.isfile(f) or (m.endswith('.sh') and not os.access(f, os.X_OK)):
+            out.append(m)
+    return out
+
+
+def check_build_target(text):
+    """build-target.sh builds, packs the four per-target products, then smokes the tarballs it packed."""
+    out = []
+    if not text:
+        return ['A04-SMOKE scripts/release/build-target.sh is missing']
+    pk = [m.start() for m in re.finditer(r'package\.sh', text)]
+    sm = [m.start() for m in re.finditer(r'smoke\.sh', text)]
+    for prod in ('restactd', 'restactd-full', 'restact', 'restact-conformance'):
+        if not re.search(r'--product ' + re.escape(prod) + r'\b(?![-\w])', text):
+            out.append(f'A04-SMOKE build-target.sh must package --product {prod}')
+    if not sm or not pk or min(sm) < max(pk):
+        out.append('A04-SMOKE build-target.sh must run smoke.sh on the packaged tarballs, after every package.sh call')
+    if 'build-linux.sh' not in text or 'build-binaries.sh' not in text:
+        out.append('A06-BUILD build-target.sh must build through build-linux.sh (Linux) and build-binaries.sh (macOS)')
     return out
 
 
@@ -257,10 +285,10 @@ def published_if(d):
 
 def packs_runners(text):
     """True when the text (or a release/ci script it calls) PACKS the runners tarball: it runs
-    pack-runners.sh, or a `tar` command line that produces restactd-runners-*. Merely naming the file
+    package.sh --product restactd-runners, or a `tar` command line that produces restactd-runners-*. Merely naming the file
     (the release notes, the checksums set) is not packing."""
     full = text + referenced_scripts(text)
-    return 'scripts/release/pack-runners.sh' in text or re.search(r'(?m)(^|[\s;&|(])tar\s[^\n]*restactd-runners-', full) is not None
+    return re.search(r'package\.sh[^\n]*--product restactd-runners\b', full) is not None or re.search(r'(?m)(^|[\s;&|(])tar\s[^\n]*restactd-runners-', full) is not None
 
 
 def check_release_r1(t, d):
@@ -352,6 +380,15 @@ def check_release_r1(t, d):
     for n in jobs:
         if n != 'publish' and 'PUBLISH_APPROVED' in yaml.safe_dump(jobs[n]):
             out.append(f'R32-APPROVED {n}: must not branch on PUBLISH_APPROVED')
+    # The conformance fixtures are built once in `runners` and every build leg downloads them (the hosted legs
+    # cannot build them), so the conformance tarball is the same on every target.
+    if not any('build-fixtures.sh' in r for r in runs(jobs['runners'])):
+        out.append('R36-FIXTURES runners must run scripts/release/build-fixtures.sh')
+    if not any(str(x.get('uses', '')).startswith('actions/upload-artifact@') and (x.get('with') or {}).get('name') == 'fixtures' for x in steps(jobs['runners'])):
+        out.append('R36-FIXTURES runners must upload an artifact named fixtures')
+    for n in ('build-linux-x86_64', 'build-hosted'):
+        if not any(str(x.get('uses', '')).startswith('actions/download-artifact@') and (x.get('with') or {}).get('name') == 'fixtures' and (x.get('with') or {}).get('path') == 'dist/fixtures' for x in steps(jobs[n])):
+            out.append(f'R36-FIXTURES {n} must download the fixtures artifact to dist/fixtures')
     # Minors.
     for s in steps(jobs['image']):
         if str(s.get('uses', '')).startswith('actions/upload-artifact@') and (s.get('with') or {}).get('name') == 'image-oci':
@@ -546,6 +583,55 @@ def check_scripts_and_make():
     runs_rs = '*-test.sh' in rs or 'bump-version-test.sh' in rs
     if runs_cv and runs_rs:
         out.append('M01-ONCE bump-version-test.sh runs twice in the static gates (check-version and the release-static glob)')
+    # Every repo script a workflow or composite action runs exists and is executable (a missing
+    # scripts/release/build-target.sh made the whole release-build action unrunnable).
+    wf = os.path.join(ROOT, '.github')
+    for dp, _, fns in sorted(os.walk(wf)):
+        for fn in sorted(fns):
+            if fn.endswith(('.yml', '.yaml')):
+                path = os.path.join(dp, fn)
+                for m in unresolved_scripts(open(path).read()):
+                    out.append(f'S03-SCRIPTS {os.path.relpath(path, ROOT)} runs {m}, which does not exist or is not executable')
+    # One layout for the runners tarball: package.sh --product restactd-runners (share/restactd/runners/).
+    if os.path.exists(os.path.join(ROOT, 'scripts/release/pack-runners.sh')) or os.path.exists(os.path.join(ROOT, 'scripts/release/pack-runners-test.sh')):
+        out.append('S04-ONE-LAYOUT pack-runners.sh (a flat tarball) must not exist beside package.sh --product restactd-runners')
+    for dp, _, fns in os.walk(os.path.join(ROOT, 'scripts')):
+        for fn in fns:
+            if fn.endswith(('.sh', '.py')) and fn != 'workflow-structure-test.py' and 'pack-runners' in open(os.path.join(dp, fn)).read():
+                out.append(f'S04-ONE-LAYOUT {os.path.relpath(os.path.join(dp, fn), ROOT)} still names pack-runners')
+    # The light static job must not run the heavy lint-test job's package-check tests, and nothing runs twice.
+    rs_ = makefile_recipe('release-static')
+    if 'package-check' not in rs_:
+        out.append('S05-STATIC release-static must exclude scripts/release/package-check*.sh (they need the warm CARGO_HOME of the heavy lint-test job)')
+    sg = re.search(r'(?m)^STATIC_GATES\s*:=(.*)$', open(os.path.join(ROOT, 'Makefile')).read())
+    for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):
+        if sg and re.search(r'(?<![\w-])' + g + r'(?![\w-])', sg.group(1)):
+            out.append(f'S05-STATIC {g} is in STATIC_GATES but release-static already runs its test script (it would run twice)')
+    ci = open(os.path.join(ROOT, '.github/workflows/ci.yml')).read()
+    for g in ('package-test', 'release-runners-test', 'crate-metadata-test'):
+        if re.search(r'run: make ' + g + r'\b', ci):
+            out.append(f'S05-STATIC ci.yml runs make {g}, which release-static already covers')
+    # make release-local runs the same verify the workflow runs, through the same scripts.
+    rl = open(os.path.join(ROOT, 'scripts/release/release-local.sh')).read()
+    for need in ('scripts/release/build-target.sh', 'scripts/release/checksums.sh', 'scripts/release/notes.sh', 'scripts/release/verify-pins.sh'):
+        if need not in rl:
+            out.append(f'S06-LOCAL release-local.sh must run {need}')
+    if 'hashlib' in rl or 'SHA256SUMS' in rl.replace('RUNNERS_DIR/SHA256SUMS', '').replace('runners-in', '').replace('/SHA256SUMS', ''):
+        out.append('S06-LOCAL release-local.sh must not hash the tarballs itself (checksums.sh writes checksums.txt)')
+    bt = os.path.join(ROOT, 'scripts/release/build-target.sh')
+    out += check_build_target(open(bt).read() if os.path.isfile(bt) else '')
+    # BuildKit is pinned once (stage-images.sh) and the workflow's setup-buildx builder uses the same ref.
+    si = open(os.path.join(ROOT, 'scripts/release/stage-images.sh')).read()
+    pin = re.search(r'(?m)^BUILDKIT_IMAGE=(moby/buildkit:v[0-9][0-9.]*@sha256:[0-9a-f]{64})\s*$', si)
+    if not pin:
+        out.append('S07-BUILDKIT stage-images.sh must pin BUILDKIT_IMAGE=moby/buildkit:vX.Y.Z@sha256:<index digest>')
+    for ln in si.split('\n'):
+        if 'buildx create' in ln and not ln.lstrip().startswith('#') and '--driver-opt "image=$BUILDKIT_IMAGE"' not in ln:
+            out.append('S07-BUILDKIT every buildx create in stage-images.sh must pass --driver-opt "image=$BUILDKIT_IMAGE"')
+    rel_t = open(os.path.join(ROOT, '.github/workflows/release.yml')).read()
+    for u in re.finditer(r'(?m)^\s*-?\s*uses: docker/setup-buildx-action@.*\n((?:[ \t]+(?:with:|\w[\w-]*:.*)\n)*)', rel_t):
+        if not pin or f'image={pin.group(1)}' not in u.group(1):
+            out.append('S07-BUILDKIT release.yml: docker/setup-buildx-action must carry driver-opts: image=<the BUILDKIT_IMAGE pin> (its default builder floats on moby/buildkit:buildx-stable-1)')
     # Stale text (r2 finding 9).
     rel = open(os.path.join(ROOT, '.github/workflows/release.yml')).read()
     if 'docs/development.md' in rel:
@@ -633,7 +719,7 @@ REAL_MUTANTS = [
     ('verify: an inline sha256sum', lambda d: _add_step(d['jobs']['verify'], {'run': 'sha256sum assets/* > assets/checksums.txt'}), 'R29-THIN'),
     ('image: an inline image build loop', lambda d: _add_step(d['jobs']['image'], {'run': 'for flavour in slim full; do docker buildx build .; done'}), 'R29-THIN'),
     ('verify: branching on PUBLISH_APPROVED', lambda d: _add_step(d['jobs']['verify'], {'if': "${{ vars.PUBLISH_APPROVED == 'true' }}", 'run': 'true'}), 'R32-APPROVED'),
-    ('a second job packing the runners tarball through the script', lambda d: _add_step(d['jobs']['image'], {'run': 'scripts/release/pack-runners.sh runners assets 1.0.0'}), 'R28-RUNNERS-TARBALL'),
+    ('a second job packing the runners tarball through the script', lambda d: _add_step(d['jobs']['image'], {'run': 'scripts/release/package.sh --product restactd-runners --version v1.0.0 --out assets --runners runners'}), 'R28-RUNNERS-TARBALL'),
     ('a build leg packing the runners tarball', lambda d: _add_step(d['jobs']['build-hosted'], {'run': 'tar -czf dist/restactd-runners-v1.tar.gz dist/runners'}), 'R28-RUNNERS-TARBALL'),
 ]
 
@@ -917,8 +1003,8 @@ MUTANTS = [
     ('release', 'no subject-checksums attestation', "          subject-checksums: checksums.txt\n", "          subject-path: dist/x\n", 'R14-ATTEST'),
     ('release', 'an unguarded image push', "        if: ${{ vars.PUBLISH_APPROVED == 'true' }}\n", "", 'R15-PUSH'),
     ('release', 'skopeo from the runner PATH', "docker run --rm -v \"$PWD:/w\" quay.io/skopeo/stable@sha256:1111111111111111111111111111111111111111111111111111111111111111 copy", "skopeo copy", 'R21-SKOPEO'),
-    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: 7\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
-    ('release', 'an artifact kept for one day', "          name: runners\n          path: dist/runners\n          retention-days: 7\n", "          name: runners\n          path: dist/runners\n          retention-days: 1\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for the default 90 days', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.event.repository.private && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n", 'R16-RETENTION'),
+    ('release', 'an artifact kept for one day', "          name: runners\n          path: dist/runners\n          retention-days: ${{ github.event.repository.private && 1 || 7 }}\n", "          name: runners\n          path: dist/runners\n          retention-days: 1\n", 'R16-RETENTION'),
     ('release', 'hosted build not using the composite action', "      - uses: ./.github/actions/release-build\n        with:\n          target: ${{ matrix.target }}\n", "      - run: cargo build --release\n", 'R17-BUILD'),
     ('release', 'a workflow input interpolated into a shell', "scripts/release/preflight.sh --dispatch-version \"$DISPATCH_VERSION\"", "scripts/release/preflight.sh --dispatch-version ${{ inputs.version }}", 'R18-INJECTION'),
     ('release', 'the tag name interpolated into a shell', "gh release edit \"$TAG\" --draft=false", "gh release edit ${{ github.ref_name }} --draft=false", 'R18-INJECTION'),
@@ -930,10 +1016,10 @@ MUTANTS = [
     ('docker', 'the -pg variant', "restactd-check:default .", "restactd-check:default . && docker build -t restactd-check:pg --build-arg WITH_PG=1 -pg .", 'D03-NOPUSH'),
     ('docker', 'a hosted literal runner', "runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}", "runs-on: ubuntu-latest", 'D05-RUNNER'),
     ('docker', 'a missing boot smoke', "      - run: scripts/ci/image-boot-smoke.sh restactd-check:default\n", "", 'D06-CHECKS'),
-    ('action', 'the smoke step removed', "      run: scripts/release/smoke.sh \"$TARGET\"\n", "      run: echo skipped\n", 'A04-SMOKE'),
-    ('action', 'the smoke run before the package step', "run: scripts/release/package.sh \"$TARGET\"\n    - shell: bash\n      env:\n        TARGET: ${{ inputs.target }}\n      run: scripts/release/smoke.sh \"$TARGET\"", "run: scripts/release/smoke.sh \"$TARGET\"\n    - shell: bash\n      env:\n        TARGET: ${{ inputs.target }}\n      run: scripts/release/package.sh \"$TARGET\"", 'A04-SMOKE'),
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),
-    ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\"", "run: scripts/release/build-target.sh ${{ inputs.target }}", 'A02-INJECTION'),
+    ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh ${{ inputs.target }} \"$VERSION\"", 'A02-INJECTION'),
+    ('action', 'the version not passed to the build script', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\"", 'A01-COMPOSITE'),
+    ('action', 'a script that does not exist', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\" && scripts/release/no-such-script.sh", 'A05-SCRIPTS'),
 ]
 
 GOOD = {'release': 'release.good.yml', 'docker': 'docker.good.yml', 'action': 'action.good.yml'}
@@ -1024,7 +1110,20 @@ def main():
     nv = [x for x in check_release_r1(yaml.safe_dump(md), md) if x.split()[0] == 'R28-RUNNERS-TARBALL']
     row(not nv, 'R28: a job that only NAMES the runners tarball (runs notes.sh) is not a packer', '\n'.join(nv))
     v = check_scripts_and_make()
-    row(not v, 'the release scripts exist and the Makefile runs each release test once', '\n'.join(v))
+    row(not v, 'every script a workflow or action runs exists and is executable; one runners layout; each static test runs once; release-local verifies; BuildKit is pinned', '\n'.join(v))
+    # The script-existence rule bites (a vacuous check passed for a missing build-target.sh).
+    row(unresolved_scripts('run: scripts/release/no-such-script-r3.sh x') == ['scripts/release/no-such-script-r3.sh'], 'unresolved_scripts reports a script that does not exist')
+    row(unresolved_scripts('run: scripts/release/checksums.sh x') == [], 'unresolved_scripts accepts an existing executable script')
+    row(unresolved_scripts('run: scripts/release/fixtures/release.good.yml x') == [], 'unresolved_scripts looks at .sh and .py only')
+    bt_path = os.path.join(ROOT, 'scripts/release/build-target.sh')
+    btx = open(bt_path).read() if os.path.isfile(bt_path) else ''
+    for name, f, rule in (
+            ('smoke removed', lambda x: re.sub(r'smoke\.sh', 'true', x), 'A04-SMOKE'),
+            ('smoke before package', lambda x: x.replace('package.sh', 'XX').replace('smoke.sh', 'package.sh').replace('XX', 'smoke.sh'), 'A04-SMOKE'),
+            ('conformance not packaged', lambda x: x.replace('--product restact-conformance', '--product nothing'), 'A04-SMOKE'),
+            ('no docker build', lambda x: x.replace('build-linux.sh', 'nothing.sh'), 'A06-BUILD')):
+        mv = check_build_target(f(btx)) if btx else []
+        row(any(m.split()[0] == rule for m in mv), f'build-target.sh: [{name}] is rejected as {rule}', 'reported: ' + (' | '.join(mv) or 'nothing'))
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 

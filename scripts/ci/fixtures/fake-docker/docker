@@ -10,7 +10,7 @@
 #   FAKE_LAYOUT         installed | checkout          (the `layout:` boot line; default checkout)
 #   FAKE_DOCS           1 | 0                         (the docs bootstrap boot line; default 1)
 #   FAKE_TIERS          both | js | py | none         (default both)
-#   FAKE_DB             refuse | refuse-nohint | connect-fail | ignore
+#   FAKE_DB             refuse | refuse-nohint | connect-fail | noise | ignore
 #                       (what RESTACT_DATABASE_URL does; default ignore; refuse-nohint is the refusal
 #                       without the pointer to the -full image or the restactd-full tarball)
 #   FAKE_NO_IMAGE       1 : `image inspect` fails
@@ -22,7 +22,8 @@ sub="${1:-}"; [ $# -gt 0 ] && shift
 
 refusal='fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the restactd-full tarball or the -full image, or unset RESTACT_DATABASE_URL'
 refusal_nohint='fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature'
-connfail='fatal: postgres: error connecting to server: Connection refused (os error 111)'
+connfail='fatal: cannot connect to RESTACT_DATABASE_URL: error communicating with database: Connection refused (os error 111)'
+noise='listening: accepted connection from 127.0.0.1; shutting down'
 
 boot_log() { # boot_log ISOLATION(0|1)
   {
@@ -74,7 +75,7 @@ case "$sub" in
     done
     mode="${FAKE_DB:-ignore}"
     if [ "$db" = 1 ] && [ "$mode" != ignore ]; then
-      case "$mode" in refuse) msg="$refusal" ;; refuse-nohint) msg="$refusal_nohint" ;; *) msg="$connfail" ;; esac
+      case "$mode" in refuse) msg="$refusal" ;; refuse-nohint) msg="$refusal_nohint" ;; noise) msg="$noise" ;; *) msg="$connfail" ;; esac
       if [ "$detach" = 1 ]; then
         mkdir -p "$S/c/$name"; printf '%s\n' "$msg" > "$S/c/$name/log"; echo exited > "$S/c/$name/state"; echo 1 > "$S/c/$name/exit"
         echo "fakeid-$name"; exit 0

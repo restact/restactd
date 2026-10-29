@@ -149,6 +149,14 @@ stage "$S" FAKE_IMAGE_ID="sha256:$(printf 'x%.0s' {1..64} | tr x 0)"
 if [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -qi 'config\|digest'; then ok "a loaded image that is not the archive's amd64 image is refused"; else bad "a loaded image that is not the archive's amd64 image is refused" "rc=$RC out=[$OUT] err=[$ERR]"; fi
 if ! grep -q '^image-boot-smoke.sh' "$TMP/log"; then ok "...and the boot smoke never ran on it"; else bad "...and the boot smoke never ran on it" "the smoke ran on an unverified image"; fi
 
+# BuildKit is pinned: one BUILDKIT_IMAGE=moby/buildkit:vX.Y.Z@sha256:<index digest> in stage-images.sh, and every
+# builder it creates is created from it (an unpinned `docker-container` builder floats on buildx-stable-1; PR-3 review I3).
+bk="$(sed -n 's/^BUILDKIT_IMAGE=\(moby\/buildkit:v[0-9][0-9.]*@sha256:[0-9a-f]\{64\}\)$/\1/p' scripts/release/stage-images.sh)"
+[ -n "$bk" ] && ok "stage-images.sh pins BUILDKIT_IMAGE to a version tag and an index digest" || bad "stage-images.sh pins BUILDKIT_IMAGE to a version tag and an index digest"
+nb="$(grep -c 'buildx create' scripts/release/stage-images.sh)"; np="$(grep 'buildx create' scripts/release/stage-images.sh | grep -c -- '--driver-opt "image=$BUILDKIT_IMAGE"')"
+[ "$nb" -gt 0 ] && [ "$nb" -eq "$np" ] && ok "every buildx create passes --driver-opt image=\$BUILDKIT_IMAGE" || bad "every buildx create passes --driver-opt image=\$BUILDKIT_IMAGE" "$np of $nb"
+[ "$(grep -rhoE 'moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}' scripts .github release Makefile 2>/dev/null | sort -u | wc -l)" -eq 1 ] && ok "one BuildKit ref and digest across the tree" || bad "one BuildKit ref and digest across the tree"
+
 # ======================================================================================================
 # C. push-images.sh
 # ======================================================================================================

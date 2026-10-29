@@ -75,7 +75,7 @@ jobs:
         with:
           name: runners
           path: dist/runners
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   build-linux-x86_64:
     needs: [preflight, runners]
@@ -97,7 +97,7 @@ jobs:
         with:
           name: build-x86_64-unknown-linux-gnu
           path: dist
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   build-hosted:
     needs: [preflight, runners]
@@ -123,7 +123,7 @@ jobs:
         with:
           name: build-${{ matrix.target }}
           path: dist
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   image:
     needs: [preflight, runners]
@@ -155,7 +155,7 @@ jobs:
         with:
           name: image-oci
           path: "*.tar"
-          retention-days: 7
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
 
   publish:
     needs: [preflight, verify, runners, build-linux-x86_64, build-hosted, image]

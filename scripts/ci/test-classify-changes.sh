@@ -56,6 +56,11 @@ check false .github/workflows/release.yml
 check false scripts/install.sh scripts/install-test.sh
 check false scripts/release/preflight.sh .github/workflows/release.yml release/image.Dockerfile scripts/install.sh scripts/install-test.sh
 check true  scripts/release/preflight.sh host/src/lib.rs
+# package-check*.sh is run by the HEAVY lint-test job (make package-check, package-check-test: they need its warm CARGO_HOME),
+# so a change to it must not skip the heavy gates (restact#485 PR-3 review I1).
+check true  scripts/release/package-check.sh
+check true  scripts/release/package-check-test.sh
+check true  scripts/release/package-check-test.sh scripts/release/preflight.sh
 check true  .github/workflows/release.yml .github/workflows/ci.yml
 check true  .github/workflows/docker.yml
 check true  scripts/releasex/a.sh

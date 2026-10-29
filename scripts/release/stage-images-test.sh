@@ -21,30 +21,36 @@ cat > "$TMP/bin/docker" <<'D'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG"
 sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+# A complete OCI layout: index.json -> index blob -> per-platform manifest blobs -> config blobs, so the
+# script can read the archive's amd64 config digest (the loaded image must carry it).
+layout() { # layout DEST PLATFORMS SUFFIX
+  local dest="$1" plat="$2" sfx="$3" d ms="" arch cd_ m md idx idd
+  d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"
+  for arch in amd64 arm64; do
+    case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
+    cd_="$(sha "config-$arch$sfx")"; printf 'config-%s%s' "$arch" "$sfx" > "$d/blobs/sha256/$cd_"
+    m="{\"config\":{\"digest\":\"sha256:$cd_\"}}"; md="$(sha "$m")"; printf '%s' "$m" > "$d/blobs/sha256/$md"
+    ms="$ms${ms:+,}{\"digest\":\"sha256:$md\",\"platform\":{\"os\":\"linux\",\"architecture\":\"$arch\"}}"
+  done
+  idx="{\"manifests\":[$ms]}"; idd="$(sha "$idx")"; printf '%s' "$idx" > "$d/blobs/sha256/$idd"
+  printf '{"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s"}]}\n' "$idd" > "$d/index.json"
+  tar -cf "$dest" -C "$d" index.json blobs; rm -rf "$d"
+}
 case "$1 $2" in
   "buildx create"|"buildx rm") exit 0 ;;
   "buildx build")
+    [ "${FAKE_BUILD_FAIL:-}" = 1 ] && { echo "fake docker: build failed" >&2; exit 1; }
     dest=""; plat=""
     for a in "$@"; do case "$a" in type=oci,dest=*) dest="${a#type=oci,dest=}"; dest="${dest%%,*}" ;; esac; done
     while [ $# -gt 0 ]; do [ "$1" = --platform ] && plat="$2"; shift; done
     printf 'PLATFORM %s\n' "$plat" >> "$FAKE_LOG"
-    # A complete OCI layout: index.json -> index blob -> per-platform manifest blobs -> config blobs, so the
-    # script can read the archive's amd64 config digest (the loaded image must carry it).
-    d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"; sfx=""; [ "${FAKE_DIFFER:-}" = 1 ] && case "$dest" in b-*) sfx=x ;; esac
-    ms=""
-    for arch in amd64 arm64; do
-      case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
-      cd_="$(sha "config-$arch$sfx")"; printf 'config-%s%s' "$arch" "$sfx" > "$d/blobs/sha256/$cd_"
-      m="{\"config\":{\"digest\":\"sha256:$cd_\"}}"; md="$(sha "$m")"; printf '%s' "$m" > "$d/blobs/sha256/$md"
-      ms="$ms${ms:+,}{\"digest\":\"sha256:$md\",\"platform\":{\"os\":\"linux\",\"architecture\":\"$arch\"}}"
-    done
-    idx="{\"manifests\":[$ms]}"; idd="$(sha "$idx")"; printf '%s' "$idx" > "$d/blobs/sha256/$idd"
-    printf '{"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s"}]}\n' "$idd" > "$d/index.json"
-    tar -cf "$dest" -C "$d" index.json blobs; rm -rf "$d"; exit 0 ;;
+    sfx=""; [ "${FAKE_DIFFER:-}" = 1 ] && case "$dest" in b-*) sfx=x ;; esac
+    layout "$dest" "$plat" "$sfx"; exit 0 ;;
+  "save -o") layout "$3" linux/amd64 "${FAKE_SAVE_SFX:-}"; exit 0 ;;
 esac
 case "$1" in
   load) [ "${FAKE_LOAD_FAIL:-}" = 1 ] && { echo "fake docker: load failed" >&2; exit 1; }; exit 0 ;;
-  image) printf 'sha256:%s\n' "$(sha config-amd64)"; exit 0 ;;
+  image) if [ "${FAKE_ID_MISMATCH:-}" = 1 ]; then echo sha256:0000000000000000000000000000000000000000000000000000000000000000; else printf 'sha256:%s\n' "$(sha config-amd64)"; fi; exit 0 ;;
   run) exit 0 ;;
 esac
 exit 0
@@ -108,6 +114,27 @@ OUT="$(cd "$L" && PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKE_LOAD_FAIL=1 ./s
 Df="$TMP/differ"; setup "$Df"
 OUT="$(cd "$Df" && PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKE_DIFFER=1 ./stage-images.sh "$V" "$C" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"
 [ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'differ' && ok "differing builds are refused" || bad "differing builds are refused" "rc=$RC err=[$ERR]"
+
+# M1: the containerd image store gives the loaded image a manifest-digest Id, so the script reads the config
+# digest out of `docker save`; a matching config is accepted, a different one refused.
+Cs="$TMP/cstore"; setup "$Cs"
+OUT="$(cd "$Cs" && PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKE_ID_MISMATCH=1 ./stage-images.sh "$V" "$C" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"
+[ "$RC" -eq 0 ] && ok "containerd fallback: a Id that differs but a saved config that matches is accepted" || bad "containerd fallback: a matching saved config is accepted" "rc=$RC err=[$ERR]"
+grep -q '^save -o' "$TMP/log" && ok "containerd fallback: the config digest is read out of docker save" || bad "containerd fallback: the config digest is read out of docker save" "$(cat "$TMP/log")"
+Cd="$TMP/cstore-diff"; setup "$Cd"
+OUT="$(cd "$Cd" && PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKE_ID_MISMATCH=1 FAKE_SAVE_SFX=x ./stage-images.sh "$V" "$C" 2>"$TMP/err")"; RC=$?; ERR="$(cat "$TMP/err")"
+[ "$RC" -ne 0 ] && printf '%s' "$ERR" | grep -q 'not the archive' && ok "containerd fallback: a different saved config is refused" || bad "containerd fallback: a different saved config is refused" "rc=$RC err=[$ERR]"
+
+# M6: builder names are unique per run and every builder this run created is removed, also when a build fails.
+Bn="$TMP/builders"; setup "$Bn"
+run "$Bn"
+names="$(sed -n 's/^buildx create --name \([^ ]*\) .*/\1/p' "$TMP/log")"
+if [ -n "$names" ] && ! printf '%s\n' "$names" | grep -vqE '^rel-[ab]-(slim|full)-[0-9]+$'; then ok "builder names carry the pid"; else bad "builder names carry the pid" "[$names]"; fi
+Bf="$TMP/buildfail"; setup "$Bf"
+: > "$TMP/log"; OUT="$(cd "$Bf" && PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKE_BUILD_FAIL=1 ./stage-images.sh "$V" "$C" 2>"$TMP/err")"; RC=$?
+names="$(sed -n 's/^buildx create --name \([^ ]*\) .*/\1/p' "$TMP/log")"
+left=""; for nm in $names; do grep -q "^buildx rm $nm\$" "$TMP/log" || left="$left $nm"; done
+if [ "$RC" -ne 0 ] && [ -n "$names" ] && [ -z "$left" ]; then ok "a failed build still removes the builders it created"; else bad "a failed build still removes the builders it created" "rc=$RC created=[$names] left=[$left]"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
