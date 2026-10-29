@@ -347,7 +347,7 @@ impl WasmtimeExecutor {
     /// with the rows. A worker holds the same store the server already checked, so it does
     /// not repeat this.
     fn check_route_layout(recs: &[DeploymentRecord]) -> Result<()> {
-        // The caller's `fatal:` boot line prints this error, so it is not logged here as well.
+        // The boot path prints this error (anyhow's `Error: refusing to boot ...`), so it is not logged here as well.
         const SHOWN: usize = 20;
         let mut bad: Vec<String> = recs
             .iter()
