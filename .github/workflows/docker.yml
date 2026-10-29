@@ -154,6 +154,7 @@ jobs:
             "restactd dev commit=${GITHUB_SHA:0:12} "*"postgres"*) ;;
             *) echo "expected 'restactd dev commit=${GITHUB_SHA:0:12} ' and the postgres feature in the --version line" >&2; exit 1 ;;
           esac
+          bash scripts/ci/image-structure.sh restactd-check:pg
 
       # Tag builds push without loading, so run the pushed images: each must print the tag's
       # version (v stripped) with the commit (restact#523).
@@ -164,6 +165,7 @@ jobs:
         run: |
           want="${TAG#v}"
           for img in "${REGISTRY}/${IMAGE_NAME}:${want}" "${REGISTRY}/${IMAGE_NAME}:${want}-pg"; do
+            docker pull "$img"
             line=$(docker run --rm "$img" --version)
             echo "$line"
             case "$line" in
@@ -179,5 +181,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           img="${REGISTRY}/${IMAGE_NAME}:${TAG#v}"
+          docker pull "$img"
           bash scripts/ci/image-structure.sh "$img"
           bash scripts/ci/image-boot-smoke.sh "$img"

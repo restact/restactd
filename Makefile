@@ -526,7 +526,7 @@ docker-logs: ## Tail logs of the running container
 
 .PHONY: docker-build-debug
 docker-build-debug: ## Build a LOCAL-ONLY debug variant ($(IMAGE):$(TAG)-debug, distroless debug-nonroot with busybox; never published): docker run --rm -it --entrypoint sh $(IMAGE):$(TAG)-debug
-	docker build $(DOCKER_COMMIT_ARG) --build-arg RUNTIME_BASE=gcr.io/distroless/cc-debian13:debug-nonroot@sha256:1b89bf5fd2bce2d4bd25bcf083c6da90178d2cd06bfb75dc3a66bc5c3eb6c3e7 -t $(IMAGE):$(TAG)-debug .
+	docker build $(DOCKER_COMMIT_ARG) --build-arg RUNTIME_BASE=runtime-debug-base -t $(IMAGE):$(TAG)-debug .
 
 .PHONY: docker-stop
 docker-stop: ## Stop + remove the running container

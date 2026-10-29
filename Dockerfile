@@ -20,8 +20,13 @@
 # produce a lighter image whose host simply starts without that tier (bootstrap
 # is best-effort — a missing runner wasm is skipped, not fatal).
 
-# RUNTIME_BASE is overridden only by `make docker-build-debug` (the busybox variant, local use).
-ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+ARG RUNTIME_BASE=runtime-base
+
+# The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
+# runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
+# RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:1b89bf5fd2bce2d4bd25bcf083c6da90178d2cd06bfb75dc3a66bc5c3eb6c3e7 AS runtime-debug-base
 
 # ---- Builder: native host (glibc) + wasm guests via cargo-component ----------
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS builder

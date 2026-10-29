@@ -38,6 +38,19 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
     err "Dockerfile has no 'FROM rust:<version>-... AS builder' stage"
   elif [ "${df_v%%-*}" != "$mise_v" ]; then
     err "Dockerfile builder 'rust:$df_v' != mise.toml rust '$mise_v' (the tag must start with the exact pinned version)"
+  else
+    # Pair the builder's Debian release with the distroless runtime's (cc-debian<N>), so the
+    # binary's glibc and libssl match the base it runs on. Skipped when there is no cc-debian runtime.
+    rt_n="$(sed -nE 's/.*cc-debian([0-9]+).*/\1/p' Dockerfile | head -1)"
+    if [ -n "$rt_n" ]; then
+      b_name="${df_v#*-}"; b_name="${b_name%%-*}"
+      case "$b_name" in trixie) b_n=13;; bookworm) b_n=12;; bullseye) b_n=11;; *) b_n="";; esac
+      if [ -z "$b_n" ]; then
+        err "Dockerfile builder codename '$b_name' is unknown; cannot pair it with the cc-debian$rt_n runtime"
+      elif [ "$b_n" != "$rt_n" ]; then
+        err "Dockerfile builder '$b_name' (Debian $b_n) != runtime cc-debian$rt_n (the glibc must match)"
+      fi
+    fi
   fi
 fi
 if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; then
