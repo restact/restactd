@@ -134,11 +134,11 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_EXAMPLES` | off | `1`/`true` → seed the example content at startup and on reset: demo verbs, JS/Python example verbs, `docs/<page>` objects, renderers. Runners register regardless (ADR-0132). |
 | `RESTACT_DEMO_WASM` | `examples/demo/target/wasm32-wasip1/release/demo.wasm` | Demo component seeded with `RESTACT_EXAMPLES=1`; skipped if absent. |
 | `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
-| `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
-| `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
-| `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. |
+| `RESTACT_JS_RUNNER_WASM` | installed: `<share>/runners/js_runner.wasm`; checkout: the built path | QuickJS runner for `text/javascript`. Installed (the binary has a sibling `share/restactd/`) never looks in the cwd. `off` or an explicit path that can't be registered → JS tier withdrawn (its MIME → `415`, deployed verbs keep running). |
+| `RESTACT_PY_RUNNER_WASM` | installed: `<share>/runners/py_runner.wasm`; checkout: the built path | monty runner for `text/x-python`; same rules (`off`, explicit path with no fallback → `415` when it can't be registered). |
+| `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register; the tier is withdrawn from discovery and new deploys (`415`), deployed verbs keep running. A release build bakes in the hashes of its shipped runners, so the variable overrides that pin; boot prints `javascript:`/`python:` `off (<reason>)` or `stored runner kept (<reason>)`. |
 | `RESTACT_DOCS_DIR` | `docs` | Only the listed docs pages (`README`, `architecture`, `authoring-verbs`, `building-applications`, `cli`, `configuration`, `development`, `http-api`) are seeded as object data with `RESTACT_EXAMPLES=1`. |
-| `RESTACT_RENDER_WASM` | `examples/render-html/target/wasm32-wasip1/release/render_html.wasm` | Markdown renderer for `docs:renderHTML` with `RESTACT_EXAMPLES=1`; absent → docs seeding skipped. |
+| `RESTACT_RENDER_WASM` | checkout: `examples/render-html/target/wasm32-wasip1/release/render_html.wasm`; installed: none | Markdown renderer for `docs:renderHTML` with `RESTACT_EXAMPLES=1`; absent → docs seeding skipped; an installed layout needs it set explicitly. |
 
 ## PostgreSQL cluster tunables (`--features postgres`)
 
