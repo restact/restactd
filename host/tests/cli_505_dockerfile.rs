@@ -4,12 +4,15 @@
 //! download needs it).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-fn runtime_stage() -> String {
+fn dockerfile() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("Dockerfile");
-    let text =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn runtime_stage() -> String {
+    let text = dockerfile();
     let start = text
         .lines()
         .position(|l| l.starts_with("FROM ") && l.to_ascii_lowercase().ends_with(" as runtime"))
@@ -49,8 +52,23 @@ fn runtime_image_has_no_curl() {
         hits.is_empty(),
         "the runtime stage must not install or call curl: {hits:?}"
     );
+    // Outbound TLS roots come from the base image: distroless `cc` ships
+    // /etc/ssl/certs/ca-certificates.crt (scripts/ci/image-structure.sh checks the built image).
     assert!(
-        code_lines(&stage).join("\n").contains("ca-certificates"),
-        "ca-certificates stays for outbound TLS"
+        stage
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("FROM ${RUNTIME_BASE} ")),
+        "the runtime stage builds on ${{RUNTIME_BASE}}"
+    );
+    let text = dockerfile();
+    assert!(
+        text.lines().any(|l| l == "ARG RUNTIME_BASE=runtime-base"),
+        "RUNTIME_BASE defaults to the runtime-base stage"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("FROM gcr.io/distroless/cc-debian")
+            && l.ends_with(" AS runtime-base")),
+        "runtime-base is distroless cc, which carries the CA bundle for outbound TLS"
     );
 }
