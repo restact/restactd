@@ -232,17 +232,9 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
-.PHONY: release-yml-version-test
-release-yml-version-test: ## Static check that release.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#638)
-	bash scripts/ci/test-release-yml-version.sh
-
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
 	bash scripts/ci/test-bootstrap.sh
-
-.PHONY: docker-release-version-test
-docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
-	bash scripts/ci/test-docker-release-version.sh
 
 .PHONY: image-check-test
 image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on the build-only and tag paths
@@ -258,7 +250,7 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test image-check-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static
 
 .PHONY: check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA

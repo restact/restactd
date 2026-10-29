@@ -1,0 +1,31 @@
+name: Release build
+description: >
+  Build and package one release target (restact#485). Runs the release scripts, so a local run
+  (make release-local) and a CI run execute the same code. Must run after actions/checkout, and
+  after the pinned runners are downloaded to dist/runners (the build bakes their hashes in).
+inputs:
+  target:
+    description: the Rust target triple
+    required: true
+  version:
+    description: the release version (no leading v), stamped into the binaries as RESTACT_RELEASE_VERSION
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        extra-target: ${{ inputs.target }}
+    - name: build
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
+        RESTACT_BUILD_COMMIT: ${{ github.sha }}
+      run: scripts/release/build-target.sh "$TARGET"
+    - name: package
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
+      run: scripts/release/package.sh "$TARGET"
