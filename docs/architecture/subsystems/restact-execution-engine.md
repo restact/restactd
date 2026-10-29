@@ -24,9 +24,9 @@ sources:
 # Execution engine: one wasip2 component path for every verb
 
 Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
-with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "../wit"`); Wasmtime
+with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "wit"`, the packaged copy at `host/wit/`); Wasmtime
 only links the imports a component actually declares, so deny-by-default falls out of the linker
-for free. The WIT contract lives in `wit/` and holds the plugin world: `wit/world.wit`
+for free. The WIT contract lives in `wit/` (`make check-host-wit` keeps `host/wit/` identical to it) and holds the plugin world: `wit/world.wit`
 (`rest-act:plugin@0.1.0`) is not frozen until outside adoption (changes need Chris's approval; ADR-0116), and new capabilities are added additively in
 sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
 
