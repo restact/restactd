@@ -3872,11 +3872,13 @@ mod tests {
         });
     }
 
-    /// N4 (wasmtime #14391, fixed in 50 only): a module with multi-op extended-const global
-    /// initializers and no start function used to instantiate for free, because the synthesized
-    /// startup function's fuel charge was never folded into the counter. The probe is the fuel
-    /// DIFFERENCE between two otherwise identical verbs, one with 300 such globals and one with
-    /// none, so the (equal) cost of `invoke` itself cancels.
+    /// N4: instantiating a module charges fuel for each operator of its extended-const global
+    /// initializers, even with no start function. The probe is the fuel DIFFERENCE between two
+    /// otherwise identical verbs, one with `N4_GLOBALS` such globals and one with none, so the
+    /// (equal) cost of `invoke` itself cancels.
+    const N4_GLOBALS: usize = 300;
+    /// Operators in the initializer expression below.
+    const N4_OPS: u64 = 5;
     fn const_globals_component(globals: usize) -> Vec<u8> {
         let g = r#"(global i32 (i32.add (i32.mul (i32.const 3) (i32.const 4)) (i32.const 5)))"#;
         let src = format!(
@@ -3904,7 +3906,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
         exec.deploy("pin:noglobals", &const_globals_component(0), o.clone()).expect("deploy light");
-        exec.deploy("pin:manyglobals", &const_globals_component(300), o).expect("deploy heavy");
+        exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
         let who = tenant("n4");
         let fuel = |route: &str| {
             let (r, f) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
@@ -3914,11 +3916,12 @@ mod tests {
         let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
         eprintln!("N4 fuel light={light} heavy={heavy}");
         assert!(light > 0, "control: an invocation always costs something");
-        // Wasmtime 50 charges each const-expr operator of a global initializer to the store's
-        // fuel: the light module costs 4 and the 300 five-operator globals cost 1505 in all.
+        // Each global's initializer costs one fuel per operator: the globals' share is 1501
+        // (heavy - light) and the heavy total is 1505, which clears N4_GLOBALS * N4_OPS = 1500.
+        let globals = u64::try_from(N4_GLOBALS).unwrap();
         assert!(
-            heavy - light >= 1000,
-            "300 multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
+            heavy.saturating_sub(light) >= globals * N4_OPS,
+            "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
         );
     }
 }
