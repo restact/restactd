@@ -103,6 +103,15 @@ jobs:
             *) echo "expected 'restactd dev commit=${GITHUB_SHA:0:12} ' in the --version line" >&2; exit 1 ;;
           esac
 
+      # The image's runtime contract (restact#525): the distroless structure (numeric uid, no shell,
+      # readable artifacts, owned /data) and a live boot (persistence, docs bootstrap, compile
+      # cache, both runner tiers on both executor backends, exec token mint).
+      - name: Image structure and boot smoke
+        if: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+        run: |
+          bash scripts/ci/image-structure.sh restactd-check:default
+          bash scripts/ci/image-boot-smoke.sh restactd-check:default
+
       # PostgreSQL-enabled variant (ADR-0050 / review 4B-H1). The default image is
       # built WITHOUT the `postgres` feature, so it refuses to start when
       # RESTACT_DATABASE_URL is set (restact#477). Publish a
@@ -145,6 +154,7 @@ jobs:
             "restactd dev commit=${GITHUB_SHA:0:12} "*"postgres"*) ;;
             *) echo "expected 'restactd dev commit=${GITHUB_SHA:0:12} ' and the postgres feature in the --version line" >&2; exit 1 ;;
           esac
+          bash scripts/ci/image-structure.sh restactd-check:pg
 
       # Tag builds push without loading, so run the pushed images: each must print the tag's
       # version (v stripped) with the commit (restact#523).
@@ -155,6 +165,7 @@ jobs:
         run: |
           want="${TAG#v}"
           for img in "${REGISTRY}/${IMAGE_NAME}:${want}" "${REGISTRY}/${IMAGE_NAME}:${want}-pg"; do
+            docker pull "$img"
             line=$(docker run --rm "$img" --version)
             echo "$line"
             case "$line" in
@@ -162,3 +173,17 @@ jobs:
               *) echo "expected 'restactd ${want} commit=${GITHUB_SHA:0:12} ' from $img" >&2; exit 1 ;;
             esac
           done
+
+      # Both pushed images honour the same runtime contract as the build-only ones; the boot smoke runs on the default image.
+      - name: Image structure and boot smoke (pushed image)
+        if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          base="${REGISTRY}/${IMAGE_NAME}:${TAG#v}"
+          for img in "$base" "$base-pg"; do
+            docker pull "$img"
+            bash scripts/ci/image-structure.sh "$img"
+          done
+          img="$base"
+          bash scripts/ci/image-boot-smoke.sh "$img"
