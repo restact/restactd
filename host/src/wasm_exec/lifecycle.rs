@@ -347,23 +347,34 @@ impl WasmtimeExecutor {
     /// with the rows. A worker holds the same store the server already checked, so it does
     /// not repeat this.
     fn check_route_layout(recs: &[DeploymentRecord]) -> Result<()> {
-        for rec in recs {
-            let canonical = crate::registry::canonical_route(&rec.route);
-            if canonical != rec.route {
-                let route = crate::egress::escape_field(&rec.route);
-                let canon = crate::egress::escape_field(&canonical);
-                tracing::error!(
-                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                    "error: stored deployment '{route}' is keyed by a non-canonical route; refusing to boot"
-                );
-                anyhow::bail!(
-                    "refusing to boot: the store holds a deployment under the non-canonical route '{route}' (canonical form '{canon}'). \
-                     The data directory predates the canonical key layout; the store was left untouched. \
-                     Redeploy its verbs on a fresh data directory"
-                );
-            }
+        // The caller's `fatal:` boot line prints this error, so it is not logged here as well.
+        const SHOWN: usize = 20;
+        let mut bad: Vec<String> = recs
+            .iter()
+            .filter_map(|rec| {
+                let canonical = crate::registry::canonical_route(&rec.route);
+                (canonical != rec.route).then(|| {
+                    format!(
+                        "'{}' (canonical form '{}')",
+                        crate::egress::escape_field(&rec.route),
+                        crate::egress::escape_field(&canonical)
+                    )
+                })
+            })
+            .collect();
+        if bad.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        bad.sort();
+        let more = bad.len().saturating_sub(SHOWN);
+        bad.truncate(SHOWN);
+        let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+        anyhow::bail!(
+            "refusing to boot: the store holds deployments under non-canonical routes: {}{tail}. \
+             The data directory predates the canonical key layout; no deployment row was changed. \
+             Redeploy its verbs on a fresh data directory",
+            bad.join(", ")
+        )
     }
 
     /// Reload ONE route's registry entry from the durable store (ADR-0050 cross-node

@@ -19948,7 +19948,7 @@ async fn put_refused_for_a_damaged_object_index_leaves_no_object_behind() {
 }
 
 
-/// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
+/// m-A: the operator's DELETE bypass is bounded to root scope. A non-root
 /// verb the operator does not own is refused (mutation: drop `is_root_scope`).
 /// The operator holds no read-all, so the refusal is the one any other caller who may not read
 /// the object gets.
@@ -19983,11 +19983,9 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_refused() {
     }
 }
 
-// restact#279 fix round 3: ONE canonical key
-// for every store write and lookup, the legacy-collision winner is the most
-// recently written record, and only the server process writes the store at
-// boot (isolation workers canonicalise in memory). The cases below were found
-// by executed probes against a4ec65d.
+// restact#279 fix round 3: ONE canonical key for every store write and lookup. Deploys over HTTP
+// store canonically, the server refuses to boot on any other stored spelling, and nothing at boot
+// re-keys or merges rows. The cases below pin that live behaviour.
 
 fn r279_routes(store: &Arc<dyn crate::store::Store>) -> Vec<String> {
     let mut v: Vec<String> = store.deployments().unwrap().into_iter().map(|r| r.route).collect();
