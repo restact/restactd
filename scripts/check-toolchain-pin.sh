@@ -40,10 +40,10 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
     err "Dockerfile builder 'rust:$df_v' != mise.toml rust '$mise_v' (the tag must start with the exact pinned version)"
   else
     # Pair the builder's Debian release with every distroless runtime base (cc-debian<N>), so the
-    # binary's glibc and libssl match the base it runs on. Only FROM lines count (a comment never
-    # does), plus an `ARG RUNTIME_BASE=` default naming cc-debian, which `FROM ${RUNTIME_BASE}` uses.
+    # binary's glibc and libssl match the base it runs on. Only FROM and ARG lines count, in any case
+    # and indentation (a comment never does): an ARG default naming cc-debian can feed `FROM ${...}`.
     # Skipped when there is no cc-debian runtime.
-    rt_all="$(sed -nE '/^FROM[[:space:]]|^ARG[[:space:]]+RUNTIME_BASE=/s/.*cc-debian([0-9]+).*/\1/p' Dockerfile)"
+    rt_all="$(sed -nE '/^[[:space:]]*([Ff][Rr][Oo][Mm]|[Aa][Rr][Gg])[[:space:]]/s/.*cc-debian([0-9]+).*/\1/p' Dockerfile)"
     if [ -n "$rt_all" ]; then
       b_name="${df_v#*-}"; b_name="${b_name%%-*}"
       case "$b_name" in trixie) b_n=13;; bookworm) b_n=12;; bullseye) b_n=11;; *) b_n="";; esac
