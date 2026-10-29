@@ -122,9 +122,9 @@ make mcp-black-box              # the `restact mcp` bridge's fourteen milestone 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
-(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds + publishes it to the private GHCR
-package `ghcr.io/stackumi/restactd` on `v*` release tags only (`linux/amd64`; `latest` tracks
-the latest release). `workflow_dispatch` runs a build-only validation without pushing.
+(`make docker-build-core` omits them). `.github/workflows/docker.yml` is a `workflow_dispatch`-only build and
+structure/boot check on ARC; it never pushes. `.github/workflows/release.yml` builds and publishes the
+release images to `ghcr.io/stackumi/restactd` on `v*` tags.
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's

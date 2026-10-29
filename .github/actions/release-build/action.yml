@@ -29,3 +29,9 @@ runs:
         TARGET: ${{ inputs.target }}
         RESTACT_RELEASE_VERSION: ${{ inputs.version }}
       run: scripts/release/package.sh "$TARGET"
+    - name: smoke the tarball
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        RESTACT_RELEASE_VERSION: ${{ inputs.version }}
+      run: scripts/release/smoke.sh "$TARGET"

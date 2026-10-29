@@ -153,8 +153,7 @@ check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Ca
 	./scripts/check-toolchain-pin.sh
 
 .PHONY: check-version
-check-version: ## Guard: bump-version.sh's own tests, then the lockstep version is consistent across manifests, locks and changelogs (restact#523)
-	./scripts/release/bump-version-test.sh
+check-version: ## Guard: the lockstep version is consistent across manifests, locks and changelogs (restact#523); bump-version.sh's own tests run in release-static
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
@@ -242,7 +241,7 @@ image-check-test: ## Static check of the image scripts' contract and that docker
 
 .PHONY: release-static
 release-static: ## The release tooling's static tests (restact#485): preflight, notes and the release workflows' structure; no Docker, no network
-	@set -e; for t in scripts/release/*-test.sh; do echo "== $$t"; bash "$$t"; done
+	@rc=0; for t in scripts/release/*-test.sh; do echo "== $$t"; bash "$$t" || rc=1; done; exit $$rc
 
 .PHONY: image-release-mode-test
 image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)

@@ -4,6 +4,7 @@
 #
 #   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
 #            [--repo OWNER/REPO]                                   (default stackumi/restactd)
+#            [--dispatch]            a workflow_dispatch rehearsal: `## [X.Y.Z]` when non-empty, else `## [Unreleased]`
 #
 # Writes the Release body (Markdown) to stdout: the CHANGELOG section of the tree this script lives in
 # (`## [X.Y.Z]` for a final tag, `## [Unreleased]` for a candidate), the download names, the
@@ -17,12 +18,13 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 die() { printf 'notes: %s\n' "$*" >&2; exit 1; }
 usage() {
-  printf 'usage: notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim DIGEST --image-full DIGEST] [--repo OWNER/REPO]\n' >&2
+  printf 'usage: notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim DIGEST --image-full DIGEST] [--repo OWNER/REPO] [--dispatch]\n' >&2
   exit 2
 }
 
-TAG="" SUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0
+TAG="" SUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0 DISPATCH=0
 while [ $# -gt 0 ]; do
+  if [ "$1" = --dispatch ]; then DISPATCH=1; shift; continue; fi
   [ $# -ge 2 ] || usage
   case "$1" in
     --tag) TAG="$2" ;;
@@ -63,10 +65,17 @@ JS="$(runner_hash js_runner.wasm)" || die "no valid sha256 for js_runner.wasm in
 PY="$(runner_hash py_runner.wasm)" || die "no valid sha256 for py_runner.wasm in the runner sums file"
 
 case "$VERSION" in *-*) PRE=1; SECTION="Unreleased" ;; *) PRE=0; SECTION="$VERSION" ;; esac
-BODY="$(awk -v want="## [$SECTION]" '
-  /^## \[/ { if (on) exit; if (index($0, want) == 1 && (length($0) == length(want) || substr($0, length(want) + 1, 1) ~ /[ \t]/)) on = 1; next }
-  on { print }
-' "$ROOT/CHANGELOG.md" 2>/dev/null)"
+section_body() { # NAME -> the text under `## [NAME]` in CHANGELOG.md (empty when absent)
+  awk -v want="## [$1]" '
+    /^## \[/ { if (on) exit; if (index($0, want) == 1 && (length($0) == length(want) || substr($0, length(want) + 1, 1) ~ /[ \t]/)) on = 1; next }
+    on { print }
+  ' "$ROOT/CHANGELOG.md" 2>/dev/null
+}
+BODY="$(section_body "$SECTION")"
+if [ "$DISPATCH" = 1 ]; then
+  BODY="$(section_body "$VERSION")"
+  printf '%s' "$BODY" | grep -q '[^[:space:]]' || { SECTION="Unreleased"; BODY="$(section_body Unreleased)"; }
+fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
 
 TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
@@ -94,9 +103,10 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
   printf '| `checksums.txt` | SHA-256 of every archive above |\n\n'
   printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
   printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
-  printf 'gh attestation verify <archive> --repo %s\n' "$REPO"
+  printf 'gh attestation verify <archive> --repo %s --deny-self-hosted-runners\n' "$REPO"
   if [ "$HAVE_SLIM" = 1 ]; then
-    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s --repo %s\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
+    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s-full --repo %s --deny-self-hosted-runners\n' "$VERSION" "$REPO"
   fi
   printf '```\n\n'
   printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n```\n\n' "$JS" "$PY"

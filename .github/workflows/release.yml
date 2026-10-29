@@ -10,13 +10,15 @@
 #   preflight, verify                          routed arc-light
 #   runners, build-linux-x86_64, image         routed arc-restact
 #   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped in the private repository
-#   publish                                    the literal ubuntu-latest, never a self-hosted pool
+#   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
+#                                              for a v* tag push in stackumi/restactd, never the private repository
 # Routed jobs resolve to ubuntu-latest in any repository but the private one, and each starts with the
 # fail-closed guard. publish holds every privileged permission and runs on a hosted runner, so the
 # provenance names a hosted runner (`gh attestation verify --deny-self-hosted-runners` accepts it).
 #
 # No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
-# what a pull request could have written. Every artifact is kept for one day.
+# what a pull request could have written. Every artifact is kept for seven days, so a re-run of a
+# failed publish still finds them.
 #
 # Assets and their names are in docs/development.md ("Releasing"); verify with
 #   gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners
@@ -34,6 +36,11 @@ on:
 
 permissions:
   contents: read
+
+# A re-run or a second tag never cancels a release in flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   preflight:
@@ -89,7 +96,7 @@ jobs:
           name: runners
           path: dist/runners
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build-linux-x86_64:
     name: build (x86_64-unknown-linux-gnu)
@@ -118,7 +125,7 @@ jobs:
           name: build-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # No ARC node is aarch64 or macOS, so these two legs are hosted (free in a public repository). In the
   # private repository they are skipped and the dry run covers the x86_64 legs only.
@@ -153,7 +160,7 @@ jobs:
           name: build-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # Two images (slim and full) from the tarball binaries, each built twice with a fresh builder and
   # compared (the #525 ruling), then smoked from the same bytes. Nothing runs on the target platform,
@@ -187,61 +194,22 @@ jobs:
           path: dist/tarballs
           merge-multiple: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # Lay the binaries out as release/image.Dockerfile (T8) copies them:
-      # dist/<flavour>/linux-<arch>/bin/restactd, the runners in dist/runners.
-      - name: stage the image build context
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          set -eu
-          for pair in slim:restactd full:restactd-full; do
-            flavour="${pair%%:*}" product="${pair#*:}"
-            for arch in amd64:x86_64 arm64:aarch64; do
-              goarch="${arch%%:*}" triple="${arch#*:}-unknown-linux-gnu"
-              tarball="dist/tarballs/${product}-v${VERSION}-${triple}.tar.gz"
-              [ -f "$tarball" ] || { echo "no $tarball (skipped)"; continue; }
-              dest="dist/${flavour}/linux-${goarch}"
-              mkdir -p "$dest"
-              tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/bin/restactd"
-            done
-          done
+      # Stages the binaries, builds each image twice, compares and smokes: scripts/release/stage-images.sh.
       - id: build
         env:
           PRIVATE: ${{ github.event.repository.private }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -eu
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          export SOURCE_DATE_EPOCH
-          platforms=linux/amd64
-          if [ "$PRIVATE" != true ]; then platforms=linux/amd64,linux/arm64; fi
-          js_sha="$(awk '$2 == "js_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
-          py_sha="$(awk '$2 == "py_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
-          for flavour in slim full; do
-            common=(-f release/image.Dockerfile --build-arg "FLAVOUR=$flavour" --build-arg "RESTACT_RELEASE_VERSION=$VERSION"
-                    --build-arg "RESTACT_BUILD_COMMIT=$GITHUB_SHA" --platform "$platforms" --sbom=false --provenance=false)
-            docker buildx create --name "rel-a-$flavour" --driver docker-container >/dev/null
-            docker buildx build --builder "rel-a-$flavour" "${common[@]}" --output "type=oci,dest=a-$flavour.tar,rewrite-timestamp=true" .
-            docker buildx rm "rel-a-$flavour"
-            docker buildx create --name "rel-b-$flavour" --driver docker-container >/dev/null
-            docker buildx build --builder "rel-b-$flavour" "${common[@]}" --output "type=oci,dest=b-$flavour.tar,rewrite-timestamp=true" .
-            docker buildx rm "rel-b-$flavour"
-            # Byte-identical OCI index, hence identical per-platform manifest digests.
-            cmp <(tar -xOf "a-$flavour.tar" index.json) <(tar -xOf "b-$flavour.tar" index.json)
-            digest="$(tar -xOf "a-$flavour.tar" index.json | jq -r '.manifests[0].digest')"
-            echo "$flavour=$digest" >> "$GITHUB_OUTPUT"
-            # Smoke the amd64 image taken from the very archive that publish pushes.
-            docker run --rm -v "$PWD:/w" quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122 copy --override-arch amd64 "oci-archive:/w/a-$flavour.tar" "docker-archive:/w/$flavour-amd64.tar:restactd:release-$flavour"
-            docker load -i "$flavour-amd64.tar"
-            scripts/ci/image-structure.sh --release "restactd:release-$flavour"
-            scripts/ci/image-boot-smoke.sh --release "$flavour" --version "$VERSION" --commit "$GITHUB_SHA" --js-sha "$js_sha" --py-sha "$py_sha" "restactd:release-$flavour"
-          done
+          flag=()
+          if [ "$PRIVATE" = true ]; then flag=(--amd64-only); fi
+          scripts/release/stage-images.sh "$VERSION" "$GITHUB_SHA" "${flag[@]}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-oci
-          path: "[ab]-*.tar"
+          path: a-*.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   verify:
     name: assemble checksums and notes
@@ -268,38 +236,53 @@ jobs:
           path: assets
           merge-multiple: true
       - run: make check-version
-      - name: checksums.txt (bare names, sha256sum format)
+      - name: pack the runners and write checksums.txt (the exact asset set)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -eu
-          if [ -f scripts/install.sh ]; then cp scripts/install.sh assets/install.sh; fi
-          (cd assets && LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/checksums.txt")
-          mv "$RUNNER_TEMP/checksums.txt" assets/checksums.txt
+          scripts/release/pack-runners.sh runners assets "$VERSION"
+          flag=()
+          if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
+          scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
           cat assets/checksums.txt
       - name: release notes
         env:
+          EVENT: ${{ github.event_name }}
           VERSION: ${{ needs.preflight.outputs.version }}
           SLIM: ${{ needs.image.outputs.slim }}
           FULL: ${{ needs.image.outputs.full }}
-          APPROVED: ${{ vars.PUBLISH_APPROVED }}
         run: |
           set -eu
           args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
-          if [ "$APPROVED" = true ] && [ -n "$SLIM" ] && [ -n "$FULL" ]; then
+          if [ "$EVENT" != push ]; then args+=(--dispatch); fi
+          if [ -n "$SLIM" ] && [ -n "$FULL" ]; then
             args+=(--image-slim "$SLIM" --image-full "$FULL")
           fi
-          scripts/release/notes.sh "${args[@]}" > assets/notes.md
+          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes.md"
+          mv "$RUNNER_TEMP/notes.md" assets/notes.md
       # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
-      - name: the pins updater parses checksums.txt
+      - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
         if: ${{ !github.event.repository.private }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-        run: plugins/tools/update-restact-pins.sh "v$VERSION" --checksums-file assets/checksums.txt --pins-file "$RUNNER_TEMP/restact-pins.env"
+        run: |
+          set -eu
+          pins="$RUNNER_TEMP/restact-pins.env"
+          plugins/tools/update-restact-pins.sh "v$VERSION" --checksums-file assets/checksums.txt --pins-file "$pins"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            var="SHA256_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')"
+            want="$(sed -n "s/^$var=\"\([0-9a-f]*\)\"\$/\1/p" "$pins")"
+            got="$(sha256sum -- "assets/restact-v$VERSION-$target.tar.gz" | cut -d' ' -f1)"
+            [ -n "$want" ] && [ "$want" = "$got" ] || { echo "::error::the pins file's $var does not match the restact tarball" >&2; exit 1; }
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: assets
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # The only job that writes: it creates the release as a draft, uploads, attests, pushes the images
   # when a maintainer has approved publishing, and only then makes the release public. A hosted
@@ -308,7 +291,7 @@ jobs:
   publish:
     name: publish GitHub Release
     needs: [preflight, verify, image]
-    if: ${{ github.event_name == 'push' && !github.event.repository.private && !cancelled() && !failure() }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' && github.repository_id != '1255628624' && !github.event.repository.private && !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 30
@@ -317,11 +300,21 @@ jobs:
       id-token: write
       attestations: write
       packages: write
+    env:
+      # The one read of the switch; the image steps below test it. verify and notes never branch on it.
+      PUBLISH_APPROVED: ${{ vars.PUBLISH_APPROVED }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: assets
+      # The handoff from verify: what arrived is what verify hashed.
+      - name: the assets match checksums.txt
+        run: cd assets && sha256sum -c checksums.txt
+      # Idempotent: a re-run after a partial failure finds the draft, refreshes its notes and re-uploads.
       - name: create the draft release and upload the assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -329,47 +322,50 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file assets/notes.md
-          gh release upload "$TAG" assets/*.tar.gz assets/checksums.txt
-          if [ -f assets/install.sh ]; then gh release upload "$TAG" assets/install.sh; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file assets/notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file assets/notes.md
+          fi
+          gh release upload --clobber "$TAG" assets/*.tar.gz assets/checksums.txt
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: assets/checksums.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ vars.PUBLISH_APPROVED == 'true' }}
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
         with:
           name: image-oci
           path: images
+      # The archives are the bytes the image job built and smoked: each index digest must be the one
+      # that job reported, before anything is pushed or attested.
+      - name: the OCI archives match the image job's digests
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        env:
+          SLIM: ${{ needs.image.outputs.slim }}
+          FULL: ${{ needs.image.outputs.full }}
+        run: |
+          set -eu
+          for which in slim full; do
+            want="$SLIM"; [ "$which" = slim ] || want="$FULL"
+            got="$(tar -xOf "images/a-$which.tar" index.json | jq -r '.manifests[0].digest')"
+            [ -n "$want" ] && [ "$got" = "$want" ] || { echo "::error::the $which archive's index digest is not the image job's" >&2; exit 1; }
+          done
       - name: push the images
-        if: ${{ vars.PUBLISH_APPROVED == 'true' }}
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
         env:
           REGISTRY_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
           VERSION: ${{ needs.preflight.outputs.version }}
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
-        run: |
-          set -eu
-          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          mm="${VERSION%.*}"
-          for flavour in slim full; do
-            sfx=""; [ "$flavour" = slim ] || sfx="-$flavour"
-            tags=("$VERSION$sfx")
-            if [ "$PRERELEASE" != true ]; then
-              tags+=("$mm$sfx" "${flavour/slim/latest}")
-            fi
-            for tag in "${tags[@]}"; do
-              docker run --rm -v "$PWD/images:/w:ro" -v "$HOME/.docker/config.json:/auth.json:ro" quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122 \
-                copy --all --preserve-digests --dest-authfile /auth.json "oci-archive:/w/a-$flavour.tar" "docker://ghcr.io/stackumi/restactd:$tag"
-            done
-          done
+        run: scripts/release/push-images.sh "$PWD/images" "$VERSION" "$PRERELEASE"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: ${{ vars.PUBLISH_APPROVED == 'true' }}
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
         with:
           subject-name: ghcr.io/stackumi/restactd
           subject-digest: ${{ needs.image.outputs.slim }}
           push-to-registry: true
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: ${{ vars.PUBLISH_APPROVED == 'true' }}
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
         with:
           subject-name: ghcr.io/stackumi/restactd
           subject-digest: ${{ needs.image.outputs.full }}

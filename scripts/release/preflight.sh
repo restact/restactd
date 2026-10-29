@@ -8,9 +8,12 @@
 #   version=X.Y.Z[-pre]
 #   prerelease=true|false
 # On failure exits 1 with `preflight: <reason>` on stderr and nothing on stdout. Usage errors exit 2.
-# Checks: the version is well formed; it equals the workspace version; bump-version.sh --check passes;
-# the CHANGELOG has a non-empty section (`## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate);
-# the checked-out commit is an ancestor of origin/main. It only reads; it never edits the tree.
+# Checks: the version is well formed; bump-version.sh --check passes; the CHANGELOG has a non-empty
+# section; the checked-out commit is an ancestor of origin/main. A TAG run is strict: the version equals
+# the workspace version, and the section is `## [X.Y.Z]` for a final, `## [Unreleased]` for a candidate.
+# A DISPATCH run is a rehearsal: only the semver shape is checked (no workspace match), and the notes
+# come from `## [X.Y.Z]` when that is non-empty and else from `## [Unreleased]`. It only reads; it
+# never edits the tree.
 # The tree is the one this script lives in (<root>/scripts/release/).
 set -u
 export LC_ALL=C
@@ -53,15 +56,25 @@ case "$VERSION" in *[![:print:]]*) die "the $WHAT is not a version" ;; esac
 
 WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
 [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
-[ "$VERSION" = "$WS" ] || die "the $WHAT $VERSION does not match the workspace version $WS"
+if [ "$MODE" = --tag ]; then
+  [ "$VERSION" = "$WS" ] || die "the $WHAT $VERSION does not match the workspace version $WS"
+fi
 
 CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
 
 case "$VERSION" in *-*) PRE=true; SECTION="Unreleased" ;; *) PRE=false; SECTION="$VERSION" ;; esac
-BODY="$(awk -v want="## [$SECTION]" '
-  /^## \[/ { if (on) exit; if (index($0, want) == 1 && (length($0) == length(want) || substr($0, length(want) + 1, 1) ~ /[ \t]/)) on = 1; next }
-  on { print }
-' "$ROOT/CHANGELOG.md" 2>/dev/null)"
+section_body() { # NAME -> the text under `## [NAME]` in CHANGELOG.md (empty when absent)
+  awk -v want="## [$1]" '
+    /^## \[/ { if (on) exit; if (index($0, want) == 1 && (length($0) == length(want) || substr($0, length(want) + 1, 1) ~ /[ \t]/)) on = 1; next }
+    on { print }
+  ' "$ROOT/CHANGELOG.md" 2>/dev/null
+}
+if [ "$MODE" = --dispatch-version ]; then
+  BODY="$(section_body "$VERSION")"
+  printf '%s' "$BODY" | grep -q '[^[:space:]]' || { SECTION="Unreleased"; BODY="$(section_body Unreleased)"; }
+else
+  BODY="$(section_body "$SECTION")"
+fi
 printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
 
 git -C "$ROOT" rev-parse --verify -q origin/main >/dev/null || die "origin/main is not fetched; cannot check that the commit is on main"

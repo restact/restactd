@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Stage and build the two release images, twice each, compare, and smoke (restact#485 T11, #525 ruling).
+#
+#   stage-images.sh VERSION COMMIT [--amd64-only]
+#
+# Run from the repository root with the release tarballs in dist/tarballs and the runner components in
+# dist/runners. Lays the binaries out as release/image.Dockerfile expects (dist/<flavour>/linux-<arch>/
+# bin/restactd), builds each flavour (slim, full) twice with a fresh builder, requires a byte-identical
+# OCI index, then smokes the amd64 image taken from the very archive publish pushes. Leaves
+# a-<flavour>.tar (the archive to publish) and b-<flavour>.tar in the current directory.
+# stdout carries only `slim=<digest>` and `full=<digest>` (the GITHUB_OUTPUT lines); everything else
+# goes to stderr. --amd64-only builds linux/amd64 only (the private repository's dry run).
+# Failure: non-zero exit, `stage-images: <reason>` on stderr. Usage: exit 2.
+set -u
+export LC_ALL=C
+
+die() { printf 'stage-images: %s\n' "$*" >&2; exit 1; }
+[ $# -ge 2 ] || { printf 'usage: stage-images.sh VERSION COMMIT [--amd64-only]\n' >&2; exit 2; }
+VERSION="$1" COMMIT="$2"
+PLATFORMS=linux/amd64,linux/arm64
+case "${3:-}" in
+  "") ;;
+  --amd64-only) PLATFORMS=linux/amd64 ;;
+  *) printf 'usage: stage-images.sh VERSION COMMIT [--amd64-only]\n' >&2; exit 2 ;;
+esac
+[[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
+[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "the commit is not a full sha"
+SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122
+
+exec 3>&1 1>&2   # fd 3 is the real stdout; every command below writes to stderr
+
+# Lay the binaries out as release/image.Dockerfile copies them.
+for pair in slim:restactd full:restactd-full; do
+  flavour="${pair%%:*}" product="${pair#*:}"
+  for arch in amd64:x86_64 arm64:aarch64; do
+    goarch="${arch%%:*}" triple="${arch#*:}-unknown-linux-gnu"
+    tarball="dist/tarballs/${product}-v${VERSION}-${triple}.tar.gz"
+    if [ ! -f "$tarball" ]; then echo "no $tarball (skipped)"; continue; fi
+    dest="dist/${flavour}/linux-${goarch}"
+    mkdir -p "$dest"
+    tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/bin/restactd" || die "cannot unpack $tarball"
+  done
+done
+
+SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" || die "cannot read the commit time"
+export SOURCE_DATE_EPOCH
+js_sha="$(awk '$2 == "js_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
+py_sha="$(awk '$2 == "py_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
+[ -n "$js_sha" ] && [ -n "$py_sha" ] || die "dist/runners/SHA256SUMS lacks a runner hash"
+
+for flavour in slim full; do
+  common=(-f release/image.Dockerfile --build-arg "FLAVOUR=$flavour" --build-arg "RESTACT_RELEASE_VERSION=$VERSION"
+          --build-arg "RESTACT_BUILD_COMMIT=$COMMIT" --platform "$PLATFORMS" --sbom=false --provenance=false)
+  docker buildx create --name "rel-a-$flavour" --driver docker-container >/dev/null || die "buildx create failed"
+  docker buildx build --builder "rel-a-$flavour" "${common[@]}" --output "type=oci,dest=a-$flavour.tar,rewrite-timestamp=true" . || die "the first $flavour build failed"
+  docker buildx rm "rel-a-$flavour"
+  docker buildx create --name "rel-b-$flavour" --driver docker-container >/dev/null || die "buildx create failed"
+  docker buildx build --builder "rel-b-$flavour" "${common[@]}" --output "type=oci,dest=b-$flavour.tar,rewrite-timestamp=true" . || die "the second $flavour build failed"
+  docker buildx rm "rel-b-$flavour"
+  # Byte-identical OCI index, hence identical per-platform manifest digests.
+  cmp <(tar -xOf "a-$flavour.tar" index.json) <(tar -xOf "b-$flavour.tar" index.json) || die "the two $flavour builds differ"
+  digest="$(tar -xOf "a-$flavour.tar" index.json | jq -r '.manifests[0].digest')"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "no index digest for $flavour"
+  printf '%s=%s\n' "$flavour" "$digest" >&3
+  # Smoke the amd64 image taken from the very archive that publish pushes.
+  docker run --rm -v "$PWD:/w" "$SKOPEO" copy --override-arch amd64 "oci-archive:/w/a-$flavour.tar" "docker-archive:/w/$flavour-amd64.tar:restactd:release-$flavour" || die "cannot convert the $flavour archive"
+  docker load -i "$flavour-amd64.tar"
+  scripts/ci/image-structure.sh --release "restactd:release-$flavour" || die "the $flavour image fails the structure check"
+  scripts/ci/image-boot-smoke.sh --release "$flavour" --version "$VERSION" --commit "$COMMIT" --js-sha "$js_sha" --py-sha "$py_sha" "restactd:release-$flavour" || die "the $flavour image fails the boot smoke"
+done
