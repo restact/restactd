@@ -43,6 +43,20 @@ else bad "floating builder must fail naming the Dockerfile; rc=$RC out: $OUT"; f
 tree "FROM --platform=\$BUILDPLATFORM rust:1.99.1-bookworm@$DG AS builder"; run
 [ "$RC" -eq 0 ] && ok "builder with --platform and matching version: accepted" || bad "--platform builder refused: $OUT"
 
+# release/build.Dockerfile: its Rust image is a literal `FROM rust:<mise version>-<suite>@sha256:<digest> AS runners`
+# (no versions.env, no ARG default); the guard must read that line itself.
+rel_case() { # want label needle runners-body
+  tree "FROM rust:1.99.1-bookworm@$DG AS builder"; mkdir -p "$D/release"; printf '%s\n' "$4" > "$D/release/build.Dockerfile"; run
+  if [ "$1" = pass ]; then [ "$RC" -eq 0 ] && ok "$2: accepted" || bad "$2: wanted exit 0, got $RC: $OUT"
+  elif [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -qF "$3"; then ok "$2: refused, names $3"
+  else bad "$2: wanted non-zero naming $3; rc=$RC out: $OUT"; fi
+}
+rel_case pass "release FROM == mise version, digest"      "" "FROM --platform=linux/amd64 rust:1.99.1-trixie@$DG AS runners"
+rel_case fail "release FROM 1.99.0 vs mise 1.99.1"        "release/build.Dockerfile" "FROM rust:1.99.0-trixie@$DG AS runners"
+rel_case fail "release FROM without a digest"             "release/build.Dockerfile" "FROM rust:1.99.1-trixie AS runners"
+rel_case fail "release FROM \${RUST_IMAGE} indirection"   "release/build.Dockerfile" "$(printf 'ARG RUST_IMAGE=rust:1.99.1-trixie@%s\nFROM ${RUST_IMAGE} AS runners' "$DG")"
+rel_case fail "release/build.Dockerfile with no rust FROM" "release/build.Dockerfile" "FROM debian:bookworm-slim@$DG AS runners"
+
 # cargo-component: the Dockerfile's `cargo install --version` must equal ci.yml's pinned version, and every
 # other cargo-component install in ci.yml (floating or otherwise) must equal it too.
 cc_case() { # want label  (CC_DF / CC_CI / CC_CI2 set by the caller)
@@ -77,5 +91,41 @@ ccs="$(sed -nE 's/^[[:space:]]*(-[[:space:]]+)?tool:[[:space:]]*(.*cargo-compone
 offenders="$(printf '%s\n' "$ccs" | grep -vFx "cargo-component@$dfv" | grep . | wc -l)"
 [ -n "$dfv" ] && [ "$offenders" -eq 0 ] && ok "this repository: every ci.yml cargo-component install is @$dfv, the Dockerfile's" \
   || bad "this repository: $offenders ci.yml cargo-component install(s) are not cargo-component@$dfv (the Dockerfile's version)"
+
+# release/versions.env (T5): the non-image pins of the release runner build. CARGO_COMPONENT_VERSION must equal the
+# Dockerfile's and every ci.yml install. The Rust image is NOT here: it is the literal FROM line of
+# release/build.Dockerfile (rel_case above), so versions.env carries no RUST_IMAGE.
+HEX64="$(printf 'a%.0s' $(seq 64))"
+venv() { # CARGO_COMPONENT_VERSION  -> writes $D/release/versions.env into the tree just built
+  mkdir -p "$D/release"
+  printf 'CARGO_COMPONENT_VERSION=%s\nWASI_SDK_VERSION=24.0\nWASI_SDK_SHA256_X86_64=%s\n' "$1" "$HEX64" > "$D/release/versions.env"
+}
+ve_case() { # want label cc
+  tree "FROM rust:1.99.1-bookworm@$DG AS builder"; venv "$3"; run
+  if [ "$1" = pass ]; then
+    [ "$RC" -eq 0 ] && ok "versions.env, $2: accepted" || bad "versions.env, $2: wanted exit 0, got $RC: $OUT"
+  else
+    if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q 'versions.env'; then ok "versions.env, $2: refused, names versions.env"
+    else bad "versions.env, $2: wanted non-zero naming versions.env; rc=$RC out: $OUT"; fi
+  fi
+}
+ve_case pass "no RUST_IMAGE, consistent with the Dockerfile and ci.yml" 0.21.1
+ve_case fail "cargo-component 0.21.0 vs ci.yml/Dockerfile 0.21.1" 0.21.0
+ve_case fail "floating cargo-component" ""
+
+# Real tree: release/build.Dockerfile's FROM carries mise.toml's Rust version with a digest; versions.env has the
+# matching cargo-component and no RUST_IMAGE.
+ve="$real/release/versions.env"; rd="$real/release/build.Dockerfile"
+mv_="$(sed -nE 's/^rust = \{ version = "([^"]+)".*/\1/p' "$real/mise.toml")"
+grep -qE "^FROM( --platform=[^ ]+)? rust:${mv_//./\\.}-[a-z]+@sha256:[0-9a-f]{64} AS runners" "$rd" \
+  && ok "this repository: release/build.Dockerfile FROM is rust:$mv_ with a digest" \
+  || bad "this repository: release/build.Dockerfile has no literal 'FROM rust:$mv_-<suite>@sha256:<digest> AS runners'"
+if [ -f "$ve" ]; then
+  grep -qE "^CARGO_COMPONENT_VERSION=${dfv//./\\.}$" "$ve" \
+    && ok "this repository: release/versions.env CARGO_COMPONENT_VERSION == $dfv" \
+    || bad "this repository: release/versions.env CARGO_COMPONENT_VERSION != the Dockerfile's $dfv"
+else
+  bad "this repository: release/versions.env does not exist (T5)"
+fi
 
 exit "$fail"

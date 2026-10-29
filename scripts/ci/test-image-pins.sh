@@ -53,6 +53,13 @@ docker_ fail "FROM untagged"                     "debian"           "FROM debian
 docker_ fail "FROM --platform, tag only"         "alpine:3.20"      "FROM --platform=linux/amd64 alpine:3.20 AS x"
 docker_ fail "bad second stage after good first" "debian:bookworm-slim" "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM debian:bookworm-slim AS runtime' "$DG")"
 docker_ fail "digest not 64 hex"                 "postgres:16"      "FROM postgres:16@sha256:abc123"
+# The frontend line (`# syntax=docker/dockerfile:...`) is an external image pull: it needs the digest too.
+docker_ fail "syntax= frontend without a digest"        "docker/dockerfile:1.7" "$(printf '# syntax=docker/dockerfile:1.7\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG")"
+docker_ pass "syntax= frontend with a digest"           ""                 "$(printf '# syntax=docker/dockerfile:1.7@%s\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG" "$DG")"
+docker_ pass "no syntax= line"                          ""                 "FROM rust:1.99.1-bookworm@$DG AS builder"
+# *.Dockerfile names (release/build.Dockerfile) are Dockerfiles too.
+mk; mkdir -p "$D/release"; printf 'FROM rust:1-trixie AS runners\n' > "$D/release/x.Dockerfile"; run "$D"; verdict fail "release/x.Dockerfile, floating FROM" "rust:1-trixie"
+mk; mkdir -p "$D/release"; printf 'FROM rust:1.99.1-trixie@%s AS runners\n' "$DG" > "$D/release/x.Dockerfile"; run "$D"; verdict pass "release/x.Dockerfile, pinned FROM" ""
 # compose
 compose_ pass "compose image tag+digest"         ""                 "image: postgres:16@$DG"
 compose_ pass "compose image quoted"             ""                 "image: \"postgres:16@$DG\""

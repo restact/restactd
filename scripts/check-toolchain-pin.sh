@@ -7,6 +7,8 @@
 # The cargo-component version the Dockerfile installs (`cargo install cargo-component --version X`)
 # must equal every `tool: cargo-component@X` install in .github/workflows/ci.yml; a floating
 # install there is drift too.
+# release/build.Dockerfile's literal Rust FROM must carry the same Rust version (and a digest); release/versions.env
+# must carry the same cargo-component version.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -47,6 +49,31 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; th
     cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
     [ "$cc_ci" = "$cc_df" ] || err "cargo-component in ci.yml '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
   done < <(sed -nE 's/^[[:space:]]*tool:[[:space:]]*(.*)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -E '^cargo-component(@|$)' || true)
+fi
+if [ "$fail" -eq 0 ] && [ -f release/build.Dockerfile ]; then
+  # release/build.Dockerfile (the release runner build): its Rust image is a literal
+  # `FROM [--platform=...] rust:<mise version>-<suite>@sha256:<digest> AS runners`.
+  rel_from="$(sed -nE 's/^FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*(rust:[^[:space:]]*).*$/\2/p' release/build.Dockerfile | head -1)"
+  case "$rel_from" in
+    rust:"$mise_v"-*@sha256:????????????????????????????????????????????????????????????????) ;;
+    *) err "release/build.Dockerfile has no literal 'FROM rust:$mise_v-<suite>@sha256:<digest> AS runners' (found '${rel_from:-none}')";;
+  esac
+fi
+if [ "$fail" -eq 0 ] && [ -f release/versions.env ]; then
+  # release/versions.env: its cargo-component equals the Dockerfile's, and release/build.Dockerfile's
+  # ARG defaults mirror it (a drifted default would build different bytes when invoked without build args).
+  ve() { sed -nE "s/^$1=(.*)\$/\1/p" release/versions.env | head -1; }
+  ve_cc="$(ve CARGO_COMPONENT_VERSION)"
+  [ -n "$ve_cc" ] || err "release/versions.env has no CARGO_COMPONENT_VERSION (a floating cargo-component is drift)"
+  if [ -n "$ve_cc" ] && [ -n "${cc_df:-}" ] && [ "$ve_cc" != "$cc_df" ]; then
+    err "release/versions.env CARGO_COMPONENT_VERSION '$ve_cc' != Dockerfile '$cc_df'"
+  fi
+  if [ -f release/build.Dockerfile ]; then
+    for k in CARGO_COMPONENT_VERSION WASI_SDK_VERSION WASI_SDK_SHA256_X86_64; do
+      d="$(sed -nE "s/^ARG $k=(.*)\$/\1/p" release/build.Dockerfile | head -1)"
+      [ "$d" = "$(ve $k)" ] || err "release/build.Dockerfile ARG $k default '$d' != release/versions.env '$(ve $k)'"
+    done
+  fi
 fi
 if [ "$fail" -ne 0 ]; then
   echo "check-toolchain-pin: bump mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder together." >&2
