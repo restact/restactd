@@ -19928,7 +19928,8 @@ async fn verb_object_query_over_a_damaged_object_index_errors_instead_of_returni
     let alice = tok("alice");
     std::fs::write(data.path().join("objects.json"), b"{ this is not json").unwrap();
     let (s, b) = post_as(&st, "/v1/qidx:q", &alice, b"{}").await;
-    assert!(!s.is_success(), "obj.query over a damaged index must fail, got {s}: {b}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "obj.query over a damaged index must be a 503, got {s}: {b}");
+    assert!(b.contains("\"restact_code\":\"unavailable\""), "problem code: {b}");
     assert!(!b.contains("\"objects\":[]"), "obj.query must not return an empty page: {b}");
 }
 

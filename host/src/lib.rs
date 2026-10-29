@@ -214,6 +214,9 @@ mod link_at_deploy_tests;
 /// A guest wasm stack overflow is a resource-limit problem, not `500 trap`.
 #[cfg(test)]
 mod stack_overflow_tests;
+/// A damaged object index under process isolation: the worker still opens.
+#[cfg(test)]
+mod worker_damaged_index_tests;
 /// restact#626: a stored verb that no longer links answers 500 `verb-unlinkable`.
 #[cfg(test)]
 mod verb_unlinkable_tests;

@@ -6609,6 +6609,26 @@ mod objcount_tests {
         assert_eq!(std::fs::read(tmp.path().join("objects.json")).unwrap(), garbage);
     }
 
+    /// I2: a stale per-process write hint must not skip an index add. Two handles on one
+    /// directory: h2's hint still holds P after h1 deleted it, so h2's re-creation of P has to
+    /// re-add it to `objects.json` from the fresh index it read under the lock.
+    #[test]
+    fn objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owned = |o: &str| BTreeMap::from([("$owner".to_string(), o.to_string())]);
+        let h1 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        h1.put_attrs("oc14/p", &owned("alice")).unwrap();
+        let h2 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap(); // its hint holds oc14/p
+        h1.delete_attrs("oc14/p").unwrap();
+        assert!(!h1.list_objects().unwrap().contains(&"oc14/p".to_string()), "control: deleted");
+        h2.put_attrs("oc14/p", &owned("alice")).unwrap();
+        let on_disk: BTreeSet<String> = serde_json::from_slice(&std::fs::read(tmp.path().join("objects.json")).unwrap()).unwrap();
+        assert!(on_disk.contains("oc14/p"), "objects.json must list the re-created path: {on_disk:?}");
+        let h3 = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
+        assert_eq!(h3.list_objects().unwrap(), vec!["oc14/p".to_string()], "a fresh handle lists it");
+        assert_eq!(h3.owner_object_count("alice").unwrap(), 1, "one stored row, one charge");
+    }
+
     // ---- S7: the Fs recount ----
 
     fn fs_with_rows(dir: &Path) -> FsStore {
