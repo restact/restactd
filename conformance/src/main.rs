@@ -103,6 +103,21 @@ impl Runner {
         self.records.push(Record { id, draft, outcome });
     }
 
+    /// Record `id` as not run because feature `tok` is not advertised: a SKIP, or a FAIL when the
+    /// harness requires the feature (the same rule `run` applies to `Level::Optional`). For a check
+    /// that needs more than one token, whose run site names only one.
+    fn absent(&mut self, id: &'static str, draft: &'static str, tok: &str) {
+        if !Self::selected(id) {
+            return;
+        }
+        let outcome = if require_features().iter().any(|t| t == tok) {
+            Outcome::Fail(format!("feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"))
+        } else {
+            Outcome::Skip(format!("feature '{tok}' not advertised"))
+        };
+        self.records.push(Record { id, draft, outcome });
+    }
+
     fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         if !Self::selected(id) {
             return;
@@ -216,45 +231,89 @@ fn dp_props(c: &Client, route_q: &str, props_json: &str) -> Result<(), String> {
 /// A JS action that publishes whatever its JSON input names: `{"t": topic, "n": name, "d": data}`.
 const EVT_PUBLISHER_SRC: &[u8] = br#"function invoke(i){ var a = JSON.parse(i); publish(a.t, a.n, a.d); return "ok"; }"#;
 
-/// Deploy the publisher verb `<ns>:pub` and create the topic object `<ns>/t`. Returns the topic.
-fn evt_setup(c: &Client, ns: &str) -> Result<String, String> {
-    dp_deploy(c, &format!("{ns}:pub"), EVT_PUBLISHER_SRC)?;
-    let topic = format!("{ns}/t");
+/// A verb to publish through, and a topic of its own. The topic is new on every run, so frames a
+/// server retained from an earlier run against the same host cannot satisfy this run's checks.
+struct Evt {
+    topic: String,
+    /// The path to invoke the bound publisher on (a concrete object id).
+    route: String,
+    /// The route the server must name as the publisher: the definition pattern, never `route`.
+    pattern: String,
+}
+
+/// Deploy a JS action under `route_q` (URL-encoded). A redeploy by the same owner is fine too.
+fn evt_deploy(c: &Client, route_q: &str, src: &[u8]) -> Result<(), String> {
+    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript&wall_ms=30000");
+    let resp = c.send("POST", &path, &[("content-type", "text/javascript")], Some(src))?;
+    if matches!(resp.status, 200 | 201) {
+        Ok(())
+    } else {
+        Err(format!("deploy of {route_q} answered {}; body={}", resp.status, truncate(&resp.body)))
+    }
+}
+
+/// Create the topic object `<ns>/t<run>`.
+fn evt_topic(c: &Client, ns: &str) -> Result<String, String> {
+    let topic = format!("{ns}/t{}", run_uid());
     status(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"v"}"#))?, 204)?;
     Ok(topic)
 }
 
-/// Invoke `route` (a publisher verb path such as `/v1/ns:pub`) to publish `name`/`data` on `topic`.
+/// Deploy the publisher at the pattern `<ns>/{id}:pub` and create a fresh topic.
+fn evt_setup(c: &Client, ns: &str) -> Result<Evt, String> {
+    evt_deploy(c, &format!("{ns}/%7Bid%7D:pub"), EVT_PUBLISHER_SRC)?;
+    Ok(Evt { topic: evt_topic(c, ns)?, route: format!("/v1/{ns}/1:pub"), pattern: format!("{ns}/{{id}}:pub") })
+}
+
 fn evt_publish_via(c: &Client, route: &str, topic: &str, name: &str, data: &str) -> Result<Resp, String> {
     let body = serde_json::json!({ "t": topic, "n": name, "d": data }).to_string();
     c.send("POST", route, &[("content-type", "application/json")], Some(body.as_bytes()))
 }
 
-fn evt_publish(c: &Client, ns: &str, topic: &str, name: &str, data: &str) -> Result<Resp, String> {
-    evt_publish_via(c, &format!("/v1/{ns}:pub"), topic, name, data)
+fn evt_publish(c: &Client, e: &Evt, name: &str, data: &str) -> Result<Resp, String> {
+    evt_publish_via(c, &e.route, &e.topic, name, data)
 }
 
-/// Read `topic`'s event stream while `act` runs. The stream opens first, then `act` runs, so a
-/// server that starts at the live tail is observed as well as one that replays retained events.
-/// Reading stops when `stop` says the frames are enough, or after eight seconds.
+/// A publish the server must refuse: `status` and the `invalid-input` or `forbidden` code.
+fn evt_refused(resp: &Resp, want: u16, code: &str) -> Result<(), String> {
+    status(resp, want)?;
+    contains(&resp.body, code)
+}
+
+/// Read `topic`'s event stream while `act` runs. `act` starts once the server has answered the
+/// subscribe, so a server that starts at the live tail is observed as well as one that replays
+/// retained events. Reading stops when `stop` says the frames are enough or after sixty seconds
+/// (a passing check ends early through `stop`). When `act` fails, its error is returned at once.
 fn evt_stream(
     c: &Client,
     topic: &str,
     headers: &[(&str, &str)],
-    stop: impl Fn(&[client::SseFrame]) -> bool + Send,
+    stop: impl Fn(&[client::SseFrame]) -> bool + Send + 'static,
     act: impl FnOnce() -> Result<(), String>,
 ) -> Result<Vec<client::SseFrame>, String> {
-    std::thread::scope(|s| {
-        let reader = s.spawn(|| c.sse_frames(&format!("/v1/{topic}"), headers, Duration::from_secs(8), stop));
-        std::thread::sleep(Duration::from_millis(500));
-        let acted = act();
-        let frames = reader.join().map_err(|_| "the stream reader panicked".to_string())??;
-        acted?;
-        Ok(frames)
-    })
+    use std::sync::mpsc;
+    let (open_tx, open_rx) = mpsc::channel::<()>();
+    let (res_tx, res_rx) = mpsc::channel();
+    let reader = c.fresh();
+    let path = format!("/v1/{topic}");
+    let hdrs: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    std::thread::spawn(move || {
+        let h: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let r = reader.sse_frames(&path, &h, Duration::from_secs(60), move || { let _ = open_tx.send(()); }, stop);
+        let _ = res_tx.send(r);
+    });
+    if open_rx.recv_timeout(Duration::from_secs(30)).is_err() {
+        return Err(match res_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Err(e)) => e,
+            _ => "the event stream did not open within 30s".to_string(),
+        });
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    act()?;
+    res_rx.recv_timeout(Duration::from_secs(65)).map_err(|_| "the stream reader did not finish".to_string())?
 }
 
-/// The frame's `data` as a JSON object, and the `$publisher` member inside it.
+/// The `$publisher` member of a frame's data, which must be a JSON object holding one.
 fn evt_publisher(f: &client::SseFrame) -> Result<serde_json::Value, String> {
     let v: serde_json::Value = serde_json::from_str(&f.data).map_err(|e| format!("frame '{}' data is not JSON ({e}): {}", f.event, truncate(&f.data)))?;
     let obj = v.as_object().ok_or_else(|| format!("frame '{}' data is not a JSON object: {}", f.event, truncate(&f.data)))?;
@@ -268,307 +327,392 @@ fn evt_has(frames: &[client::SseFrame], event: &str) -> bool {
     frames.iter().any(|f| f.event == event)
 }
 
+/// A frame named `event` whose data carries `mark`.
+fn evt_has_marked(frames: &[client::SseFrame], event: &str, mark: &str) -> bool {
+    frames.iter().any(|f| f.event == event && f.data.contains(mark))
+}
+
+fn pub_kind(p: &serde_json::Value) -> &str {
+    p.get("kind").and_then(|k| k.as_str()).unwrap_or_default()
+}
+
 const EVT_RESERVED: [&str; 4] = ["onCreate", "onChange", "onDelete", "gap"];
 
-fn event_integrity_checks(r: &mut Runner) {
+/// `true` when the server advertises `tok`; otherwise record the check as skipped (or failed, when
+/// the harness requires the feature) and return `false`.
+fn gate(r: &mut Runner, id: &'static str, draft: &'static str, tok: &'static str) -> bool {
+    if r.features.contains(tok) {
+        return true;
+    }
+    r.absent(id, draft, tok);
+    false
+}
+
+/// `gate` plus the JS tier the probe verbs are written in.
+fn js_gate(r: &mut Runner, has_js: bool, id: &'static str, draft: &'static str, tok: &'static str) -> bool {
+    if !gate(r, id, draft, tok) {
+        return false;
+    }
+    if !has_js {
+        r.skip(id, draft, "needs a JavaScript source tier to author the probe verb");
+    }
+    has_js
+}
+
+/// Publish a burst on a fresh topic, then resume from the first event's id: the frames a lagging
+/// subscriber gets. The first element is the `gap` frame, when the server sent one.
+fn evt_gap_probe(c: &Client) -> Result<Option<client::SseFrame>, String> {
+    evt_deploy(
+        c,
+        "confevtg:burst",
+        br#"function invoke(i){ var a = JSON.parse(i); for (var k = 0; k < a.n; k++) { publish(a.t, "burst", "{}"); } return "ok"; }"#,
+    )?;
+    let e = evt_setup(c, "confevtg")?;
+    let first = evt_stream(c, &e.topic, &[], |fs| evt_has(fs, "first"), || status(&evt_publish(c, &e, "first", "{}")?, 200))?;
+    let id = first
+        .iter()
+        .find(|f| f.event == "first")
+        .and_then(|f| f.id.clone())
+        .ok_or("the 'first' frame carries no id, so a resume cursor cannot be formed")?;
+    let burst = serde_json::json!({ "t": e.topic, "n": 600 }).to_string();
+    status(&c.send("POST", "/v1/confevtg:burst", &[("content-type", "application/json")], Some(burst.as_bytes()))?, 200)?;
+    let frames = c.sse_frames(&format!("/v1/{}", e.topic), &[("last-event-id", id.as_str())], Duration::from_secs(10), || {}, |fs| evt_has(fs, "gap"))?;
+    Ok(frames.into_iter().find(|f| f.event == "gap"))
+}
+
+/// Any value in `v` stored under `$publisher` (looking inside JSON text held in a string too).
+fn find_publisher(v: &serde_json::Value) -> Option<serde_json::Value> {
+    match v {
+        serde_json::Value::Object(m) => {
+            if let Some(p) = m.get("$publisher").filter(|p| p.is_object()) {
+                return Some(p.clone());
+            }
+            m.values().find_map(find_publisher)
+        }
+        serde_json::Value::Array(a) => a.iter().find_map(find_publisher),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok().filter(|j| j.is_object() || j.is_array()).and_then(|j| find_publisher(&j)),
+        _ => None,
+    }
+}
+
+fn event_integrity_checks(r: &mut Runner, has_js: bool) {
+    const NAMES: &str = "§Publishing events (Names the server keeps)";
+    const PAYLOADS: &str = "§Publishing events (Names and payloads)";
+    const PUBLISHER: &str = "§Publishing events (The publisher)";
+    const SSE: &str = "§Delivering events to clients (SSE)";
+    const SUBS: &str = "§Verb subscriptions";
+
     // Draft §Publishing events, "Names the server keeps": a verb's publish of onCreate, onChange,
     // onDelete or gap is refused 403 forbidden, so on every topic such an event came from the
     // server. Case-sensitive: OnChange and onEnter are ordinary names. The stream proves the
     // refused events were not delivered and, through the two accepted names, that it is live.
-    r.run("OPT/EVENT-RESERVED-NAMES", "§Publishing events (Names the server keeps)", Level::Optional("event-subscriptions"), |c| {
-        let topic = evt_setup(c, "confevtr")?;
-        let mark = format!("forged-{}", run_uid());
-        let data = format!(r#"{{"m":"{mark}"}}"#);
-        let frames = evt_stream(
-            c,
-            &topic,
-            &[],
-            |fs| evt_has(fs, "OnChange") && evt_has(fs, "onEnter"),
-            || {
-                for name in EVT_RESERVED {
-                    let resp = evt_publish(c, "confevtr", &topic, name, &data)?;
-                    status(&resp, 403).map_err(|e| format!("publishing reserved name '{name}': {e}"))?;
-                    contains(&resp.body, "forbidden")?;
-                }
-                for name in ["OnChange", "onEnter"] {
-                    let resp = evt_publish(c, "confevtr", &topic, name, &data)?;
-                    status(&resp, 200).map_err(|e| format!("publishing ordinary name '{name}': {e}"))?;
-                }
-                Ok(())
-            },
-        )?;
-        if !(evt_has(&frames, "OnChange") && evt_has(&frames, "onEnter")) {
-            return Err("the accepted control events never arrived on the stream, so the stream proves nothing".into());
-        }
-        if let Some(f) = frames.iter().find(|f| EVT_RESERVED.contains(&f.event.as_str()) && f.data.contains(&mark)) {
-            return Err(format!("a verb's forged '{}' event reached the stream: {}", f.event, truncate(&f.data)));
-        }
-        Ok(())
-    });
+    if js_gate(r, has_js, "OPT/EVENT-RESERVED-NAMES", NAMES, "event-subscriptions") {
+        r.run("OPT/EVENT-RESERVED-NAMES", NAMES, Level::Optional("event-subscriptions"), |c| {
+            let e = evt_setup(c, "confevtr")?;
+            let mark = format!("forged-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let m = mark.clone();
+            let frames = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                move |fs| evt_has_marked(fs, "OnChange", &m) && evt_has_marked(fs, "onEnter", &m),
+                || {
+                    for name in EVT_RESERVED {
+                        let resp = evt_publish(c, &e, name, &data)?;
+                        evt_refused(&resp, 403, "forbidden").map_err(|x| format!("publishing reserved name '{name}': {x}"))?;
+                    }
+                    for name in ["OnChange", "onEnter"] {
+                        let resp = evt_publish(c, &e, name, &data)?;
+                        status(&resp, 200).map_err(|x| format!("publishing ordinary name '{name}': {x}"))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if !(evt_has_marked(&frames, "OnChange", &mark) && evt_has_marked(&frames, "onEnter", &mark)) {
+                return Err("the accepted control events never arrived on the stream, so the stream proves nothing".into());
+            }
+            if let Some(f) = frames.iter().find(|f| EVT_RESERVED.contains(&f.event.as_str()) && f.data.contains(&mark)) {
+                return Err(format!("a verb's forged '{}' event reached the stream: {}", f.event, truncate(&f.data)));
+            }
+            Ok(())
+        });
+    }
 
     // Draft §Publishing events, "Names and payloads": a name is non-empty and has no control
     // character; a publish that breaks it fails invalid-input (422 through a verb) and the event
     // is neither retained nor delivered.
-    r.run("OPT/EVENT-NAME-RULE", "§Publishing events (Names and payloads)", Level::Optional("event-subscriptions"), |c| {
-        let topic = evt_setup(c, "confevtn")?;
-        let mark = format!("badname-{}", run_uid());
-        let data = format!(r#"{{"m":"{mark}"}}"#);
-        let bad = ["", "a\nb", "a\rb", "a\u{0}b", "a\u{1f}b", "a\u{7f}b"];
-        let frames = evt_stream(
-            c,
-            &topic,
-            &[],
-            |fs| evt_has(fs, "ping"),
-            || {
-                for name in bad {
-                    let resp = evt_publish(c, "confevtn", &topic, name, &data)?;
-                    status(&resp, 422).map_err(|e| format!("publishing name {name:?}: {e}"))?;
-                }
-                status(&evt_publish(c, "confevtn", &topic, "ping", &data)?, 200)
-            },
-        )?;
-        if !evt_has(&frames, "ping") {
-            return Err("the accepted control event 'ping' never arrived on the stream, so the stream proves nothing".into());
-        }
-        if let Some(f) = frames.iter().find(|f| f.event != "ping" && f.data.contains(&mark)) {
-            return Err(format!("an event with an invalid name was delivered as '{:?}': {}", f.event, truncate(&f.data)));
-        }
-        Ok(())
-    });
+    if js_gate(r, has_js, "OPT/EVENT-NAME-RULE", PAYLOADS, "event-subscriptions") {
+        r.run("OPT/EVENT-NAME-RULE", PAYLOADS, Level::Optional("event-subscriptions"), |c| {
+            let e = evt_setup(c, "confevtn")?;
+            let mark = format!("badname-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let bad = ["", "a\nb", "a\rb", "a\u{0}b", "a\u{1f}b", "a\u{7f}b"];
+            let m = mark.clone();
+            let frames = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                move |fs| evt_has_marked(fs, "ping", &m),
+                || {
+                    for name in bad {
+                        let resp = evt_publish(c, &e, name, &data)?;
+                        evt_refused(&resp, 422, "invalid-input").map_err(|x| format!("publishing name {name:?}: {x}"))?;
+                    }
+                    status(&evt_publish(c, &e, "ping", &data)?, 200)
+                },
+            )?;
+            if !evt_has_marked(&frames, "ping", &mark) {
+                return Err("the accepted control event 'ping' never arrived on the stream, so the stream proves nothing".into());
+            }
+            if let Some(f) = frames.iter().find(|f| f.event != "ping" && f.data.contains(&mark)) {
+                return Err(format!("an event with an invalid name was delivered as {:?}: {}", f.event, truncate(&f.data)));
+            }
+            Ok(())
+        });
+    }
 
     // Draft §Publishing events, "Names and payloads": data is empty or one JSON object, with no
     // top-level member whose name begins with `$` (the escaped spelling included); the server
     // otherwise leaves the payload as written (member order, big integers, nested `$` names).
-    r.run("OPT/EVENT-PAYLOAD-OBJECT", "§Publishing events (Names and payloads)", Level::Optional("event-subscriptions"), |c| {
-        let topic = evt_setup(c, "confevtd")?;
-        let mark = format!("badpayload-{}", run_uid());
-        let refused: Vec<String> = vec![
-            format!(r#"["{mark}"]"#),
-            format!(r#""{mark}""#),
-            "1".into(),
-            "null".into(),
-            mark.clone(),
-            format!("{{}} {mark}"),
-            format!(r#"{{"$publisher":"{mark}"}}"#),
-            format!(r#"{{"$x":"{mark}"}}"#),
-            format!(r#"{{"$publisher":"{mark}"}}"#),
-        ];
-        let accepted: [(&str, &str); 4] = [
-            ("okempty", ""),
-            ("okobj", "{}"),
-            ("okdeep", r#"{"a":{"$publisher":"inner"}}"#),
-            ("okbytes", r#"{"z":1,"n":12345678901234567890,"a":2}"#),
-        ];
-        let frames = evt_stream(
-            c,
-            &topic,
-            &[],
-            |fs| accepted.iter().all(|(n, _)| evt_has(fs, n)),
-            || {
-                for data in &refused {
-                    let resp = evt_publish(c, "confevtd", &topic, "ping", data)?;
-                    status(&resp, 422).map_err(|e| format!("publishing data {data:?}: {e}"))?;
+    if js_gate(r, has_js, "OPT/EVENT-PAYLOAD-OBJECT", PAYLOADS, "event-subscriptions") {
+        r.run("OPT/EVENT-PAYLOAD-OBJECT", PAYLOADS, Level::Optional("event-subscriptions"), |c| {
+            let e = evt_setup(c, "confevtd")?;
+            let mark = format!("badpayload-{}", run_uid());
+            let refused: Vec<String> = vec![
+                format!(r#"["{mark}"]"#),
+                format!(r#""{mark}""#),
+                "1".into(),
+                "null".into(),
+                mark.clone(),
+                format!("{{}} {mark}"),
+                format!(r#"{{"$publisher":"{mark}"}}"#),
+                format!(r#"{{"$x":"{mark}"}}"#),
+                // The member name spelled with a JSON escape (backslash, u, 0024): the server
+                // decodes it before it checks the name.
+                format!("{{\"{}u0024publisher\":\"{mark}\"}}", '\\'),
+            ];
+            let accepted: [(&'static str, &str); 4] = [
+                ("okempty", ""),
+                ("okobj", "{}"),
+                ("okdeep", r#"{"a":{"$publisher":"inner"}}"#),
+                ("okbytes", r#"{"z":1,"n":12345678901234567890,"a":2}"#),
+            ];
+            let frames = evt_stream(
+                c,
+                &e.topic,
+                &[],
+                move |fs| ["okempty", "okobj", "okdeep", "okbytes"].iter().all(|n| evt_has(fs, n)),
+                || {
+                    for data in &refused {
+                        let resp = evt_publish(c, &e, "ping", data)?;
+                        evt_refused(&resp, 422, "invalid-input").map_err(|x| format!("publishing data {data:?}: {x}"))?;
+                    }
+                    for (name, data) in accepted {
+                        let resp = evt_publish(c, &e, name, data)?;
+                        status(&resp, 200).map_err(|x| format!("publishing acceptable data {data:?}: {x}"))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for (name, _) in accepted {
+                if !evt_has(&frames, name) {
+                    return Err(format!("the accepted event '{name}' never arrived on the stream, so the stream proves nothing"));
                 }
-                for (name, data) in accepted {
-                    let resp = evt_publish(c, "confevtd", &topic, name, data)?;
-                    status(&resp, 200).map_err(|e| format!("publishing acceptable data {data:?}: {e}"))?;
-                }
-                Ok(())
-            },
-        )?;
-        for (name, _) in accepted {
-            if !evt_has(&frames, name) {
-                return Err(format!("the accepted event '{name}' never arrived on the stream, so the stream proves nothing"));
             }
-        }
-        if let Some(f) = frames.iter().find(|f| f.data.contains(&mark)) {
-            return Err(format!("an event with a refused payload was delivered as '{}': {}", f.event, truncate(&f.data)));
-        }
-        let frame = |n: &str| frames.iter().find(|f| f.event == n).ok_or_else(|| format!("no '{n}' frame"));
-        let deep = frame("okdeep")?;
-        evt_publisher(deep)?;
-        contains(&deep.data, r#""a":{"$publisher":"inner"}"#)?;
-        if deep.data.matches("\"$publisher\"").count() != 2 {
-            return Err(format!("expected the server's stamp plus the publisher's nested member, got: {}", truncate(&deep.data)));
-        }
-        let bytes = frame("okbytes")?;
-        evt_publisher(bytes)?;
-        contains(&bytes.data, r#""z":1,"n":12345678901234567890,"a":2"#)?;
-        for n in ["okempty", "okobj"] {
-            evt_publisher(frame(n)?)?;
-        }
-        Ok(())
-    });
+            // Every refused publish was named `ping`, and no accepted one was.
+            if let Some(f) = frames.iter().find(|f| f.event == "ping" || f.data.contains(&mark)) {
+                return Err(format!("an event with a refused payload was delivered as '{}': {}", f.event, truncate(&f.data)));
+            }
+            let frame = |n: &str| frames.iter().find(|f| f.event == n).ok_or_else(|| format!("no '{n}' frame"));
+            let deep = frame("okdeep")?;
+            evt_publisher(deep)?;
+            contains(&deep.data, r#""a":{"$publisher":"inner"}"#)?;
+            if deep.data.matches("\"$publisher\"").count() != 2 {
+                return Err(format!("expected the server's stamp plus the publisher's nested member, got: {}", truncate(&deep.data)));
+            }
+            let bytes = frame("okbytes")?;
+            evt_publisher(bytes)?;
+            contains(&bytes.data, r#""z":1,"n":12345678901234567890,"a":2"#)?;
+            for n in ["okempty", "okobj"] {
+                evt_publisher(frame(n)?)?;
+            }
+            Ok(())
+        });
+    }
 
     // Draft §Publishing events ("The publisher") and §Delivering events to clients: every event
-    // on the stream is an object with a server-set `$publisher`: kind host for an
-    // auto-published lifecycle event, kind verb with the verb's route for a verb's publish.
-    r.run("OPT/EVENT-PUBLISHER-SSE", "§Delivering events to clients (SSE)", Level::Optional("event-subscriptions"), |c| {
-        let topic = evt_setup(c, "confevtp")?;
-        let frames = evt_stream(
-            c,
-            &topic,
-            &[],
-            |fs| evt_has(fs, "onChange") && evt_has(fs, "ping"),
-            || {
-                status(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"w"}"#))?, 204)?;
-                status(&evt_publish(c, "confevtp", &topic, "ping", r#"{"k":1}"#)?, 200)
-            },
-        )?;
-        for want in ["onChange", "ping"] {
-            if !evt_has(&frames, want) {
-                return Err(format!("no '{want}' frame arrived on the stream"));
-            }
-        }
-        for f in &frames {
-            let p = evt_publisher(f)?;
-            let kind = p.get("kind").and_then(|k| k.as_str()).unwrap_or_default();
-            match f.event.as_str() {
-                "onCreate" | "onChange" | "onDelete" | "gap" => {
-                    if kind != "host" {
-                        return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
-                    }
-                }
-                "ping" => {
-                    let want = serde_json::json!({"kind": "verb", "verb": "confevtp:pub"});
-                    if p.get("kind") != want.get("kind") || p.get("verb") != want.get("verb") {
-                        return Err(format!("a verb's event must carry {want}, got {p}"));
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    });
-
-    // Draft §Publishing events ("The publisher"): the route travels as an escaped JSON string,
-    // never pasted into the payload. A route whose object path holds `"` and `\` would break
-    // out of the string or add a second `kind` if it were pasted.
-    if r.features.contains("event-subscriptions") {
-        r.run_cond("OPT/EVENT-PUBLISHER-ESCAPE", "§Publishing events (The publisher)", |c| {
-            let topic = evt_setup(c, "confevte")?;
-            let pat = "q\"x\\y/{id}:pub";
-            let dep = c.send(
-                "POST",
-                "/v1/modules?verb=q%22x%5Cy/%7Bid%7D:pub&kind=action&lang=text/javascript&wall_ms=30000",
-                &[("content-type", "text/javascript")],
-                Some(EVT_PUBLISHER_SRC),
-            )?;
-            if dep.status != 201 {
-                return Ok(Some(format!("the server does not accept a quote or backslash in an object path (deploy answered {})", dep.status)));
-            }
+    // on the stream is an object with a server-set `$publisher`; an auto-published lifecycle event
+    // carries kind host. Needs no scripting tier: a data-plane write publishes the event. A server
+    // auto-publishes only when it supports targeted invalidation, so that token gates it too.
+    if gate(r, "OPT/EVENT-PUBLISHER-SSE", SSE, "event-subscriptions") && gate(r, "OPT/EVENT-PUBLISHER-SSE", SSE, "targeted-invalidation") {
+        r.run("OPT/EVENT-PUBLISHER-SSE", SSE, Level::Optional("event-subscriptions"), |c| {
+            let topic = evt_topic(c, "confevth")?;
             let frames = evt_stream(
                 c,
                 &topic,
                 &[],
-                |fs| evt_has(fs, "ping"),
-                || status(&evt_publish_via(c, "/v1/q%22x%5Cy/1:pub", &topic, "ping", "{}")?, 200),
+                |fs| evt_has(fs, "onChange"),
+                || status(&c.send("PUT", &format!("/v1/{topic}"), &[("content-type", "application/json")], Some(br#"{"k":"w"}"#))?, 204),
             )?;
-            let f = frames.iter().find(|f| f.event == "ping").ok_or("no 'ping' frame arrived on the stream")?;
+            if !evt_has(&frames, "onChange") {
+                return Err("no 'onChange' frame arrived for a data-plane write".into());
+            }
+            for f in &frames {
+                let p = evt_publisher(f)?;
+                if EVT_RESERVED.contains(&f.event.as_str()) && pub_kind(&p) != "host" {
+                    return Err(format!("'{}' is the server's event and must carry kind host, got {p}", f.event));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    // The verb half: a verb's event carries kind verb and the route of the verb DEFINITION (its
+    // `{id}` pattern), never the concrete path it was invoked on.
+    if js_gate(r, has_js, "OPT/EVENT-PUBLISHER-VERB-SSE", SSE, "event-subscriptions") {
+        r.run("OPT/EVENT-PUBLISHER-VERB-SSE", SSE, Level::Optional("event-subscriptions"), |c| {
+            let e = evt_setup(c, "confevtp")?;
+            let mark = format!("verbpub-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let m = mark.clone();
+            let frames = evt_stream(c, &e.topic, &[], move |fs| evt_has_marked(fs, "ping", &m), || status(&evt_publish(c, &e, "ping", &data)?, 200))?;
+            for f in &frames {
+                evt_publisher(f)?;
+            }
+            let f = frames.iter().find(|f| f.event == "ping" && f.data.contains(&mark)).ok_or("no 'ping' frame arrived on the stream")?;
             let p = evt_publisher(f)?;
-            if p.get("kind").and_then(|k| k.as_str()) != Some("verb") || p.get("verb").and_then(|k| k.as_str()) != Some(pat) {
+            if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
+                return Err(format!("a verb's event must carry kind verb and the pattern {:?} (not the concrete route), got {p}", e.pattern));
+            }
+            Ok(())
+        });
+    }
+
+    // Draft §Publishing events ("The publisher"): the route travels as an escaped JSON string,
+    // never pasted into the payload. A route whose object path holds `"` and `\` would break
+    // out of the string or add a second `kind` if it were pasted.
+    if js_gate(r, has_js, "OPT/EVENT-PUBLISHER-ESCAPE", PUBLISHER, "event-subscriptions") {
+        r.run_cond("OPT/EVENT-PUBLISHER-ESCAPE", PUBLISHER, |c| {
+            let topic = evt_topic(c, "confevte")?;
+            let pat = "q\"x\\y/{id}:pub";
+            let route_q = "q%22x%5Cy/%7Bid%7D:pub";
+            let dep = c.send(
+                "POST",
+                &format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript&wall_ms=30000"),
+                &[("content-type", "text/javascript")],
+                Some(EVT_PUBLISHER_SRC),
+            )?;
+            if !matches!(dep.status, 200 | 201) {
+                return Ok(Some(format!("the server does not accept a quote or backslash in an object path (deploy answered {})", dep.status)));
+            }
+            let mark = format!("escape-{}", run_uid());
+            let data = format!(r#"{{"m":"{mark}"}}"#);
+            let m = mark.clone();
+            let out = evt_stream(
+                c,
+                &topic,
+                &[],
+                move |fs| evt_has_marked(fs, "ping", &m),
+                || status(&evt_publish_via(c, "/v1/q%22x%5Cy/1:pub", &topic, "ping", &data)?, 200),
+            );
+            // Remove the verb whatever the outcome.
+            let _ = c.send("DELETE", &format!("/v1/{route_q}/code"), &[], None);
+            let frames = out?;
+            let f = frames.iter().find(|f| f.event == "ping" && f.data.contains(&mark)).ok_or("no 'ping' frame arrived on the stream")?;
+            let p = evt_publisher(f)?;
+            if pub_kind(&p) != "verb" || p.get("verb").and_then(|k| k.as_str()) != Some(pat) {
                 return Err(format!("expected kind verb with the pattern {pat:?} as one string, got {p}"));
             }
             Ok(None)
         });
-    } else {
-        r.skip("OPT/EVENT-PUBLISHER-ESCAPE", "§Publishing events (The publisher)", "feature 'event-subscriptions' not advertised");
     }
 
-    // Draft §Delivering events to clients: a server SHOULD signal a gap to a lagging subscriber,
-    // as an event named `gap` whose payload is an object carrying `$publisher` kind host. A
-    // server whose retention holds the whole burst never lags, so it skips here.
-    if r.features.contains("event-subscriptions") {
-        r.run_cond("OPT/EVENT-GAP-FRAME", "§Delivering events to clients (SSE)", |c| {
-            let topic = evt_setup(c, "confevtg")?;
-            c.send(
-                "POST",
-                "/v1/modules?verb=confevtg:burst&kind=action&lang=text/javascript&wall_ms=30000",
-                &[("content-type", "text/javascript")],
-                Some(br#"function invoke(i){ var a = JSON.parse(i); for (var k = 0; k < a.n; k++) { publish(a.t, "burst", "{}"); } return "ok"; }"#),
-            )
-            .and_then(|d| status(&d, 201))?;
-            // The id of the first event, as the server names it.
-            let first = evt_stream(c, &topic, &[], |fs| evt_has(fs, "first"), || status(&evt_publish(c, "confevtg", &topic, "first", "{}")?, 200))?;
-            let id = first
-                .iter()
-                .find(|f| f.event == "first")
-                .and_then(|f| f.id.clone())
-                .ok_or("the 'first' frame carries no id, so a resume cursor cannot be formed")?;
-            let burst = serde_json::json!({ "t": topic, "n": 600 }).to_string();
-            status(&c.send("POST", "/v1/confevtg:burst", &[("content-type", "application/json")], Some(burst.as_bytes()))?, 200)?;
-            let frames = c.sse_frames(&format!("/v1/{topic}"), &[("last-event-id", id.as_str())], Duration::from_secs(5), |fs| evt_has(fs, "gap"))?;
-            let Some(gap) = frames.iter().find(|f| f.event == "gap") else {
-                return Ok(Some("the server signalled no gap after 600 events behind a resume cursor (a SHOULD)".into()));
+    // Draft §Delivering events to clients: a server SHOULD signal a gap to a lagging subscriber.
+    // Missing it is a warning; the frame's shape, when one arrives, is checked separately.
+    if js_gate(r, has_js, "OPT/EVENT-GAP-SIGNAL", SSE, "event-subscriptions") {
+        r.run("OPT/EVENT-GAP-SIGNAL", SSE, Level::Should, |c| match evt_gap_probe(c)? {
+            Some(_) => Ok(()),
+            None => Err("no gap after 600 events behind a resume cursor (retention may hold them all)".into()),
+        });
+    }
+    // A `gap` event's payload is an object carrying `$publisher` kind host, and `missed`, if
+    // present, is a number of events.
+    if js_gate(r, has_js, "OPT/EVENT-GAP-FRAME", SSE, "event-subscriptions") {
+        r.run("OPT/EVENT-GAP-FRAME", SSE, Level::Optional("event-subscriptions"), |c| {
+            let Some(gap) = evt_gap_probe(c)? else {
+                return Err(format!("{UNAVAILABLE}the server sent no gap frame to inspect"));
             };
-            let p = evt_publisher(gap)?;
-            if p.get("kind").and_then(|k| k.as_str()) != Some("host") {
+            let p = evt_publisher(&gap)?;
+            if pub_kind(&p) != "host" {
                 return Err(format!("the gap frame must carry kind host, got {p}"));
             }
             let v: serde_json::Value = serde_json::from_str(&gap.data).map_err(|e| e.to_string())?;
-            if let Some(m) = v.get("missed") {
-                if !m.is_u64() {
-                    return Err(format!("'missed' is a number of events, got {m}"));
-                }
+            match v.get("missed") {
+                Some(m) if !m.is_u64() => Err(format!("'missed' is a number of events, got {m}")),
+                _ => Ok(()),
             }
-            Ok(None)
         });
-    } else {
-        r.skip("OPT/EVENT-GAP-FRAME", "§Delivering events to clients (SSE)", "feature 'event-subscriptions' not advertised");
     }
 
     // Draft §Verb subscriptions: the input a server passes to the target includes the event's
-    // payload with its `$publisher` member. The target records its raw input so the check reads it.
-    r.run("REG/SUBSCRIPTION-PUBLISHER", "§Verb subscriptions", Level::Optional("verb-subscriptions"), |c| {
-        let topic = evt_setup(c, "confsubp")?;
-        let hj = [("content-type", "application/json")];
-        dp_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
-        status(&c.send("POST", "/v1/subscriptions", &hj, Some(format!(r#"{{"topic":"{topic}","target":"confsubp:rec"}}"#).as_bytes()))?, 201)?;
-        // Poll the target's recorded input until it names `event`. A server may space deliveries
-        // (the reference host's default is one second), so `again`, when given, republishes the
-        // event about once a second until it lands.
-        let wait_for = |event: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
-            for n in 0..300 {
-                if let Some(f) = again {
-                    if n % 10 == 0 {
-                        f()?;
-                    }
-                }
-                let g = c.send("GET", "/v1/confsubp", &[], None)?;
-                if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&g.body) {
-                    if let Some(input) = obj.get("input").and_then(|s| s.as_str()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()) {
-                        if input.get("event").and_then(|e| e.as_str()) == Some(event) {
-                            return Ok(input);
+    // payload with its `$publisher` member. The target records its raw input, which the check
+    // reads without assuming the input's shape: any value under `$publisher` counts, and the
+    // delivery is picked by a mark it carries.
+    if gate(r, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "event-subscriptions") && js_gate(r, has_js, "REG/SUBSCRIPTION-PUBLISHER", SUBS, "verb-subscriptions") {
+        let lifecycle = r.features.contains("targeted-invalidation");
+        r.run("REG/SUBSCRIPTION-PUBLISHER", SUBS, Level::Optional("verb-subscriptions"), move |c| {
+            let e = evt_setup(c, "confsubp")?;
+            let hj = [("content-type", "application/json")];
+            evt_deploy(c, "confsubp:rec", br#"function invoke(i){ obj.set("input", i); return "ok"; }"#)?;
+            let reg = c.send("POST", "/v1/subscriptions", &hj, Some(format!(r#"{{"topic":"{}","target":"confsubp:rec"}}"#, e.topic).as_bytes()))?;
+            status(&reg, 201)?;
+            let sub_id = serde_json::from_str::<serde_json::Value>(&reg.body).ok().and_then(|v| v["id"].as_str().map(String::from));
+            let out = (|| -> Result<(), String> {
+                // The target's recorded input, once it holds `needle`. `again` republishes about
+                // once a second, since a server may space deliveries.
+                let wait_for = |needle: &str, again: Option<&dyn Fn() -> Result<(), String>>| -> Result<serde_json::Value, String> {
+                    for n in 0..300 {
+                        if let Some(f) = again {
+                            if n % 10 == 0 {
+                                f()?;
+                            }
                         }
+                        let g = c.send("GET", "/v1/confsubp", &[], None)?;
+                        if let Some(input) = serde_json::from_str::<serde_json::Value>(&g.body).ok().and_then(|o| o.get("input").and_then(|s| s.as_str().map(String::from))) {
+                            if input.contains(needle) {
+                                return Ok(serde_json::from_str(&input).unwrap_or(serde_json::Value::String(input)));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(format!("the subscription target never received a delivery carrying '{needle}' within 30s"))
+                };
+                if lifecycle {
+                    // A lifecycle event from a data-plane write is the server's.
+                    status(&c.send("PUT", &format!("/v1/{}", e.topic), &hj, Some(br#"{"k":"w"}"#))?, 204)?;
+                    let input = wait_for(&e.topic, None)?;
+                    let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
+                    if pub_kind(&p) != "host" {
+                        return Err(format!("a delivered lifecycle event must carry kind host, got {p}"));
                     }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let mark = format!("subpub-{}", run_uid());
+                let data = format!(r#"{{"m":"{mark}"}}"#);
+                let again = || status(&evt_publish(c, &e, "ping", &data)?, 200);
+                let input = wait_for(&mark, Some(&again))?;
+                let p = find_publisher(&input).ok_or_else(|| format!("the delivery carries no $publisher object: {}", truncate(&input.to_string())))?;
+                if pub_kind(&p) != "verb" || p.get("verb").and_then(|v| v.as_str()) != Some(e.pattern.as_str()) {
+                    return Err(format!("a delivered verb event must carry kind verb and the pattern {:?}, got {p}", e.pattern));
+                }
+                Ok(())
+            })();
+            if let Some(id) = sub_id {
+                let _ = c.send("DELETE", &format!("/v1/subscriptions/{id}"), &[], None);
             }
-            Err(format!("the subscription target never received a '{event}' delivery within 30s"))
-        };
-        // The payload member of a delivery is the stamped object, or its JSON text.
-        let stamp = |input: &serde_json::Value| -> Result<serde_json::Value, String> {
-            let d = input.get("data").ok_or("the delivery input has no 'data'")?;
-            let obj = match d {
-                serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).map_err(|e| format!("delivery data is not JSON: {e}"))?,
-                other => other.clone(),
-            };
-            obj.get("$publisher").cloned().filter(|p| p.is_object()).ok_or_else(|| format!("the delivery's data carries no $publisher object: {}", truncate(&input.to_string())))
-        };
-        // A lifecycle event from a data-plane write is the server's.
-        status(&c.send("PUT", &format!("/v1/{topic}"), &hj, Some(br#"{"k":"w"}"#))?, 204)?;
-        let p = stamp(&wait_for("onChange", None)?)?;
-        if p.get("kind").and_then(|k| k.as_str()) != Some("host") {
-            return Err(format!("a delivered lifecycle event must carry kind host, got {p}"));
-        }
-        // A verb's event names the verb.
-        let publish_ping = || status(&evt_publish(c, "confsubp", &topic, "ping", "{}")?, 200);
-        let p = stamp(&wait_for("ping", Some(&publish_ping))?)?;
-        if p.get("kind").and_then(|k| k.as_str()) != Some("verb") || p.get("verb").and_then(|k| k.as_str()) != Some("confsubp:pub") {
-            return Err(format!("a delivered verb event must carry kind verb and the verb's route, got {p}"));
-        }
-        Ok(())
-    });
+            out
+        });
+    }
 }
 
 /// Set when the server refused the service-root fixture deploy to this credential.
@@ -1561,14 +1705,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 404)
     });
     // Event integrity: reserved names, the name and payload rules, the `$publisher` stamp on the
-    // stream and in subscription deliveries. The probes are JS source, so they need a JS runtime.
-    if has_js {
-        event_integrity_checks(r);
-    } else {
-        for id in ["OPT/EVENT-RESERVED-NAMES", "OPT/EVENT-NAME-RULE", "OPT/EVENT-PAYLOAD-OBJECT", "OPT/EVENT-PUBLISHER-SSE", "OPT/EVENT-PUBLISHER-ESCAPE", "OPT/EVENT-GAP-FRAME", "REG/SUBSCRIPTION-PUBLISHER"] {
-            r.skip(id, "§Publishing events", "no source runtime for the JS publish fixture");
-        }
-    }
+    // stream and in subscription deliveries. Most probes are JS source, so they need that tier.
+    event_integrity_checks(r, disc.body.contains("text/javascript"));
 
     // Python scripting tier (ADR-0025): the same per-verb gates apply, identical
     // to JS. Gated on the finer `text/x-python` signal so they skip on a host with
@@ -2222,7 +2360,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc), &binding_mode),
+        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, disc.body.contains("text/javascript"), revocation_latency_secs(disc), &binding_mode),
         _ => {
             for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "AUTHZ/REDEPLOY-NONGRANTEE-403", "AUTHZ/REDEPLOY-GRANTEE", "AUTHZ/REDEPLOY-MANAGE-403", "AUTHZ/FRESHKEY-OTHER-403", "AUTHZ/FRESHKEY-WILDCARD-403", "AUTHZ/CASCADE-FAILCLOSED", "AUTHZ/ANCESTOR-CLAIM", "AUTHZ/ANCESTOR-CLAIM-VERB-FRAME", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02", "OPT/HOOK-READ-GATE"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
@@ -2233,7 +2371,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64, binding_mode: &str) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bool, latency_secs: u64, binding_mode: &str) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -2704,55 +2842,68 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks", "needs lifecycle-hooks, verb-history and code-management");
     }
     // Draft §Lifecycle hooks (the read gate): a hook whose registrant may not read the mutated
-    // object MUST NOT run, on create, change and delete alike. bob registers the three hooks,
-    // each recording `<event>_<object>` on bob's own log object; alice mutates an owner-only
-    // object (bob is shut out) and then an open one (bob may read). The open object's records
-    // prove the hooks run at all; the closed object must leave none.
-    if r.features.contains("lifecycle-hooks") && r.features.contains("source-languages") {
+    // object MUST NOT run, on create, change and delete alike. bob registers the three hooks under
+    // two parents, `confhgc/{id}` (alice's objects there are owner-only, so bob is shut out) and
+    // `confhgo/{id}` (open). Each hook's source carries its own tag and records it on bob's log
+    // object, so the check does not depend on the shape of the hook's input. The open parent's
+    // tags prove the hooks run at all; the closed parent must leave none. The hooks are on
+    // patterns, not concrete paths, which a coupled binding mode would cascade-delete first.
+    if js_gate(r, has_js, "OPT/HOOK-READ-GATE", "§Lifecycle hooks (read gate)", "lifecycle-hooks") && gate(r, "OPT/HOOK-READ-GATE", "§Lifecycle hooks (read gate)", "object-policy") {
         r.run("OPT/HOOK-READ-GATE", "§Lifecycle hooks (read gate)", Level::Optional("lifecycle-hooks"), |c| {
-            let js = br#"function invoke(i){ var a = JSON.parse(i); obj.setAt("confhglog/1", a.event + "_" + a.object.split("/").join("_"), "x"); return "ok"; }"#;
+            let uid = run_uid();
             let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
             let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
             let b_js = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
+            let a_only = [("authorization", ah.as_str())];
             let b_only = [("authorization", bh.as_str())];
             status(&c.send("PUT", "/v1/confhglog/1", &bj, Some(br#"{"seed":"1"}"#))?, 204)?;
-            for hook in ["onCreate", "onChange", "onDelete"] {
-                let path = format!("/v1/modules?verb=confhg/%7Bid%7D:{hook}&kind=action&object=allow&lang=text/javascript&wall_ms=30000");
-                status(&c.send("POST", &path, &b_js, Some(js))?, 201)?;
+            for (parent, side) in [("confhgc", "c"), ("confhgo", "o")] {
+                for hook in ["onCreate", "onChange", "onDelete"] {
+                    let tag = format!("{side}{uid}_{hook}");
+                    let src = format!(r#"function invoke(i){{ obj.setAt("confhglog/1", "{tag}", "x"); return "ok"; }}"#);
+                    let path = format!("/v1/modules?verb={parent}/%7Bid%7D:{hook}&kind=action&object=allow&lang=text/javascript&wall_ms=30000");
+                    let resp = c.send("POST", &path, &b_js, Some(src.as_bytes()))?;
+                    if !matches!(resp.status, 200 | 201) {
+                        return Err(format!("deploying hook {parent}/{{id}}:{hook}: status {}; body={}", resp.status, truncate(&resp.body)));
+                    }
+                }
             }
             let pol = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+            let id = format!("x{uid}");
             let closed = format!(r#"{{"color":"red","$policy":{pol}}}"#);
-            status(&c.send("PUT", "/v1/confhg/closed", &aj, Some(closed.as_bytes()))?, 204)?;
-            status(&c.send("PUT", "/v1/confhg/closed", &aj, Some(closed.replace("red", "blue").as_bytes()))?, 204)?;
-            status(&c.send("DELETE", "/v1/confhg/closed", &[("authorization", ah.as_str())], None)?, 204)?;
-            status(&c.send("PUT", "/v1/confhg/open", &aj, Some(br#"{"color":"red"}"#))?, 204)?;
-            status(&c.send("PUT", "/v1/confhg/open", &aj, Some(br#"{"color":"blue"}"#))?, 204)?;
-            status(&c.send("DELETE", "/v1/confhg/open", &[("authorization", ah.as_str())], None)?, 204)?;
-            // Hooks are fired after the write returns, so wait for the open object's records.
-            let want = ["onCreate_confhg_open", "onChange_confhg_open", "onDelete_confhg_open"];
+            let closed2 = format!(r#"{{"color":"blue","$policy":{pol}}}"#);
+            // Interleave closed and open, so a hook fired for the closed object has the same
+            // chance to land as the open object's.
+            status(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed.as_bytes()))?, 204)?;
+            status(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"red"}"#))?, 204)?;
+            status(&c.send("PUT", &format!("/v1/confhgc/{id}"), &aj, Some(closed2.as_bytes()))?, 204)?;
+            status(&c.send("PUT", &format!("/v1/confhgo/{id}"), &aj, Some(br#"{"color":"blue"}"#))?, 204)?;
+            status(&c.send("DELETE", &format!("/v1/confhgc/{id}"), &a_only, None)?, 204)?;
+            status(&c.send("DELETE", &format!("/v1/confhgo/{id}"), &a_only, None)?, 204)?;
+            // A server may fire hooks after the write returns, so wait for the open parent's tags.
+            let want: Vec<String> = ["onCreate", "onChange", "onDelete"].iter().map(|h| format!("o{uid}_{h}")).collect();
+            let started = std::time::Instant::now();
             let mut log = String::new();
             for _ in 0..300 {
                 log = c.send("GET", "/v1/confhglog/1", &b_only, None)?.body;
-                if want.iter().all(|w| log.contains(w)) {
+                if want.iter().all(|w| log.contains(w.as_str())) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            for w in want {
-                if !log.contains(w) {
+            for w in &want {
+                if !log.contains(w.as_str()) {
                     return Err(format!("control: the hook did not record '{w}' for the object bob can read; log={}", truncate(&log)));
                 }
             }
-            // Give a wrongly fired closed-object hook the same time to land.
-            std::thread::sleep(Duration::from_millis(1000));
+            // Give a wrongly fired closed-object hook at least as long as the control took.
+            std::thread::sleep(started.elapsed().max(Duration::from_secs(1)));
             let log = c.send("GET", "/v1/confhglog/1", &b_only, None)?.body;
-            if log.contains("closed") {
+            if log.contains(&format!("c{uid}_")) {
                 return Err(format!("a hook ran for an object its registrant may not read; log={}", truncate(&log)));
             }
             Ok(())
         });
-    } else {
-        r.skip("OPT/HOOK-READ-GATE", "§Lifecycle hooks (read gate)", "needs lifecycle-hooks and a source runtime for the hook fixture");
     }
     // D11: authorization is decided before the precondition.
     r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management", vcond, |c| {
