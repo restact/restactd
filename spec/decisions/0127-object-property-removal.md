@@ -268,10 +268,12 @@ A removal joins the invocation's write set like a `set` of the same name.
   write set commits on return or is discarded on a trap, and a removal refused at commit discards
   the whole set as a refused `set-at` does. An object deleted while the verb ran is not a refusal:
   its removals have no effect.
-- **Read-your-writes.** After `remove`, `get` and `get-at` within the invocation answer as for a
-  property that was never set, including an `inherit` property's inherited value or default. Under
-  `atomic-invocation`, `get-at` sees a buffered foreign removal. `shape` and `query` treat a
-  buffered removal as they treat a buffered `set`, and a committed one as a property never set.
+- **Read-your-writes.** After `remove`, `get` within the invocation answers as for a property that
+  was never set, including an `inherit` property's inherited value or default. Under
+  `atomic-invocation`, `get-at` of another object sees a buffered foreign removal. `get-at` and
+  `set-at-if` of the verb's own object read committed state, as they do after a bound `set`.
+  `shape` and `query` read committed state: a buffered removal is invisible to them, as a buffered
+  `set` is, and a committed one reads as a property never set.
 - **Effective commits only.** A commit is stored and stamped only if it carries at least one `set`
   or one removal of a property that is present in the fresh state. A removal of a property that is
   absent at commit has no effect. If every name in a commit was dropped or had no effect, nothing is
