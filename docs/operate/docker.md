@@ -39,7 +39,11 @@ The image sets these variables, so it works without any:
 | `RESTACT_DATA_DIR` | `/data` | The [filesystem store](storage.md#filesystem) lives on the `/data` volume. |
 | `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. See below. |
 
-The container runs as uid and gid 65532 on a distroless base with no shell. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 65532 (`sudo chown 65532:65532 ./data`), or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
+The container runs as uid and gid 65532 on a distroless base with no shell. A fresh, empty named volume (`-v restact-data:/data`) inherits the right ownership, because Docker copies it only into an empty volume. A bind mount (`-v ./data:/data`) and any volume first filled by an older image (which ran as uid 10001) must be owned by uid 65532, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory. Fix a bind mount with `sudo chown -R 65532:65532 ./data` and a named volume, which needs no shell in the image, with:
+
+```sh
+docker run --rm -v restact-data:/data busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e chown -R 65532:65532 /data
+```
 
 The image's entrypoint is `restactd`, so its other commands run as `docker run --rm <image> <command>`. To snapshot a stopped host's volume, or restore one, use a one-off container on the same volume while the server's container is stopped; the data directory is locked while a server runs. The full procedure, including a running host, is in [Backup and restore](storage.md#backup-and-restore).
 
