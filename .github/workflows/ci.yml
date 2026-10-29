@@ -480,6 +480,10 @@ jobs:
       # build-runners step). Mirror of `make suites`.
       - name: verb self-path (ADR-0080)
         run: bash scripts/self-path-test.sh
+      # Removing an object property: a null PUT member removes it (authority, final, $policy,
+      # restart) on BOTH backends. Needs the JS runner. Mirror of `make suites`.
+      - name: object property removal
+        run: bash scripts/remove-test.sh
       # Object-capability parity: the bound get/set see the same data and enforce the same
       # rules as the data plane and as the verb's own commit, on BOTH backends and both
       # consistency levels. Needs the JS runner. Mirror of `make suites`.

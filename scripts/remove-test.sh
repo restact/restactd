@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+# Removing an object property (ADR-0127).
+#
+# Phase A, the data plane (feature `put-null-removes`): a `null` member in a `PUT /v1/<obj>`
+# removes that property. This black-box suite starts its own host under HS256 auth and asserts,
+# once in-process and once under RESTACT_ISOLATION=process:
+#   (1) discovery advertises `put-null-removes`;
+#   (2) `null` removes while the other members are set; the GET shows no member and no null;
+#   (3) `null` for an absent property, and an all-`null` PUT on a free path (an empty owned object);
+#   (4) authority exactly as for setting: no write -> 403, anonymous -> 401, a declared
+#       write ACL -> 403, a set `final` property -> 409 property-final (an unset one is a
+#       no-op), `$owner: null` -> 400, and a refused member refuses the whole PUT;
+#   (5) `$policy: null` removes the policy (the default then applies) and needs a rewrite's authority;
+#   (6) a removal survives a host restart over the same data directory.
+#
+# Phase C adds the JS and Python verb-tier probes (obj.remove / obj.removeAt, feature
+# `object-remove`) where marked below.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
+[ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+
+B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy (restact#342)
+JA='Content-Type: application/json'
+PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-remove.log"
+JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+SECRET="remove-test-secret-$$-padding-to-32-bytes"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
+body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+
+command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+
+stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
+cleanup()   { stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; }
+trap cleanup EXIT
+
+# start_host [KEY=VAL...] — a fresh data dir; KEEP_DATA=1 reuses the current one (a restart).
+start_host() {
+  stop_host
+  if [ "${KEEP_DATA:-}" != 1 ]; then
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-remove.XXXXXX")"
+  fi
+  # ADR-0113: an authenticated host defaults to strict binding; these fixtures use absent objects, so pin implicit.
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
+}
+
+A=(-H "Authorization: Bearer $(mint alice)")
+BOB=(-H "Authorization: Bearer $(mint bob)")
+
+# The data-plane cells. $1 is a label; paths are namespaced by it so the two backends do not collide.
+matrix() {
+  local p="$1" o
+  body "[$p] discovery advertises put-null-removes" '"put-null-removes"' "$B/.well-known/restact"
+
+  o="$p/basic"
+  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","c":"3"}' "$B/v1/$o"
+  code "[$p] PUT {a:9,b:null} -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/$o"
+  body  "[$p] a was set"            '"a":"9"' "${A[@]}" "$B/v1/$o"
+  body  "[$p] c is untouched"       '"c":"3"' "${A[@]}" "$B/v1/$o"
+  nbody "[$p] b is gone"            '"b"'     "${A[@]}" "$B/v1/$o"
+  nbody "[$p] no null on the wire"  'null'    "${A[@]}" "$B/v1/$o"
+
+  code "[$p] null for an absent property -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"nope":null}' "$B/v1/$o"
+  body "[$p] ...and the object is unchanged" '"c":"3"' "${A[@]}" "$B/v1/$o"
+
+  o="$p/allnull"
+  code "[$p] all-null PUT on a free path -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"b":null}' "$B/v1/$o"
+  code "[$p] ...creates a readable object" 200 "${A[@]}" "$B/v1/$o"
+  code "[$p] ...owned by alice: bob may not write it" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"z":"1"}' "$B/v1/$o"
+
+  o="$p/last"
+  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"only":"1"}' "$B/v1/$o"
+  code "[$p] remove the last member -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"only":null}' "$B/v1/$o"
+  code "[$p] the object is still readable" 200 "${A[@]}" "$B/v1/$o"
+
+  o="$p/auth"
+  code "[$p] seed $o (public read, owner write)" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
+  code "[$p] control: bob's set is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":"x"}' "$B/v1/$o"
+  code "[$p] bob's removal is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/$o"
+  code "[$p] an anonymous removal is refused (M3)" 401 -X PUT -H "$JA" -d '{"b":null}' "$B/v1/$o"
+  body "[$p] b is still there" '"b":"2"' "${A[@]}" "$B/v1/$o"
+
+  o="$p/owner"
+  code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1"}' "$B/v1/$o"
+  code "[$p] \$owner null -> 400" 400 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"$owner":null}' "$B/v1/$o"
+  body "[$p] a refused PUT removed nothing" '"a":"1"' "${A[@]}" "$B/v1/$o"
+
+  # Declared properties: a write ACL and a final property, through a JS verb's props.
+  if [ -f "$JS_RUNNER" ]; then
+    o="$p/decl1"
+    code "[$p] seed $o" 204 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/$o"
+    code "[$p] seed $p/decl2" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$p/decl2"
+    code "[$p] deploy $p/{id}:decl" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){ return "ok"; }' "$B/v1/modules?verb=$p/%7Bid%7D:decl&kind=action&lang=text/javascript&exec=public&$WALL"
+    code "[$p] declare locked (write: nobody) and once (final)" 204 "${A[@]}" -X PUT -H "$JA" -d '[{"name":"locked","acl":{"read":["public"],"write":["sub:nobody"]}},{"name":"once","final":true,"acl":{"read":["public"],"write":["public"]}}]' "$B/v1/$p/%7Bid%7D:decl/props"
+    o="$p/decl1"
+    code "[$p] control: a set of the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":"z"}' "$B/v1/$o"
+    code "[$p] removing the locked property is refused" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"locked":null}' "$B/v1/$o"
+    code "[$p] control: a second set of the final property is 409" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"once":"w"}' "$B/v1/$o"
+    code "[$p] removing the set final property is 409" 409 "${BOB[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/v1/$o"
+    body "[$p] ...named property-final" 'property-final' "${BOB[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/v1/$o"
+    code "[$p] a refused member refuses the whole PUT" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"open":null,"locked":null}' "$B/v1/$o"
+    body "[$p] ...so open is still there" '"open":"y"' "${A[@]}" "$B/v1/$o"
+    o="$p/decl2"
+    code "[$p] removing an unset final property is a no-op" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":null}' "$B/v1/$o"
+    code "[$p] ...and it can still be set once" 204 "${A[@]}" -X PUT -H "$JA" -d '{"once":"first"}' "$B/v1/$o"
+  else
+    echo "  (skip) final/ACL cells: js-runner not built"
+  fi
+
+  o="$p/pol"
+  code "[$p] seed $o owner-only" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
+  code "[$p] control: an anonymous read is hidden" 404 "$B/v1/$o"
+  code "[$p] bob may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
+  code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
+  code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
+
+  # TODO(phase C): JS and Python verb-tier probes. Deploy a JS and a Python verb calling
+  # obj.remove(name) and obj.removeAt(path, name) / obj.remove_at(path, name), and assert
+  # the same removals through them, under this same matrix label. Gate on the
+  # `object-remove` token in discovery.
+}
+
+say "In-process backend"
+start_host || exit 1
+matrix "inproc"
+
+say "A removal survives a restart over the same data directory"
+code "seed persist/p" 204 "${A[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/persist/p"
+code "remove b" 204 "${A[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/persist/p"
+KEEP_DATA=1 start_host || exit 1
+body  "a is still there after the restart" '"a":"1"' "${A[@]}" "$B/v1/persist/p"
+nbody "b is still gone after the restart" '"b"'     "${A[@]}" "$B/v1/persist/p"
+
+say "Under process isolation"
+start_host RESTACT_ISOLATION=process || exit 1
+matrix "isolation"
+
+say "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ] || exit 1

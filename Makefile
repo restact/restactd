@@ -374,6 +374,10 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: remove-test
+remove-test: build ## Removing an object property: a null PUT member removes it (authority, final, $policy, restart), both backends (ADR-0127)
+	./scripts/remove-test.sh
+
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
 	./scripts/object-parity-test.sh
@@ -421,6 +425,7 @@ suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + a
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
+	./scripts/remove-test.sh
 	./scripts/object-parity-test.sh
 	./scripts/py-parity-test.sh
 	./scripts/transport-test.sh

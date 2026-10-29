@@ -602,6 +602,18 @@ check_body "GET object data -> JSON"       '"document"' -X GET "$B/v1/things/1"
 check_body "GET object data value"         'body'       -X GET "$B/v1/things/1"
 check_code "PUT non-string value -> 400"   400 -X PUT -H "$JA" -d '{"document":123}' "$B/v1/things/2"
 check_code "PUT non-object body -> 400"    400 -X PUT -H "$JA" -d '"nope"' "$B/v1/things/3"
+# A null member removes that property (ADR-0127, feature put-null-removes); a non-null non-string is still 400.
+check_body "discovery advertises put-null-removes" '"put-null-removes"' -X GET "$B/.well-known/restact"
+check_code "PUT seed null-rule object -> 204"      204 -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/nullrule/1"
+check_code "PUT {a:9,b:null} -> 204"               204 -X PUT -H "$JA" -d '{"a":"9","b":null}' "$B/v1/nullrule/1"
+check_body "null rule: a was set"                  '"a":"9"' -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: b is removed"              '"b"'     -X GET "$B/v1/nullrule/1"
+check_nbody "null rule: no null is stored"         'null'    -X GET "$B/v1/nullrule/1"
+check_code "PUT null for an absent property -> 204" 204 -X PUT -H "$JA" -d '{"nope":null}' "$B/v1/nullrule/1"
+check_code "PUT all-null on a free path -> 204"    204 -X PUT -H "$JA" -d '{"x":null}' "$B/v1/nullrule/2"
+check_code "all-null PUT created the object"       200 -X GET "$B/v1/nullrule/2"
+check_code "PUT \$owner null -> 400"               400 -X PUT -H "$JA" -d '{"$owner":null}' "$B/v1/nullrule/1"
+check_code "PUT non-null non-string still 400"     400 -X PUT -H "$JA" -d '{"a":1}' "$B/v1/nullrule/1"
 check_code "GET unknown object -> 404"     404 -X GET "$B/v1/things/missing"
 # Object policy read-back (?meta=policy; ADR-0031, feature object-policy-read).
 # Anonymous owns things/1, so it is the manager and reads the effective $policy;

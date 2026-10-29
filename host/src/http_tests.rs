@@ -26648,3 +26648,85 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
         }
     }
 }
+
+// =========================================================================
+// ADR-0127 phase A: `"$policy": null` and `null` members on the secrets mount and the connector
+// prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
+// =========================================================================
+
+/// An existing mount slot cannot lose its policy: 422, and the slot stays owner-only.
+#[tokio::test]
+async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "control: bob cannot read the slot");
+    let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    for body in [&br#"{"$policy":null}"#[..], &br#"{"notes":"x","$policy":null}"#[..]] {
+        let (s, b) = put_json_body(&st, &uri, &alice, body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("invalid-input"), "{b}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the slot is still owner-only");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads it");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was not reached");
+    // Authority first: an editor who may not even read the slot gets the answer an absent slot gets.
+    let absent = r4_absent_slot_status(&st, &bob, br#"{"$policy":null}"#).await;
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await, absent, "a non-reader gets the free-slot answer");
+}
+
+/// An all-null PUT at a free mount path is `PUT {}` there: a birth-stamped, owner-only, valueless slot.
+#[tokio::test]
+async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (i, body) in [&br#"{"$policy":null}"#[..], &br#"{"notes":null}"#[..]].into_iter().enumerate() {
+        let path = format!("ws/w1/secrets/pn-free-{i}");
+        let (s, b) = put_json_body(&st, &format!("/v1/{path}"), &alice, body).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert_eq!(get_as(&st, &format!("/v1/{path}"), &alice).await.0, StatusCode::OK, "the owner reads the empty slot");
+        assert_eq!(get_as(&st, &format!("/v1/{path}"), &bob).await.0, StatusCode::NOT_FOUND, "born owner-only, not inheriting the anchor's editor grant");
+        assert!(backend.versions.lock().unwrap().get(&path).is_none(), "no value was written to the backend");
+    }
+    let _ = uri;
+}
+
+/// `value` and `version` keep their rules beside a `null`.
+#[tokio::test]
+async fn pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored() {
+    let (st, backend, alice, _bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for body in [
+        &br#"{"value":null}"#[..],
+        &br#"{"value":"sk_x","notes":null}"#[..],
+        &br#"{"version":null}"#[..],
+    ] {
+        let (s, b) = put_json_body(&st, &uri, &alice, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{}: {b}", String::from_utf8_lossy(body));
+        assert!(b.contains("invalid-input"), "{b}");
+    }
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was created");
+    assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "the backend was never reached");
+}
+
+/// An existing connector keeps its born-governed policy: removal is the born-governed refusal.
+#[tokio::test]
+async fn pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Control: the same creating write without a policy is the refusal the removal must equal.
+    let (cs, cb) = put_json_body(&st, "/v1/ws/1/connectors/free-empty", &alice, b"{}").await;
+    assert_eq!(cs, StatusCode::UNPROCESSABLE_ENTITY, "control: {cb}");
+    assert!(cb.contains("connector-birth-ungoverned"), "{cb}");
+    let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/api", &alice, br#"{"$policy":null}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("connector-birth-ungoverned"), "{b}");
+    let (s, b) = get_as(&st, "/v1/ws/1/connectors/api", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("destination"), "the connector is unchanged: {b}");
+    // A lone `$policy: null` at a free path is `PUT {}` there, and gets that refusal.
+    let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/free-null", &alice, br#"{"$policy":null}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("connector-birth-ungoverned"), "{b}");
+    assert_eq!(get_as(&st, "/v1/ws/1/connectors/free-null", &alice).await.0, StatusCode::NOT_FOUND, "nothing created");
+}

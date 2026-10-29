@@ -176,6 +176,9 @@ mod fault_store_tests;
 mod dropped_write_tests;
 #[cfg(test)]
 mod http_tests;
+// ADR-0127 phase A: a `null` member in a data-plane PUT removes that property.
+#[cfg(test)]
+mod put_null_tests;
 #[cfg(test)]
 mod transport_guard_tests;
 #[cfg(test)]
