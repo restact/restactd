@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Pack one release product into a deterministic .tar.gz (release.md 4.1, 4.2, 16.9).
+#   package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE] [--runners DIR]
+#              [--fixtures DIR] [--docs DIR] [--mtime EPOCH]
+# P: restactd | restactd-full | restact | restact-conformance | restactd-runners
+# Asset: DIR/<P>-<version>-<T>.tar.gz (restactd-runners: DIR/restactd-runners-<version>.tar.gz, no target).
+# Layout under one top dir named like the asset: bin/<binary> (0755), share/... and the docs (0644).
+# The archive is byte-identical for identical inputs: sorted entries, owner 0/0, one mtime, fixed
+# modes, a gzip header with no name or time. It is packed with Python's tarfile (run as `python3 -I`),
+# so it needs neither GNU tar nor sha256sum and runs on macOS. A missing input fails the run and
+# leaves nothing in --out. --mtime defaults to SOURCE_DATE_EPOCH, else the HEAD commit time.
+set -euo pipefail
+usage() { echo "usage: package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE] [--runners DIR] [--fixtures DIR] [--docs DIR] [--mtime EPOCH]" >&2; exit 2; }
+product=""; version=""; target=""; out=""; bin=""; runners=""; fixtures=""; docs=""; mtime=""
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || usage
+  case "$1" in
+    --product) product="$2" ;; --version) version="$2" ;; --target) target="$2" ;; --out) out="$2" ;;
+    --bin) bin="$2" ;; --runners) runners="$2" ;; --fixtures) fixtures="$2" ;; --docs) docs="$2" ;; --mtime) mtime="$2" ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[ -n "$product" ] && [ -n "$version" ] && [ -n "$out" ] || usage
+if [ -z "$mtime" ]; then
+  mtime="${SOURCE_DATE_EPOCH:-$(git -C "$(dirname "$0")" log -1 --format=%ct 2>/dev/null || true)}"
+fi
+case "$mtime" in ''|*[!0-9]*) echo "package.sh: no usable --mtime (set --mtime or SOURCE_DATE_EPOCH)" >&2; exit 2 ;; esac
+mkdir -p "$out"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/restact-package.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+python3 -I - "$product" "$version" "$target" "$out" "$tmp" "$bin" "$runners" "$fixtures" "$docs" "$mtime" <<'PY'
+import gzip, io, os, shutil, sys, tarfile
+product, version, target, out, tmp, binf, runners, fixtures, docs, mtime = sys.argv[1:11]
+mtime = int(mtime)
+def die(msg):
+    sys.stderr.write("package.sh: " + msg + "\n")
+    sys.exit(1)
+BIN = {"restactd": "restactd", "restactd-full": "restactd", "restact": "restact",
+       "restact-conformance": "restact-conformance"}
+if product != "restactd-runners" and product not in BIN:
+    die("unknown product " + product)
+if product != "restactd-runners" and not target:
+    die("--target is required for " + product)
+name = f"{product}-{version}" if product == "restactd-runners" else f"{product}-{version}-{target}"
+files = {}  # archive path (below the top dir) -> (source path, mode)
+def need(path, what):
+    if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        die(f"missing or empty {what}: {path or '(not given)'}")
+    return path
+if product in BIN:
+    files["bin/" + BIN[product]] = (need(binf, "--bin binary"), 0o755)
+if product in ("restactd", "restactd-full", "restactd-runners"):
+    for f in ("js_runner.wasm", "py_runner.wasm", "SHA256SUMS"):
+        files["share/restactd/runners/" + f] = (need(os.path.join(runners or "", f), "runner " + f), 0o644)
+if product == "restact-conformance":
+    for f in ("demo.wasm", "word_count.wasm", "netizen.wasm", "counter.js"):
+        files["share/restact-conformance/fixtures/" + f] = (need(os.path.join(fixtures or "", f), "fixture " + f), 0o644)
+if docs or product != "restactd-runners":
+    for f in ("README.md", "CHANGELOG.md"):
+        files[f] = (need(os.path.join(docs or "", f), "doc " + f), 0o644)
+    for f in sorted(os.listdir(docs)):
+        if f.startswith("LICENSE") and os.path.isfile(os.path.join(docs, f)):
+            files[f] = (os.path.join(docs, f), 0o644)
+dirs = {name}
+for rel in files:
+    parts = rel.split("/")[:-1]
+    for i in range(1, len(parts) + 1):
+        dirs.add(name + "/" + "/".join(parts[:i]))
+entries = [(d, None, 0o755) for d in dirs] + [(name + "/" + r, s, m) for r, (s, m) in files.items()]
+entries.sort(key=lambda e: e[0])
+asset = name + ".tar.gz"
+part = os.path.join(tmp, asset)
+with open(part, "wb") as raw:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=9, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            for arc, src, mode in entries:
+                ti = tarfile.TarInfo(arc)
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = "root"
+                ti.mtime = mtime
+                ti.mode = mode
+                if src is None:
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                else:
+                    ti.size = os.path.getsize(src)
+                    with open(src, "rb") as fh:
+                        tf.addfile(ti, fh)
+os.makedirs(out, exist_ok=True)
+shutil.move(part, os.path.join(out, asset))
+print(os.path.join(out, asset))
+PY

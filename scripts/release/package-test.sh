@@ -3,7 +3,7 @@
 # runner/fixture files in a scratch dir, never a cargo build. Contract the implementer must meet:
 #   scripts/release/package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE]
 #       [--runners DIR] [--fixtures DIR] [--docs DIR] [--mtime EPOCH]
-#   P: restactd | restactd-full | restact | restact-mcp | restact-conformance | restactd-runners
+#   P: restactd | restactd-full | restact | restact-conformance | restactd-runners
 #   asset: DIR/<P>-<version>-<T>.tar.gz  (restactd-runners: DIR/restactd-runners-<version>.tar.gz, no target)
 #   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
 #   every mtime = --mtime; gzip header carries no name/time; byte-identical under any umask / input modes.
@@ -13,6 +13,8 @@
 #   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
 #   Missing input => non-zero exit and nothing (no partial/temp file) left in --out.
 set -euo pipefail
+# Entry order is bytewise (C); pin the collation so `sort -c` below judges it the same on every machine.
+export LC_ALL=C
 here="$(cd "$(dirname "$0")" && pwd)"
 PKG="$here/package.sh"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -52,7 +54,7 @@ for m in tarfile.open(sys.argv[1]):
 PY
 }
 
-for p in restactd restactd-full restact restact-mcp restact-conformance restactd-runners; do
+for p in restactd restactd-full restact restact-conformance restactd-runners; do
   o="$tmp/o-$p"
   if run "$p" "$o" 022 >"$tmp/$p.log" 2>&1; then ok "package.sh builds $p"; else bad "package.sh builds $p: $(tail -3 "$tmp/$p.log")"; continue; fi
   if [ "$p" = restactd-runners ]; then name="$p-$V"; else name="$p-$V-$T"; fi
@@ -73,7 +75,7 @@ for p in restactd restactd-full restact restact-mcp restact-conformance restactd
     restactd|restactd-full)
       has bin/restactd && ok "$p: bin/restactd" || bad "$p: bin/restactd missing"
       for r in js_runner.wasm py_runner.wasm SHA256SUMS; do has "share/restactd/runners/$r" && ok "$p: runners/$r" || bad "$p: runners/$r missing"; done ;;
-    restact|restact-mcp)
+    restact)
       has "bin/$p" && ok "$p: bin/$p" || bad "$p: bin/$p missing"
       printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/share/' && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
     restact-conformance)

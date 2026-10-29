@@ -8,7 +8,8 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET`.
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_COUNTER`; unset, each falls back to
+//! `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`, `word_count.wasm`, `netizen.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -204,10 +205,33 @@ fn truncate(s: &str) -> String {
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
 fn fixture(var: &str) -> Result<Vec<u8>, String> {
-    match std::env::var(var) {
-        Ok(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={p} is unreadable ({e})")),
-        Err(_) => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
+    match fix_path(var) {
+        Some(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={} is unreadable ({e})", p.display())),
+        None => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
     }
+}
+
+/// Where a fixture comes from: the explicit variable always wins (even when broken); otherwise the file
+/// shipped beside the binary, `<exe dir>/../share/restact-conformance/fixtures/<file>`, if it exists.
+fn fix_path(var: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os(var) {
+        return Some(p.into());
+    }
+    let file = match var {
+        "RESTACT_FIX_DEMO" => "demo.wasm",
+        "RESTACT_FIX_WC" => "word_count.wasm",
+        "RESTACT_FIX_NET" => "netizen.wasm",
+        "RESTACT_FIX_COUNTER" => "counter.js",
+        _ => return None,
+    };
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join("..").join("share/restact-conformance/fixtures").join(file);
+    p.is_file().then_some(p)
+}
+
+/// The bytes of an optional fixture, or None when it is neither set nor installed nor readable.
+fn fixture_opt(var: &str) -> Option<Vec<u8>> {
+    fix_path(var).and_then(|p| std::fs::read(p).ok())
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
@@ -1536,7 +1560,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Declared data properties (ADR-0020), gated on the feature token AND a
     // JavaScript counter fixture (source) that increments a `count` attribute.
-    match std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()) {
+    match fixture_opt("RESTACT_FIX_COUNTER") {
         None => {
             for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03"] {
                 r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
@@ -2532,7 +2556,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // itself is host-specific and is not tested here.)
     match (
         std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()),
-        std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()),
+        fixture_opt("RESTACT_FIX_COUNTER"),
     ) {
         (Some(op), Some(counter)) => {
             let oh = format!("Bearer {op}");

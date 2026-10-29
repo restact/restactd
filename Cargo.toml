@@ -86,3 +86,10 @@ debug = "line-tables-only"
 [profile.dev.package.wasmtime]
 opt-level = 1
 debug = "line-tables-only"
+
+# The release tarballs (release.md 4.1, scripts/release/): `cargo build --profile dist --locked`.
+# Release plus thin LTO and stripped symbols; panic stays unwind (the host catches guest panics).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
