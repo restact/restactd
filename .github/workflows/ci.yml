@@ -215,10 +215,6 @@ jobs:
         run: make ci-workdir-test
       - name: bootstrap static check
         run: make bootstrap-test
-      - name: docker release-version static check
-        run: make docker-release-version-test
-      - name: release.yml release-version static check
-        run: make release-yml-version-test
       - name: env-namespace guard (host vs client)
         run: make check-env-namespaces check-env-namespaces-selftest
       # Last on purpose: an ADR typo must never hide the guard results above.

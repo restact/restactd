@@ -40,7 +40,7 @@ D
 chmod +x "$TMP/bin/docker"
 
 setup() { # setup DIR : a scratch repo with every tarball
-  local d="$1" flavour product arch triple
+  local d="$1" product triple t n
   mkdir -p "$d/scripts/ci" "$d/dist/tarballs" "$d/dist/runners" "$d/release"
   cp "$HERE/stage-images.sh" "$d/stage-images.sh"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$d/scripts/ci/image-structure.sh"; cp "$d/scripts/ci/image-structure.sh" "$d/scripts/ci/image-boot-smoke.sh"

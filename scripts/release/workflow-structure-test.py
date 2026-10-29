@@ -336,8 +336,8 @@ def check_release_r1(t, d):
     elif any(x is not None and i_dig > x for x in (i_push, i_att)):
         out.append('R30-HANDOFF publish: the OCI digest check must come before the skopeo push and the image attestation')
     # Re-runs.
-    if not (0 <= ptxt.find('gh release view') < ptxt.find('gh release create')):
-        out.append('R31-RERUN publish: create the draft only if absent (`gh release view` before `gh release create`)')
+    if not (0 <= ptxt.find('release-state.sh') < ptxt.find('gh release create')):
+        out.append('R31-RERUN publish: create the draft only if absent (release-state.sh before `gh release create`; r2 replaced the inline gh release view)')
     if '--clobber' not in ptxt:
         out.append('R31-RERUN publish: `gh release upload` must use --clobber')
     cc = d.get('concurrency')

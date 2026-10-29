@@ -20,7 +20,8 @@
 # what a pull request could have written. Every artifact is kept for seven days, so a re-run of a
 # failed publish still finds them.
 #
-# Assets and their names are in docs/development.md ("Releasing"); verify with
+# The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
+# Verify an asset with
 #   gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners
 
 name: release
@@ -296,7 +297,7 @@ jobs:
       attestations: write
       packages: write
     env:
-      # The one read of the switch; the image steps below test it. verify and notes never branch on it.
+      # The one read of the switch; publish's notes and image steps test it. verify and the other jobs never branch on it.
       PUBLISH_APPROVED: ${{ vars.PUBLISH_APPROVED }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,9 +311,32 @@ jobs:
         with:
           name: runners
           path: runners
-      # The handoff from verify: what arrived is what verify hashed.
-      - name: the assets match checksums.txt
-        run: cd assets && sha256sum -c checksums.txt
+      # Every check comes before the first write (the draft below): what arrived is what verify hashed,
+      # and the OCI archives are the bytes the image job built.
+      - name: the assets match checksums.txt, exactly
+        run: |
+          set -eu
+          (cd assets && sha256sum -c checksums.txt)
+          scripts/release/asset-names.sh assets > /dev/null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          name: image-oci
+          path: images
+      # The archives are the bytes the image job built and smoked: each index digest must be the one
+      # that job reported, before anything is written.
+      - name: the OCI archives match the image job's digests
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        env:
+          SLIM: ${{ needs.image.outputs.slim }}
+          FULL: ${{ needs.image.outputs.full }}
+        run: |
+          set -eu
+          for which in slim full; do
+            want="$SLIM"; [ "$which" = slim ] || want="$FULL"
+            got="$(tar -xOf "images/a-$which.tar" index.json | jq -r '.manifests[0].digest')"
+            [ -n "$want" ] && [ "$got" = "$want" ] || { echo "::error::the $which archive's index digest is not the image job's" >&2; exit 1; }
+          done
       # Publish alone knows whether the images are pushed, so it writes the notes: images only when approved.
       - name: release notes
         env:
@@ -329,7 +353,9 @@ jobs:
           fi
           scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes.md"
           mv "$RUNNER_TEMP/notes.md" notes.md
-      # Idempotent: a re-run after a partial failure finds the draft, refreshes its notes and re-uploads.
+      # Idempotent for a draft, never for a published release: release-state.sh exits 1 for a published
+      # release and for any API error, so a re-run after a partial failure finds the draft, refreshes its
+      # notes and re-uploads, and a re-run after publishing stops here.
       - name: create the draft release and upload the assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -337,34 +363,19 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          state="$(scripts/release/release-state.sh "$TAG")"
+          if [ "$state" = draft ]; then
             gh release edit "$TAG" --notes-file notes.md
           else
             gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
           fi
-          gh release upload --clobber "$TAG" assets/*.tar.gz assets/checksums.txt
+          # Exactly the names checksums.txt lists, verified above; never a glob.
+          names="$(scripts/release/asset-names.sh assets)"
+          mapfile -t files <<< "$names"
+          (cd assets && gh release upload --clobber "$TAG" "${files[@]}" checksums.txt)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: assets/checksums.txt
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: ${{ env.PUBLISH_APPROVED == 'true' }}
-        with:
-          name: image-oci
-          path: images
-      # The archives are the bytes the image job built and smoked: each index digest must be the one
-      # that job reported, before anything is pushed or attested.
-      - name: the OCI archives match the image job's digests
-        if: ${{ env.PUBLISH_APPROVED == 'true' }}
-        env:
-          SLIM: ${{ needs.image.outputs.slim }}
-          FULL: ${{ needs.image.outputs.full }}
-        run: |
-          set -eu
-          for which in slim full; do
-            want="$SLIM"; [ "$which" = slim ] || want="$FULL"
-            got="$(tar -xOf "images/a-$which.tar" index.json | jq -r '.manifests[0].digest')"
-            [ -n "$want" ] && [ "$got" = "$want" ] || { echo "::error::the $which archive's index digest is not the image job's" >&2; exit 1; }
-          done
       - name: push the images
         if: ${{ env.PUBLISH_APPROVED == 'true' }}
         env:
@@ -372,7 +383,14 @@ jobs:
           ACTOR: ${{ github.actor }}
           VERSION: ${{ needs.preflight.outputs.version }}
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
-        run: scripts/release/push-images.sh "$PWD/images" "$VERSION" "$PRERELEASE"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          # Never push images for a release that is already published.
+          scripts/release/release-state.sh --require-draft "$TAG" > /dev/null
+          scripts/release/push-images.sh "$PWD/images" "$VERSION" "$PRERELEASE"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: ${{ env.PUBLISH_APPROVED == 'true' }}
         with:

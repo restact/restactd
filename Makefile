@@ -236,7 +236,7 @@ bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools 
 	bash scripts/ci/test-bootstrap.sh
 
 .PHONY: image-check-test
-image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on the build-only and tag paths
+image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on its build-only path
 	bash scripts/ci/test-image-check.sh
 
 .PHONY: release-static

@@ -9,7 +9,9 @@
 # OCI index, then smokes the amd64 image taken from the very archive publish pushes. Leaves
 # a-<flavour>.tar (the archive to publish) and b-<flavour>.tar in the current directory.
 # stdout carries only `slim=<digest>` and `full=<digest>` (the GITHUB_OUTPUT lines); everything else
-# goes to stderr. --amd64-only builds linux/amd64 only (the private repository's dry run).
+# goes to stderr. --amd64-only builds linux/amd64 only (the private repository's dry run) and is the
+# only mode in which the arm64 tarballs may be absent; any other missing tarball is refused, before
+# any docker call.
 # Failure: non-zero exit, `stage-images: <reason>` on stderr. Usage: exit 2.
 set -u
 export LC_ALL=C
@@ -18,9 +20,10 @@ die() { printf 'stage-images: %s\n' "$*" >&2; exit 1; }
 [ $# -ge 2 ] || { printf 'usage: stage-images.sh VERSION COMMIT [--amd64-only]\n' >&2; exit 2; }
 VERSION="$1" COMMIT="$2"
 PLATFORMS=linux/amd64,linux/arm64
+ARCHES="amd64:x86_64 arm64:aarch64"
 case "${3:-}" in
   "") ;;
-  --amd64-only) PLATFORMS=linux/amd64 ;;
+  --amd64-only) PLATFORMS=linux/amd64; ARCHES="amd64:x86_64" ;;
   *) printf 'usage: stage-images.sh VERSION COMMIT [--amd64-only]\n' >&2; exit 2 ;;
 esac
 [[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
@@ -29,15 +32,22 @@ SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd
 
 exec 3>&1 1>&2   # fd 3 is the real stdout; every command below writes to stderr
 
+# Every tarball this run needs must exist before anything is unpacked or built.
+for product in restactd restactd-full; do
+  for arch in $ARCHES; do
+    tarball="dist/tarballs/${product}-v${VERSION}-${arch#*:}-unknown-linux-gnu.tar.gz"
+    [ -f "$tarball" ] || die "missing $tarball"
+  done
+done
+
 # Lay the binaries out as release/image.Dockerfile copies them.
 for pair in slim:restactd full:restactd-full; do
   flavour="${pair%%:*}" product="${pair#*:}"
-  for arch in amd64:x86_64 arm64:aarch64; do
+  for arch in $ARCHES; do
     goarch="${arch%%:*}" triple="${arch#*:}-unknown-linux-gnu"
     tarball="dist/tarballs/${product}-v${VERSION}-${triple}.tar.gz"
-    if [ ! -f "$tarball" ]; then echo "no $tarball (skipped)"; continue; fi
     dest="dist/${flavour}/linux-${goarch}"
-    mkdir -p "$dest"
+    mkdir -p "$dest" || die "cannot create $dest"
     tar -xzf "$tarball" -C "$dest" --strip-components=1 "${product}-v${VERSION}-${triple}/bin/restactd" || die "cannot unpack $tarball"
   done
 done
@@ -64,7 +74,7 @@ for flavour in slim full; do
   printf '%s=%s\n' "$flavour" "$digest" >&3
   # Smoke the amd64 image taken from the very archive that publish pushes.
   docker run --rm -v "$PWD:/w" "$SKOPEO" copy --override-arch amd64 "oci-archive:/w/a-$flavour.tar" "docker-archive:/w/$flavour-amd64.tar:restactd:release-$flavour" || die "cannot convert the $flavour archive"
-  docker load -i "$flavour-amd64.tar"
+  docker load -i "$flavour-amd64.tar" || die "cannot load the $flavour image"
   scripts/ci/image-structure.sh --release "restactd:release-$flavour" || die "the $flavour image fails the structure check"
   scripts/ci/image-boot-smoke.sh --release "$flavour" --version "$VERSION" --commit "$COMMIT" --js-sha "$js_sha" --py-sha "$py_sha" "restactd:release-$flavour" || die "the $flavour image fails the boot smoke"
 done
