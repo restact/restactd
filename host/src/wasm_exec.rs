@@ -2987,6 +2987,7 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
                 code: "invalid-input".into(),
                 detail: "query cursor is not one this host issued for this query and caller".into(),
             },
+            PageTokenError::StoreUnavailable => InvokeError::Unavailable(e.to_string()),
             _ => InvokeError::Trap(e.to_string()),
         };
     }

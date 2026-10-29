@@ -2265,17 +2265,39 @@ pub struct FsStore {
 fn read_object_index(path: &Path) -> io::Result<BTreeSet<String>> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).map_err(|e| {
-            io::Error::new(
+            object_index_error(
                 io::ErrorKind::InvalidData,
                 format!("{} is corrupt ({e}); the object index cannot be read and the file was left untouched", path.display()),
             )
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(e) => Err(io::Error::new(
+        Err(e) => Err(object_index_error(
             e.kind(),
             format!("{} cannot be read ({e}); the file was left untouched", path.display()),
         )),
     }
+}
+
+/// An unreadable or unparsable `objects.json`, carried inside an `io::Error` so a caller can tell it
+/// from any other store fault and say so without echoing the host path.
+#[derive(Debug)]
+pub struct ObjectIndexFault(String);
+
+impl std::fmt::Display for ObjectIndexFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ObjectIndexFault {}
+
+fn object_index_error(kind: io::ErrorKind, message: String) -> io::Error {
+    io::Error::new(kind, ObjectIndexFault(message))
+}
+
+/// Whether `e` is the object-index fault.
+pub fn is_object_index_fault(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<ObjectIndexFault>())
 }
 
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
@@ -2417,7 +2439,12 @@ impl FsStore {
             )?;
         }
         let objects = read_object_index(&objects_path)
-            .map_err(|e| io::Error::new(e.kind(), format!("refusing to open the store: {e}")))?;
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("refusing to open the store: {e}. Restore objects.json from a snapshot or repair it (see docs/operate/storage.md), then start the host again"),
+                )
+            })?;
         Ok(Self {
             blobs_dir,
             manifest_path,
@@ -2571,19 +2598,24 @@ impl FsStore {
         Ok(counts)
     }
 
-    /// Add `object_path` to `objects.json` if it is not there. Caller holds the index lock.
-    fn index_add_locked(&self, object_path: &str) -> io::Result<()> {
+    /// Add `object_path` to `objects.json` if it is not there. Caller holds the index lock and
+    /// passes `idx`, the index it read fresh under that lock (so the file is parsed once per
+    /// write). On return `idx` matches what is on disk.
+    fn index_add_with(&self, object_path: &str, idx: &mut BTreeSet<String>) -> io::Result<()> {
         let mut cached = self.objects.lock_safe();
         if !cached.contains(object_path) {
-            let mut idx = read_object_index(&self.objects_path)?;
             if idx.insert(object_path.to_string()) {
                 // A BTreeSet serializes in sorted order — no explicit sort needed.
-                let json = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+                let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
                 #[cfg(test)]
                 if self.fail_index_write.load(std::sync::atomic::Ordering::Relaxed) {
+                    idx.remove(object_path);
                     return Err(io::Error::other("injected index write failure"));
                 }
-                write_atomic(&self.objects_path, &json)?;
+                if let Err(e) = write_atomic(&self.objects_path, &json) {
+                    idx.remove(object_path);
+                    return Err(e);
+                }
             }
             // The read cache must not outlive this write (ADR-0077 amendment 2).
             // Bump first, then hand the merged truth we already hold straight to the
@@ -2592,7 +2624,7 @@ impl FsStore {
             self.install_index(generation, idx.clone());
             // Refresh the cache from the merged on-disk truth so future repeat
             // writes (to this path, or any another process added) skip index I/O.
-            *cached = idx;
+            *cached = idx.clone();
         }
         Ok(())
     }
@@ -2613,6 +2645,9 @@ impl FsStore {
             return write_atomic(&self.state_path(object_path), &data);
         }
         let _guard = self.index_lock()?;
+        // The fresh index, read before anything is written: a damaged one refuses here, with the
+        // counts and the state file untouched.
+        let mut idx = read_object_index(&self.objects_path)?;
         // Re-read under the lock: the decision above was only a hint.
         let deltas = owner_deltas([(self.stored_owner(object_path).as_deref(), new_owner)]);
         let mut before = None;
@@ -2638,7 +2673,7 @@ impl FsStore {
             }
             return Err(e);
         }
-        self.index_add_locked(object_path)
+        self.index_add_with(object_path, &mut idx)
     }
 
     /// The (old, new) owner of every write of a batch, applied in order (a path may repeat).
@@ -3016,6 +3051,8 @@ impl Store for FsStore {
             return result;
         }
         let _guard = self.index_lock()?;
+        // A damaged index refuses the whole batch before any count or state file is written.
+        let mut idx = read_object_index(&self.objects_path)?;
         let moves = self.batch_moves(writes);
         let deltas = owner_deltas(moves.iter().map(|(o, n)| (o.as_deref(), *n)));
         if !deltas.is_empty() {
@@ -3029,7 +3066,7 @@ impl Store for FsStore {
             let one = serde_json::to_vec(attrs)
                 .map_err(io::Error::other)
                 .and_then(|data| write_atomic(&self.state_path(key), &data))
-                .and_then(|_| self.index_add_locked(key));
+                .and_then(|_| self.index_add_with(key, &mut idx));
             if let Err(e) = one {
                 result = Err(e); // attempt all keys (per-key best-effort), surface an error
             }
@@ -3131,12 +3168,7 @@ impl Store for FsStore {
         check_probe_prefix(prefix)?;
         let index = {
             let _cached = self.objects.lock_safe();
-            match fs::read(&self.objects_path) {
-                Ok(data) => serde_json::from_slice::<BTreeSet<String>>(&data)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("objects.json: {e}")))?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
-                Err(e) => return Err(e),
-            }
+            read_object_index(&self.objects_path)?
         };
         probe_over_index(&index, prefix, owner, bound, |p| self.get_attrs(p))
     }
@@ -3193,9 +3225,12 @@ impl Store for FsStore {
             if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
                 *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
             }
-            if let Ok(v) = read_object_index(&self.objects_path) {
-                *objects = v;
+            match read_object_index(&self.objects_path) {
+                Ok(v) => *objects = v,
+                // Unknown: an empty cache is refilled from disk (or refused) by the next read.
+                Err(_) => objects.clear(),
             }
+            self.bump_index_gen();
             let _ = self.recount_locked();
             return Err(e);
         }
