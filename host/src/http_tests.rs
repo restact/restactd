@@ -8931,7 +8931,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             &st,
             docs.to_str().unwrap(),
             render.to_str().unwrap(),
-            pdf.to_str().unwrap(),
+            Some(pdf.to_str().unwrap()),
         );
         // A seeded doc is readable as the noun and renderable through the verb.
         let (s, b) = get(&st, "/v1/docs/render-sample").await;
