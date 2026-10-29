@@ -102,6 +102,31 @@ impl WasmtimeExecutor {
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
         page_token_key: PageTokenKey,
     ) -> Result<Self> {
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, false)
+    }
+
+    /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
+    /// component instance and one linear memory (both probe components define one memory), so
+    /// sequential invocations must reuse that slot. Core instance and table counts stay at their
+    /// production values (a component links several core instances), as does every other
+    /// limit. A pool that cannot be built is an error, never the on-demand fallback.
+    #[cfg(test)]
+    pub fn new_single_slot_pool(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, true)
+    }
+
+    fn build(
+        store: Arc<dyn VerbStore>,
+        coordinator: Arc<dyn Coordinator>,
+        quotas: Arc<Quotas>,
+        role: StoreRole,
+        compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
+        page_token_key: PageTokenKey,
+        #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
+    ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.epoch_interruption(true);
@@ -139,6 +164,13 @@ impl WasmtimeExecutor {
         // MOD-D2: bound elements PER table (the ResourceLimiter caps dynamic growth
         // at the same value; this pre-reserves the pool slot to match).
         pool.table_elements(MAX_TABLE_ELEMENTS);
+        #[cfg(test)]
+        if single_slot {
+            pool.total_component_instances(1);
+            // The memory pool is sharded per thread, so one component slot alone does not
+            // force a shared memory slot; one memory in total does.
+            pool.total_memories(1);
+        }
         // Per-slot memory reservation = the per-verb memory CEILING (the same
         // value the management plane clamps `?mem_mb=` to), so every grant the
         // upload plane can hand out is one the pool can actually back. A slot
@@ -150,6 +182,8 @@ impl WasmtimeExecutor {
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         let engine = match Engine::new(&config) {
             Ok(e) => e,
+            #[cfg(test)]
+            Err(e) if single_slot => return Err(anyhow::anyhow!("single-slot pooling allocator unavailable: {e}")),
             Err(e) => {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
