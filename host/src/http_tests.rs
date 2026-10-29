@@ -26668,13 +26668,16 @@ async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
         ("ws/{ws}:set", "PATCH"),
     ];
     let body = serde_json::json!({"value": SENTINEL}).to_string();
+    let mut fails: Vec<String> = Vec::new();
     for (route, method) in cases {
         let (st, _backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
         if ds != StatusCode::CREATED {
             // Refusing the deploy is an acceptable defence; it must be a client refusal, not a crash.
-            assert!(ds.is_client_error(), "[{route} {method}] deploy status {ds}: {dbody}");
+            if !ds.is_client_error() {
+                fails.push(format!("[{route} {method}] deploy status {ds}: {dbody}"));
+            }
             continue;
         }
         let req = Request::builder()
@@ -26686,9 +26689,62 @@ async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
             .unwrap();
         let (s, _h, resp) = send(&st, req).await;
         let out = String::from_utf8_lossy(&resp);
-        assert!(
-            !out.contains(SENTINEL),
-            "[{route} {method}] the accessor received the slot value and echoed it ({s}): {out}"
-        );
+        if out.contains(SENTINEL) {
+            fails.push(format!("[{route} {method}] the accessor received the slot value and echoed it ({s}): {out}"));
+        }
     }
+    assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
+}
+
+/// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
+/// or at an ancestor: the backend purge happens and the accessor does not run.
+#[tokio::test]
+async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let mut fails: Vec<String> = Vec::new();
+    for route in ["ws/{ws}/secrets/{name}:delete", "ws/{ws}/secrets:delete", "ws/{ws}:delete"] {
+        let (st, backend) = secrets_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let put = put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await;
+        if put != StatusCode::NO_CONTENT {
+            fails.push(format!("[{route}] slot create answered {put}"));
+            continue;
+        }
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
+        if ds != StatusCode::CREATED {
+            if !ds.is_client_error() {
+                fails.push(format!("[{route}] deploy status {ds}: {dbody}"));
+            }
+            continue;
+        }
+        let s = delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await;
+        if s != StatusCode::NO_CONTENT {
+            fails.push(format!("[{route} DELETE] answered {s}, not the mediated 204"));
+        }
+        if backend.versions.lock().unwrap().contains_key(MOUNT_PATH) {
+            fails.push(format!("[{route} DELETE] the backend purge never ran"));
+        }
+    }
+    assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
+}
+
+/// Control: an ancestor accessor of the mount still serves a non-mount object under it.
+#[tokio::test]
+async fn ancestor_accessor_still_serves_a_non_mount_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (ds, dbody) = upload_as(&st, "verb=ws/{ws}:update&kind=action&wall_ms=30000", &alice, &demo).await;
+    assert_eq!(ds, StatusCode::CREATED, "{dbody}");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/ws/w1/notes")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"hello":"ACCESSOR-RAN-MARKER"}"#.to_vec()))
+        .unwrap();
+    let (s, _h, resp) = send(&st, req).await;
+    let out = String::from_utf8_lossy(&resp);
+    // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
+    assert!(out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""), "the accessor served the non-mount object: {s} {out}");
 }

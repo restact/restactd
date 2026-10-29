@@ -226,6 +226,9 @@ R5. **Mutation-path exclusivity fails closed.** Mount configured + backend unrea
     finding the key already absent counts as purged (idempotent), so a crashed half-delete can
     complete. No mount configured → the feature does not exist: no token, no mediation, nothing
     seeded.
+    On a mount path, data-plane writes (`PUT`, `PATCH`, `POST`, `DELETE`) never dispatch to an
+    accessor, whether deployed at the slot pattern or at an ancestor: no guest ever holds a slot's
+    value, so the mediated write is the only writer.
 R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing events):
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.

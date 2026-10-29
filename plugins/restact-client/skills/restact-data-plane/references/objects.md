@@ -113,7 +113,7 @@ or `strict`) the delete **cascades to every verb anchored at the object**
 
 When enabled and an accessor verb is deployed on the object (`:get`, `:list`,
 `:update`, `:set`, `:create`, `:delete`), a bare-object CRUD request dispatches
-to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`.
+to it instead of serving stored data — so `GET /v1/feed` may run `feed:get`. Writes on a secrets-mount path never dispatch to an accessor.
 If a data read returns something computed rather than what you `PUT`, an
 accessor is in play: read the raw stored data via the verb-free channels
 (`?meta=policy` for policy; check discovery for the object's deployed verbs).
