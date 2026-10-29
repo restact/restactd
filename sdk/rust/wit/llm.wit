@@ -1,12 +1,11 @@
 package rest-act:plugin@0.1.0;
 
-// REST:ACT `llm` typed-connector capability (part 1 of the
-// typed-connector framework that replaces a raw `rest-act:plugin/egress`
-// with typed capabilities): one bounded, synchronous, TEXT-ONLY model
-// completion per call, executed BY THE HOST through a governed connector object the caller names by path
-// (the connector record). The guest never sees a socket, a raw
-// request, or a raw response, and never names or sees the model credential
-// (host-spliced).
+// REST:ACT `llm` typed-connector capability: one bounded, synchronous,
+// TEXT-ONLY model completion per call, executed BY THE HOST through a governed
+// connector object the caller names by path. A verb has no raw outbound
+// access; outbound calls exist only through typed interfaces like this one.
+// The guest never sees a socket, a raw request, or a raw response, and never
+// names or sees the model credential (host-spliced).
 //
 // Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
 // package, exactly like `object` and `event`: the existing
@@ -24,10 +23,9 @@ package rest-act:plugin@0.1.0;
 // `validate_function_llm_purity`.
 //
 // Execution locus: a credentialed call has ONE execution locus, the server
-// process — an isolation worker (`RESTACT_ISOLATION=
-// process`) never resolves a secret value, so `complete` refuses
-// `typed-call-unavailable-under-isolation` under a worker rather than running
-// there.
+// process — an isolation worker (`RESTACT_ISOLATION=process`) never resolves a
+// secret value, so `complete` refuses `typed-call-unavailable-under-isolation`
+// under a worker rather than running there.
 interface llm {
     use types.{invocation-error};
 
@@ -44,8 +42,9 @@ interface llm {
     /// that connector's OWN explicit `$policy` is the use-grant — the
     /// connector is never a grant band or a provider namespace. `model`, when
     /// present, must be in the connector's `models.allowed` if that member
-    /// is set; `max-output-tokens` is clamped to the host ceiling, never raised
-    /// past it.
+    /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
+    /// past it. The draft's §Model Completion sets the other bounds: at most 64
+    /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
     record completion-request {
         connector: string,
         system: option<string>,
@@ -55,8 +54,7 @@ interface llm {
         temperature: option<f32>,
     }
 
-    /// Token accounting for one completion. `estimated-usd-
-    /// micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
+    /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
     /// host never knows true billing — and is `none` at meter tier 0/1
     /// or when the connector carries no `pricing`. `meter-tier` names which rung
     /// of the metering ladder produced the usd figure: `0` (host-observed
@@ -75,8 +73,8 @@ interface llm {
     /// turn's TEXT CONTENT ONLY — opaque untrusted data to the verb and to
     /// everything downstream; the host never interprets, parses, or executes it,
     /// and a verb that renders it does so under the same presentation-catalog
-    /// rules as any other string (the
-    /// host stamps no provenance/taint marking on it). `stop-reason` is
+    /// rules as any other string (the host stamps no provenance/taint marking
+    /// on it). `stop-reason` is
     /// protocol-normalized (`"end"` | `"max-tokens"` | `"stop-sequence"` |
     /// `"other"`) by the provider adapter — normalization loses
     /// counterparty nuance by design. `model` is the model the counterparty
@@ -93,7 +91,9 @@ interface llm {
     /// attenuated down a composition tree like `compose`/`object`/`event`,
     /// and additionally refused for a `function` frame and under
     /// process isolation. Every refusal is a structured `invocation-error`
-    /// carrying a stable code — NEVER a trap — so a verb can degrade.
+    /// carrying a stable code from the draft's §Model Completion (e.g.
+    /// `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a verb
+    /// can degrade.
     complete: func(req: completion-request) -> result<completion, invocation-error>;
 }
 

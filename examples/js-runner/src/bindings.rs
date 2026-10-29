@@ -177,13 +177,12 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST:ACT `llm` typed-connector capability (part 1 of the
-        /// typed-connector framework that replaces a raw `rest-act:plugin/egress`
-        /// with typed capabilities): one bounded, synchronous, TEXT-ONLY model
-        /// completion per call, executed BY THE HOST through a governed connector object the caller names by path
-        /// (the connector record). The guest never sees a socket, a raw
-        /// request, or a raw response, and never names or sees the model credential
-        /// (host-spliced).
+        /// REST:ACT `llm` typed-connector capability: one bounded, synchronous,
+        /// TEXT-ONLY model completion per call, executed BY THE HOST through a governed
+        /// connector object the caller names by path. A verb has no raw outbound
+        /// access; outbound calls exist only through typed interfaces like this one.
+        /// The guest never sees a socket, a raw request, or a raw response, and never
+        /// names or sees the model credential (host-spliced).
         ///
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` and `event`: the existing
@@ -201,10 +200,9 @@ pub mod rest_act {
         /// `validate_function_llm_purity`.
         ///
         /// Execution locus: a credentialed call has ONE execution locus, the server
-        /// process — an isolation worker (`RESTACT_ISOLATION=
-        /// process`) never resolves a secret value, so `complete` refuses
-        /// `typed-call-unavailable-under-isolation` under a worker rather than running
-        /// there.
+        /// process — an isolation worker (`RESTACT_ISOLATION=process`) never resolves a
+        /// secret value, so `complete` refuses `typed-call-unavailable-under-isolation`
+        /// under a worker rather than running there.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod llm {
             #[used]
@@ -236,8 +234,9 @@ pub mod rest_act {
             /// that connector's OWN explicit `$policy` is the use-grant — the
             /// connector is never a grant band or a provider namespace. `model`, when
             /// present, must be in the connector's `models.allowed` if that member
-            /// is set; `max-output-tokens` is clamped to the host ceiling, never raised
-            /// past it.
+            /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
+            /// past it. The draft's §Model Completion sets the other bounds: at most 64
+            /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
             #[derive(Clone)]
             pub struct CompletionRequest {
                 pub connector: _rt::String,
@@ -262,8 +261,7 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// Token accounting for one completion. `estimated-usd-
-            /// micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
+            /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's `pricing` member — the
             /// host never knows true billing — and is `none` at meter tier 0/1
             /// or when the connector carries no `pricing`. `meter-tier` names which rung
             /// of the metering ladder produced the usd figure: `0` (host-observed
@@ -297,8 +295,8 @@ pub mod rest_act {
             /// turn's TEXT CONTENT ONLY — opaque untrusted data to the verb and to
             /// everything downstream; the host never interprets, parses, or executes it,
             /// and a verb that renders it does so under the same presentation-catalog
-            /// rules as any other string (the
-            /// host stamps no provenance/taint marking on it). `stop-reason` is
+            /// rules as any other string (the host stamps no provenance/taint marking
+            /// on it). `stop-reason` is
             /// protocol-normalized (`"end"` | `"max-tokens"` | `"stop-sequence"` |
             /// `"other"`) by the provider adapter — normalization loses
             /// counterparty nuance by design. `model` is the model the counterparty
@@ -329,7 +327,9 @@ pub mod rest_act {
             /// attenuated down a composition tree like `compose`/`object`/`event`,
             /// and additionally refused for a `function` frame and under
             /// process isolation. Every refusal is a structured `invocation-error`
-            /// carrying a stable code — NEVER a trap — so a verb can degrade.
+            /// carrying a stable code from the draft's §Model Completion (e.g.
+            /// `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a verb
+            /// can degrade.
             pub fn complete(
                 req: &CompletionRequest,
             ) -> Result<Completion, InvocationError> {
@@ -1328,9 +1328,9 @@ pub mod rest_act {
             /// stored at the target, including the outcome of its comparison.
             ///
             /// REFUSED under the `atomic-invocation` consistency level: while an
-            /// invocation executes at that level, this
-            /// call fails with `unsupported-consistency` and performs no compare and no
-            /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+            /// invocation executes at that level, this call fails with
+            /// `unsupported-consistency` and performs no compare and no write. A
+            /// synchronous CAS commit cannot join a buffered frame — admitting
             /// it would durably commit a CAS *reference* mid-frame while its buffered
             /// *referent* waits for frame end, so a mere trap (no crash needed) could
             /// manufacture a durable dangling reference. The host also withdraws the
@@ -2158,12 +2158,11 @@ pub mod rest_act {
         }
         /// REST:ACT caller-identity capability.
         ///
-        /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
-        /// authentication and run-as-caller model): subject, anonymity, roles,
-        /// scopes, and scalar
-        /// token claims. This is the same identity the host already evaluates for
-        /// execute-authorization and per-property ACLs — a verb can now READ it (for
-        /// audit logging, per-user data keying, personalization), never WIDEN it.
+        /// A read-only view of the authenticated caller (the runs-as-caller principal):
+        /// subject, anonymity, roles, scopes, and scalar token claims. This is the same
+        /// identity the host already evaluates for execute-authorization and
+        /// per-property ACLs — a verb can now READ it (for audit logging, per-user data
+        /// keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object`: the existing `host`/`compose`/`types` interfaces and
@@ -2558,13 +2557,13 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The delegation actor: the identifier of the actor whose
-            /// grant bounds this frame, or none when no delegation bounds it.
-            /// Host-asserted, never derived from request input. Threaded through
-            /// composition, authority-switched frames, hooks fired by a delegated
-            /// write, firings of registrations made under delegation, and
-            /// asynchronous operations started under one; and present in any frame of
-            /// code installed under a delegation, whoever triggered it. None under the
+            /// The delegation actor: the identifier of the actor whose grant bounds
+            /// this frame, or none when no delegation bounds it. Host-asserted, never
+            /// derived from request input. Threaded through composition,
+            /// authority-switched frames, hooks fired by a delegated write, firings of
+            /// registrations made under delegation, and asynchronous operations started
+            /// under one; and present in any frame of code installed under a
+            /// delegation, whoever triggered it. None under the
             /// actor's own bearer elsewhere. Discloses the actor id only (a principal
             /// actor's subject, or `client:<random>`): never the delegating subject.
             /// Ambient: no deploy-time grant. Advertised as the `identity-actor`

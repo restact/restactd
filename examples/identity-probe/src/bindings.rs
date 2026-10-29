@@ -99,12 +99,11 @@ pub mod rest_act {
     pub mod plugin {
         /// REST:ACT caller-identity capability.
         ///
-        /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
-        /// authentication and run-as-caller model): subject, anonymity, roles,
-        /// scopes, and scalar
-        /// token claims. This is the same identity the host already evaluates for
-        /// execute-authorization and per-property ACLs — a verb can now READ it (for
-        /// audit logging, per-user data keying, personalization), never WIDEN it.
+        /// A read-only view of the authenticated caller (the runs-as-caller principal):
+        /// subject, anonymity, roles, scopes, and scalar token claims. This is the same
+        /// identity the host already evaluates for execute-authorization and
+        /// per-property ACLs — a verb can now READ it (for audit logging, per-user data
+        /// keying, personalization), never WIDEN it.
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object`: the existing `host`/`compose`/`types` interfaces and
@@ -499,13 +498,13 @@ pub mod rest_act {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// The delegation actor: the identifier of the actor whose
-            /// grant bounds this frame, or none when no delegation bounds it.
-            /// Host-asserted, never derived from request input. Threaded through
-            /// composition, authority-switched frames, hooks fired by a delegated
-            /// write, firings of registrations made under delegation, and
-            /// asynchronous operations started under one; and present in any frame of
-            /// code installed under a delegation, whoever triggered it. None under the
+            /// The delegation actor: the identifier of the actor whose grant bounds
+            /// this frame, or none when no delegation bounds it. Host-asserted, never
+            /// derived from request input. Threaded through composition,
+            /// authority-switched frames, hooks fired by a delegated write, firings of
+            /// registrations made under delegation, and asynchronous operations started
+            /// under one; and present in any frame of code installed under a
+            /// delegation, whoever triggered it. None under the
             /// actor's own bearer elsewhere. Discloses the actor id only (a principal
             /// actor's subject, or `client:<random>`): never the delegating subject.
             /// Ambient: no deploy-time grant. Advertised as the `identity-actor`

@@ -48,7 +48,8 @@ additions rather than a version bump or a sibling package.
   `invoker` names the frame originator and is the one non-ambient method — none
   unless the reading verb was deployed with the `?invoker=1` grant (`identity-invoker`);
   `actor` names the delegation actor whose grant bounds the frame, and is
-  ambient — it discloses the actor id only, never the delegating subject (`identity-actor`).
+  ambient — it discloses the actor id only, never the delegating subject
+  (`identity-actor`). Every verb a delegated tree reaches can read it, other owners' included.
 - **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`,
   and subject to function purity (a `function` may not publish). Added additively in
   [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.
@@ -56,16 +57,15 @@ additions rather than a version bump or a sibling package.
   governed connector object; **gated** like `compose`/`object`/`event`, EFFECTFUL BY
   CONSTRUCTION (a `function` may not import it at all — deploy refuses; a `function` frame that
   somehow reaches it is refused `forbidden-side-effect`), and refused under process isolation
-  (`RESTACT_ISOLATION=process`) until a bidirectional worker channel lands. Added additively in
+  (`RESTACT_ISOLATION=process`). Added additively in
   [`llm.wit`](llm.wit) as the `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm`
-  worlds — the last of which is now the world the reference host binds.
+  worlds — the last of which is the world the reference host binds.
 
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition).
 
 Deny-by-default: there is no `wasi:filesystem` or `wasi:sockets` in any world. New capabilities
-(read-only request context, the visitor event object, scoped key-value, allow-listed egress) will
-be added in later versions as separate, individually-gated worlds/interfaces so a verb's world
+are added as separate, individually-gated interfaces behind feature tokens, so a verb's world
 stays an exact, auditable capability manifest.
 
 ## Validate / inspect
@@ -76,13 +76,11 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is `0.1.0` and is **not frozen until outside adoption** (the first public release, or earlier if the maintainer declares it; the rule is in the project's WIT freeze policy). Until then a change to any file here needs the maintainer's approval, and a breaking change lands as one change set with every component built against the package. After adoption additions stay in `0.1.0` behind feature tokens, a breaking change needs a new package version, and `world.wit` is not edited. Phase 3 split the earlier combined world — which
-imported `compose` unconditionally, contradicting the "composition is optional and gated" design — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
+The package is `0.1.0` and is **not frozen until outside adoption** (the first public release, or earlier if the maintainer declares it). Until then a change to any file here needs the maintainer's approval, and a breaking change lands as one change set with every component built against the package. After adoption additions stay in `0.1.0` behind feature tokens, a breaking change needs a new package version, and `world.wit` is not edited. `plugin` is the minimal world; composition is opt-in through `plugin-compose`. The
 reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
 `host`, `compose`, `object`, the ambient `identity`, `event`, and `llm`) and can
 instantiate verbs built against any world, since Wasmtime wires only the imports a component
 actually declares.
 
 Imports are designed so the WASI 0.3 async upgrade (`stream<T>` / `future<T>`) is a refactor, not a
-rewrite. Publishing the package to an OCI registry via `wkg` is tracked as a release/tooling
-task (it needs registry credentials, so it is deferred to deployment).
+rewrite.

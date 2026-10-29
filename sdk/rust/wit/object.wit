@@ -108,9 +108,9 @@ interface object {
     /// stored at the target, including the outcome of its comparison.
     ///
     /// REFUSED under the `atomic-invocation` consistency level: while an
-    /// invocation executes at that level, this
-    /// call fails with `unsupported-consistency` and performs no compare and no
-    /// write. A synchronous CAS commit cannot join a buffered frame — admitting
+    /// invocation executes at that level, this call fails with
+    /// `unsupported-consistency` and performs no compare and no write. A
+    /// synchronous CAS commit cannot join a buffered frame — admitting
     /// it would durably commit a CAS *reference* mid-frame while its buffered
     /// *referent* waits for frame end, so a mere trap (no crash needed) could
     /// manufacture a durable dangling reference. The host also withdraws the
