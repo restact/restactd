@@ -2452,8 +2452,11 @@ impl FsStore {
         let objects = match read_object_index(&objects_path) {
             Ok(v) => v,
             Err(e) if tolerate_damaged_index => {
-                // stderr only: a worker's stdout carries nothing but its response.
-                eprintln!("warning: {e}; this worker starts with an empty object hint and refuses requests that need the index");
+                // A tracing event on stderr: a worker's stdout carries nothing but its response.
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_STORE,
+                    "warning: {e}; this worker starts with an empty object hint and refuses requests that need the index"
+                );
                 BTreeSet::new()
             }
             Err(e) => {
@@ -2623,7 +2626,15 @@ impl FsStore {
         let mut cached = self.objects.lock_safe();
         // Decide on the fresh set, never on the per-process hint: another handle may have
         // deleted the path since the hint was filled.
-        if idx.insert(object_path.to_string()) {
+        let hinted = cached.contains(object_path);
+        if !idx.insert(object_path.to_string()) {
+            // Already indexed on disk: nothing to write or republish. Only a stale hint is mended.
+            if !hinted {
+                *cached = idx.clone();
+            }
+            return Ok(());
+        }
+        {
             // A BTreeSet serializes in sorted order — no explicit sort needed.
             let json = serde_json::to_vec(&*idx).map_err(io::Error::other)?;
             #[cfg(test)]
