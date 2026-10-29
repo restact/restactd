@@ -54,7 +54,7 @@ use bindings::{Guest, InvocationError, Payload};
 use monty::{MontyRun, RunProgress};
 use monty_types::{
     unstable::{self, MontyNode}, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsPolicy, PrintWriter, RandomStart,
+    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, RandomStart,
     ResourceLimits, ResourceTracker, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
 };
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
@@ -81,8 +81,8 @@ const FRAME_VALIDATE: u8 = 0x02;
 const SCRIPT_HEAP_BYTES: usize = 24 * 1024 * 1024;
 /// Recursion cap (monty's default). Bounds deep recursion as a catchable
 /// `RecursionError` BEFORE the wasm guard page — a cleaner `script-error` than a
-/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (so the
-/// runner needs no wasi:clocks), exactly as the JS runner relies on it.
+/// raw wasm stack trap. Wall-clock is owned by the host epoch deadline (monty never
+/// reads the clock under `os_policy`), exactly as the JS runner relies on it.
 const MAX_RECURSION: usize = 1000;
 
 fn err(code: &str, message: impl Into<String>) -> InvocationError {
@@ -848,8 +848,17 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 let result = dispatch(&call.function_name, &call.args, call.object_id.is_some());
                 progress = call.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
-            // monty surfaces no OS or async work for a verb (no fs/net/clocks
-            // bridged); treat either as a script fault rather than hanging.
+            // An import nobody serves is a missing module: answer it exactly as
+            // monty's own standard runner does, so `try: import x` / `except
+            // ImportError` works. This is the ONLY OS call the runner answers.
+            RunProgress::OsCall(call) if matches!(call.function_call, OsFunctionCall::Import(_)) => {
+                progress = call
+                    .resume_with(PrintWriter::Stdout, |f| ExtFunctionResult::Error(f.on_no_handler()))
+                    .map_err(|e| exc_to_err(&e))?;
+            }
+            // Every other OS call (filesystem, env, clocks, entropy, sleep, and any
+            // variant a later monty adds) is refused as an uncatchable abort; no
+            // fs/net/clocks are bridged. Async work is likewise a script fault.
             RunProgress::OsCall(_) => return Err(err("script-error", "unsupported operation (os/filesystem)")),
             RunProgress::ResolveFutures(_) => return Err(err("script-error", "unsupported operation (async)")),
         }
@@ -1121,7 +1130,7 @@ mod tests {
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
-            // monty 1.1.0 implements eval/exec inside the VM (below), but what they
+            // monty 1.4.0 implements eval/exec inside the VM (below), but what they
             // compile gets no more reach than the script itself.
             "return eval(\"open('/etc/passwd')\")",
             "exec('import time')\n    return str(time.time())",
@@ -1140,7 +1149,7 @@ mod tests {
             assert_eq!(e.code, "script-error", "{body}: {e:?}");
             assert!(e.message.contains("Error") || e.message.contains("unsupported"), "{body}: not a refusal: {e:?}");
         }
-        // monty 1.1.0 runs eval()/exec() in the same VM, under the same limits and the
+        // monty 1.4.0 runs eval()/exec() in the same VM, under the same limits and the
         // same name resolution: a snippet resolves exactly the names the script can.
         assert_eq!(run(b"def invoke(i):\n    return str(eval('1+2'))\n", b"").unwrap(), b"3");
         let e = run(b"def invoke(i):\n    return eval('not_a_name')\n", b"").expect_err("undefined");
@@ -1369,16 +1378,154 @@ mod tests {
         }
     }
 
-    /// Generators and `match` are still refused at upload; classes now compile.
+    /// `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
     #[test]
-    fn validate_refuses_yield_and_match_but_not_class() {
+    fn validate_accepts_match_and_class_but_refuses_yield() {
         let ok = |src: &str| validate(src.as_bytes());
         assert!(ok("class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
+        assert!(ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").is_ok());
         let y = ok("def invoke(i):\n    yield 1\n").expect_err("yield");
         assert_eq!(y.code, "syntax-error");
-        let m = ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").expect_err("match");
-        assert_eq!(m.code, "syntax-error");
     }
+
+    /// Run `body` as the whole of `invoke(i)`, indented.
+    fn run_body(body: &str) -> Result<Vec<u8>, super::InvocationError> {
+        let script = format!("def invoke(i):\n    {}\n", body.replace('\n', "\n    "));
+        run(script.as_bytes(), b"")
+    }
+
+    /// Every snippet must abort with the fixed OS refusal, and the abort must not be catchable.
+    fn assert_refused_as_uncatchable_abort(bodies: &[&str]) {
+        const REFUSAL: &str = "unsupported operation (os/filesystem)";
+        let mut bad: Vec<String> = Vec::new();
+        for body in bodies {
+            match run_body(body) {
+                Ok(out) => bad.push(format!("{body}: returned {} bytes", out.len())),
+                Err(e) if e.code == "script-error" && e.message == REFUSAL => {}
+                Err(e) => bad.push(format!("{body}: not the refusal: {e:?}")),
+            }
+            let wrapped = format!("try:\n    {}\nexcept Exception:\n    return 'caught'", body.replace('\n', "\n    "));
+            match run_body(&wrapped) {
+                Ok(out) if out == b"caught" => bad.push(format!("{body}: the refusal was caught")),
+                Ok(_) => {}
+                Err(e) if e.message == REFUSAL => {}
+                Err(e) => bad.push(format!("{body} (wrapped): not the refusal: {e:?}")),
+            }
+        }
+        assert!(bad.is_empty(), "{} snippet(s) not refused as an abort:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// Filesystem, environment and entropy reads monty already suspends on are refused.
+    #[test]
+    fn filesystem_env_and_entropy_are_refused_as_an_uncatchable_abort() {
+        assert_refused_as_uncatchable_abort(&[
+            "return open('/etc/passwd').read()",
+            "from pathlib import Path\nreturn Path('/etc/passwd').read_text()",
+            "import os\nreturn str(os.listdir('/'))",
+            "from pathlib import Path\nreturn str(list(Path('/').iterdir()))",
+            "import os\nreturn str(os.getenv('HOME'))",
+            "import os\nreturn str(os.environ)",
+            "import os\nreturn str(os.urandom(8))",
+            "import json\nreturn str(json.load(open('/x')))",
+        ]);
+    }
+
+    /// The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
+    /// expanduser/expandvars, open's newline, tomllib.load) are refused the same way.
+    #[test]
+    fn the_os_calls_added_in_monty_1_4_are_refused_as_an_uncatchable_abort() {
+        assert_refused_as_uncatchable_abort(&[
+            "return open('/etc/passwd', newline='').read()",
+            "import os\nreturn str(os.scandir('/'))",
+            "import os\nreturn str(list(os.walk('/')))",
+            "from pathlib import Path\nreturn str(list(Path('/').glob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').rglob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').walk()))",
+            "import os\nreturn str(os.path.exists('/etc/passwd'))",
+            "import os\nreturn str(os.path.isfile('/etc/passwd'))",
+            "import os\nreturn str(os.path.isdir('/etc/passwd'))",
+            "import os\nreturn str(os.path.islink('/etc/passwd'))",
+            "import os\nreturn str(os.path.getsize('/etc/passwd'))",
+            "import os\nreturn os.path.realpath('/etc/../etc')",
+            "import os\nreturn os.path.expanduser('~')",
+            "import os\nreturn os.path.expandvars('$HOME')",
+            "import tomllib\nreturn str(tomllib.load(open('/x', 'rb')))",
+        ]);
+    }
+
+    /// `scan` is the host-call name behind `os.scandir`, not a Python method.
+    #[test]
+    fn path_has_no_scan_method() {
+        let e = run_body("from pathlib import Path\nreturn Path('/').scan()").expect_err("no such method");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("AttributeError"), "{e:?}");
+    }
+
+    /// An unknown module is a catchable `ModuleNotFoundError` (the only OS call the runner
+    /// answers), so the optional-import idiom works. Importing never yields a module.
+    #[test]
+    fn unknown_imports_raise_a_catchable_module_not_found_error() {
+        for module in ["socket", "importlib", "subprocess"] {
+            let e = run_body(&format!("import {module}\nreturn 'x'")).expect_err(module);
+            assert_eq!(e.code, "script-error", "{module}: {e:?}");
+            assert!(
+                e.message.contains(&format!("ModuleNotFoundError: No module named '{module}'")),
+                "{module}: {e:?}"
+            );
+            let caught = format!("try:\n    import {module}\nexcept ImportError:\n    return 'caught'\nreturn 'imported'");
+            assert_eq!(run_body(&caught).unwrap(), b"caught", "{module}");
+        }
+        let e = run_body("exec('import socket')\nreturn 'x'").expect_err("exec import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'socket'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    exec('import socket')\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        let e = run_body("from numpy import x\nreturn 'x'").expect_err("from-import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'numpy'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    from numpy import x\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        // The built-in modules still import (positive control).
+        assert_eq!(run_body("import json\nreturn json.dumps([1])").unwrap(), b"[1]");
+    }
+
+    /// The accepted pure surface of monty 1.4.
+    #[test]
+    fn the_wider_pure_surface_is_available() {
+        let out = |body: &str| String::from_utf8(run_body(body).unwrap()).unwrap();
+        assert_eq!(
+            out("import hashlib\nreturn hashlib.sha256(b'abc').hexdigest()"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        for absent in ["file_digest", "scrypt"] {
+            let e = run_body(&format!("import hashlib\nreturn str(hashlib.{absent})")).expect_err(absent);
+            assert!(e.message.contains("AttributeError"), "{absent}: {e:?}");
+        }
+        assert_eq!(out("import csv\nreturn str(list(csv.reader(['a,b', 'c,d'])))"), "[['a', 'b'], ['c', 'd']]");
+        assert_eq!(out("import bisect\nreturn str(bisect.bisect_left([1, 3, 5], 3))"), "1");
+        assert_eq!(out("import tomllib\nreturn str(tomllib.loads('a = 1')['a'])"), "1");
+        assert_eq!(out("match 2:\n    case 1:\n        return 'one'\n    case 2:\n        return 'two'"), "two");
+        assert_eq!(out("import os\nreturn os.path.join('a', 'b')"), "a/b");
+        assert_eq!(out("import os\nreturn os.getcwd()"), "/");
+    }
+
+    /// decimal (monty 1.4): arithmetic works, a returned Decimal renders as `$repr`, and a
+    /// precision past the heap cap raises `MemoryError` rather than allocating.
+    #[test]
+    fn decimal_works_renders_as_repr_and_is_memory_bounded() {
+        let out = run_body("import decimal\nreturn decimal.Decimal(1) / decimal.Decimal(3)").unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(r#"{"$repr":"Decimal('0.3333"#), "{out}");
+        let e = run_body("import decimal\ndecimal.getcontext().prec = 10**9\nreturn str(decimal.Decimal(2).sqrt())")
+            .expect_err("a 10**9-digit sqrt is over the heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
+    }
+
     // restact#454: the runner's own limits must stop these two on a native build, where there is
     // no wasm Store limiter or stack guard behind them. Under wasm the outer limits trap both;
     // these pin that the runner reports a catchable Python error instead of relying on them.
@@ -1398,8 +1545,7 @@ mod tests {
     /// `json.dumps` of a ~60 MB structure exceeds the 24 MiB heap cap: it must raise
     /// `MemoryError` (as `[0] * 10**9` does) instead of building the string.
     #[test]
-    #[ignore = "monty 1.1.0 defect, restact#454"]
-    // Root cause: monty 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
+    // Root cause (fixed in monty 1.4): 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
     fn json_dumps_past_the_heap_cap_raises_memory_error() {
         let small = run(
             b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
@@ -1416,8 +1562,8 @@ mod tests {
     /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
     /// or `SyntaxError`), not overflow the native stack in the parser.
     #[test]
-    #[ignore = "monty 1.1.0 defect, restact#454"]
-    // Root cause: monty 1.1.0 does not bound left-leaning binary chains, so dropping the deep AST overflows the native stack.
+    #[ignore = "first seen on monty 1.1.0 (restact#454); not re-run on 1.4.0 because the run aborts with a stack overflow"]
+    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
         let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
         assert_eq!(String::from_utf8(small).unwrap(), "2");
@@ -1428,5 +1574,15 @@ mod tests {
             ["RecursionError", "MemoryError", "SyntaxError"].iter().any(|k| msg.contains(k)),
             "wanted a RecursionError, MemoryError or SyntaxError, got: {msg}"
         );
+    }
+
+    /// A script may define its own dataclass with `field(default=...)` and
+    /// `field(default_factory=list)`; each instance gets its own factory-made list.
+    #[test]
+    fn dataclass_field_default_and_default_factory_work() {
+        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
+        assert_eq!(run(d, b"").unwrap(), b"5");
+        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
+        assert_eq!(run(f, b"").unwrap(), b"[][1]");
     }
 }

@@ -40,8 +40,8 @@ updates:
         update-types: ["minor", "patch"]
 
   # --- Rust: the pinned TCBs + guest SDK -----------------------------------
-  # The JS runner (rquickjs/QuickJS), the Python runner (monty, a crates.io
-  # `=1.1.0` pin), and `restact-sdk` are deliberately pinned —
+  # The JS runner (rquickjs/QuickJS), the Python runner (monty and its three sibling
+  # crates, exact `=` pins from crates.io), and `restact-sdk` are deliberately pinned —
   # `wit-bindgen`/`wit-bindgen-rt` are frozen at 0.44 (the WIT ABI + the
   # `pub_export_macro` fix, ADR-0036), and a bump is a conscious TCB change. Ignore
   # minor and major updates for those crates and the interpreters here (security updates still
@@ -62,6 +62,10 @@ updates:
       semver-patch-days: 3
       semver-minor-days: 5
       semver-major-days: 7
+    # The four monty crates are exact-pinned to one version and must move together.
+    groups:
+      monty:
+        patterns: ["monty", "monty-*"]
     ignore:
       - dependency-name: "wit-bindgen"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
