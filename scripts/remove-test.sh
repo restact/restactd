@@ -130,7 +130,10 @@ matrix() {
   o="$p/pol"
   code "[$p] seed $o owner-only" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o"
   code "[$p] control: an anonymous read is hidden" 404 "$B/v1/$o"
-  code "[$p] bob may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
+  code "[$p] bob (a non-reader) gets the free-path answer" 404 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
+  o2="$p/pol-pub"
+  code "[$p] seed $o2 public-read, owner-write" 204 "${A[@]}" -X PUT -H "$JA" -d '{"k":"v","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/$o2"
+  code "[$p] bob (a reader) may not remove the policy" 403 "${BOB[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o2"
   code "[$p] \$policy null by the owner -> 204" 204 "${A[@]}" -X PUT -H "$JA" -d '{"$policy":null}' "$B/v1/$o"
   code "[$p] the default (public read) now applies" 200 "$B/v1/$o"
 
