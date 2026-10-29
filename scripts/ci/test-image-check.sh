@@ -68,6 +68,23 @@ for s in image-structure image-boot-smoke; do
   grep -q "scripts/ci/$s.sh" Makefile && ok "Makefile runs $s" || bad "Makefile does not run $s"
 done
 
+# Release mode (restact#485 T8): the flags are parsed BEFORE any docker call, so a usage error is
+# exit 2 with a message about the flags, never "no such image: --release". The behaviour behind the
+# flags is scripts/ci/test-image-release-mode.sh.
+usage_about() { # usage_about DESC SCRIPT ARGS... : exit 2 and a usage line that names --release, not an image error
+  local desc="$1" script="$2"; shift 2
+  local out rc
+  out="$(bash "scripts/ci/$script.sh" "$@" 2>&1)"; rc=$?
+  if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -qiE 'usage.*--release' && ! printf '%s' "$out" | grep -qE 'no such image|docker not found'; then ok "$desc"
+  else bad "$desc (rc=$rc: $(printf '%s' "$out" | head -1))"; fi
+}
+usage_about "image-structure --release without an image is a usage error" image-structure --release
+usage_about "image-boot-smoke --release without a flavour is a usage error" image-boot-smoke --release
+usage_about "image-boot-smoke --release with an unknown flavour is a usage error" image-boot-smoke --release both --version 0.1.0 --commit 0123456789abcdef0123456789abcdef01234567 --js-sha "$(printf '0%.0s' $(seq 64))" --py-sha "$(printf '0%.0s' $(seq 64))" restactd:x
+usage_about "image-boot-smoke --release without the expectation flags is a usage error" image-boot-smoke --release slim restactd:x
+[ -x scripts/ci/test-image-release-mode.sh ] && ok "scripts/ci/test-image-release-mode.sh exists" || bad "scripts/ci/test-image-release-mode.sh is missing"
+grep -q 'test-image-release-mode.sh' Makefile && ok "the Makefile runs test-image-release-mode.sh" || bad "no Makefile target runs scripts/ci/test-image-release-mode.sh"
+
 guards_ok "$W" && ok "the two steps are guarded to the right event" || bad "step guards are wrong"
 
 # Negatives: a workflow that drops a script step, or guards a step to the wrong event, must be rejected

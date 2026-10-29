@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# A fake `docker` for scripts/ci/test-image-release-mode.sh: it models a restactd container well
+# enough for scripts/ci/image-boot-smoke.sh to run end to end without an image. Supported:
+#   image inspect | volume create|inspect|rm | ps | run [-d] [--rm] | inspect --format | logs | exec |
+#   wait | rm -f | stop | kill
+# Anything else exits 99 with "fake docker: unsupported", so a new docker call in the smoke is a loud
+# failure here, to be taught to this file deliberately.
+# Scenario knobs, all environment variables (FAKE_DOCKER_STATE is required):
+#   FAKE_VERSION_LINE   what `restactd --version` prints
+#   FAKE_LAYOUT         installed | checkout          (the `layout:` boot line; default checkout)
+#   FAKE_DOCS           1 | 0                         (the docs bootstrap boot line; default 1)
+#   FAKE_TIERS          both | js | py | none         (default both)
+#   FAKE_DB             refuse | refuse-nohint | connect-fail | ignore
+#                       (what RESTACT_DATABASE_URL does; default ignore; refuse-nohint is the refusal
+#                       without the pointer to the -full image or the restactd-full tarball)
+#   FAKE_NO_IMAGE       1 : `image inspect` fails
+S="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE is not set}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p "$S/vol" "$S/c"
+unsupported() { echo "fake docker: unsupported: $*" >&2; exit 99; }
+sub="${1:-}"; [ $# -gt 0 ] && shift
+
+refusal='fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use the restactd-full tarball or the -full image, or unset RESTACT_DATABASE_URL'
+refusal_nohint='fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature'
+connfail='fatal: postgres: error connecting to server: Connection refused (os error 111)'
+
+boot_log() { # boot_log ISOLATION(0|1)
+  {
+    echo "restactd starting"
+    [ "${FAKE_LAYOUT:-checkout}" = installed ] && echo "layout: installed (/usr/local)"
+    [ "$1" = 1 ] && echo "isolation: per-request worker process"
+    echo "compile cache: /home/nonroot/.cache/restactd"
+    [ "${FAKE_DOCS:-1}" = 1 ] && echo "bootstrapped docs (docs:renderHTML)"
+    echo "listening on 0.0.0.0:8080"
+  }
+}
+
+case "$sub" in
+  image)
+    [ "${1:-}" = inspect ] || unsupported image "$@"
+    [ "${FAKE_NO_IMAGE:-}" = 1 ] && exit 1
+    exit 0 ;;
+  volume)
+    op="${1:-}"; [ $# -gt 0 ] && shift
+    case "$op" in
+      create) mkdir -p "$S/vol/$1"; echo "$1" ;;
+      inspect) [ -d "$S/vol/$1" ] ;;
+      rm) for a in "$@"; do [ "$a" = -f ] || rm -rf "$S/vol/$a"; done ;;
+      *) unsupported volume "$op" ;;
+    esac ;;
+  ps) exit 0 ;;
+  run)
+    detach=0; name=""; port=""; vol=""; envs=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d) detach=1 ;;
+        --rm) ;;
+        --name) name="$2"; shift ;;
+        -p) port="${2#127.0.0.1:}"; port="${port%%:*}"; shift ;;
+        -v) vol="${2%%:*}"; shift ;;
+        -e) envs+=("$2"); shift ;;
+        -*) unsupported run "$1" ;;
+        *) break ;;
+      esac
+      shift
+    done
+    [ $# -ge 1 ] || unsupported run "no image"
+    shift   # the image
+    if [ "${1:-}" = --version ]; then echo "${FAKE_VERSION_LINE:-restactd 0.0.0 commit=dev}"; exit 0; fi
+    iso=0; db=0
+    for e in "${envs[@]:-}"; do
+      [ "$e" = RESTACT_ISOLATION=process ] && iso=1
+      case "$e" in RESTACT_DATABASE_URL=*) db=1 ;; esac
+    done
+    mode="${FAKE_DB:-ignore}"
+    if [ "$db" = 1 ] && [ "$mode" != ignore ]; then
+      case "$mode" in refuse) msg="$refusal" ;; refuse-nohint) msg="$refusal_nohint" ;; *) msg="$connfail" ;; esac
+      if [ "$detach" = 1 ]; then
+        mkdir -p "$S/c/$name"; printf '%s\n' "$msg" > "$S/c/$name/log"; echo exited > "$S/c/$name/state"; echo 1 > "$S/c/$name/exit"
+        echo "fakeid-$name"; exit 0
+      fi
+      printf '%s\n' "$msg" >&2; exit 1
+    fi
+    [ "$detach" = 1 ] || unsupported run "foreground without --version or a database url"
+    [ -n "$name" ] && [ -n "$port" ] && [ -n "$vol" ] || unsupported run "needs --name, -p and -v"
+    mkdir -p "$S/c/$name" "$S/vol/$vol"
+    boot_log "$iso" > "$S/c/$name/log"
+    echo running > "$S/c/$name/state"
+    nohup python3 -I "$HERE/fake-restactd.py" "$port" "$S/vol/$vol" "${FAKE_TIERS:-both}" >/dev/null 2>&1 &
+    echo $! > "$S/c/$name/pid"
+    for _ in $(seq 1 60); do curl -s -o /dev/null "http://127.0.0.1:$port/healthz" && break; sleep 0.1; done
+    echo "fakeid-$name" ;;
+  inspect)
+    [ "${1:-}" = --format ] || unsupported inspect "$@"
+    f="$2"; n="$3"
+    [ -d "$S/c/$n" ] || exit 1
+    st="$(cat "$S/c/$n/state")"
+    case "$f" in
+      *Health.Status*) [ "$st" = running ] && echo healthy || echo none ;;
+      *State.Running*) [ "$st" = running ] && echo true || echo false ;;
+      *State.ExitCode*) cat "$S/c/$n/exit" 2>/dev/null || echo 0 ;;
+      *) unsupported inspect "$f" ;;
+    esac ;;
+  logs) cat "$S/c/$1/log" 2>/dev/null ;;
+  wait)
+    for _ in $(seq 1 60); do
+      [ "$(cat "$S/c/$1/state" 2>/dev/null)" = exited ] && { cat "$S/c/$1/exit"; exit 0; }
+      sleep 0.5
+    done
+    exit 1 ;;
+  exec)
+    n="$1"; shift
+    [ -d "$S/c/$n" ] || exit 1
+    [ "${1:-}" = restactd ] || unsupported exec "$@"
+    shift
+    case "${1:-}" in
+      token) echo "aaa.bbb.ccc" ;;
+      --version) echo "${FAKE_VERSION_LINE:-restactd 0.0.0 commit=dev}" ;;
+      *) unsupported exec restactd "$@" ;;
+    esac ;;
+  rm|stop|kill)
+    for n in "$@"; do
+      case "$n" in -*) continue ;; esac
+      [ -f "$S/c/$n/pid" ] && kill "$(cat "$S/c/$n/pid")" 2>/dev/null
+      rm -rf "$S/c/$n"
+    done
+    exit 0 ;;
+  *) unsupported "$sub" "$@" ;;
+esac

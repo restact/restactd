@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""A model of a running restactd container, for scripts/ci/test-image-release-mode.sh.
+
+Serves just what scripts/ci/image-boot-smoke.sh asks of a container over HTTP:
+  GET  /healthz /readyz                      200
+  PUT  /v1/<path>  (bearer required)         stores the body under the volume directory
+  GET  /v1/<path>                            the stored body, 404 if none (public read)
+  POST /v1/modules?verb=NAME:KIND&lang=...   deploys a verb (bearer required; 415 when the tier is off)
+  GET  /v1/<obj>:<verb>?input=X              invokes: "js:X" or "py:X"
+The only valid bearer is `aaa.bbb.ccc`, which the fake `docker exec ... token mint` prints.
+Usage: fake-restactd.py PORT VOLDIR TIERS   (TIERS: both | js | py | none)
+"""
+import os, sys, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT, VOL, TIERS = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+VERBS = {}
+os.makedirs(os.path.join(VOL, "objs"), exist_ok=True)
+
+
+def path_file(p):
+    return os.path.join(VOL, "objs", urllib.parse.quote(p, safe=""))
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=b""):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authed(self):
+        return self.headers.get("Authorization", "") == "Bearer aaa.bbb.ccc"
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path in ("/healthz", "/readyz"):
+            return self.reply(200, "ok")
+        if u.path.startswith("/v1/"):
+            seg = u.path[len("/v1/"):]
+            if ":" in seg.split("/")[-1] and seg in VERBS:
+                x = urllib.parse.parse_qs(u.query).get("input", [""])[0]
+                return self.reply(200, ("js:" if VERBS[seg] == "js" else "py:") + x)
+            f = path_file(seg)
+            if os.path.exists(f):
+                return self.reply(200, open(f, "rb").read())
+        self.reply(404)
+
+    def do_PUT(self):
+        data = self.body()
+        if not self.authed():
+            return self.reply(401)
+        u = urllib.parse.urlparse(self.path)
+        if not u.path.startswith("/v1/"):
+            return self.reply(404)
+        open(path_file(u.path[len("/v1/"):]), "wb").write(data)
+        self.reply(201)
+
+    def do_POST(self):
+        self.body()
+        u = urllib.parse.urlparse(self.path)
+        if not self.authed():
+            return self.reply(401)
+        if u.path == "/v1/modules":
+            q = urllib.parse.parse_qs(u.query)
+            lang = q.get("lang", [""])[0]
+            kind = "js" if lang == "text/javascript" else "py" if lang == "text/x-python" else ""
+            if kind == "" or TIERS not in ("both", kind):
+                return self.reply(415)
+            VERBS[q.get("verb", [""])[0]] = kind
+            return self.reply(201)
+        self.reply(404)
+
+
+ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
