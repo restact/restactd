@@ -1,8 +1,8 @@
 //! ADR-0100 B.6 clusters 3+4 (`host/src/management.rs` + `invoke.rs` +
 //! `egress.rs` + `llm.rs`) — the `eprintln!` -> `tracing` conversion pins,
-//! per `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! per the conversion brief's
 //! "Per-cluster pins"/"Conversion rules" and
-//! `.superpowers/sdd/observability-2026-09/brief-B6-c34-pins.md`'s
+//! the brief's
 //! orchestrator rulings. Written BEFORE the implementer converts any of
 //! these seven sites — every RED below is "the behavior doesn't exist yet",
 //! never an incidental fixture bug (see the per-test doc comments for what
@@ -645,7 +645,7 @@ fn b6c34_not_independently_driven_sites_keep_their_message_text() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Rule 9 (brief-B6-conversion.md): EVERY converted site in this cluster —
+// Rule 9 of the conversion brief: EVERY converted site in this cluster —
 // not only the two driven above — gets its LEVEL, TARGET and exact
 // trailing ARGS checked structurally, via `site_pin`/`AuditSitePin`. RED
 // today: every site is still `eprintln!`, so no enclosing

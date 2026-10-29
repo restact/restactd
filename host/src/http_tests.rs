@@ -203,7 +203,7 @@ pub(crate) fn with_egress(
 
 /// The same state with a custom registrations backend, swapped in for
 /// `mk_state`'s default in-memory `RegState` — schedule/subscription
-/// persistence-refusal pins (R3-I1, review-F2.md round 3) need a REAL
+/// persistence-refusal pins (R3-I1) need a REAL
 /// `FsStore` under `regs.store` so `registrations.json` can be externally
 /// corrupted. Call BEFORE any router/request holds a second `Arc` reference
 /// — the `with_secrets`/`with_egress` idiom above. `pub(crate)` so
@@ -221,7 +221,7 @@ pub(crate) fn with_regs(
 /// A fresh ephemeral state with mediated egress configured on BOTH halves a
 /// real caller can observe: the `AppState`-level `egress` field (discovery's
 /// `mediated-egress`/`llm-connector` tokens, `RouteContext::mediated_call`)
-/// AND the underlying `WasmtimeExecutor`'s own `ExecCtx.egress` (T24b.74b's
+/// AND the underlying `WasmtimeExecutor`'s own `ExecCtx.egress` (the
 /// `disallowed-import` upload gate for a component declaring `llm`,
 /// `wasm_exec::deploy`) — production wires the identical `Arc<EgressConfig>`
 /// into both at boot (`lib.rs`'s `serve()`, `set_egress_config` alongside the
@@ -1229,7 +1229,7 @@ async fn deploy_refuses_function_importing_llm_six_cells() {
     // is a ROLE tag over the same `VerbKind::Function`, so this also pins that
     // the role tag cannot bypass the VerbKind-based purity check. Egress
     // CONFIGURED throughout — this test is pinning D4's kind-level refusal,
-    // not T24b.74b's own separate D8 host-level gate (`upload_refuses_llm_import_disallowed_when_unconfigured`
+    // not the separate D8 host-level gate (`upload_refuses_llm_import_disallowed_when_unconfigured`
     // below), so a token-less host can't intercept the "llm should deploy"
     // cells with the wrong refusal reason first.
     let st = fresh_state_egress_configured();
@@ -1280,7 +1280,7 @@ async fn deploy_refuses_function_importing_llm_six_cells() {
     assert_eq!(s, StatusCode::CREATED, "view+no-llm should deploy: {body}");
 }
 
-/// T24b.74b — D8's own upload gate, at the HTTP layer: "a component importing
+/// D8's own upload gate, at the HTTP layer: "a component importing
 /// `llm` on a host without the token is refused at upload (`disallowed-import`,
 /// the registry's standing rule)." Distinct from the six-cell test above
 /// (D4's KIND-level refusal, always active) — this is a HOST-level gate, off
@@ -2559,7 +2559,7 @@ async fn history_unaffected_by_a_policy_only_rewrite() {
 /// amendment, this test asserted bob's rollback here was `FORBIDDEN` — the
 /// coupled-mode object gate's ancestor-ownership requirement blocked ANY
 /// non-owner rollback regardless of a registration `write` grant. The
-/// downstream owner ruled that finding a defect (M19 T19.40,
+/// downstream owner ruled that finding a defect (
 /// live-confirmed three independent ways at pin `3b2f222`): it broke the
 /// granted-maintainer story ADR-0089 D5's write-gating implies, and left no
 /// human remediation path for agent-deployed verbs. The fix exempts
@@ -2694,7 +2694,7 @@ async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback(
     }
 }
 
-/// The exact live-confirmed scenario (downstream: M19 T19.40,
+/// The exact live-confirmed scenario (downstream:
 /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
 /// non-owner caller holding an ORDINARY registration `write` grant on the
 /// verb (not the object, and not a public grant) may roll it back — the
@@ -9264,10 +9264,10 @@ async fn js_data_properties_shared_instance_final() {
 }
 
 // =========================================================================
-// ADR-0095 part 4 (T24b.73): js-runner llm.complete, real-guest conformance
+// ADR-0095 part 4: js-runner llm.complete, real-guest conformance
 // =========================================================================
 //
-// T24b.71's own module doc (`host/src/llm.rs`) named the gap this section
+// `llm.rs`'s own module doc (`host/src/llm.rs`) named the gap this section
 // closes: "nothing yet proves granted_llm/effective.llm reaches
 // llm::Host::complete from a real wasm guest invocation." Every test below
 // drives a REAL deployed js-runner verb over the real HTTP surface — never
@@ -9307,7 +9307,7 @@ async fn js_data_properties_shared_instance_final() {
 // generic not-granted `forbidden`. Fix round 1 (I-1) moved `llm_refusal`'s
 // `kind == Function` arm AHEAD of its `!granted` arm precisely so this
 // holds — `source_granted_llm` (deploy.rs) STILL never grants a
-// `function`-kind source verb `llm` (the T24b.71 coordinator ruling pinned
+// `function`-kind source verb `llm` (the coordinator ruling pinned
 // by
 // `deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it`,
 // untouched by this fix), but the purity arm now fires before that grant
@@ -9315,7 +9315,7 @@ async fn js_data_properties_shared_instance_final() {
 // regardless of what the grant computation decided. (An earlier revision of
 // this section asserted the opposite — that the observed code is the
 // generic `forbidden`, and that getting `forbidden-side-effect` here would
-// require revising the T24b.71 ruling. Both claims were tested and found
+// require revising that ruling. Both claims were tested and found
 // false: moving the arm order is sufficient, `source_granted_llm` is
 // untouched, and the review that caught this verified the fix by running
 // it, not by re-reading the code.) The user-visible effect now matches the
@@ -9501,8 +9501,8 @@ fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> 
     // onto here) refuses a connector with no `budget` member at all
     // (`BUDGET_UNCONFIGURED`, D2 admission check) before it ever reaches the
     // stub — a budget-less connector fixture would 422 on merge. Shape
-    // matches T24b.72's own `llm_connector`/`budget_state` test fixtures
-    // (`llm.rs`) exactly, so T24b.74 needs no second fixture pass.
+    // matches the `llm_connector`/`budget_state` test fixtures
+    // (`llm.rs`) exactly, so the real-resolve work needs no second fixture pass.
     m.insert("budget".to_string(), LLM_JS_BUDGET.to_string());
     m
 }
@@ -9513,7 +9513,7 @@ fn llm_connector_attrs(port: u16) -> std::collections::BTreeMap<String, String> 
 /// (`periodStart`/`nextLedgerSeq`, no ceilings configured) — the same shape
 /// `budget.rs`'s own `base_totals`/`seed_state` test fixtures use. At this
 /// rev (943490c) only PRESENCE is checked (`resolve_budget`'s D2
-/// admission gate); T24b.74 is where the real resolve runs against it.
+/// admission gate); the real resolve runs later against it.
 fn llm_budget_state_attrs() -> std::collections::BTreeMap<String, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("$owner".to_string(), "alice".to_string());
@@ -9907,7 +9907,7 @@ async fn js_action_verb_at_the_message_cap_is_admitted() {
     );
 }
 
-/// (T24b.74 re-review I-5b): a malformed `llm.complete` request from a REAL
+/// (re-review I-5b): a malformed `llm.complete` request from a REAL
 /// guest — `messages` entirely absent — is `invalid-input` at the wire
 /// (422), never reaches the stub, and the validation path
 /// (`read_completion_request`, `examples/js-runner/src/lib.rs:198-262`) is
@@ -9981,7 +9981,7 @@ async fn js_llm_message_role_other_than_user_or_assistant_is_refused() {
     assert!(stub.requests().is_empty(), "refused BEFORE any send: {:?}", stub.requests());
 }
 
-/// N-5 (T24b.71 re-review): the D3 per-tree call cap's SHARING across a real
+/// N-5 (re-review): the D3 per-tree call cap's SHARING across a real
 /// two-verb composition, not just its boundary (already pinned symbolically
 /// in `llm.rs` and, from a real single-verb guest, by the message-cap tests
 /// above). The caller makes exactly `MAX_CALLS_PER_TREE` (4) direct
@@ -10101,13 +10101,13 @@ async fn a_verb_on_the_current_runner_has_the_llm_global() {
     );
 }
 
-/// (e), static half (fix round 1/I-7; re-fixed T24b.73 re-review I-7b):
+/// (e), static half (fix round 1/I-7; re-fixed in re-review I-7b):
 /// pins the llm import's PRESENCE in committed, on-disk source — no git
 /// history, no rev pinned to a branch commit that a squash-merge could
 /// erase from history and turn this into a permanent no-op everywhere.
 ///
 /// Fix round 1's version compared the current js-runner manifest against a
-/// `git show 943490c:...` of the pre-bump manifest; T24b.74 re-review
+/// `git show 943490c:...` of the pre-bump manifest; a later re-review
 /// I-7b found the CI checkout is shallow (`fetch-depth: 1`, the default),
 /// so `943490c` is unreachable there and the test's `Ok(o) if
 /// o.status.success()` skip path went silently green under
@@ -15207,7 +15207,7 @@ async fn mediated_call_refuses_an_unverifiable_bearer() {
 /// The whole chain over the real route surface, as the connector's owner: the
 /// identity chain resolves alice from the request's own headers, the connector
 /// reads, its governance passes, its record validates — and the call stops at
-/// the outbound seam, which refuses (T24b.21/.22 own the send). Nothing here
+/// the outbound seam, which refuses. Nothing here
 /// opens a socket.
 #[tokio::test]
 async fn mediated_call_as_the_connector_owner_reaches_the_send_seam() {
@@ -15528,7 +15528,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
     assert!(body.contains("connector-birth-ungoverned"), "{body}");
 }
 
-/// ADR-0094 D4 end-to-end over the REAL surfaces (T24b.21): a real
+/// ADR-0094 D4 end-to-end over the REAL surfaces: a real
 /// `FileSecretsBackend` on a temp mount, a governed connector and a governed
 /// secret reference bound to each other, the call driven through an embedder's
 /// own route as an authenticated principal — and the planted value must reach
@@ -15602,7 +15602,7 @@ async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
 
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let app = egress_probe_app(st);
-    // The seam still refuses (T24b.22 sends), but everything before it ran: the
+    // The seam still refuses (the send lands later), but everything before it ran: the
     // reference resolved and its value was spliced into the owner's slot.
     let (s, body) = egress_probe(app, Some(&alice), b"").await;
     // Everything up to and including the splice ran; the call then reached the
@@ -25821,7 +25821,7 @@ mod gap_669 {
 
 // =========================================================================
 // restact#576 / restact#659 -- a precondition the host can't evaluate honestly is refused,
-// never ignored (Chris, 2026-10-27; design: .superpowers/sdd/oss-readiness/design-576.md).
+// never ignored (Chris, 2026-10-27).
 //
 //  * An accessor-dispatched PUT/PATCH/POST/DELETE carrying any `If-Match` / `If-None-Match`
 //    is `400 invalid-input`, well-formed or not. The accessor never runs, no idempotency

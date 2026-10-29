@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(run_off_reactor(async { 42 }), None);
     }
 
-    /// review-B6-c7b.md n-8: `native.rs:221`'s ERROR event (the same guard
+    /// n-8: `native.rs:221`'s ERROR event (the same guard
     /// clause the sibling test above exercises) is UNDRIVEN by any of this
     /// crate's `HostProc`-based integration pins -- only the source-level
     /// `SITE_TABLE` scan in `adr0100_b6_c7b_final_sites.rs` catches a

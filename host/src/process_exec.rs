@@ -1913,7 +1913,7 @@ mod tests {
     /// [`host_binary`]'s once-per-process worker: see that function's doc
     /// comment for why this rebuilds rather than just searching.
     ///
-    /// B-1 layer 2 (review-B6-c6.md): this used to run `cargo build --bin
+    /// B-1 layer 2: this used to run `cargo build --bin
     /// restactd` with NO `--features`, unconditionally. In a single
     /// `cargo test --features postgres --lib --test <some-integration-test>`
     /// invocation, THIS `--lib` helper's own `cargo build` subprocess is a
@@ -1990,7 +1990,7 @@ mod tests {
         candidates.push(repo.join("target/release/restactd"));
         let found = candidates.into_iter().find(|p| p.exists())?;
 
-        // Freshness diagnostic (I-3, re-fixed T24b.73 re-review m-9): the
+        // Freshness diagnostic (I-3): the
         // `cargo build --bin restactd` above is the real freshness
         // guarantee (it rebuilds whenever the crate's own sources moved);
         // this mtime comparison is a DIAGNOSTIC only, not a second
@@ -2262,8 +2262,8 @@ mod tests {
         }
     }
 
-    /// ADR-0095 D7, from a REAL guest under process isolation (T24b.73): the
-    /// gap T24b.71's own module doc named — "nothing yet proves
+    /// ADR-0095 D7, from a REAL guest under process isolation: the
+    /// gap `llm.rs`'s own module doc named — "nothing yet proves
     /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
     /// wasm guest invocation" — closed here for the js-runner path AND the D7
     /// isolation refusal specifically, through the REAL subprocess re-exec

@@ -2135,7 +2135,7 @@ fn property_op_locked(
     }
 }
 
-/// M-1 (review-F2.md): every `DeployError::Io` (a durable-store write
+/// M-1: every `DeployError::Io` (a durable-store write
 /// refusal) becomes an HTTP 500 `store-error`, but the network body must
 /// never repeat the refusal's own text — `read_manifest_or_refuse`'s message
 /// (`store.rs`) can carry an absolute data-dir path and an operator
@@ -2574,7 +2574,7 @@ mod store_error_tests {
         }
     }
 
-    /// M-1 (review-F2.md), both halves in one test: (a) the HTTP body a
+    /// M-1, both halves in one test: (a) the HTTP body a
     /// refused `DELETE :verb/code` returns is generic, write-worded, and
     /// path-free (no absolute data-dir path, no "restore … from a backup"
     /// remediation text — the review's own executed-body example showed both

@@ -1,5 +1,4 @@
-//! Part A of `.superpowers/sdd/observability-2026-09/brief-hardening-pins.md`
-//! (Chris's ruling, 2026-09-25): `RESTACT_SECRETS_URL` selecting the OpenBao
+//! Plaintext-URL warning (Chris's ruling, 2026-09-25): `RESTACT_SECRETS_URL` selecting the OpenBao
 //! backend over plaintext `http://` to a NON-loopback host must boot with
 //! exactly one `warning:` stderr line (never refuse — OpenBao/Vault behind
 //! a private, unencrypted network segment is a real, if discouraged,
@@ -115,8 +114,8 @@ fn sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots() {
 /// address `ureq`/`url::Url` actually dial, is `evil.invalid` (everything
 /// from `#` on is a FRAGMENT, not part of the authority).
 ///
-/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28,
-/// `.superpowers/sdd/observability-2026-09/review-hardening.md`) SUPERSEDES
+/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28)
+/// SUPERSEDES
 /// this test's original mechanism: a `#` anywhere in `RESTACT_SECRETS_URL`
 /// is now refused OUTRIGHT at boot (I-1), before A1's loopback check below
 /// this refusal in `open_openbao_backend` ever runs — so this shape no
@@ -161,7 +160,7 @@ fn sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_
     );
 }
 
-/// The new I-1 ruling (2026-09-28, review-hardening.md): a query string in
+/// The new I-1 ruling (2026-09-28): a query string in
 /// `RESTACT_SECRETS_URL` must be REFUSED at boot — proven against a LIVE,
 /// otherwise-working stub (the same proof style as
 /// `sec_url_userinfo_is_refused_at_boot_never_silently_accepted` above), so
@@ -344,8 +343,8 @@ fn sec_url_https_to_nonloopback_host_is_silent() {
 /// The related finding: no path touching `RESTACT_SECRETS_URL` may ever
 /// echo a query string (a token) or the configured KV v2 mount path.
 ///
-/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28,
-/// review-hardening.md) SUPERSEDES this test's original mechanism: a query
+/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28)
+/// SUPERSEDES this test's original mechanism: a query
 /// string is now refused OUTRIGHT at boot (I-1), before A1's warning check
 /// ever runs — so a query-carrying URL can no longer reach a live boot AND
 /// a warning line in the same run at all; there is no longer a successful

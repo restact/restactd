@@ -827,7 +827,7 @@ mod tests {
         }
     }
 
-    /// review-B6-c12.md B-1(a) — pin `from_env`'s defaults directly and
+    /// B-1(a) — pin `from_env`'s defaults directly and
     /// deterministically, independent of the process-level test's own
     /// timing-tolerant bound. `parse_u64_warn` reads `std::env::var` with no
     /// injectable lookup, so this test proves the claim the ONLY way

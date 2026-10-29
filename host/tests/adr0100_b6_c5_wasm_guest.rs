@@ -1,10 +1,10 @@
 //! ADR-0100 B.6 cluster 5 (`host/src/wasm_exec.rs` + `host/src/guest_log.rs`)
 //! — the `eprintln!` -> `tracing` conversion pins, per
-//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! the conversion brief's
 //! "Per-cluster pins"/"Conversion rules" and
-//! `.superpowers/sdd/observability-2026-09/brief-B6-c5-pins.md`'s
+//! the brief's
 //! orchestrator rulings, as CORRECTED by fix round 1
-//! (`.superpowers/sdd/observability-2026-09/review-B6-c5.md`'s Blocking
+//! (Blocking
 //! B-1, orchestrator ruling option (a)): ten sites whose interpolated
 //! value can carry a byte the CALLER or GUEST chose at runtime — a
 //! concrete object path from a composed frame's own `compose()`/`setAt()`
@@ -779,7 +779,7 @@ fn b6c5_zero_eprintln_remains_in_wasm_exec_and_guest_log_production_code() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Rule 9 (brief-B6-conversion.md): EVERY converted site gets its LEVEL,
+// Rule 9 of the conversion brief: EVERY converted site gets its LEVEL,
 // TARGET and exact trailing ARGS checked structurally, via `site_pin`.
 // GREEN since 0ca8676's conversion; fix round 1 (m-3, this comment
 // previously said "RED today" — written BEFORE the implementer ran and

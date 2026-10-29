@@ -1,6 +1,6 @@
 //! ADR-0100 B.6 cluster 2 (`host/src/store.rs`'s `FsStore` + `host/src/pg/`)
 //! — the `eprintln!` → `tracing` conversion pins, per
-//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! the conversion brief's
 //! "Per-cluster pins" and "Conversion rules". Harness copied and adapted from
 //! `adr0100_b6_c1_registrations_events.rs` (each `tests/*.rs` file compiles as
 //! its own binary crate, so copying is the established convention rather than
@@ -827,7 +827,7 @@ fn b6c2_pg_sites_table_has_the_expected_count_per_file() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Rule 9 (brief-B6-conversion.md) + review-B6-c1.md I-1, applied to cluster 2
+// Rule 9 of the conversion brief + the review I-1, applied to cluster 2
 // (the reviewer's own forward note: "Build the helper once and have both
 // clusters use it" — `b6c2_pg_message_text_survives_conversion` above pins
 // message TEXT only, and its own doc comment says outright "level is
@@ -1115,7 +1115,7 @@ fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
-        "ADR-0100 B.6 rule 9 (review-B6-c1.md I-1, applied to cluster 2 per its forward note): \
+        "ADR-0100 B.6 rule 9 (I-1, applied to cluster 2 per its forward note): \
          every converted site's level, target and args must match — mismatches:\n{failures:#?}"
     );
 }

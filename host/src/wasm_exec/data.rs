@@ -297,7 +297,7 @@ impl WasmtimeExecutor {
     /// the `wasm_exec` module tree — a thin wrapper over
     /// [`ExecCtx::object_set_at_if`], the same relationship [`Self::object_put`]
     /// has to `write_object_props_pre`. Added for ADR-0095 amendment §8's budget
-    /// plane (`budget.rs`, T24b.72): its concurrency tests drive the embedder's
+    /// plane (`budget.rs`): its concurrency tests drive the embedder's
     /// exact writer shape (a verb-tier `set-at-if` retry loop on the single
     /// `totals` property) to prove it serializes against the host's own
     /// `object_put`+`If-Match` writes under the SAME per-object write lock.
@@ -626,7 +626,7 @@ impl WasmtimeExecutor {
                 pre_step(&attrs)?;
                 // Authorized: the shared-state keys to prune are `@shared/<definition path>`
                 // of each removed definition (the object itself, and each pattern beneath it).
-                // I-1 (review-F2.md): the store write happens FIRST and its error
+                // I-1: the store write happens FIRST and its error
                 // propagates (500 `store-error`, matching the deploy-management
                 // plane's own `DeployError::Io` handling) — the registry entry
                 // and the peer notify are only touched after the store accepts,
@@ -6612,7 +6612,7 @@ mod tests {
         (exec, backend)
     }
 
-    /// M1 (T24b.21 fix round 1): the VERB-TIER half of ADR-0094's creating-write
+    /// M1: the VERB-TIER half of ADR-0094's creating-write
     /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
     /// this is the other entry into the same engine gate — and it matters more,
     /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
@@ -7190,7 +7190,7 @@ mod tests {
         );
     }
 
-    // ---- R2-I1 (review-F2.md round 2): the object-delete cascade's store-first
+    // ---- R2-I1 (round 2): the object-delete cascade's store-first
     // ordering, unpinned in fix round 3 (a whole-block revert to
     // registry-first-then-`let _ =` left 1068/1068 passing). Mirrors
     // `wasm_exec::manage::remove_tests`'s pin exactly, one level up: a coupled

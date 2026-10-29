@@ -74,7 +74,7 @@ pub use native::NativeCtx;
 #[allow(unused_imports)]
 pub use native::NativeVerbSpec;
 pub use types::*;
-// ADR-0095 amendment §8's budget plane (`budget.rs`, T24b.72) drives its two-writer
+// ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
 // CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
@@ -105,7 +105,7 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // neither `compose` nor `object` nor `event` nor `llm` simply never has them
 // linked — deny-by-default falls out for free. ADR-0095 renamed the bound
 // superset world from `plugin-object-compose-event` to
-// `plugin-object-compose-event-llm` (T24b.70) — additive, so every
+// `plugin-object-compose-event-llm` — additive, so every
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
@@ -275,7 +275,7 @@ pub(crate) struct ExecCtx {
     /// `governed_creation` above, so a verb-tier create is judged identically
     /// wherever it executes.
     egress_connector_prefix: Option<String>,
-    /// ADR-0095 (T24b.71): the boot-verified mediated-egress config, so
+    /// ADR-0095: the boot-verified mediated-egress config, so
     /// `host::llm::complete` (reached from `llm::Host::complete`, a wasm host
     /// binding) can send THROUGH the same `egress::send` machinery
     /// `RouteContext::mediated_call` uses — one execution path, never a second
@@ -297,7 +297,7 @@ impl ExecCtx {
         self.coordinator.lock_for(key)
     }
 
-    // ---- ADR-0095 (T24b.71): narrow accessors for `host::llm::complete` ----
+    // ---- ADR-0095: narrow accessors for `host::llm::complete` ----
     // -------------------------------------------------------------------
     // `llm::Host::complete` (below, in this same file) runs INSIDE a wasm
     // invocation — it holds an `ExecCtx`, never an `AppState` (that type lives
@@ -324,7 +324,7 @@ impl ExecCtx {
     /// The object's owner (`$owner`), or `None` if unset / the object has no
     /// data. Mirrors [`crate::wasm_exec::WasmtimeExecutor::object_owner`]
     /// exactly (that method now delegates here) — added for ADR-0095
-    /// amendment §8's budget plane (`budget.rs`, T24b.72): [`resolve_budget`]
+    /// amendment §8's budget plane (`budget.rs`): [`resolve_budget`]
     /// reads a budget root's own `$owner` for ADR-0095 amendment item 1's owner-
     /// equality check (B1), and only ever holds an `ExecCtx` (the same
     /// `host::llm::complete` seam this accessor block exists for).
@@ -366,7 +366,7 @@ impl ExecCtx {
     }
 
     /// The boot-verified mediated-egress config (ADR-0094 D8) — `Some` only
-    /// once `serve()` has wired it in (`set_egress_config`, T24b.71); `None`
+    /// once `serve()` has wired it in (`set_egress_config`); `None`
     /// when the feature does not exist on this host, exactly like
     /// `AppState.egress`.
     pub(crate) fn egress_config(&self) -> Option<&Arc<crate::egress::EgressConfig>> {
@@ -854,7 +854,7 @@ struct HostState {
     /// request — read D3 literally, a hook IS a new invocation tree, so this
     /// is precedent-matching (the fuel `pool` above has the identical
     /// property), not a defect. What actually closes the CROSS-TREE spend is
-    /// T24b.72's budget plane (shared per connector, across every tree).
+    /// the budget plane (shared per connector, across every tree).
     llm_calls: Arc<AtomicU32>,
     /// restact#266: the host's own `delegation-bound` refusal of THIS invocation tree,
     /// if any -- the detail the host wrote when it refused a stamped authority switch
@@ -2663,8 +2663,8 @@ impl rest_act::plugin::event::Host for HostState {
     }
 }
 
-/// D7/D4.1/C2, collapsed into ONE pure precedence check — the T24b.70 review's
-/// I-3 fix, order revised by the T24b.73 review's I-1 fix. Three independent
+/// D7/D4.1/C2, collapsed into ONE pure precedence check — a review's
+/// I-3 fix, order revised by a later review's I-1 fix. Three independent
 /// predicates (worker isolation, function purity, capability grant) used to
 /// be three separate `if` statements in `llm::Host::complete`'s body; nothing
 /// pinned that WORKER came first, and a review mutation moving it LAST still
@@ -2673,7 +2673,7 @@ impl rest_act::plugin::event::Host for HostState {
 /// 1. **Worker (D7) first** — a worker frame must never spend, whatever else
 ///    is true; a frame that is simultaneously in a worker, a function, AND
 ///    ungranted must still receive `typed-call-unavailable-under-isolation`,
-///    never a later code. Normative because T24b.71/.72 insert a policy read
+///    never a later code. Normative because the budget and policy planes insert a policy read
 ///    and a budget debit between "worker" and everything else — get the
 ///    order wrong and a worker frame spends money before it refuses (mirrors
 ///    [ADR-0094] D2.2's `mediated_call_inner`, `host/src/egress.rs`).
@@ -2717,7 +2717,7 @@ fn llm_refusal(
         // for `Function` kind, before `granted` is even consulted, which is
         // why it must sit ahead of the `!granted` arm below rather than after
         // it (an earlier revision of this comment had it the other way
-        // around and called this arm unreachable for source verbs; T24b.73's
+        // around and called this arm unreachable for source verbs; the
         // real-guest tests (http_tests.rs's ADR-0095 part 4 section) showed
         // that ordering produces the wrong D8 code — `forbidden`, not
         // `forbidden-side-effect` — for a source function/view).
@@ -2765,7 +2765,7 @@ fn llm_calls_exceeded(count_after_increment: u32) -> Option<InvocationError> {
 // arm is the sole D4.1 producer, firing unconditionally for `Function` kind
 // regardless of the grant), refused under process isolation (D7), refused
 // past the D3 per-tree call cap, and otherwise dispatched for real through
-// `crate::llm::complete` (T24b.71) — the SAME `egress::send` machinery a
+// `crate::llm::complete` — the SAME `egress::send` machinery a
 // mediated HTTP call uses, never a second HTTP path.
 impl rest_act::plugin::llm::Host for HostState {
     fn complete(
@@ -2779,14 +2779,14 @@ impl rest_act::plugin::llm::Host for HostState {
         // `RESTACT_WORKER` globally (which would race every other test under
         // `cargo test`'s default parallelism).
         //
-        // T24b.71 re-review N-1: this ONE line — the env read itself, not
+        // Re-review N-1: this ONE line — the env read itself, not
         // `llm_refusal`'s pure `in_worker` predicate — was unpinned; a
         // mutation hardcoding `false` here left the in-process suite green
         // (the call-site tests all call `complete_inner` directly). Closed
-        // by T24b.73's real subprocess test,
+        // by a real subprocess test,
         // `process_exec::tests::llm_complete_refuses_under_process_isolation_from_a_real_js_guest`,
         // which spawns a REAL worker with `RESTACT_WORKER` genuinely set —
-        // verified by mutation at the T24b.74 merge: the same X3 mutation
+        // verified by mutation: the same X3 mutation
         // (hardcode `false`) now fails that test with
         // `mediated-egress-unavailable` instead of the expected
         // `typed-call-unavailable-under-isolation`, because a real worker
@@ -2813,7 +2813,7 @@ impl HostState {
     ) -> std::result::Result<rest_act::plugin::llm::Completion, InvocationError> {
         // D7/C2/D4, in that PINNED order (I-3) — before the per-tree cap or
         // the adapter/send machinery. This is D7's own normative clause:
-        // BEFORE any policy read, budget reserve, or I/O — T24b.72 is about
+        // BEFORE any policy read, budget reserve, or I/O — the budget plane is about
         // to insert a budget debit into this exact window, so this ordering
         // is load-bearing, not incidental.
         if let Some(e) = llm_refusal(in_worker, self.effective.llm, self.kind, &self.verb) {
@@ -3824,7 +3824,7 @@ impl WasmtimeExecutor {
     }
 
     /// Wire the boot-verified mediated-egress config into the engine (ADR-0095,
-    /// T24b.71), AFTER the executor already exists — mirrors
+    /// AFTER the executor already exists — mirrors
     /// [`set_secrets_backend`](Self::set_secrets_backend) exactly, including
     /// its worker caveat: never called for a worker's own executor, and moot
     /// there anyway since `llm.complete` refuses under a worker (D7) before
@@ -4111,7 +4111,7 @@ mod llm_seam_tests {
         assert_eq!(e.code, "typed-call-unavailable-under-isolation");
     }
 
-    /// The T24b.70 review's I-3 fix, pinned directly: a frame that is
+    /// A review's I-3 fix, pinned directly: a frame that is
     /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
     /// receive `typed-call-unavailable-under-isolation` — never
     /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
@@ -4195,7 +4195,7 @@ mod llm_seam_tests {
 /// constructed directly (the `wasm_exec/deploy.rs:326` throwaway-frame
 /// pattern), against a REAL `ExecCtx` (a real deployed `llm` connector, a
 /// real secrets backend, a real loopback stub) — this needs no guest
-/// component and does not wait on T24b.73.
+/// component.
 #[cfg(test)]
 mod llm_call_site_tests {
     use std::io::{Read, Write};
@@ -4323,7 +4323,7 @@ mod llm_call_site_tests {
         secret.insert("$policy".to_string(), OWNER_ONLY.to_string());
         secret.insert("connectors".to_string(), format!(r#"["{CONN}"]"#));
 
-        // T24b.74 merge (B into A): T24b.72's real `resolve_budget` reads
+        // The real `resolve_budget` reads
         // PAST presence into the named root's own `<budget>/state` — this
         // fixture predates that plane and only satisfied presence; seed a
         // minimal, well-formed state object exactly like `llm.rs`'s own
@@ -4416,7 +4416,7 @@ mod llm_call_site_tests {
     /// egress-quota test seam `egress.rs`'s own suite uses:
     /// `Quotas::egress_usage`, debited only by `crate::llm`'s own `meter()`,
     /// which `dispatch` never reaches once `complete_inner` refuses first).
-    /// N-4 (T24b.71 re-review): renamed from `..._before_any_READ_budget_
+    /// N-4: renamed from `..._before_any_READ_budget_
     /// or_send` — the harness has no object/policy read counter, so no
     /// assertion here ever observed a "read"; only the ledger debit and the
     /// connection count are checked.

@@ -1,14 +1,14 @@
 //! ADR-0100 B.6 cluster 6 (`host/src/lib.rs`'s boot/auth/lifecycle
 //! diagnostics) -- the `eprintln!` -> `tracing` conversion pins, per
-//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! the conversion brief's
 //! "Per-cluster pins"/"Conversion rules" and
-//! `.superpowers/sdd/observability-2026-09/brief-B6-c6-pins.md`'s
+//! the brief's
 //! orchestrator rulings (P/S/Levels/Targets). Tests only -- the production
-//! conversion (`lib.rs`, `facade.rs`) landed at 27cb9b4 and is APPROVED
-//! (review-B6-c6.md); this fix round (test-only, per that review's B-1/B-2/
+//! conversion (`lib.rs`, `facade.rs`) landed at 27cb9b4 and is APPROVED;
+//! this fix round (test-only, per that review's B-1/B-2/
 //! m-1..m-5) does not touch it.
 //!
-//! (n-5, review-B6-c6.md: every `lib.rs:NNNN` citation in this header is
+//! (n-5, the review: every `lib.rs:NNNN` citation in this header is
 //! from a7808b2/27cb9b4's own line numbers and drifts by a few lines with
 //! any later comment-only edit -- `SITE_TABLE` below is the byte-exact
 //! source of truth, matched by message-literal fragment, never by line
@@ -43,7 +43,7 @@
 //!
 //! ## Verdict table -- every other site (17 sites, matching `SITE_TABLE`'s
 //! own length below -- corrected from a stale "16 sites" here, M-4 nit,
-//! review-F2.md: the ADR-0100 F-2 amendment (2026-09-24) split the original
+//! the review: the ADR-0100 F-2 amendment (2026-09-24) split the original
 //! single `warning: cannot open RESTACT_DATA_DIR=...` conversion site into a
 //! fatal PAIR, adding one `tracing::` call site -- see
 //! `b6c6_every_site_has_pinned_level_target_and_args`'s own assertion
@@ -55,7 +55,7 @@
 //! `error:`-prefixed line that reports a failed operation (even one that
 //! does not `exit`, e.g. the two OIDC config refusals) is ERROR per the
 //! general "a line reporting a failure ... is error" rule
-//! (`brief-B6-conversion.md` rule 2); `warning:`/`auth: WARNING` lines are
+//! (conversion brief rule 2); `warning:`/`auth: WARNING` lines are
 //! WARN; `shutdown signal received ...` is an INFO lifecycle notice; the
 //! `coordinator: cross-process advisory locks ...` line reports a
 //! successful, non-degraded outcome ("everything else") so it is INFO;
@@ -72,8 +72,8 @@
 //! | `lib.rs:319` `"fatal: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; use a PostgreSQL build (\`make docker-build-pg\` or \`--features postgres\`) or unset RESTACT_DATABASE_URL"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)` (restact#477): an operator who set `RESTACT_DATABASE_URL` asked for the shared store, so a binary that cannot open it refuses rather than falling back. Fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT build compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
 //! | `lib.rs:281-286` (SUPERSEDED by ADR-0100's F-2 amendment, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100's F-2 amendment's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
 //! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
-//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2, review-B6-c6.md): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
-//! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent `review-B6-c34.md`'s m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
+//! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
+//! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent the review's m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
 //! | `lib.rs:951-956` `"fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1 (ADR-0085) -- without it every create would be judged \"ungoverned\" and, since verbs can never write $policy, every verb-driven create would refuse; set RESTACT_POLICY_INHERITANCE=1 or unset RESTACT_GOVERNED_CREATION"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static (no interpolation at all -- the format string has no `{}`). Reachable ONLY from `serve` (parent-only, post-init, per its own doc comment: "never on the `RESTACT_WORKER` re-exec path"). This is the ERROR-level line this pin file drives for the filter-pair test (pin item 4): cheap, deterministic, needs no postgres feature. |
 //! | `lib.rs:1054-1057` `"fatal: RESTACT_ISOLATION=process needs a durable store: set RESTACT_DATA_DIR or RESTACT_DATABASE_URL, or unset RESTACT_ISOLATION to run in-process"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; fully static. Pinned black-box in `boot_refusals_568_555.rs`. |
 //! | `lib.rs:1110-1114` `"auth: WARNING -- RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."` | WARN | `TARGET_BOOT` | `auth: WARNING` per the Levels ruling; fully static; an auth/OIDC CONFIGURATION warning evaluated once at boot (the "auth/OIDC configuration warnings" bucket the Targets ruling names for `restact.boot`), distinct from the PER-REQUEST `:2322` site below. Pin brief item 2's named "trusted-header-plus-OIDC" process-level byte pin -- driven below (a syntactically valid but never-fetched OIDC config, so no live JWKS network call is needed). |
@@ -81,7 +81,7 @@
 //! | `lib.rs:1419` `"{} store_unreachable err={e}"` (args: `telemetry::facade::LOG_READYZ`) | WARN | `LOG_READYZ` (existing facade constant, REUSED per the Targets ruling's own worked example -- `"restact.readyz"`; no existing pin anywhere names a level for it, so WARN is this ruling's own default) | Per-request (`GET /readyz`), reachable only after `build_router`/`serve` (post-init); `{e}` is `Store::ping`'s own error (host/library text -- `sqlx`/filesystem I/O, never guest-influenced). Not driven live here (needs the durable store to fail AFTER a successful boot, which is not cheap to fault-inject without a live postgres or a mid-life permissions trick on an already-open FS store); pinned structurally only. |
 //! | (restact#415) `build_oidc_config` now returns `Err`; `serve` emits ONE `"fatal: {e}"` ERROR on `TARGET_BOOT` and exits 1 for a non-https JWKS URL, an invalid `RESTACT_OIDC_JWT_HEADER` or a partial OIDC set. The former `error:`/`warning:` sites (OIDC left off) are gone; the `b6c6_oidc_*` tests below pin the refusal lines and exit code. |
 //! | `lib.rs:2072` `"shutdown signal received; draining in-flight requests"` | INFO | `TARGET_LIFECYCLE` (new) | A lifecycle notice per the Levels ruling; fully static; reachable only via `shutdown_signal()`, awaited by `axum::serve(...).with_graceful_shutdown(...)` inside `serve` (parent-only, post-init). Pin brief item 2's named "shutdown notice" process-level byte pin -- driven via a real `kill -TERM <pid>` below, never `pkill`. |
-//! | `lib.rs:2322` `"auth: OIDC rejected token: {e}"` | WARN | `TARGET_AUTH` (new) | Per-request 401 (routine, handled, non-paging) rather than a host malfunction, so WARN rather than ERROR, matching the "warning:"-family semantics. Rule 8 trace for `{e}` (`oidc::OidcError`'s `Display`, `oidc.rs:129-142`; review-B6-c6.md round 1 check 3 and m-2): `Malformed`/`MissingKid` never reach this line (the `is_benign_fallthrough` guard filters them out). `UnknownKid`/`MissingSubject` are fixed strings. `Jwks(m)` wraps ureq/io/serde_json text about the OPERATOR's JWKS URL (userinfo included) and the JWKS SERVER's response; `UnsupportedKey(m)` Debug-prints JWK parameters from that server; `Verify(m)`/`Time(m)` wrap `jsonwebtoken` 11's `Error`, whose `Display` prints fixed tags, claim NAMES (never values), or codec descriptions. The one caller-chosen content is base64's decimal rendering of a single bad byte and its offset (and `Invalid input length: N`) -- numbers, never caller text; jsonwebtoken verifies the signature before parsing the payload, so a caller's `kid`/`iss`/`aud`/`sub` bytes are never echoed (driven live in review round 1). Ruling: `{e}` is operator/IdP/library text plus at most a caller-chosen number, so this site stays on the host-only `TARGET_AUTH`, not `restact.guest.auth`. The IdP-side exposure (an `oct` JWK's `k`, JWKS-URL userinfo) is a pre-existing item recorded for stage C. **Fix round 1 (m-1, review-B6-c6.md): this site IS cheaply drivable and now IS driven live** -- constructing a rejected-but-not-benign-fallthrough OIDC token needs no live JWKS SERVER, only a config naming an UNREACHABLE one: this file's own trusted-header fixture URL, `http://localhost:1/jwks` (nothing listening on loopback port 1), plus one bearer request whose header/payload carry a `c6-SENTINEL-*` marker in `kid`/`iss`/`aud`/`sub`, drives `OidcError::Jwks` and lets `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel` below assert the sentinel never reaches stderr -- the one executed rule-8 guard for this site's `Jwks` path (a rule-8 regression, e.g. riding the caller's `kid` onto `{e}`, previously passed every pin in this file). The `export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling` probe in `spans_tests.rs` separately re-confirms the general `restact.guest.` exclusion for the counterfactual target this trace rules OUT. |
+//! | `lib.rs:2322` `"auth: OIDC rejected token: {e}"` | WARN | `TARGET_AUTH` (new) | Per-request 401 (routine, handled, non-paging) rather than a host malfunction, so WARN rather than ERROR, matching the "warning:"-family semantics. Rule 8 trace for `{e}` (`oidc::OidcError`'s `Display`, `oidc.rs:129-142`; the review round 1 check 3 and m-2): `Malformed`/`MissingKid` never reach this line (the `is_benign_fallthrough` guard filters them out). `UnknownKid`/`MissingSubject` are fixed strings. `Jwks(m)` wraps ureq/io/serde_json text about the OPERATOR's JWKS URL (userinfo included) and the JWKS SERVER's response; `UnsupportedKey(m)` Debug-prints JWK parameters from that server; `Verify(m)`/`Time(m)` wrap `jsonwebtoken` 11's `Error`, whose `Display` prints fixed tags, claim NAMES (never values), or codec descriptions. The one caller-chosen content is base64's decimal rendering of a single bad byte and its offset (and `Invalid input length: N`) -- numbers, never caller text; jsonwebtoken verifies the signature before parsing the payload, so a caller's `kid`/`iss`/`aud`/`sub` bytes are never echoed (driven live in review round 1). Ruling: `{e}` is operator/IdP/library text plus at most a caller-chosen number, so this site stays on the host-only `TARGET_AUTH`, not `restact.guest.auth`. The IdP-side exposure (an `oct` JWK's `k`, JWKS-URL userinfo) is a pre-existing item recorded for stage C. **Fix round 1 (m-1): this site IS cheaply drivable and now IS driven live** -- constructing a rejected-but-not-benign-fallthrough OIDC token needs no live JWKS SERVER, only a config naming an UNREACHABLE one: this file's own trusted-header fixture URL, `http://localhost:1/jwks` (nothing listening on loopback port 1), plus one bearer request whose header/payload carry a `c6-SENTINEL-*` marker in `kid`/`iss`/`aud`/`sub`, drives `OidcError::Jwks` and lets `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel` below assert the sentinel never reaches stderr -- the one executed rule-8 guard for this site's `Jwks` path (a rule-8 regression, e.g. riding the caller's `kid` onto `{e}`, previously passed every pin in this file). The `export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling` probe in `spans_tests.rs` separately re-confirms the general `restact.guest.` exclusion for the counterfactual target this trace rules OUT. |
 //!
 //! ## Worker stdout (pin brief item 7)
 //!
@@ -105,7 +105,7 @@
 //!
 //! ## Drive-ability
 //!
-//! **Fix round 1 (B-2/m-1, review-B6-c6.md) corrects this section: the
+//! **Fix round 1 (B-2/m-1) corrects this section: the
 //! ORIGINAL pin round's "nine sites need a live fixture / fault / lock race"
 //! claim was wrong for seven of them, each drivable with one env line (or,
 //! for the lock pair, one env line plus a pre-seeded regular file).** Six
@@ -183,7 +183,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// m-1 (review-B6-c6.md): `.encode(...)` needs the `Engine` trait in scope --
+// m-1: `.encode(...)` needs the `Engine` trait in scope --
 // matches this crate's own test convention (e.g.
 // `adr0100_guestlog_accesslog.rs`).
 use base64::Engine as _;
@@ -295,7 +295,7 @@ impl HostProc {
     }
 
     /// Like [`Self::start`], but does NOT set a default `RESTACT_DATA_DIR`
-    /// at all -- B-2 (review-B6-c6.md)'s `:1063` `RESTACT_ISOLATION=process`
+    /// at all -- B-2's `:1063` `RESTACT_ISOLATION=process`
     /// -without-`RESTACT_DATA_DIR` warning needs the var to be GENUINELY
     /// absent, not merely absent-from-`extra_env` (which [`Self::start`]
     /// would still default). Explicitly `env_remove`s it after
@@ -480,7 +480,7 @@ fn mask_os_error_code(s: &str) -> String {
 // ═════════════════════════════════════════════════════════════════════════
 // Pin 1 -- byte-identical stderr (the pre-conversion `eprintln!` printed
 // this text; the converted `tracing` event, landed at 27cb9b4, keeps it
-// identical -- check 1 of review-B6-c6.md proved byte identity for every
+// identical -- check 1 of the review proved byte identity for every
 // converted site via `rustc` itself). Pin brief item 2's five named process-
 // level byte pins, plus the governed-creation fatal line reused for the
 // filter-pair tests (Pin 3 below).
@@ -610,7 +610,7 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
     );
 }
 
-/// M-3 (review-F2.md): the corrupt-deployments-manifest fatal pair's JSON
+/// M-3: the corrupt-deployments-manifest fatal pair's JSON
 /// twin, mirroring `b6c6_json_format_lock_establishment_fatal_pair_are_
 /// error_events_on_restact_boot`'s own shape immediately above the lock
 /// pair's plaintext pin -- the first line's `{e}` is dynamic (carries this
@@ -646,7 +646,7 @@ fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_even
     assert_json_line(&stderr, data_dir_open_fatal_second_line(), "restact.boot", "ERROR");
 }
 
-/// M-3 (review-F2.md): `registrations.json` has the identical bug/fix as
+/// M-3: `registrations.json` has the identical bug/fix as
 /// `deployments.json` (same whole-file-manifest shape, `store.rs`'s
 /// `read_manifest_or_refuse`), but no boot-level pin existed for it before
 /// this fix -- only the deployments-manifest case above did. Mirrors it
@@ -694,7 +694,7 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
     );
 }
 
-/// M-3 (review-F2.md): a corrupt (unparseable) `format.json` is ALSO an
+/// M-3: a corrupt (unparseable) `format.json` is ALSO an
 /// `FsStore::open` failure (`store.rs::open`'s stamp-parse branch) and so
 /// hits the SAME fatal wrapper as a corrupt manifest -- no separate boot pin
 /// existed for it before this fix, only the unit-level
@@ -778,7 +778,7 @@ fn b6c6_trusted_header_plus_oidc_auth_warning_byte_identical() {
 }
 
 /// The postgres-feature `RESTACT_DATABASE_URL`-bogus fatal line, full-line
-/// (B-1, review-B6-c6.md): deterministic and digit-free under
+/// (B-1): deterministic and digit-free under
 /// `RESTACT_PG_CONNECT_ATTEMPTS=1` + `RESTACT_PG_ACQUIRE_TIMEOUT_MS=300`
 /// (measured: `rc=1 elapsed=0.3s`; sqlx's own `PoolTimedOut` Display).
 #[cfg(feature = "postgres")]
@@ -797,7 +797,7 @@ fn database_url_bogus_fatal_line() -> &'static str {
 /// `127.0.0.1:1` is loopback with nothing listening, so the OS refuses the
 /// TCP connect immediately (no live postgres needed, no hang).
 ///
-/// B-1 (review-B6-c6.md): the DEFAULT connect-pool retry (5 attempts, 10s
+/// B-1: the DEFAULT connect-pool retry (5 attempts, 10s
 /// acquire timeout each, exponential backoff) makes this take ~57s against
 /// `127.0.0.1:1` -- past `run_to_exit`'s own 30s deadline, so the test
 /// PANICS rather than observing the fatal line (`run_to_exit`'s own
@@ -831,13 +831,13 @@ fn b6c6_database_url_bogus_fatal_with_postgres_feature() {
         stderr.lines().any(|l| l == database_url_bogus_fatal_line()),
         "expected the byte-identical line {:?} (a relinked non-postgres binary would print the \
          `built without the \\`postgres\\` feature` warning instead -- see \
-         `build_and_locate_host_binary`'s feature-forwarding fix, review-B6-c6.md B-1 layer 2); \
+         `build_and_locate_host_binary`'s feature-forwarding fix, the review B-1 layer 2); \
          full stderr:\n{stderr}",
         database_url_bogus_fatal_line()
     );
 }
 
-/// The postgres-feature fatal line's JSON twin (B-1, review-B6-c6.md's fix
+/// The postgres-feature fatal line's JSON twin (B-1, the review's fix
 /// item 3).
 #[cfg(feature = "postgres")]
 #[test]
@@ -927,7 +927,7 @@ fn b6c6_governed_creation_fatal_byte_identical_and_exits_nonzero() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// B-2 (review-B6-c6.md): process-level pins for D3 `fatal:`/`error:`/
+// B-2: process-level pins for D3 `fatal:`/`error:`/
 // `warning:` grammars the first pin round called "needs a live fixture / a
 // mid-life fault / a concurrent-holder lock race" -- seven of nine were
 // false: each is drivable with one env line (the lock pair needs one env
@@ -1115,7 +1115,7 @@ fn b6c6_oidc_partially_configured_warning_byte_identical() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// m-1 (review-B6-c6.md): the executed rule-8 guard for the `Jwks` path of `:2336`'s
+// m-1: the executed rule-8 guard for the `Jwks` path of `:2336`'s
 // `auth: OIDC rejected token: {e}` line. The pin file's own header table
 // previously called this site "needs a live JWKS fixture, out of this
 // cluster's cheap-to-drive scope" -- false: an UNREACHABLE JWKS config (this
@@ -1577,7 +1577,7 @@ fn b6c6_restact_boot_off_hides_the_boot_warnings() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Rule 9 (brief-B6-conversion.md): EVERY converted site's level, target and
+// Rule 9 of the conversion brief: EVERY converted site's level, target and
 // args, via the shared `site_pin` helper. Before the conversion landed,
 // every fragment below lived inside a plain `eprintln!(...)` call rather
 // than a `tracing::<level>!(target: ..., ...)` one, so `locate_and_extract`
@@ -1828,7 +1828,7 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
          to a `tracing` event (conversion rule 7); unexpected remaining eprintln! \
          sites:\n{unexpected:#?}"
     );
-    // n-1 (review-B6-c6.md): the checks above only assert TOTAL count == 3
+    // n-1: the checks above only assert TOTAL count == 3
     // and that every surviving line matches SOME allowlisted substring --
     // contrived but real: converting `:622` (the first register_route arm)
     // while ALSO adding a second, unrelated P-style line would still pass
@@ -1850,7 +1850,7 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
         assert_eq!(
             counts[sub], 1,
             "expected the allowlisted substring {sub:?} to match EXACTLY ONE surviving \
-             eprintln! line, not {} (n-1, review-B6-c6.md); offenders:\n{offenders:#?}",
+             eprintln! line, not {} (n-1); offenders:\n{offenders:#?}",
             counts[sub]
         );
     }
