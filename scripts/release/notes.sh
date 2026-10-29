@@ -1,5 +1,115 @@
 #!/usr/bin/env bash
-# STUB (restact#485 T10): the release-notes writer. Replace with the real script; its contract is
-# pinned by scripts/release/notes-test.sh.
-echo "notes: not implemented (restact#485 T10)" >&2
-exit 70
+# shellcheck disable=SC2016  # backticks in printf formats are Markdown, not expansions
+# The GitHub Release body writer (restact#485 T10; design release.md 7.4).
+#
+#   notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim sha256:HEX --image-full sha256:HEX]
+#            [--repo OWNER/REPO]                                   (default stackumi/restactd)
+#
+# Writes the Release body (Markdown) to stdout: the CHANGELOG section of the tree this script lives in
+# (`## [X.Y.Z]` for a final tag, `## [Unreleased]` for a candidate), the download names, the
+# verification lines, the full runner hashes (FILE is the runners' SHA256SUMS) and, when given, the
+# image digests. Every input is validated before it is spliced into the text. Failure: exit 1 with
+# `notes: <reason>` on stderr and nothing on stdout; usage errors exit 2.
+set -u
+export LC_ALL=C
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+die() { printf 'notes: %s\n' "$*" >&2; exit 1; }
+usage() {
+  printf 'usage: notes.sh --tag vX.Y.Z[-pre] --runner-sums FILE [--image-slim DIGEST --image-full DIGEST] [--repo OWNER/REPO]\n' >&2
+  exit 2
+}
+
+TAG="" SUMS="" SLIM="" FULL="" REPO="stackumi/restactd" HAVE_SLIM=0 HAVE_FULL=0
+while [ $# -gt 0 ]; do
+  [ $# -ge 2 ] || usage
+  case "$1" in
+    --tag) TAG="$2" ;;
+    --runner-sums) SUMS="$2" ;;
+    --image-slim) SLIM="$2"; HAVE_SLIM=1 ;;
+    --image-full) FULL="$2"; HAVE_FULL=1 ;;
+    --repo) REPO="$2" ;;
+    *) usage ;;
+  esac
+  shift 2
+done
+[ -n "$TAG" ] && [ -n "$SUMS" ] || usage
+
+NUM='(0|[1-9][0-9]*)'
+PREID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+VER_RE="^${NUM}\\.${NUM}\\.${NUM}(-${PREID}(\\.${PREID})*)?\$"
+case "$TAG" in *[![:print:]]*) die "the tag is not a version tag" ;; esac
+case "$TAG" in v*) VERSION="${TAG#v}" ;; *) die "the tag must be v + a version" ;; esac
+[[ "$VERSION" =~ $VER_RE ]] || die "the tag is not a valid version tag"
+
+[[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "the repo must be OWNER/REPO"
+
+if [ "$HAVE_SLIM" != "$HAVE_FULL" ]; then die "give both image digests or neither (--image-slim and --image-full)"; fi
+DIGEST_RE='^sha256:[0-9a-f]{64}$'
+if [ "$HAVE_SLIM" = 1 ]; then
+  [[ "$SLIM" =~ $DIGEST_RE ]] || die "the slim image digest is not sha256:<64 hex>"
+  [[ "$FULL" =~ $DIGEST_RE ]] || die "the full image digest is not sha256:<64 hex>"
+fi
+
+[ -f "$SUMS" ] || die "the runner sums file $SUMS does not exist"
+runner_hash() { # NAME -> the 64-hex hash, or fail
+  local h
+  h="$(awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$SUMS")"
+  [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$h"
+}
+JS="$(runner_hash js_runner.wasm)" || die "no valid sha256 for js_runner.wasm in the runner sums file"
+PY="$(runner_hash py_runner.wasm)" || die "no valid sha256 for py_runner.wasm in the runner sums file"
+
+case "$VERSION" in *-*) PRE=1; SECTION="Unreleased" ;; *) PRE=0; SECTION="$VERSION" ;; esac
+BODY="$(awk -v want="## [$SECTION]" '
+  /^## \[/ { if (on) exit; if (index($0, want) == 1 && (length($0) == length(want) || substr($0, length(want) + 1, 1) ~ /[ \t]/)) on = 1; next }
+  on { print }
+' "$ROOT/CHANGELOG.md" 2>/dev/null)"
+printf '%s' "$BODY" | grep -q '[^[:space:]]' || die "CHANGELOG.md has no non-empty [$SECTION] section"
+
+TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin"
+{
+  if [ "$PRE" = 1 ]; then
+    printf 'This is a release candidate (a prerelease), not a stable release.\n\n'
+  fi
+  printf '%s\n\n' "$BODY" | sed -e '/./,$!d'
+  printf '## Downloads\n\n'
+  printf 'Each archive unpacks to `<name>-<version>-<target>/` with `bin/`, `share/` and `LICENSE`.\n\n'
+  printf '| Archive | Contents |\n|---|---|\n'
+  for t in $TARGETS; do
+    printf '| `restactd-%s-%s.tar.gz` | the host, without PostgreSQL |\n' "$TAG" "$t"
+  done
+  for t in $TARGETS; do
+    printf '| `restactd-full-%s-%s.tar.gz` | the host with PostgreSQL, OpenBao and OpenTelemetry |\n' "$TAG" "$t"
+  done
+  for t in $TARGETS; do
+    printf '| `restact-%s-%s.tar.gz` | the `restact` client and its MCP bridge |\n' "$TAG" "$t"
+  done
+  for t in $TARGETS; do
+    printf '| `restact-conformance-%s-%s.tar.gz` | the conformance runner |\n' "$TAG" "$t"
+  done
+  printf '| `restactd-runners-%s.tar.gz` | the JavaScript and Python runner components |\n' "$TAG"
+  printf '| `checksums.txt` | SHA-256 of every archive above |\n\n'
+  printf 'Only the `restactd-full` archives and the `-full` image carry PostgreSQL support.\n\n'
+  printf '## Verify\n\n```sh\nsha256sum -c checksums.txt --ignore-missing\n'
+  printf 'gh attestation verify <archive> --repo %s\n' "$REPO"
+  if [ "$HAVE_SLIM" = 1 ]; then
+    printf 'gh attestation verify oci://ghcr.io/stackumi/restactd:%s --repo %s\n' "$VERSION" "$REPO"
+  fi
+  printf '```\n\n'
+  printf '## Runner hashes\n\n```\n%s  js_runner.wasm\n%s  py_runner.wasm\n```\n\n' "$JS" "$PY"
+  if [ "$HAVE_SLIM" = 1 ]; then
+    printf '## Images\n\n'
+    printf -- '- `ghcr.io/stackumi/restactd:%s` (%s)\n' "$VERSION" "$SLIM"
+    printf -- '- `ghcr.io/stackumi/restactd:%s-full` (%s)\n\n' "$VERSION" "$FULL"
+    if [ "$PRE" = 0 ]; then
+      MM="${VERSION%.*}"
+      printf 'A final release is also published as `:%s`, `:latest`, `:%s-full` and `:full`.\n\n' "$MM" "$MM"
+    fi
+  fi
+  printf '## macOS\n\n'
+  printf 'The macOS binaries are unsigned and not notarized. After unpacking, clear the quarantine flag:\n\n'
+  printf '```sh\nxattr -d com.apple.quarantine bin/*\n```\n'
+} 
