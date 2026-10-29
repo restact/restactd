@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# T6 tests for scripts/release/package.sh (red until it exists). Fake inputs only: stub binaries and
+# runner/fixture files in a scratch dir, never a cargo build. Contract the implementer must meet:
+#   scripts/release/package.sh --product P --version vX.Y.Z [--target T] --out DIR [--bin FILE]
+#       [--runners DIR] [--fixtures DIR] [--docs DIR] [--mtime EPOCH]
+#   P: restactd | restactd-full | restact | restact-mcp | restact-conformance | restactd-runners
+#   asset: DIR/<P>-<version>-<T>.tar.gz  (restactd-runners: DIR/restactd-runners-<version>.tar.gz, no target)
+#   top dir = asset name minus .tar.gz; bin/<binary> (0755); data 0644; entries sorted; owner 0/0 (numeric);
+#   every mtime = --mtime; gzip header carries no name/time; byte-identical under any umask / input modes.
+#   --runners DIR holds js_runner.wasm py_runner.wasm SHA256SUMS -> share/restactd/runners/ (server flavours + runners tarball)
+#   --fixtures DIR holds demo.wasm word_count.wasm netizen.wasm counter.js -> share/restact-conformance/fixtures/
+#   --docs DIR holds README.md CHANGELOG.md [LICENSE*] -> top dir (README+CHANGELOG required, LICENSE* copied if present)
+#   Must run on macOS: do not rely on GNU tar flags or sha256sum (pack e.g. with python3 tarfile); this test inspects CONTENTS only.
+#   Missing input => non-zero exit and nothing (no partial/temp file) left in --out.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+PKG="$here/package.sh"
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+fail=0
+sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+ok()  { echo "ok   - $1"; }
+bad() { echo "FAIL - $1"; fail=1; }
+chk() { local l="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$l"; else bad "$l"; fi; }
+
+if [ ! -f "$PKG" ]; then bad "scripts/release/package.sh exists"; echo "FAIL: package.sh missing"; exit 1; fi
+
+V=v0.1.0; T=x86_64-unknown-linux-gnu; MT=1700000000
+in="$tmp/in"; mkdir -p "$in/runners" "$in/fix" "$in/docs"
+printf '#!/bin/sh\necho restactd\n' >"$in/restactd";   printf 'full\n' >"$in/restactd-full"
+printf 'cli\n' >"$in/restact"; printf 'conf\n' >"$in/restact-conformance"
+printf 'js\n' >"$in/runners/js_runner.wasm"; printf 'py\n' >"$in/runners/py_runner.wasm"; printf 'sums\n' >"$in/runners/SHA256SUMS"
+for f in demo.wasm word_count.wasm netizen.wasm counter.js; do printf '%s\n' "$f" >"$in/fix/$f"; done
+printf 'readme\n' >"$in/docs/README.md"; printf 'log\n' >"$in/docs/CHANGELOG.md"; printf 'lic\n' >"$in/docs/LICENSE"
+chmod 0700 "$in/restactd" "$in/restactd-full" "$in/restact" "$in/restact-conformance"; chmod 0600 "$in/runners/"* "$in/fix/"* "$in/docs/"*
+
+run() { # product out [umask] [extra args...]
+  local p="$1" o="$2" um="${3:-022}"; shift 3 || shift 2
+  local args=(--product "$p" --version "$V" --out "$o" --docs "$in/docs" --mtime "$MT")
+  case "$p" in
+    restactd-runners) args+=(--runners "$in/runners") ;;
+    restactd|restactd-full) args+=(--target "$T" --bin "$in/$p" --runners "$in/runners") ;;
+    restact-conformance) args+=(--target "$T" --bin "$in/restact-conformance" --fixtures "$in/fix") ;;
+    *) args+=(--target "$T" --bin "$in/$p") ;;
+  esac
+  mkdir -p "$o"; ( umask "$um"; bash "$PKG" "${args[@]}" "$@" )
+}
+# listing: "name mode uid gid uname gname mtime type" per entry, in archive order
+lst() { python3 -I - "$1" <<'PY'
+import sys, tarfile
+for m in tarfile.open(sys.argv[1]):
+    print(m.name, oct(m.mode & 0o7777), m.uid, m.gid, m.uname, m.gname, m.mtime, "d" if m.isdir() else "f")
+PY
+}
+
+for p in restactd restactd-full restact restact-mcp restact-conformance restactd-runners; do
+  o="$tmp/o-$p"
+  if run "$p" "$o" 022 >"$tmp/$p.log" 2>&1; then ok "package.sh builds $p"; else bad "package.sh builds $p: $(tail -3 "$tmp/$p.log")"; continue; fi
+  if [ "$p" = restactd-runners ]; then name="$p-$V"; else name="$p-$V-$T"; fi
+  tb="$o/$name.tar.gz"
+  chk "$p tarball is named $name.tar.gz" test -f "$tb"
+  [ -f "$tb" ] || continue
+  chk "$p: only that tarball is left in --out" test "$(ls "$o" | wc -l)" = 1
+  L="$(lst "$tb")"
+  tops="$(printf '%s\n' "$L" | cut -d' ' -f1 | cut -d/ -f1 | sort -u)"
+  [ "$tops" = "$name" ] && ok "$p: a single top dir $name" || bad "$p: top dir is '$tops'"
+  printf '%s\n' "$L" | cut -d' ' -f1 | sort -c 2>/dev/null && ok "$p: entries are sorted" || bad "$p: entries not sorted"
+  bad_own="$(printf '%s\n' "$L" | awk -v mt="$MT" '$3!=0||$4!=0||$5!=""&&$5!="root"||$7!=mt{print $1}')"
+  [ -z "$bad_own" ] && ok "$p: owner 0/0 and fixed mtime on all entries" || bad "$p: owner/mtime wrong for: $bad_own"
+  bad_mode="$(printf '%s\n' "$L" | awk '$8=="d"&&$2!="0o755"{print $1} $8=="f"&&$1~/\/bin\//&&$2!="0o755"{print $1} $8=="f"&&$1!~/\/bin\//&&$2!="0o644"{print $1}')"
+  [ -z "$bad_mode" ] && ok "$p: modes 0755 bin/dirs, 0644 data" || bad "$p: modes wrong for: $bad_mode"
+  has() { printf '%s\n' "$L" | cut -d' ' -f1 | grep -qx "$name/$1"; }
+  case "$p" in
+    restactd|restactd-full)
+      has bin/restactd && ok "$p: bin/restactd" || bad "$p: bin/restactd missing"
+      for r in js_runner.wasm py_runner.wasm SHA256SUMS; do has "share/restactd/runners/$r" && ok "$p: runners/$r" || bad "$p: runners/$r missing"; done ;;
+    restact|restact-mcp)
+      has "bin/$p" && ok "$p: bin/$p" || bad "$p: bin/$p missing"
+      printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/share/' && bad "$p: has a share/ tree" || ok "$p: nothing under share/" ;;
+    restact-conformance)
+      has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
+      for f in demo.wasm word_count.wasm netizen.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done ;;
+    restactd-runners)
+      printf '%s\n' "$L" | cut -d' ' -f1 | grep -q '/bin/' && bad "$p: has bin/" || ok "$p: no bin/"
+      has share/restactd/runners/js_runner.wasm && ok "$p: runners/js_runner.wasm" || bad "$p: runner missing" ;;
+  esac
+  if [ "$p" != restactd-runners ]; then
+    for d in README.md CHANGELOG.md LICENSE; do has "$d" && ok "$p: $d" || bad "$p: $d missing"; done
+  fi
+done
+
+# runner bytes are carried verbatim and identical across the two flavours
+if [ -f "$tmp/o-restactd/restactd-$V-$T.tar.gz" ] && [ -f "$tmp/o-restactd-full/restactd-full-$V-$T.tar.gz" ]; then
+  x="$tmp/x"; mkdir -p "$x/a" "$x/b"
+  tar -xzf "$tmp/o-restactd/restactd-$V-$T.tar.gz" -C "$x/a"; tar -xzf "$tmp/o-restactd-full/restactd-full-$V-$T.tar.gz" -C "$x/b"
+  chk "restactd: bin/restactd bytes are the --bin input" cmp "$in/restactd" "$x/a/restactd-$V-$T/bin/restactd"
+  chk "both flavours carry identical runner bytes" cmp "$x/a/restactd-$V-$T/share/restactd/runners/js_runner.wasm" "$x/b/restactd-full-$V-$T/share/restactd/runners/js_runner.wasm"
+fi
+
+# determinism: umask 022 vs 077 with differently-moded inputs => same sha256
+rm -rf "$tmp/d1" "$tmp/d2"
+run restactd "$tmp/d1" 022 >/dev/null 2>&1 || true
+run restactd "$tmp/d2" 077 >/dev/null 2>&1 || true
+a="$(sha "$tmp/d1/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"; b="$(sha "$tmp/d2/"*.tar.gz 2>/dev/null | cut -d' ' -f1)"
+[ -n "$a" ] && [ "$a" = "$b" ] && ok "tarball sha256 identical under umask 022 and 077" || bad "tarball sha256 differs/absent across umasks ($a vs $b)"
+
+# fail closed: each missing input => non-zero, nothing left behind
+for miss in "runners/py_runner.wasm" "restactd" "docs/README.md"; do
+  save="$tmp/save"; mv "$in/$miss" "$save"
+  o="$tmp/fc"; rm -rf "$o"
+  if run restactd "$o" 022 >/dev/null 2>&1; then bad "missing $miss must exit non-zero"; else ok "missing $miss exits non-zero"; fi
+  [ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing $miss leaves nothing in --out" || bad "partial output after missing $miss: $(ls -A "$o")"
+  mv "$save" "$in/$miss"
+done
+o="$tmp/fc2"; mv "$in/fix/netizen.wasm" "$save"; rm -rf "$o"
+if run restact-conformance "$o" 022 >/dev/null 2>&1; then bad "missing fixture must exit non-zero"; else ok "missing fixture exits non-zero"; fi
+[ -z "$(ls -A "$o" 2>/dev/null)" ] && ok "missing fixture leaves nothing" || bad "partial output after missing fixture"
+mv "$save" "$in/fix/netizen.wasm"
+
+[ "$fail" = 0 ] && echo "package-test: PASS" || { echo "package-test: FAIL"; exit 1; }
