@@ -8618,9 +8618,8 @@ async fn wasm_proposal_surface_is_pinned() {
     // an upload using a proposal the host has not decided to support (gc,
     // typed function references, exception handling) is refused at deploy
     // validation as `invalid-component`, exactly like a malformed component.
-    // Wasmtime 46/47 flipped these proposals ON by default; without the pin
-    // this test deploys all three probes 201 and the untrusted-upload surface
-    // silently tracks upstream defaults.
+    // Wasmtime's defaults turn some of these proposals on; the pin keeps them off, so
+    // the untrusted-upload surface does not track upstream defaults.
     let st = fresh_state();
     let probes: [(&str, &str); 9] = [
         (
@@ -8635,17 +8634,15 @@ async fn wasm_proposal_surface_is_pinned() {
             "exception-handling",
             "(core module (tag (param i32)))",
         ),
-        // Wasmtime 49 flipped wide-arithmetic ON by default.
+        // Wide arithmetic is on in wasmtime's defaults; the pin keeps it off.
         (
             "wide-arithmetic",
             "(core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128))",
         ),
-        // Wasmtime 50 adds four more proposals/encodings to wasmparser. None may enter by
+        // Four more proposals and encodings that wasmparser can parse. None may enter by
         // dependency bump (ADR-0082). Each probe below validates cleanly with its own feature
         // switched on (checked with `wasm-tools validate -f <feature>` 1.262), so the refusal is
-        // the feature pin and not a malformed fixture. On wasmtime 49 the cm-accessors probe is
-        // refused because its wasmparser (0.258.3) rejects the non-kebab-case name, and the other
-        // four are refused by the feature gate; the pin keeps all of them refused on 50.
+        // the feature pin and not a malformed fixture.
         //
         // Compact import section: one module name shared by a group of items.
         (
