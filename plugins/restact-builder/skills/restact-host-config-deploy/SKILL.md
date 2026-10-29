@@ -131,6 +131,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
 - [ ] `RESTACT_ALLOWED_HOSTS` lists exactly the names clients use (avoid `*` unless the proxy pins `Host`).
 - [ ] Management plane reachable only by trusted principals (policy review).
+- [ ] A filtering proxy that inspects request bodies reads them as restactd does: a data-plane write body carries a media type (`415` otherwise), JSON escapes are decoded, repeated member names get `400` (see `docs/operate/production.md`, "Running behind a filtering proxy").
 - [ ] If OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] If Postgres: `sslmode=verify-full`, `/readyz` as readiness + `/healthz` as liveness,
       `max_connections` sized (see `references/docker-postgres.md`).
