@@ -1,5 +1,5 @@
-//! ADR-0109 D11 -- `identity.actor()` (`caller.actor()` in a JS verb), U3 / PR 3, Task 8.
-//! Written FIRST (TDD by dispatch order). Every JS verb here probes the API without
+//! ADR-0109 D11 -- `identity.actor()` (`caller.actor()` in a JS verb).
+//! Every JS verb here probes the API without
 //! throwing when it is absent (`typeof caller.actor === "function"`), so a run against the
 //! tree before the WIT method / js-runner binding exists reports the sentinel `NOAPI` in an
 //! assertion message instead of a harness error, and the CONTROL assertion that precedes
@@ -25,7 +25,7 @@
 //!
 //! **Both executor backends:** the in-process executor (every test, over mem/fs/PostgreSQL
 //! via `bk()`) and `RESTACT_ISOLATION=process` (`idactor_frames_under_process_isolation`, the
-//! real host binary as the worker): the worker wire must carry the record (Task 7) and the
+//! real host binary as the worker): the worker wire must carry the record and the
 //! guest must read it there.
 
 use super::*;

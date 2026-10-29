@@ -1,4 +1,4 @@
-//! ADR-0108 D7 (Task 10) — every verb-policy enforcement site routes
+//! ADR-0108 D7 — every verb-policy enforcement site routes
 //! `Subject::Readers` through the resolver, and a NEW site cannot forget to.
 //!
 //! This is a source scan, because the failure it guards against is silent: a new
@@ -190,8 +190,8 @@ fn the_constant_deny_all_readers_arm_is_gone_from_policy_rs() {
         .collect();
     assert!(
         stub.is_empty(),
-        "policy.rs still has a constant-false `Subject::Readers(_)` arm at line(s) {stub:?}: Task 10 \
-         makes the matcher live; a constant arm leaves every site deny-all"
+        "policy.rs still has a constant-false `Subject::Readers(_)` arm at line(s) {stub:?}: the matcher must be live: \
+         a constant arm leaves every site deny-all"
     );
 }
 

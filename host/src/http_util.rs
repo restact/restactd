@@ -186,7 +186,7 @@ fn restact_status(code: &str) -> StatusCode {
         // ADR-0095 D8's error taxonomy for the budget plane itself
         // (amendment §8; `budget.rs`, T24b.72: an unusable/legacy-shaped
         // envelope, or the budget's own owner not matching the connector's
-        // own owner, D2 amendment item 1/B1) — same code, same status,
+        // own owner, ADR-0095 amendment item 1/B1) — same code, same status,
         // both arms of one refusal reused by construction (T24b.74 merge:
         // A and B each added this arm; kept the one, folded the comment).
         "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422

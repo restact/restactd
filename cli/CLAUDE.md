@@ -21,7 +21,7 @@ forwards (runs-as-caller end to end). The mapping it implements:
 - MCP `tools/list` ← the host's `/.well-known/restact` discovery document
 - MCP `tools/call` ← `GET /v1/<obj>:<fn>` (pure functions) / `POST /v1/<obj>:<action>`
 - MCP `resources/list` / `resources/read` ← the object data plane (`GET /v1`, `GET /v1/<obj>`)
-- Built-in `deploy_verb` / `delete_verb` tools ← `PUT`/`DELETE /v1/<obj>:<verb>/code`, followed by `notifications/tools/list_changed` — this powers the "forge loop" demo where an agent writes, deploys, and immediately uses a new verb
+- Built-in `deploy_verb` / `delete_verb` tools ← `PUT`/`DELETE /v1/<obj>:<verb>/code` (and `rollback_verb` ← `POST <obj>:<verb>/rollback`), each followed by `notifications/tools/list_changed` (a 2026-07-28 client receives it on its `subscriptions/listen` stream, `src/mcp/listen.rs`) — this powers the "forge loop" demo where an agent writes, deploys, and immediately uses a new verb
 - Built-in `invoke_verb` tool ← invoke ANY verb by its raw route (function → GET, action → POST; kind resolved from the discovery snapshot, one-shot re-discovery for a route the bridge hasn't seen) — the always-present, ungated escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool (M8)
 - RFC 9457 problem responses from the host become MCP tool errors
 

@@ -147,7 +147,7 @@ if [ -z "${RESTACT_DATABASE_URL:-}" ]; then
   PG_CONTAINER="restact-pg-test-$$"
   say "Starting throwaway postgres:16 ($PG_CONTAINER)"
   docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=restact -e POSTGRES_DB=restact \
-    -p "${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16 >/dev/null || { echo "failed to start postgres"; exit 2; }
+    -p "${RESTACT_PG_TEST_PORT:-5433}:5432" postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c >/dev/null || { echo "failed to start postgres"; exit 2; }
   for _ in $(seq 1 60); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
   export RESTACT_DATABASE_URL="postgres://postgres:restact@127.0.0.1:${RESTACT_PG_TEST_PORT:-5433}/restact"
 fi
@@ -170,7 +170,7 @@ pg_sql() { # one SQL statement -> stdout, unaligned
   elif command -v psql >/dev/null 2>&1; then
     psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
   else
-    docker run --rm --network host postgres:16 psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
+    docker run --rm --network host postgres:16@sha256:1beaa3084eee2676f20a9cd9928f0bf2c5bf674f8e49f81017912183d377c61c psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>&1
   fi
 }
 mint() { # $1 = subject -> HS256 JWT signed with $SECRET
@@ -388,7 +388,7 @@ PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")"
 start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
-if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
+if grep -q "postgresql-backed" "$LOGA"; then
   ok "host selected the postgresql-backed isolation worker path"
 else bad "isolation worker did not select the PG path; log:"; tail -5 "$LOGA"; fi
 

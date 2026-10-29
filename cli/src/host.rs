@@ -67,7 +67,7 @@ pub fn redirect_decision(previous: &[reqwest::Url], next: &reqwest::Url) -> Redi
     } else if previous.last().is_some_and(|f| f.scheme() == "http") && next.scheme() == "https" {
         RedirectDecision::Error(format!(
             "the host redirects to {}; configure the https URL (an http target trusts no \
-             certificates, ADR-0133)",
+             certificates)",
             next.origin().ascii_serialization()
         ))
     } else {

@@ -1,9 +1,8 @@
-//! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (Chris's
-//! ruling 9, 2026-09-24: "yes, I'm happy with those as recommended"). Tests
+//! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (ADR-0100 D10). Tests
 //! only; written BEFORE the fix (TDD), so the pins marked RED below fail
 //! against the current binary FOR THE DEFECT, and every presence control is
 //! GREEN now and must stay GREEN (ordinary bytes stay identical -- the
-//! rule-1 exception ruling 9 grants covers ONLY the hostile bytes).
+//! rule-1 exception ADR-0100 D10 grants covers ONLY the hostile bytes).
 //!
 //! The four findings:
 //! - **P-1 -- log-line forgery.** A caller-, guest- or deployer-chosen path,
@@ -86,7 +85,7 @@
 //! - `registrations.rs:598` -- `rec.owner` (principal label); `:613` --
 //!   `rec.target` (a registrant-chosen route). Need a firing schedule.
 //!
-//! **Ruling 6 (2026-09-24) resolved the residual below: FIXED, not merely
+//! **ADR-0100 D10 resolved the residual below: FIXED, not merely
 //! recorded.** The GUEST'S OWN `{e}` text on `wasm_exec.rs:489`
 //! (`[hook …] not fired: {e}`) and `registrations.rs:613`
 //! (`firing failed: {e}`) is already multi-line (a QuickJS stack trace), so
@@ -376,7 +375,7 @@ impl HostProc {
 
     /// `POST /v1/schedules` -- returns `(status, id)`, `id` being the
     /// `Location` response header's last path segment (the schedule id).
-    /// ADR-0100 ruling 9 (2026-09-24, ruling 6): the schedule-driving
+    /// ADR-0100 D10: the schedule-driving
     /// mechanism from `adr0100_b6_c1_registrations_events.rs`'s
     /// `HostProc::post_json`, ported here for the guest-error-through-a-
     /// schedule pin.
@@ -780,7 +779,7 @@ fn sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-2:
+// review-B6-c7b-sec.md -- B-2 (ADR-0100 D10):
 // the P-1 fix at these two sites (`management.rs:668`, `wasm_exec.rs:807-
 // 808`/`:1048-1049`) scrubs only a NAMED value via a targeted
 // `.replace(known_value, esc)` -- but `{e}`'s own `Display` can carry a
@@ -1156,7 +1155,7 @@ const THROWING_HOOK: &str = r#"function invoke(i){ throw new Error("hookboom"); 
 /// caller's path plus the hook name. The guest error itself is a
 /// multi-line QuickJS trace (see the header's unpinned residual), so this
 /// pin keys on the record's HEAD line.
-/// ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual): the
+/// ADR-0100 D10: the
 /// guest's thrown error text -- a multi-line QuickJS stack trace -- is
 /// escaped to ONE line via `escape_for_audit` (closes the newline vector;
 /// leaves spaces alone, since nothing follows this field), the same
@@ -1182,7 +1181,7 @@ fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
 /// The ordinary-route control: an UNFORGED route's guest error text still
 /// gets the SAME escape treatment (the real `\n` stack-trace newline becomes
 /// `\x0a`, so this is now a single stderr line, not the three-line block a
-/// raw guest error would print) -- proving ruling 6's fix applies uniformly,
+/// raw guest error would print) -- proving the escape fix applies uniformly,
 /// not only when a forged marker is present.
 #[test]
 fn sec_p1_hook_not_fired_ordinary_route_single_escaped_record() {
@@ -1205,7 +1204,7 @@ fn sec_p1_hook_not_fired_ordinary_route_single_escaped_record() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Ruling 6 (2026-09-24, guest-error-text residual): a GUEST can put its own
+// ADR-0100 D10 (guest-error-text residual): a GUEST can put its own
 // raw newline directly in the THROWN error text (not merely in a route/
 // object-path the host echoes) -- e.g. `throw new Error("x\nfatal ...")`.
 // Two independent live pins below drive this through the two production
@@ -1223,7 +1222,7 @@ const THROWING_HOOK_FORGED_MESSAGE: &str =
 
 /// `wasm_exec.rs::fire_hook`'s `"not fired: {e}"` line: the guest's own
 /// thrown Error MESSAGE (not merely its object path) carries a raw newline
-/// plus the forged marker. Before ruling 6's fix this newline would have
+/// plus the forged marker. Before the escape fix this newline would have
 /// opened a second, attacker-authored stderr line starting `FORGED_PREFIX`.
 #[test]
 fn sec_p1_hook_error_message_newline_is_one_escaped_record() {
@@ -1453,7 +1452,7 @@ fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "warning: skip '{FORGED_ROUTE_ESC}': InvalidComponent(\"uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript\")"
+            "warning: skip '{FORGED_ROUTE_ESC}': InvalidComponent(\"uses the retired core-module execution path; re-deploy as wasm or text/javascript\")"
         ),
         true,
     );
@@ -1987,7 +1986,7 @@ fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// review-B6-c7b-sec.md -- B-1 (ADR-0100 D10):
 // `redact_url_in`'s raw-string replace only matches the userinfo's
 // UNENCODED spelling. `ureq`'s `Transport` error `Display` always
 // reproduces `url::Url`'s serialization of the request URL, which
@@ -2353,7 +2352,7 @@ mod openbao {
     }
 
     const BOOT_CHECK: &str = "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: ";
-    /// ADR-0100 hardening ruling A2 (2026-09-25,
+    /// ADR-0100 D2 (
     /// `.superpowers/sdd/observability-2026-09/brief-hardening-impl.md`):
     /// the fatal line userinfo now gets refused with, before
     /// `parse_openbao_url`/any network call below can ever run.
@@ -2362,7 +2361,7 @@ mod openbao {
     /// `secrets.rs:526` -- the URL (no mount path, so `parse_openbao_url`
     /// refuses it and ITS error quotes the URL a second time).
     ///
-    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// ADR-0100 D2 SUPERSEDES this test's original path:
     /// userinfo now refuses at boot BEFORE `parse_openbao_url` is ever
     /// called (so the missing-mount-path error this test originally
     /// targeted can no longer fire for a userinfo-carrying URL at all). The
@@ -2437,7 +2436,7 @@ mod openbao {
     /// `secrets.rs:534` via `map_ureq_err`'s Transport arm (a closed port):
     /// ureq's transport error carries the request URL.
     ///
-    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// ADR-0100 D2 SUPERSEDES this test's original path:
     /// userinfo now refuses at boot before `OpenBaoSecretsBackend::open`
     /// attempts any network call, so the ping-failure transport error this
     /// test originally targeted can never fire for a userinfo-carrying URL.
@@ -2545,7 +2544,7 @@ mod openbao {
 
     /// `secrets.rs:540` -- the STDOUT boot line on every successful boot.
     ///
-    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// ADR-0100 D2 SUPERSEDES this test's original path:
     /// userinfo now refuses at boot, so the host never reaches "up and
     /// serving" for a userinfo-carrying URL -- there is no longer a
     /// successful stdout boot line to assert about for this shape at all.
@@ -2603,7 +2602,7 @@ mod openbao {
         let stub = healthy_then(404, "{}");
         let url = format!("http://127.0.0.1:{}/secret", stub.port);
         let (host, _t) = boot_healthy(&url);
-        let expected = format!("secrets: openbao backend at {url} (ADR-0087)");
+        let expected = format!("secrets: openbao backend at {url}");
         let stdout = host.stdout_when(|s| has_line(s, &expected));
         assert!(
             has_line(&stdout, &expected),
@@ -2614,7 +2613,7 @@ mod openbao {
     /// Runtime: a caller's secret write reaches the stub, which answers 403
     /// with a body. That error rides the 503 `detail` to the CALLER.
     ///
-    /// review-B6-c7b-sec.md m-4 (orchestrator ruling 9, 2026-09-24): this
+    /// review-B6-c7b-sec.md m-4 (ADR-0100 D10): this
     /// test used to ALSO assert `!stderr.contains("SENTINEL-BODY")` on the
     /// `secrets-audit` line -- a barrier that can never fail, because the
     /// runtime write path never puts `{e}` on that line at all (it carries

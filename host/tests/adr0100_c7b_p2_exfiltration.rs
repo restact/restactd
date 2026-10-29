@@ -1,5 +1,5 @@
 //! ADR-0100 C.7b pins 1 and 2 — the OTLP log signal carries no message body
-//! outside the path-free allowlist (P-2 option A, ruling 9) and no event
+//! outside the path-free allowlist (ADR-0100 D6) and no event
 //! field ever becomes a log-record attribute (§6-3, §6-6).
 //!
 //! Process-level: the REAL `restactd` binary (built `--features otel`)
@@ -30,7 +30,7 @@
 //!   `path`, `subject`, `status`) never appear. Positive control: an
 //!   AUTHENTICATED request's access record carries `http.route` (equal to
 //!   the exported `http.server` span's own `http.route` for the same trace)
-//!   and `enduser.id` (the raw subject, ruling 3).
+//!   and `enduser.id` (the raw subject, ADR-0100 D4).
 //!
 //! RED before C.7b: no log provider exists, so no record is exported and
 //! every presence half fails.
@@ -392,7 +392,7 @@ fn c7b_pin2_log_attributes_are_route_and_subject_only() {
     let mut failures = Vec::new();
     if rec.attr_str("enduser.id").as_deref() != Some(SUBJECT) {
         failures.push(format!(
-            "the authenticated access record must carry enduser.id={SUBJECT:?} (raw, ruling 3; copied from the \
+            "the authenticated access record must carry enduser.id={SUBJECT:?} (raw, ADR-0100 D4; copied from the \
              ancestor span); got {:?}",
             rec.attr_str("enduser.id")
         ));

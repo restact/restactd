@@ -113,7 +113,7 @@ pub(crate) fn mount(
 }
 
 /// The largest `POST /mcp` body the facet reads. It is rmcp's own default
-/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.5.1 `streamable_http_server/tower.rs`, which is
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES` in rmcp 3.7.0 `streamable_http_server/tower.rs`, which is
 /// `pub(crate)`), set on the transport config as well so the two cannot drift.
 const MCP_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -359,7 +359,7 @@ fn tool_catalog() -> Vec<Tool> {
 /// interior mutable state to reason about at all.
 struct RestactMcpServer {
     state: Arc<AppState>,
-    /// ADR-0109 M8: whether the router this facet is mounted on recognises
+    /// ADR-0109 D4: recognition is per router; whether the router this facet is mounted on recognises
     /// delegated tokens. The rmcp session runs the tool call on its own task, so
     /// the router's per-request flag does not reach it; the mount carries it.
     recognises_delegation: bool,
@@ -374,7 +374,7 @@ impl ServerHandler for RestactMcpServer {
             ))
             .with_instructions(
                 "This server IS a REST:ACT host (https://github.com/stackumi/restactd) \
-                 speaking MCP directly over its own HTTP listener (ADR-0093) — there is no \
+                 speaking MCP directly over its own HTTP listener — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \
                  and an absent bearer is anonymous, following whatever posture the HTTP plane \
@@ -470,14 +470,14 @@ impl RestactMcpServer {
             let problem = problem_value(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "path-scoped sub-tokens are refused at the MCP facet (ADR-0093 D3)".into(),
+                "path-scoped sub-tokens are refused at the MCP facet".into(),
                 "",
             );
             return Ok(CallToolResult::structured_error(problem));
         }
 
         let name = params.name.as_ref();
-        // ADR-0100 C.8 (ruling 5): at least one exported LOG record must
+        // ADR-0100 D10: at least one exported LOG record must
         // exist in an MCP call's trace (previously none did — the facet
         // emitted no access line and no `restact.*` event fires inside a
         // tool call). Reuses the SAME `restact.access` target/gate

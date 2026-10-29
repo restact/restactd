@@ -32,7 +32,7 @@
 //! Target: `TARGET_REGISTRATIONS` (`restact.registrations`) for every
 //! `registrations.rs` site EXCEPT `:613`, and `TARGET_EVENTS`
 //! (`restact.events`) for the one `events.rs` site (per this task's brief).
-//! **Rule 8 (ruling 2026-09-23, ADR-0100 D4's never-list, ADR text: "guest-
+//! **Rule 8 (ADR-0100 D4's never-list, ADR text: "guest-
 //! authored text never rides an exportable target"): `:613`'s `{e}` renders
 //! an `InvokeError`'s Display, which for the dominant real-world case
 //! (`InvokeError::Guest{code,message}`, a verb's own `throw`) is
@@ -1149,7 +1149,7 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
 // together left every pre-existing pin in this file green. `SITE_TABLE`
 // below is what turns each of those red.
 //
-// Rule 8 (ruling 2026-09-23): `:613` ("firing failed") interpolates an
+// ADR-0100 D4's never-list: `:613` ("firing failed") interpolates an
 // `InvokeError`'s Display, which for a verb's own thrown error IS
 // guest-authored text — its target must be the literal
 // `restact.guest.registrations`, minted as `TARGET_GUEST_REGISTRATIONS`
@@ -1175,7 +1175,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         fragment: "[{} {}] not fired: registrant '{}' over quota",
         level: "warn",
         target: "TARGET_REGISTRATIONS",
-        // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
+        // ADR-0100 D10: `rec.owner` is a registrant-
         // chosen principal label -- now escaped inline at the call site
         // (`escape_field`), same shape as `fire_hook`'s over-quota warn.
         args: "rec.kind, rec.id, crate::egress::escape_field(&rec.owner)",
@@ -1188,7 +1188,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // `InvokeError`'s Display) — targets the guest-text literal,
         // minted as `TARGET_GUEST_REGISTRATIONS` (8bd15bb).
         target: "restact.guest.registrations",
-        // ADR-0100 ruling 9 (2026-09-24, P-1/ruling 6): `rec.target` is now
+        // ADR-0100 D10: `rec.target` is now
         // escaped once into the local `target` binding (`escape_field`);
         // `e` is shadowed in place to its `escape_for_audit`'d form (the
         // guest-error-text residual fix) -- same local name, so the `{e}`

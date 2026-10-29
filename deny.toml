@@ -5,9 +5,9 @@
 # Cargo workspace, so a root-level run does NOT see its dependency tree:
 #
 #   cargo deny check                                                          # host + conformance
-#   cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml   # the runner/TCB
+#   cargo deny --manifest-path examples/js-runner/Cargo.toml --config deny.toml check   # the runner/TCB
 #
-# (For the runner pass --config explicitly: it's workspace-excluded and has no
+# (cargo-deny 0.20 takes --manifest-path and --config before `check`. For the runner pass --config explicitly: it's workspace-excluded and has no
 # deny.toml of its own, so cargo-deny would otherwise fall back to its defaults.)
 #
 # NOTE: RustSec advisories cover the Rust crates, NOT the QuickJS *C* source

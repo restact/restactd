@@ -232,7 +232,7 @@ fn empty_otlp_certificate_variable_does_not_refuse() {
 }
 
 // ---------------------------------------------------------------------------
-// D-889 residuals R1-R3 (restact PR #161 re-review), hardening wave 2026-10.
+// Residuals R1-R3 (restact#161 re-review).
 // ---------------------------------------------------------------------------
 
 /// R1: the trust-store fatal is for an EMPTY STORE only. A malformed `https://`

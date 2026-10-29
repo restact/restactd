@@ -1,4 +1,4 @@
-//! restact#266 / stackumi ruling 61 -- a guest-returned `delegation-bound` is honoured only when
+//! restact#266 -- a guest-returned `delegation-bound` is honoured only when
 //! the host really refused somewhere in the invocation tree, and always with the HOST's detail.
 //! Written FIRST (TDD). Child of [`super`] (`delegation_stamp_tests`), reusing its world.
 //! Every test name starts with `d266_`: `cargo test -p restactd --lib d266_`.

@@ -203,7 +203,7 @@ pub(crate) fn bind_requires_allowlist(addr: &SocketAddr) -> bool {
 /// The D2 refusal text.
 pub(crate) fn bind_refusal(bind: &str) -> String {
     format!(
-        "fatal: RESTACT_BIND={bind} is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)"
+        "fatal: RESTACT_BIND={bind} is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host"
     )
 }
 
@@ -234,7 +234,7 @@ fn warn_refused_once(what: &str, value: &str) {
     if seen.insert(format!("{what}:{shown}")) {
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_ACCESS,
-            "refused a request whose {what} is {shown:?}; add the host name to RESTACT_ALLOWED_HOSTS if clients should use it (ADR-0117)"
+            "refused a request whose {what} is {shown:?}; add the host name to RESTACT_ALLOWED_HOSTS if clients should use it"
         );
     }
 }
@@ -278,7 +278,7 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
             return problem(
                 StatusCode::FORBIDDEN,
                 "forbidden",
-                "the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)".into(),
+                "the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use".into(),
                 "/v1",
             );
         }
@@ -367,7 +367,7 @@ pub(crate) async fn cross_origin_guard(State(state): State<Arc<AppState>>, req: 
     problem(
         StatusCode::FORBIDDEN,
         "forbidden",
-        "cross-origin request refused; list the caller's origin in RESTACT_CORS_ALLOW_ORIGIN (ADR-0117)".into(),
+        "cross-origin request refused; list the caller's origin in RESTACT_CORS_ALLOW_ORIGIN".into(),
         "/v1",
     )
 }

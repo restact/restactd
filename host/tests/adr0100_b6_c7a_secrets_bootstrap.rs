@@ -64,9 +64,8 @@
 //! message, for example) would reach stderr, and, once this cluster lands,
 //! the exportable `restact.secrets` target. Pre-existing (this conversion
 //! changes nothing about WHAT text `{e}` carries, only how it is emitted --
-//! rule 1). Recommend a DEFERRED row for stage C review, matching cluster
-//! 5's P-1/P-2 and cluster 6's n-7 precedent for a similar IdP/JWKS-URL
-//! finding.
+//! rule 1). ADR-0100 D10 closed this finding: an OpenBao HTTP error now carries
+//! only its status and a fixed class, never the response body.
 //!
 //! **Finding 2 -- a `RESTACT_SECRETS_URL` an operator embeds with userinfo
 //! credentials (`https://user:pass@host/mount`, unusual but legal syntax)
@@ -966,7 +965,7 @@ fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_s
 }
 
 fn secrets_partial_config_fatal_line() -> &'static str {
-    "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) \
+    "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together \
      \u{2014} set both, or neither"
 }
 
@@ -992,7 +991,7 @@ fn b6c7a_json_format_secrets_url_without_mount_is_an_error_event_on_restact_secr
 }
 
 fn secrets_unknown_scheme_fatal_line(u: &str) -> String {
-    format!("fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)")
+    format!("fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)")
 }
 
 #[test]
@@ -1059,7 +1058,7 @@ fn sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_user
 /// mutual-exclusion pattern.
 fn openbao_not_compiled_fatal_line() -> &'static str {
     "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this \
-     binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather \
+     binary was built without the `openbao` Cargo feature. Deliberately fatal rather \
      than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional \
      fallback here \u{2014} continuing would leave the configured mount an ordinary object \
      prefix, where a client's {\"value\":\u{2026}} PUT persists the secret in the object store, \
@@ -1107,7 +1106,7 @@ fn b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets()
 #[cfg(feature = "openbao")]
 fn openbao_token_file_missing_fatal_line() -> &'static str {
     "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is \
-     not set (ADR-0087 D3) \u{2014} the backend credential is a token FILE, never inline env"
+     not set \u{2014} the backend credential is a token FILE, never inline env"
 }
 
 #[cfg(feature = "openbao")]
@@ -1186,7 +1185,7 @@ fn b6c7a_openbao_url_missing_mount_path_fatal_byte_identical() {
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let expected = format!(
         "{}RESTACT_SECRETS_URL='{url}' must include the KV v2 mount path after the host, e.g. \
-         https://vault.internal:8200/secret (ADR-0087 D2)",
+         https://vault.internal:8200/secret",
         openbao_cannot_open_fatal_prefix(url, &token_file)
     );
     assert!(
@@ -1277,7 +1276,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// review-B6-c7b-sec.md -- B-1 (ADR-0100 D10):
 // `redact_url_in`'s raw-string replace only matches the userinfo's UNENCODED
 // spelling; `ureq`'s `Transport` `Display` always reproduces `url::Url`'s
 // serialization, which percent-encodes the WHATWG userinfo set
@@ -1289,7 +1288,7 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 // changes only the special byte, never the leading ASCII letters, so the
 // stem is present under every encoding a fix could produce.
 //
-// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+// ADR-0100 D2 (`.superpowers/sdd/observability-
 // 2026-09/brief-hardening-impl.md`) SUPERSEDES this test's original
 // mechanism: userinfo in `RESTACT_SECRETS_URL` is now refused at BOOT,
 // before `parse_openbao_url` even returns a `base_url` and before any
@@ -1466,7 +1465,7 @@ fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (
 /// `wasm_exec/data.rs`'s `"secrets backend unreachable for '{object_path}':
 /// {e}"` is what carried `e` into the HTTP `problem+json` `detail`.
 ///
-/// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+/// ADR-0100 D2 (`.superpowers/sdd/observability-
 /// 2026-09/brief-hardening-impl.md`) SUPERSEDES this mechanism: userinfo in
 /// `RESTACT_SECRETS_URL` now refuses at BOOT, before
 /// `OpenBaoSecretsBackend::open` even returns a backend -- so the host never
@@ -2443,28 +2442,28 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/secrets.rs",
-        fragment: "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together (ADR-0087 D3) — set both, or neither",
+        fragment: "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither",
         level: "error",
         target: "TARGET_SECRETS",
         args: "",
     },
     site_pin::SitePin {
         file: "src/secrets.rs",
-        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature (ADR-0087). Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\\\"value\\\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path.",
+        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend (an http(s):// scheme), but this binary was built without the `openbao` Cargo feature. Deliberately fatal rather than a warning-and-fallback (the RESTACT_DATABASE_URL precedent): there is no functional fallback here — continuing would leave the configured mount an ordinary object prefix, where a client's {{\\\"value\\\":…}} PUT persists the secret in the object store, exactly the class this feature exists to remove. Rebuild with `--features openbao`, or point RESTACT_SECRETS_URL at a `file:` path.",
         level: "error",
         target: "TARGET_SECRETS",
         args: "",
     },
     site_pin::SitePin {
         file: "src/secrets.rs",
-        fragment: "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)",
+        fragment: "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)",
         level: "error",
         target: "TARGET_SECRETS",
         args: "",
     },
     site_pin::SitePin {
         file: "src/secrets.rs",
-        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set (ADR-0087 D3) — the backend credential is a token FILE, never inline env",
+        fragment: "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is not set — the backend credential is a token FILE, never inline env",
         level: "error",
         target: "TARGET_SECRETS",
         args: "",

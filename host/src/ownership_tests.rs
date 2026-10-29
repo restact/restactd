@@ -3,7 +3,7 @@
 //! Every test loops over `grants_tests::backends()` (in-memory, filesystem, and
 //! PostgreSQL when `RESTACT_DATABASE_URL` is set). Tests that need a JavaScript
 //! verb skip with a note when the runner artifact is absent, and panic under
-//! `RESTACT_REQUIRE_JS=1` (U2's `have_runner()` pattern, copied locally).
+//! `RESTACT_REQUIRE_JS=1` (the `have_runner()` pattern, copied locally).
 //!
 //! Vacuity guard: a test that is intentionally green on `main` says so in its
 //! doc comment as a **regression pin**; every other test fails on `main` at the
@@ -456,8 +456,8 @@ async fn own_254_variant_b_hook_give_away_refused() {
 
 /// 16. The stamp-free core of P2: a `runs_as=owner` verb cannot change hands in
 /// either direction, while an unchanged re-save by each owner is `204` and each
-/// verb still runs as its deployer. (The delegated sequence is pinned by U2's
-/// tests when they un-ignore, ADR-0111 D8 item 1.)
+/// verb still runs as its deployer. (The delegated sequence is pinned in the delegation
+/// tests, ADR-0111 D8 item 1.)
 #[tokio::test]
 async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
     if !have_runner() {
@@ -753,7 +753,7 @@ async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_calle
 }
 
 /// 24. A BINARY `PUT` by a named caller on an EXISTING ownerless object lands the blob and
-/// records no owner (the review's I2; restact#254 F1, orchestrator ruling 90). Red when the
+/// records no owner (the review's I2; restact#254 F1). Red when the
 /// blob path stamps the caller on an existing ownerless object.
 #[tokio::test]
 async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
@@ -777,8 +777,9 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
 }
 
 /// 25. M6 (restact#254 F1 review, flipped by restact#276): a bearer whose `sub` is literally
-/// "anonymous" used to verify, and the owner-equality that ruling 84 relies on then let it
-/// re-policy an ownerless object (an absent owner resolves to the subject "anonymous").
+/// "anonymous" used to verify, and the `$policy` owner-equality check then let it
+/// re-policy an ownerless object (an absent owner resolves to the subject "anonymous",
+/// ADR-0111).
 /// The subject is now RESERVED: such a credential is refused `401` at authentication, so the
 /// `$policy` write never reaches the object, which is unchanged. Control: another subject's
 /// bearer authenticates (and is refused by the object's policy as a non-owner).
@@ -802,7 +803,7 @@ async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
 // already carries one (written before the upgrade) still governed data-plane writes of that
 // reserved member: the declaration's ACL (default `write: owner`, resolved against the
 // DECLARING VERB's owner) admitted a foreign caller's `$policy` rewrite of someone else's
-// object, then the data write the old policy now allowed. RULING 109: a `$`-name is never
+// object, then the data write the old policy now allowed. a `$`-name is never
 // resolved from a declaration, and such declarations are dropped when the registry loads.
 
 fn seed_dollar_declarations(st: &Arc<AppState>, route: &str) {

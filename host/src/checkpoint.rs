@@ -73,7 +73,7 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::wat
         return;
     }
     let secs = secs.max(30);
-    println!("interval checkpoints: every {secs}s (ADR-0048)");
+    println!("interval checkpoints: every {secs}s");
     tokio::spawn(interval_loop(std::time::Duration::from_secs(secs), stop, move || {
         let state = state.clone();
         async move {
@@ -82,7 +82,7 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::wat
             if let Err(CheckpointError::Busy(op)) = run_checkpoint(&state, "interval").await {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_BOOT,
-                    "interval checkpoint skipped: a {op} is in progress (ADR-0125 D5)"
+                    "interval checkpoint skipped: a {op} is in progress"
                 );
             }
         }

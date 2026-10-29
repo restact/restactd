@@ -34,12 +34,12 @@ for t in $want; do
   grep -qE "^$t = " "$M" && ok "mise.toml pins $t" || bad "mise.toml does not pin $t"
 done
 
-# Python gates: a real pip install line that names both packages.
+# Python gates: every real pip install line installs the pinned requirements file, which names both packages.
+R=scripts/ci/requirements.txt
 pipn=$(code "$B" | grep -c 'pip install')
-pipbad=$(code "$B" | grep 'pip install' | grep -vc -e pyyaml)
-pipbad2=$(code "$B" | grep 'pip install' | grep -vc -e jsonschema)
-{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && [ "$pipbad2" -eq 0 ]; } \
-  && ok "bootstrap.sh pip-installs pyyaml and jsonschema" || bad "bootstrap.sh has no real 'pip install … pyyaml jsonschema' (or one omits a package)"
+pipbad=$(code "$B" | grep 'pip install' | grep -vc -e '-r scripts/ci/requirements.txt')
+{ [ "$pipn" -ge 1 ] && [ "$pipbad" -eq 0 ] && grep -q '^pyyaml==' "$R" && grep -q '^jsonschema==' "$R"; } \
+  && ok "bootstrap.sh pip-installs the pinned pyyaml + jsonschema requirements" || bad "bootstrap.sh has no real 'pip install -r $R' (or the file lacks a pin)"
 
 # The script must not need root. Only lines that start with echo are ignored.
 if code "$B" | grep -qE '(^|[^[:alnum:]_-])sudo[[:space:]]'; then bad "bootstrap.sh calls sudo"; else ok "bootstrap.sh never calls sudo"; fi
@@ -57,14 +57,16 @@ ci_gl=$(sed -n 's/^ *GITLEAKS_VERSION: *\([0-9.]*\).*/\1/p' "$CI" | head -n 1)
 [ -n "$ci_gl" ] && [ "$(mise_ver gitleaks)" = "$ci_gl" ] \
   && ok "gitleaks: mise.toml matches CI ($ci_gl)" || bad "gitleaks: mise.toml '$(mise_ver gitleaks)' vs CI '$ci_gl'"
 
-# cargo-component has one source of truth, the CI step. A format change in ci.yml is reported apart from
+# cargo-component has one version, pinned at every ci.yml install; bootstrap reads the first. A format change in ci.yml is reported apart from
 # a bootstrap failure; then bootstrap.sh's own extraction (--print-ci-pins) must return that same value.
 ci_cc_n=$(grep -cE '^ *tool: cargo-component@' "$CI")
+ci_cc_all=$(grep -cE '^ *tool: cargo-component' "$CI")
+ci_cc_d=$(sed -n 's/^ *tool: cargo-component@\([0-9.]*\).*/\1/p' "$CI" | sort -u | wc -l)
 ci_cc=$(ci_pin cargo-component)
-if [ "$ci_cc_n" -ne 1 ] || [ -z "$ci_cc" ]; then
-  bad "ci.yml format: want exactly one 'tool: cargo-component@X.Y.Z' line, found $ci_cc_n (the other 'tool: cargo-component' steps stay unpinned)"
+if [ "$ci_cc_n" -lt 1 ] || [ "$ci_cc_n" -ne "$ci_cc_all" ] || [ "$ci_cc_d" -ne 1 ] || [ -z "$ci_cc" ]; then
+  bad "ci.yml format: want every 'tool: cargo-component' line pinned to one X.Y.Z (found $ci_cc_n pinned of $ci_cc_all, $ci_cc_d distinct)"
 else
-  ok "ci.yml has one cargo-component pin ($ci_cc)"
+  ok "every ci.yml cargo-component install carries one pin ($ci_cc)"
   boot_cc=$(RESTACT_BOOTSTRAP_CI_YML=$(realpath "$CI") bash "$B" --print-ci-pins 2>/dev/null | sed -n 's/^cargo-component=//p')
   [ "$boot_cc" = "$ci_cc" ] && ok "bootstrap.sh reads the cargo-component pin from ci.yml ($boot_cc)" \
     || bad "bootstrap.sh reads cargo-component '$boot_cc' from ci.yml, the test reads '$ci_cc'"

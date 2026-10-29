@@ -609,7 +609,7 @@ fn a_crossed_same_level_pair_exits_three_in_either_deploy_order_and_names_all_th
             .finding("deploy-order")
             .unwrap_or_else(|| panic!("[literal first: {literal_first}] no finding line names the deploy-order winner\n{}", o.dump()));
         assert!(f.contains("route-order"), "{f}");
-        assert!(f.contains("D8"), "{f}");
+        assert!(f.contains("leftmost-literal"), "{f}");
         assert!(f.contains("px/{id}") && f.contains("{id}/leaf"), "the line names both patterns: {f}");
         assert_eq!(o.last(), "ancestry-audit: done (0 claimed ancestors, 1 precedence changes, 0 orphan definitions)", "{}", o.dump());
     }
@@ -625,7 +625,7 @@ fn an_uncrossed_pair_is_no_precedence_change() {
     assert_eq!(o.last(), DONE_CLEAN, "{}", o.dump());
 }
 
-const BOOT_LINE: &str = "1 same-level pattern pairs resolve differently since ADR-0118; run restactd audit ancestry to list them";
+const BOOT_LINE: &str = "1 same-level pattern pairs are won by the leftmost literal where literal count alone would tie or pick the other route; run restactd audit ancestry to list them";
 
 #[test]
 fn a_serving_host_prints_the_one_boot_line_only_when_pairs_differ() {

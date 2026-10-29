@@ -207,7 +207,7 @@ impl SharedState for PgSharedState {
             Ok(row.map(|(done, result, error)| OperationView { done, result, error }))
         });
         r.unwrap_or_else(|e| {
-            // ADR-0100 ruling 9 (2026-09-24, P-1): `id` is a caller-chosen
+            // ADR-0100 D10: `id` is a caller-chosen
             // operation id.
             let id = crate::egress::escape_field(id);
             tracing::warn!(
@@ -285,7 +285,7 @@ impl SharedState for PgSharedState {
             Ok(existing.map(|(done, result, error)| OperationView { done, result, error }))
         });
         r.unwrap_or_else(|e| {
-            // ADR-0100 ruling 9 (2026-09-24, P-1): `id` is a caller-chosen
+            // ADR-0100 D10: `id` is a caller-chosen
             // operation id.
             let id = crate::egress::escape_field(id);
             tracing::warn!(
@@ -388,7 +388,7 @@ impl QuotaStore for PgQuotaStore {
             // Fail open: a DB blip opens the breaker rather than blocking everyone. A
             // structured, greppable marker so an operator can alert on degraded quota
             // enforcement (review 4B-M2): a sustained stream means the soft cap is off.
-            // ADR-0100 ruling 9 (2026-09-24, P-1): `tenant` is a caller-
+            // ADR-0100 D10: `tenant` is a caller-
             // chosen principal label.
             let tenant = crate::egress::escape_field(tenant);
             tracing::warn!(
@@ -468,7 +468,7 @@ impl QuotaStore for PgQuotaStore {
             Ok(())
         });
         if let Err(e) = r {
-            // ADR-0100 ruling 9 (2026-09-24, P-1): `tenant` is a caller-
+            // ADR-0100 D10: `tenant` is a caller-
             // chosen principal label.
             let tenant = crate::egress::escape_field(tenant);
             tracing::warn!(

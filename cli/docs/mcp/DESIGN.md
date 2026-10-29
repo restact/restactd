@@ -299,7 +299,7 @@ bridge: JSON-RPC error { code: -32002, message: "<problem detail>" }   // resour
 |---|---|
 | `deploy_verb` (built-in tool) | `POST /v1/modules?verb=<obj>:<verb>&kind=<kind>&lang=<language>` (route not yet in the catalog) / `PUT /v1/<obj>:<verb>/code` with `Content-Type: <language>` (route already in the catalog — a redeploy) |
 | `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
-| `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`delete_verb`, on the SAME session that made the call |
+| `notifications/tools/list_changed` | fired after a successful `deploy_verb`/`rollback_verb`/`delete_verb`: on the SAME session on 2025-11-25, on every live `subscriptions/listen` stream (tagged with its subscription id) on 2026-07-28 |
 
 `deploy_verb`/`delete_verb` are the forge: the mechanism behind the README's motivating scenario
 (an agent notices a missing tool, writes it, deploys it, and calls it — all within one MCP
@@ -1560,14 +1560,15 @@ bridge-side, so one rule holds on every path-shaped argument.
   `verb_history` is needed to name one source version.
 - **`set_verb_policy` merges per action**: only the actions named are sent, an absent action keeps
   its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
-  refused with a tool error: a verb's owner is fixed on the host (ADR-0111: ownership never changes hands, so there is
+  refused with a tool error: a verb's owner is fixed on the host (ownership never changes hands, so there is
   no ownership transfer) and the web UI has none, so channel parity holds by omission.
 - **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
 - **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
   ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from
   every schema.
-- `rollback_verb` and the other admin tools do not notify `tools/list_changed`: a rollback keeps
-  the verb's route and kind.
+- `rollback_verb` notifies `tools/list_changed` and refreshes the catalog: a rollback keeps the
+  verb's route and kind but swaps its version, and with it the tool's schema. The other admin
+  tools do not notify.
 
 **`set_verb_policy` keys are closed (fix round 1).** The host reads exactly `read`, `execute`,
 `write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
@@ -1706,3 +1707,25 @@ invocation tree, and then in its own words (restact#266), so a verb that merely 
 a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
 receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
 (never the verb's text, and no route).
+
+## `subscriptions/listen` (2026-07-28, restact#268)
+
+A 2026-07-28 request is stateless, so `tools/list_changed` is delivered only on a stream the client
+opens with `subscriptions/listen`. The bridge accepts it with the requested filter intersected with
+`{toolsListChanged: true}` (no prompts, no resource changes, no per-resource updates) and
+acknowledges it. A stream granted nothing tools-related, including every stream once the slots are
+full, ends at once with the final result and takes no slot. So does a stream granted tools that
+loses the race for the last slot to another listen in the same instant.
+
+A stream granted `toolsListChanged` takes one of 256 slots (`cli/src/mcp/listen.rs`). The slots are
+one pool for the whole process, across all callers; a slot is freed when the client cancels or the
+stream ends. `deploy_verb`, `rollback_verb` and `delete_verb` bump a generation counter (a
+synchronous `tokio::sync::watch`), and each stream's own task wakes and writes the tagged
+notification to its stream, bounded by a 5 second send timeout. A stream that is closed, failed or
+stalled past the timeout ends and frees its slot, so a client that stops reading cannot delay a
+deploy for anyone. A stream does not receive a change made before it subscribed. A 2025-11-25
+session keeps the plain `Peer` notification. Over Streamable HTTP each 2026-07-28 request gets a
+fresh server, so the state is one `Arc` shared by every server of the process: a deploy on one POST
+reaches the stream another POST holds open. The notification carries no data, so sharing it across
+callers discloses only the timing of a tool-list change, which discovery already exposes; each
+client re-lists under its own bearer.

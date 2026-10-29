@@ -75,7 +75,7 @@ RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration (…). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (…), or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
 ```
 
 ```sh
@@ -86,7 +86,7 @@ RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one … Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
+error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one. Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
 ```
 
 ```sh
@@ -98,7 +98,7 @@ RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic test harnesses only, …), or remove the entry.
+error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic test harnesses only), or remove the entry.
 ```
 
 The third case matters in production as well as in tests. Private and loopback addresses are blocked as destinations unless you name them and acknowledge the risk, so a connector cannot be pointed at an internal service by mistake. A real deployment allows public hostnames and never sets `RESTACT_EGRESS_ALLOW_LOOPBACK`.
@@ -123,7 +123,7 @@ cargo run -p restactd
 The startup log reports the mode and prints a warning for the loopback override:
 
 ```text
-secrets: file backend at …/secrets/secrets.json 
+secrets: file backend at …/secrets/secrets.json
 warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the host will reach the loopback destination(s) [localhost] in plain http …
 mediated egress: on for 1 destination(s), connectors under 'ws/{ws}/connectors', loopback acknowledged
 ```

@@ -1,5 +1,5 @@
 //! ADR-0100 C.8 — the public `telemetry::outbound_traceparent()` accessor
-//! (ruling §6-7; D.11 consumes it): in a `RESTACT_WORKER` child it returns
+//! (ADR-0100 D7): in a `RESTACT_WORKER` child it returns
 //! the `TRACEPARENT` the parent set on the child's `Command`, so an embedder's
 //! own code running inside a worker can continue the SAME (grafted) trace on
 //! its trusted hop.

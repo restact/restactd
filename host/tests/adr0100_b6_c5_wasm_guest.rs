@@ -832,7 +832,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1), PROVEN LIVE: `d.object_path` is guest-chosen
-        // on a composed frame (review B6-c5). ADR-0100 ruling 9 (2026-09-24,
+        // on a composed frame (review B6-c5). ADR-0100 D10 (2026-09-24,
         // P-1): now passed escaped, as `object_path_esc` (`escape_field`);
         // `e` is shadowed in place to its scrubbed text so the `{e}`
         // fragment itself is unchanged.
@@ -844,7 +844,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `d.object_path` is guest-chosen, same as `:754`.
-        // ADR-0100 ruling 9 (2026-09-24, P-1): `name` is now shadowed to its
+        // ADR-0100 D10: `name` is now shadowed to its
         // escaped form in place (fragment's `{name}` unchanged); `d.object_path`
         // is passed escaped as `object_path_esc`.
         fragment: "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
@@ -856,7 +856,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `name` here is UNDECLARED — an arbitrary
         // string a guest passed to `obj.set`, not a path segment; plus the
-        // same guest-chosen `d.object_path`. ADR-0100 ruling 9 (2026-09-24,
+        // same guest-chosen `d.object_path`. ADR-0100 D10 (2026-09-24,
         // P-1): same shadow/escape treatment as the sibling site above.
         fragment: "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
         level: "warn",
@@ -867,7 +867,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `d.object_path` is the guest-chosen instance
         // path (unlike the merge closure's deployer-authored `@shared/…`).
-        // ADR-0100 ruling 9 (2026-09-24, P-1): now `object_path_esc`.
+        // ADR-0100 D10: now `object_path_esc`.
         fragment: "warning: object-data persist failed for '{}': {e}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
@@ -876,7 +876,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): same guest-chosen `d.object_path`. ADR-0100
-        // ruling 9 (2026-09-24, P-1): now `object_path_esc`.
+        // ADR-0100 D10: now `object_path_esc`.
         fragment: "warning: object-data persist skipped for '{}' (reload failed: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
@@ -885,7 +885,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `p.key` can be a FOREIGN `obj.setAt(path, …)`
-        // target — the guest's own string argument. ADR-0100 ruling 9
+        // target — the guest's own string argument. ADR-0100 D10
         // (2026-09-24, P-1): now `key_esc` (`escape_field`).
         fragment: "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
         level: "warn",
@@ -897,7 +897,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // Fix round 1 (B-1): same guest-chosen `p.key`; `{e}` can also
         // carry a guest's own foreign `setAt` property name
         // (`check_object_write`'s `PropertyFinal`/`Forbidden` text).
-        // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key` now `key_esc`; `e`
+        // ADR-0100 D10: `p.key` now `key_esc`; `e`
         // shadowed in place to its scrubbed text (the same double-echo
         // pattern as the governed-create-drop site above), so `{e}` itself
         // is unchanged.
@@ -908,7 +908,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
-        // Fix round 1 (B-1): same guest-chosen `p.key`. ADR-0100 ruling 9
+        // Fix round 1 (B-1): same guest-chosen `p.key`. ADR-0100 D10
         // (2026-09-24, P-1): now `key_esc`.
         fragment: "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
         level: "warn",

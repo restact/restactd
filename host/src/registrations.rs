@@ -562,8 +562,7 @@ async fn registration_item(
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
         return resp;
     }
-    // ADR-0109 D5: deleting a registration is a change; reading one is not
-    // (stackumi ruling 36).
+    // ADR-0109 D5: deleting a registration is a change; reading one is not.
     if let Some(resp) = crate::delegation::deny_change(&deleg, &method, noun) {
         return resp;
     }
@@ -706,7 +705,7 @@ async fn fire(
         if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-                "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
+                "[{} {}] not fired: its delegation no longer allows it",
                 rec.kind, rec.id
             );
             return None;
@@ -714,7 +713,7 @@ async fn fire(
     }
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
-        // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
+        // ADR-0100 D10: `rec.owner` is a registrant-
         // chosen principal label (the c7a precedent: a space in it is
         // already a field boundary to a naive reader).
         tracing::warn!(
@@ -756,7 +755,7 @@ async fn fire(
         Ok(None) => None,
         Ok(Some(Ok(_))) => Some(ScheduleOutcome::Ok),
         Ok(Some(Err(e))) => {
-            // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
+            // ADR-0100 D10 (guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
             // failing invocation's `e` can itself carry a guest-thrown raw
             // newline (the `[hook …] not fired: {e}` precedent) -- both

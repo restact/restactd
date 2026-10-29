@@ -3662,7 +3662,7 @@ fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
     );
 }
 
-/// Rule 8 (ruling 2026-09-23): the two audit lines' guest-authored-text
+/// ADR-0100 D4's never-list: the two audit lines' guest-authored-text
 /// targets, `restact.guest.audit.egress`/`restact.guest.audit.llm`, must be
 /// REJECTED by `export_filter()` (both ride the `restact.guest.` prefix,
 /// which the D6/D4 never-list excludes wholesale — see `TARGET_GUEST_DOT_PREFIX`
@@ -3756,7 +3756,7 @@ fn export_filter_admits_the_cluster_5_wasm_and_telemetry_targets() {
     );
 }
 
-/// Rule 8 (ruling 2026-09-23, corrected by fix round 1's B-1 ruling — review
+/// Rule 8 (corrected by fix round 1 — review
 /// B6-c5.md): `wasm_exec.rs:485`'s `[hook …] not fired: {e}`, whose `e` may
 /// be an `InvokeError` carrying a guest message, is ONE of eleven
 /// `TARGET_GUEST_WASM` sites in this cluster (fix round 1 moved ten more:

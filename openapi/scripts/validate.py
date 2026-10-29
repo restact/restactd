@@ -20,7 +20,7 @@ try:
     import yaml
     from jsonschema import Draft202012Validator
 except ImportError as exc:  # pragma: no cover
-    sys.exit(f"missing dependency: {exc} (pip install pyyaml jsonschema)")
+    sys.exit(f"missing dependency: {exc} (pip install -r scripts/ci/requirements.txt)")
 
 OPENAPI_DIR = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = OPENAPI_DIR / "x-restact-extension.schema.json"

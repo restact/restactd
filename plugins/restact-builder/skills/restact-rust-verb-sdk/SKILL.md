@@ -80,8 +80,8 @@ export_verb!(WordCount);   // call EXACTLY once, at the crate root
   constructor** — use `Error::new("forbidden", msg)`.
 - Helpers by feature: `log(level, msg)` always; `compose(verb, input: &[u8]) ->
   Result<Payload, Error>` (feature `compose`); `publish(topic, name, data) ->
-  Result<(), Error>` (feature `event`); the `object::{get,set,get_at,set_at,shape,shape_at,
-  get_bytes,get_bytes_at}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim}`
+  Result<(), Error>` (feature `event`); the `object::{path,get,set,get_at,set_at,set_at_if,shape,
+  shape_at,get_bytes,get_bytes_at,query}` and `caller::{subject,is_anonymous,roles,scopes,groups,claim}`
   modules (feature `object`).
 
 See `references/sdk-cheatsheet.md` for the full helper list and the three
