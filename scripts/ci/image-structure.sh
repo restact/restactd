@@ -11,9 +11,15 @@
 #     unreadable wasm artifact silently skips the docs bootstrap);
 #   - /data is owned by 65532;
 #   - HEALTHCHECK is exec-form and runs `restactd healthcheck`.
+# With --release (the release image, release/image.Dockerfile) it also asserts: no /app, site, docs, spec or
+# examples tree; /usr/local/share/restactd/runners holds exactly js_runner.wasm, py_runner.wasm and SHA256SUMS;
+# the binary and the runners are root-owned and not writable by group or other; the OCI source, version and
+# revision labels exist (the revision is a full commit hash).
 # Exit 0 when every assertion holds, 1 when any fails, 2 on a usage or docker error.
 set -u
-[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 IMAGE" >&2; exit 2; }
+REL=0
+if [ "${1:-}" = --release ]; then REL=1; shift; fi
+[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 [--release] IMAGE" >&2; exit 2; }
 IMAGE="$1"
 command -v docker >/dev/null 2>&1 || { echo "docker not found" >&2; exit 2; }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "no such image: $IMAGE" >&2; exit 2; }
@@ -82,5 +88,43 @@ case "$dline" in
   "") bad "/data is missing" ;;
   *) bad "/data is not owned by 65532 ($dline)" ;;
 esac
+
+if [ "$REL" = 1 ]; then
+  for t in app site docs spec examples openapi wit conformance; do
+    if has "$t" || has "usr/local/share/restactd/$t"; then bad "release: /$t is present in the image"; else ok "release: no /$t"; fi
+  done
+  rdir=usr/local/share/restactd/runners
+  got="$(awk -v r="$rdir/" 'index($6, r)==1 && length($6) > length(r) {sub(r, "", $6); print $6}' "$tmp/list.txt" | LC_ALL=C sort | tr '\n' ' ')"
+  want="SHA256SUMS js_runner.wasm py_runner.wasm "
+  [ "$got" = "$want" ] && ok "release: $rdir holds exactly SHA256SUMS, js_runner.wasm, py_runner.wasm" \
+    || bad "release: $rdir must hold exactly SHA256SUMS js_runner.wasm py_runner.wasm, got: $got"
+  # The runtime user must be able to enter the directories (a 0644 directory hides the runners).
+  for d in usr/local/share/restactd usr/local/share/restactd/runners; do
+    dl="$(awk -v d="$d/" '$6==d {print $1}' "$tmp/list.txt" | head -1)"
+    case "$dl" in
+      d??????r?x) ok "release: /$d is enterable by the runtime user" ;;
+      *) bad "release: /$d is not readable and enterable by the runtime user (mode '$dl')" ;;
+    esac
+  done
+  # Root-owned and neither group- nor other-writable: the binary, the runners directory and each runner file.
+  for f in usr/local/bin/restactd $rdir/js_runner.wasm $rdir/py_runner.wasm $rdir/SHA256SUMS; do
+    line="$(awk -v f="$f" '$6==f {print $1, $2}' "$tmp/list.txt" | head -1)"
+    case "$line" in
+      "") bad "release: /$f is missing" ;;
+      -????-??-?" 0/"*) ok "release: /$f is root-owned and not writable by the runtime user" ;;
+      *) bad "release: /$f must be root-owned (0/*) and not group/other-writable: $line" ;;
+    esac
+  done
+  for k in source version revision; do
+    v="$(docker image inspect --format "{{index .Config.Labels \"org.opencontainers.image.$k\"}}" "$IMAGE")"
+    case "$k:$v" in
+      *:""|*:"<no value>") bad "release: label org.opencontainers.image.$k is missing" ;;
+      source:https://github.com/stackumi/restactd*) ok "release: source label is the public repository" ;;
+      source:*) bad "release: source label is '$v', want https://github.com/stackumi/restactd" ;;
+      revision:*) if [[ "$v" =~ ^[0-9a-f]{40}$ ]]; then ok "release: revision label is a full commit hash"; else bad "release: revision label '$v' is not a 40-hex commit hash"; fi ;;
+      *) ok "release: label $k is $v" ;;
+    esac
+  done
+fi
 
 exit "$fail"

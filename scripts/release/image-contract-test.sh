@@ -178,6 +178,7 @@ for a in 'a b' 'a;b' '$(x)' 'a"b' ''; do
   # refused: non-zero and no skopeo run (a docker login call is not a push)
   [ "$r" -ne 0 ] && [ -z "$(tags)" ] && ok "ACTOR [$a] is refused, nothing pushed" || bad "ACTOR [$a] is refused, nothing pushed" "rc=$r"
 done
+push 0.1.0 false   # the refusal loop above left the log empty: re-run the good push whose tags are asserted next
 t="$(tags)"; want="0.1 0.1-full 0.1.0 0.1.0-full full latest "
 [ "$t" = "$want" ] && ok "final release tags: X.Y.Z, X.Y, latest; X.Y.Z-full, X.Y-full, full" || bad "final release tags" "got [$t]"
 [ "$(grep -E '^run ' "$TMP/plog" | grep -c -- 'copy --all --preserve-digests')" -eq 6 ] && ok "every push is skopeo copy --all --preserve-digests" || bad "every push is skopeo copy --all --preserve-digests"

@@ -12,10 +12,34 @@
 #   - a JavaScript verb and a Python verb deploy and invoke in-process AND under
 #     RESTACT_ISOLATION=process (the worker re-exec);
 #   - `docker exec <c> restactd token mint` works, and its token is accepted by the server.
+#
+# Release mode (the release image of release/image.Dockerfile, restact#485):
+#   image-boot-smoke.sh --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE
+# The docs bootstrap (and RESTACT_EXAMPLES) are not used; instead it asserts the boot line
+# `layout: installed`, the `restactd --version` tokens (version V, commit a clean prefix (7 to 12 hex) of C and
+# never -dirty, features=none for slim or openbao,otel,postgres for full, js-runner=H, py-runner=H), and
+# the database url: a slim image refuses RESTACT_DATABASE_URL naming the -full image, a full image gets as
+# far as connecting and fails on the unreachable database.
 # Env: RESTACT_IMAGE_SMOKE_PORT (default 9311) is the loopback port. Exits 2 when it is held.
 # Cleanup is name-scoped: it removes only the containers and volumes this run created.
 set -u
-[ $# -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 IMAGE" >&2; exit 2; }
+RELEASE=""
+USAGE="usage: $0 IMAGE | $0 --release slim|full --version V --commit C --js-sha H --py-sha H IMAGE"
+if [ "${1:-}" = --release ]; then
+  RELEASE="${2:-}"; shift; [ $# -gt 0 ] && shift
+  case "$RELEASE" in slim|full) ;; *) echo "$USAGE" >&2; exit 2 ;; esac
+  WANT_VER="" WANT_COMMIT="" WANT_JS="" WANT_PY=""
+  while [ $# -gt 1 ]; do
+    case "$1" in
+      --version) WANT_VER="$2" ;; --commit) WANT_COMMIT="$2" ;; --js-sha) WANT_JS="$2" ;; --py-sha) WANT_PY="$2" ;;
+      *) echo "$USAGE" >&2; exit 2 ;;
+    esac
+    shift 2
+  done
+  [ -n "$WANT_VER" ] && [[ "$WANT_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [[ "$WANT_JS" =~ ^[0-9a-f]{64}$ ]] && [[ "$WANT_PY" =~ ^[0-9a-f]{64}$ ]] \
+    || { echo "$USAGE" >&2; exit 2; }
+fi
+[ $# -eq 1 ] && [ -n "$1" ] || { echo "$USAGE" >&2; exit 2; }
 IMAGE="$1"
 PORT="${RESTACT_IMAGE_SMOKE_PORT:-9311}"
 command -v docker >/dev/null 2>&1 || { echo "docker not found" >&2; exit 2; }
@@ -28,6 +52,8 @@ else
   ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || { echo "port $PORT is held by another process" >&2; exit 2; }
 fi
 
+EX=(-e RESTACT_EXAMPLES=1)
+[ -z "$RELEASE" ] || EX=()   # the release image carries no example content
 TAG="restactd-smoke-$$"
 SECRET="image-smoke-secret-$$-padding-to-32-bytes"
 B="localhost:$PORT"
@@ -58,7 +84,7 @@ start() {
   fi
   if [[ " ${VOLS[*]:-} " != *" $vol "* ]]; then docker volume create "$vol" >/dev/null; VOLS+=("$vol"); fi
   docker run -d --name "$name" -p "127.0.0.1:$PORT:8080" -v "$vol:/data" \
-    -e RESTACT_JWT_SECRET="$SECRET" -e RESTACT_EXAMPLES=1 "$@" "$IMAGE" >/dev/null
+    -e RESTACT_JWT_SECRET="$SECRET" ${EX[@]+"${EX[@]}"} "$@" "$IMAGE" >/dev/null
 }
 # wait_healthy NAME: the HEALTHCHECK itself must report healthy, not only /healthz answer.
 wait_healthy() {
@@ -113,7 +139,10 @@ if printf '%s' "$L" | grep -q 'isolation: per-request worker process'; then bad 
 if printf '%s' "$L" | grep -q 'compile cache: /home/nonroot/.cache/restactd'; then ok "[in-process] compile cache is live under /home/nonroot/.cache/restactd"
 else bad "[in-process] no 'compile cache: /home/nonroot/.cache/restactd' line: $(printf '%s' "$L" | grep -i 'compile cache' | head -2 | tr '\n' '|')"; fi
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[in-process] the log has a 'compile cache disabled' warning" || ok "[in-process] no 'compile cache disabled' warning"
-if printf '%s' "$L" | grep -q 'bootstrapped docs (docs:renderHTML)'; then ok "[in-process] docs:renderHTML was bootstrapped"
+if [ -n "$RELEASE" ]; then
+  if printf '%s' "$L" | grep -q 'layout: installed'; then ok "[in-process] the boot line says layout: installed"
+  else bad "[in-process] no 'layout: installed' boot line (the runners were not found by the installed layout): $(printf '%s' "$L" | grep -i 'layout' | head -2 | tr '\n' '|')"; fi
+elif printf '%s' "$L" | grep -q 'bootstrapped docs (docs:renderHTML)'; then ok "[in-process] docs:renderHTML was bootstrapped"
 else bad "[in-process] no 'bootstrapped docs (docs:renderHTML)' line (unreadable render_html.wasm?)"; fi
 
 exercise in-process "$C1"
@@ -147,5 +176,43 @@ exercise process "$C2"
 # A worker re-exec during invoke can warn about the cache only after boot: read the log again.
 L="$(logs "$C2")"
 printf '%s' "$L" | grep -q 'compile cache disabled' && bad "[process] the log has a 'compile cache disabled' warning after invoke" || ok "[process] no 'compile cache disabled' warning after invoke"
+
+# ---- release mode: the version line, and the database url on the slim/full asymmetry ---------------
+if [ -n "$RELEASE" ]; then
+  VL="$(docker run --rm "$IMAGE" --version 2>&1)"
+  want_features=none; [ "$RELEASE" = full ] && want_features=openbao,otel,postgres
+  case " $VL " in *" restactd $WANT_VER "*) ok "[version] version token is $WANT_VER" ;; *) bad "[version] version token is not $WANT_VER: $VL" ;; esac
+  # The token is the build's short commit (7 hex from release-local and the tarball smoke, at most 12), never -dirty:
+  # it must be a prefix of the commit given.
+  gc="$(printf '%s\n' "$VL" | tr ' ' '\n' | sed -n 's/^commit=//p' | head -1)"
+  if [[ "$gc" =~ ^[0-9a-f]{7,12}$ ]] && [ "${WANT_COMMIT:0:${#gc}}" = "$gc" ]; then ok "[version] commit token $gc is a prefix of $WANT_COMMIT"
+  else bad "[version] commit token '$gc' is not a clean prefix of $WANT_COMMIT (never -dirty): $VL"; fi
+  case " $VL " in *" features=$want_features "*) ok "[version] features=$want_features" ;; *) bad "[version] features token is not $want_features: $VL" ;; esac
+  case " $VL " in *" js-runner=$WANT_JS "*|*" js-runner=$WANT_JS") ok "[version] js-runner token equals the runners job's hash" ;; *) bad "[version] js-runner token is not $WANT_JS: $VL" ;; esac
+  case " $VL " in *" py-runner=$WANT_PY "*|*" py-runner=$WANT_PY") ok "[version] py-runner token equals the runners job's hash" ;; *) bad "[version] py-runner token is not $WANT_PY: $VL" ;; esac
+
+  docker rm -f "$C2" >/dev/null 2>&1   # free the port for the database legs
+  CD="$TAG-db"
+  # One connect attempt and a short acquire timeout, so the full image fails in seconds, not after the retry schedule.
+  start "$CD" "$TAG-dbv" -e "RESTACT_DATABASE_URL=postgres://restact:smoke@127.0.0.1:1/restact" \
+    -e RESTACT_PG_CONNECT_ATTEMPTS=1 -e RESTACT_PG_ACQUIRE_TIMEOUT_MS=2000
+  for _ in $(seq 1 30); do
+    [ "$(docker inspect --format '{{.State.Running}}' "$CD" 2>/dev/null)" = true ] || break
+    sleep 1
+  done
+  DL="$(logs "$CD")"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$CD" 2>/dev/null)" = true ]; then
+    bad "[database] the $RELEASE image kept running with an unreachable RESTACT_DATABASE_URL (the database url was ignored)"
+  elif [ "$RELEASE" = slim ]; then
+    if ! printf '%s' "$DL" | grep -q 'without the `postgres` feature'; then
+      bad "[database] the slim image did not refuse RESTACT_DATABASE_URL as built without postgres: $(printf '%s' "$DL" | tail -2 | tr '\n' '|')"
+    elif printf '%s' "$DL" | grep -qE -- '-full|restactd-full'; then ok "[database] the slim image refuses RESTACT_DATABASE_URL and names the -full image"
+    else bad "[database] the slim refusal does not name the -full image"; fi
+  else
+    if printf '%s' "$DL" | grep -q 'without the `postgres` feature'; then bad "[database] the full image refused RESTACT_DATABASE_URL as built without postgres"
+    elif printf '%s' "$DL" | grep -qiE 'connect'; then ok "[database] the full image fails on the connection to the unreachable database"
+    else bad "[database] the full image exited without a connection error: $(printf '%s' "$DL" | tail -2 | tr '\n' '|')"; fi
+  fi
+fi
 
 exit "$fail"

@@ -20,6 +20,7 @@ mkdir "$TMP/bin"
 cat > "$TMP/bin/docker" <<'D'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FAKE_LOG"
+sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 case "$1 $2" in
   "buildx create"|"buildx rm") exit 0 ;;
   "buildx build")
@@ -27,12 +28,23 @@ case "$1 $2" in
     for a in "$@"; do case "$a" in type=oci,dest=*) dest="${a#type=oci,dest=}"; dest="${dest%%,*}" ;; esac; done
     while [ $# -gt 0 ]; do [ "$1" = --platform ] && plat="$2"; shift; done
     printf 'PLATFORM %s\n' "$plat" >> "$FAKE_LOG"
-    d="$(mktemp -d)"; n=7; [ "${FAKE_DIFFER:-}" = 1 ] && case "$dest" in b-*) n=8 ;; esac
-    printf '{"manifests":[{"digest":"sha256:%064d"}]}\n' "$n" > "$d/index.json"
-    tar -cf "$dest" -C "$d" index.json; rm -rf "$d"; exit 0 ;;
+    # A complete OCI layout: index.json -> index blob -> per-platform manifest blobs -> config blobs, so the
+    # script can read the archive's amd64 config digest (the loaded image must carry it).
+    d="$(mktemp -d)"; mkdir -p "$d/blobs/sha256"; sfx=""; [ "${FAKE_DIFFER:-}" = 1 ] && case "$dest" in b-*) sfx=x ;; esac
+    ms=""
+    for arch in amd64 arm64; do
+      case "$plat" in *"linux/$arch"*) ;; *) continue ;; esac
+      cd_="$(sha "config-$arch$sfx")"; printf 'config-%s%s' "$arch" "$sfx" > "$d/blobs/sha256/$cd_"
+      m="{\"config\":{\"digest\":\"sha256:$cd_\"}}"; md="$(sha "$m")"; printf '%s' "$m" > "$d/blobs/sha256/$md"
+      ms="$ms${ms:+,}{\"digest\":\"sha256:$md\",\"platform\":{\"os\":\"linux\",\"architecture\":\"$arch\"}}"
+    done
+    idx="{\"manifests\":[$ms]}"; idd="$(sha "$idx")"; printf '%s' "$idx" > "$d/blobs/sha256/$idd"
+    printf '{"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s"}]}\n' "$idd" > "$d/index.json"
+    tar -cf "$dest" -C "$d" index.json blobs; rm -rf "$d"; exit 0 ;;
 esac
 case "$1" in
   load) [ "${FAKE_LOAD_FAIL:-}" = 1 ] && { echo "fake docker: load failed" >&2; exit 1; }; exit 0 ;;
+  image) printf 'sha256:%s\n' "$(sha config-amd64)"; exit 0 ;;
   run) exit 0 ;;
 esac
 exit 0

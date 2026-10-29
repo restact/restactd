@@ -1,0 +1,58 @@
+# The release image (restact#485 T8): the slim and the -full restactd image, assembled from the release
+# tarball binaries. Nothing is compiled here and nothing runs: the distroless base has no shell, so
+# every step is a COPY.
+#
+#   docker buildx build -f release/image.Dockerfile --build-arg FLAVOUR=slim|full \
+#       --build-arg RESTACT_RELEASE_VERSION=X.Y.Z --build-arg RESTACT_BUILD_COMMIT=<sha> .
+#
+# The context is dist/<flavour>/linux-<arch>/bin/restactd (unpacked from the tarballs by
+# scripts/release/stage-images.sh), dist/runners/ (js_runner.wasm, py_runner.wasm, SHA256SUMS) and
+# release/data/. scripts/release/stage-images.sh builds it twice and compares the digests; it is the
+# only caller. The binary finds the runners through the installed layout: /usr/local/bin/restactd looks
+# for the sibling /usr/local/share/restactd. No /app, site, docs, spec or examples ship.
+#
+# The pinned base is the same ref and digest as the root Dockerfile's runtime-base. The binary is the
+# manylinux build (glibc 2.28 or later), which runs on this base's glibc.
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+
+ARG FLAVOUR
+ARG TARGETARCH
+ARG RESTACT_RELEASE_VERSION
+ARG RESTACT_BUILD_COMMIT
+
+# Root-owned and read-only for the runtime user: a compromised verb must not be able to replace the TCB.
+# The runners keep the modes of the staged files (stage-images.sh sets 0644): --chmod on a COPY also sets
+# the mode of the directories it creates, and a 0644 directory cannot be entered, so the installed layout
+# would not be found.
+COPY --chmod=0755 dist/${FLAVOUR}/linux-${TARGETARCH}/bin/restactd /usr/local/bin/restactd
+COPY dist/runners/js_runner.wasm dist/runners/py_runner.wasm dist/runners/SHA256SUMS /usr/local/share/restactd/runners/
+
+# The durable store, owned by the runtime user; the process-isolation worker re-exec inherits the uid.
+COPY --chown=65532:65532 release/data/ /data/
+VOLUME ["/data"]
+
+WORKDIR /
+USER 65532:65532
+
+# HOME is where the compile cache (~/.cache/restactd) lives. The image binds 0.0.0.0 but answers only to
+# loopback Host names until RESTACT_ALLOWED_HOSTS names the hosts clients use (ADR-0117 D2).
+ENV HOME=/home/nonroot \
+    RESTACT_BIND=0.0.0.0:8080 \
+    RESTACT_DATA_DIR=/data \
+    RESTACT_ALLOWED_HOSTS=localhost \
+    RUST_BACKTRACE=1
+
+EXPOSE 8080
+
+# licenses is NOASSERTION until the licence is chosen (restact#471).
+LABEL org.opencontainers.image.source="https://github.com/stackumi/restactd" \
+      org.opencontainers.image.version="${RESTACT_RELEASE_VERSION}" \
+      org.opencontainers.image.revision="${RESTACT_BUILD_COMMIT}" \
+      org.opencontainers.image.licenses="NOASSERTION" \
+      org.opencontainers.image.description="restactd (${FLAVOUR}): the REST:ACT reference host"
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
+    CMD ["restactd", "healthcheck"]
+
+ENTRYPOINT ["restactd"]

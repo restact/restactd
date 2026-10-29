@@ -15,7 +15,8 @@
 #                  with js_runner.wasm py_runner.wasm SHA256SUMS>); FIXTURES_DIR=<dir with demo.wasm word_count.wasm
 #                  netizen.wasm counter.js> skips the fixture build, e.g. unpacked from a Linux build's conformance tarball.
 # A *-dev VERSION builds without RESTACT_RELEASE_VERSION (the version token is `dev`). Any other VERSION must equal
-# the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1.
+# the crate version in Cargo.toml, as the build requires. Env: RESTACT_TEST_PORT (smoke port), SKIP_SMOKE=1, IMAGES=1 (then build the slim and -full images from the tarballs, scripts/release/images-local.sh;
+# Linux x86_64, OUT=dist).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -89,5 +90,9 @@ if [ -z "${SKIP_SMOKE:-}" ]; then
   conf="$OUT/restact-conformance-v$V-$T.tar.gz"
   step "smoke: restactd (slim)"; bash scripts/release/smoke.sh "$OUT/restactd-v$V-$T.tar.gz" --flavour slim --commit "$commit" "$conf"
   step "smoke: restactd-full"; bash scripts/release/smoke.sh "$OUT/restactd-full-v$V-$T.tar.gz" --flavour full --commit "$commit"
+fi
+if [ -n "${IMAGES:-}" ]; then
+  [ "$OUT" = "$ROOT/dist" ] || { echo "release-local: IMAGES=1 needs OUT=dist" >&2; exit 2; }
+  step "release images (linux/amd64)"; bash scripts/release/images-local.sh "$V"
 fi
 step "release-local $V done: $OUT"

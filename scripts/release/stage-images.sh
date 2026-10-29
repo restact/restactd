@@ -52,11 +52,27 @@ for pair in slim:restactd full:restactd-full; do
   done
 done
 
+# The image keeps the staged files' modes (release/image.Dockerfile): make them what the image wants.
+find dist/runners -type f -exec chmod 0644 {} + || die "cannot set the runner modes"
+find dist/slim dist/full -name restactd -type f -exec chmod 0755 {} + || die "cannot set the binary mode"
+
 SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" || die "cannot read the commit time"
 export SOURCE_DATE_EPOCH
 js_sha="$(awk '$2 == "js_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
 py_sha="$(awk '$2 == "py_runner.wasm" { print $1 }' dist/runners/SHA256SUMS)"
 [ -n "$js_sha" ] && [ -n "$py_sha" ] || die "dist/runners/SHA256SUMS lacks a runner hash"
+
+# archive_amd64_config TAR : the config digest of the archive's linux/amd64 image manifest.
+archive_amd64_config() {
+  local tar="$1" top blob
+  top="$(tar -xOf "$tar" index.json | jq -r '.manifests[0].digest')" || return 1
+  blob="$(tar -xOf "$tar" "blobs/sha256/${top#sha256:}")" || return 1
+  if printf '%s' "$blob" | jq -e 'has("manifests")' >/dev/null; then
+    top="$(printf '%s' "$blob" | jq -r '[.manifests[] | select(.platform.architecture == "amd64" and .platform.os == "linux")][0].digest')" || return 1
+    blob="$(tar -xOf "$tar" "blobs/sha256/${top#sha256:}")" || return 1
+  fi
+  printf '%s' "$blob" | jq -er '.config.digest'
+}
 
 for flavour in slim full; do
   common=(-f release/image.Dockerfile --build-arg "FLAVOUR=$flavour" --build-arg "RESTACT_RELEASE_VERSION=$VERSION"
@@ -73,8 +89,20 @@ for flavour in slim full; do
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "no index digest for $flavour"
   printf '%s=%s\n' "$flavour" "$digest" >&3
   # Smoke the amd64 image taken from the very archive that publish pushes.
-  docker run --rm -v "$PWD:/w" "$SKOPEO" copy --override-arch amd64 "oci-archive:/w/a-$flavour.tar" "docker-archive:/w/$flavour-amd64.tar:restactd:release-$flavour" || die "cannot convert the $flavour archive"
+  rm -f "$flavour-amd64.tar"
+  docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/w" "$SKOPEO" copy --override-arch amd64 "oci-archive:/w/a-$flavour.tar" "docker-archive:/w/$flavour-amd64.tar:restactd:release-$flavour" || die "cannot convert the $flavour archive"
   docker load -i "$flavour-amd64.tar" || die "cannot load the $flavour image"
+  # The smoke must test the archive's bytes: the loaded image's config digest is the archive's amd64 one.
+  want="$(archive_amd64_config "a-$flavour.tar")" || die "cannot read the amd64 config digest of a-$flavour.tar"
+  got="$(docker image inspect --format '{{.Id}}' "restactd:release-$flavour")" || die "cannot inspect restactd:release-$flavour"
+  if [ "$got" != "$want" ]; then
+    # With the containerd image store the Id is a manifest digest the daemon made, not the config digest:
+    # read the loaded image's config digest out of `docker save` (an OCI layout there) instead.
+    docker save -o "$flavour-loaded.tar" "restactd:release-$flavour" || die "cannot save the loaded $flavour image"
+    got="$(archive_amd64_config "$flavour-loaded.tar" 2>/dev/null)" || got="unreadable ($got)"
+    rm -f "$flavour-loaded.tar"
+  fi
+  [ "$got" = "$want" ] || die "the loaded $flavour image is not the archive's amd64 image (config digest $got, archive $want)"
   scripts/ci/image-structure.sh --release "restactd:release-$flavour" || die "the $flavour image fails the structure check"
   scripts/ci/image-boot-smoke.sh --release "$flavour" --version "$VERSION" --commit "$COMMIT" --js-sha "$js_sha" --py-sha "$py_sha" "restactd:release-$flavour" || die "the $flavour image fails the boot smoke"
 done

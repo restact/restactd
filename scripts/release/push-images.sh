@@ -15,17 +15,20 @@ export LC_ALL=C
 die() { printf 'push-images: %s\n' "$*" >&2; exit 1; }
 [ $# -eq 3 ] || { printf 'usage: push-images.sh IMAGES_DIR VERSION PRERELEASE\n' >&2; exit 2; }
 DIR="$1" VERSION="$2" PRERELEASE="$3"
-[[ "$VERSION" =~ ^[0-9A-Za-z.-]+$ ]] || die "the version is not a version"
-case "$PRERELEASE" in true|false) ;; *) die "PRERELEASE must be true or false" ;; esac
+case "$PRERELEASE" in
+  false) [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "a final release version is X.Y.Z, not $VERSION" ;;
+  true) [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]] || die "a release candidate version is X.Y.Z-rc.N, not $VERSION" ;;
+  *) die "PRERELEASE must be true or false" ;;
+esac
 [ -n "${REGISTRY_TOKEN:-}" ] && [ -n "${ACTOR:-}" ] || die "REGISTRY_TOKEN and ACTOR must be set"
-[[ "$ACTOR" =~ ^[A-Za-z0-9_.\[\]-]+$ ]] || die "ACTOR is not a login"
+[[ "$ACTOR" =~ ^[]A-Za-z0-9_.[-]+$ ]] || die "ACTOR is not a login"
 SKOPEO=quay.io/skopeo/stable:v1.22.3@sha256:e946ec32d5b6243a3e8df383bad72b4e11bd0dfcf4690eed09b6378b4deba122
 REPO=ghcr.io/stackumi/restactd
 DIR="$(cd "$DIR" 2>/dev/null && pwd)" || die "the images directory does not exist"
 for f in a-slim.tar a-full.tar; do [ -f "$DIR/$f" ] || die "$DIR/$f is missing"; done
 
 printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin >/dev/null || die "docker login failed"
-mm="${VERSION%.*}"
+mm="${VERSION%%-*}"; mm="${mm%.*}"
 for flavour in slim full; do
   sfx=""; [ "$flavour" = slim ] || sfx="-$flavour"
   tags=("$VERSION$sfx")

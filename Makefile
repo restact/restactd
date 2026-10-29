@@ -288,7 +288,12 @@ package-test: ## T6: package.sh (names, layout, modes, determinism, fail-closed)
 .PHONY: release-local
 release-local: ## T6: build the release tarballs + SHA256SUMS into dist/ and smoke them (Linux x86_64: Docker manylinux_2_28; macOS: native); VERSION=x.y.z (or x.y.z-dev)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
-	bash scripts/release/release-local.sh "$(VERSION)"
+	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
+
+.PHONY: release-images
+release-images: ## T8: build the slim and -full release images (linux/amd64, Docker, Linux x86_64) from the tarballs `make release-local` left in dist/; VERSION=x.y.z; nothing is pushed
+	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
+	bash scripts/release/images-local.sh "$(VERSION)"
 
 release-runners-test: ## T5: pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
 	bash scripts/release/build-runners-test.sh
