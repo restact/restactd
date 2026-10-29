@@ -271,6 +271,11 @@ preserve the currently-registered one. The KEY is matched literally — a percen
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
 
+`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
+verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
+of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
+deployed with a higher `fuel`.
+
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
