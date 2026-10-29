@@ -115,7 +115,9 @@ fn discover(envs: &[(&str, &str)]) -> (String, String) {
 struct Work(std::path::PathBuf);
 impl Work {
     fn new(tag: &str) -> Work {
-        let dir = std::env::temp_dir().join(format!("restact-713-{tag}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("restact-713-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Work(dir)
@@ -224,6 +226,20 @@ fn control_restact_url_to_a_sink_delivers_the_token() {
         "RESTACT_URL is a chosen host and must receive RESTACT_TOKEN: {heads:?}"
     );
     assert!(!stderr.contains("not sent"), "no hint for a chosen host: {stderr}");
+}
+
+#[test]
+fn control_bridge_to_a_chosen_sink_delivers_the_bearer() {
+    // Positive control for the bridge rows: the same harness does send the bearer to a chosen host.
+    let sink = Sink::bind_with("127.0.0.1:0", Some(DISCOVERY)).expect("bind a free port");
+    let url = format!("http://127.0.0.1:{}", sink.port);
+    let (_lines, stderr) = run_bridge(&[("RESTACT_MCP_HOST_URL", &url), ("RESTACT_MCP_BEARER", ENV_TOKEN)]);
+    assert!(!sink.heads().is_empty(), "the sink was never contacted (stderr: {stderr})");
+    assert!(
+        has_authorization(&sink.heads()),
+        "a chosen host must receive RESTACT_MCP_BEARER, else the bridge rows prove nothing: {:?}",
+        sink.heads()
+    );
 }
 
 #[test]
@@ -339,7 +355,7 @@ fn bridge_holds_back(var: &str) {
             .lines()
             .find(|l| l.contains(var) && l.contains("RESTACT_URL"))
             .unwrap_or_else(|| panic!("no stderr hint naming {var} and RESTACT_URL: {stderr}"));
-        let _ = hint;
+        assert!(hint.starts_with("restact mcp: "), "{var}: bridge hint prefix: {hint}");
         let first = lines.first().unwrap_or_else(|| panic!("no stdout line (stderr: {stderr})"));
         let v: serde_json::Value = serde_json::from_str(first).unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {first}"));
         assert_eq!(v["jsonrpc"], "2.0", "first stdout line: {first}");
@@ -351,8 +367,12 @@ fn bridge_holds_back(var: &str) {
 fn bridge_hint_line_starts_with_restact_mcp() {
     with_fallback_sink(|sink| {
         for var in ["RESTACT_TOKEN", "RESTACT_MCP_BEARER"] {
+            let before = sink.heads().len();
             let (_lines, stderr) = run_bridge(&[(var, ENV_TOKEN)]);
-            assert!(!sink.heads().is_empty(), "{var}: the fallback sink was never contacted (stderr: {stderr})");
+            assert!(
+                sink.heads().len() > before,
+                "{var}: the fallback sink was not contacted by this run (stderr: {stderr})"
+            );
             let hint = stderr
                 .lines()
                 .find(|l| l.contains(var) && l.contains("RESTACT_URL"))
@@ -437,6 +457,17 @@ fn listen_with_no_host_chosen_is_refused_even_with_a_bearer_set() {
         assert_eq!(code, Some(2), "{var}: wanted exit 2; stderr: {stderr}");
         assert!(stdout.is_empty(), "{var}: stdout: {stdout}");
         assert!(!stderr.contains(ENV_TOKEN), "{var}: the token must not be printed: {stderr}");
+        assert!(
+            stderr.lines().any(|l| l.starts_with("restact mcp: ")
+                && l.contains("needs a chosen host")
+                && (l.contains("RESTACT_URL") || l.contains("RESTACT_MCP_HOST_URL"))),
+            "{var}: a `restact mcp:` refusal naming RESTACT_URL: {stderr}"
+        );
+        // The bridge exits 2, so a line saying the fallback "was used" would be false.
+        assert!(
+            !stderr.contains("was not sent") && !stderr.contains("was used"),
+            "{var}: no held-back hint before a refusal: {stderr}"
+        );
     }
 }
 

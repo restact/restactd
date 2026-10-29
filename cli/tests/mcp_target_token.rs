@@ -1094,6 +1094,21 @@ fn every_bridge_configuration_error_exits_2_with_nothing_on_stdout() {
     }
 }
 
+// The bad-LISTEN rows with no host chosen must fail on their own error, not on the no-host refusal.
+#[test]
+fn bad_listen_values_report_their_own_error_not_the_no_host_refusal() {
+    let cases: &[(&str, &str)] = &[
+        ("not-an-addr", "must be a host:port socket address"),
+        ("0.0.0.0:9379", "RESTACT_MCP_ALLOW_NONLOOPBACK"),
+    ];
+    for (value, wanted) in cases {
+        let r = probe(&[("RESTACT_MCP_LISTEN", value)], false);
+        assert_eq!(r.0, Some(2), "{value}: stderr: {}", r.2);
+        assert!(r.2.contains(wanted), "{value}: wanted {wanted:?}: {}", r.2);
+        assert!(!r.2.contains("needs a chosen host"), "{value}: wrong refusal: {}", r.2);
+    }
+}
+
 // ---- restact#650 review: RESTACT_MCP_OPENAPI errors ---------------------------------------------------
 
 #[test]
