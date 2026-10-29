@@ -40,11 +40,11 @@ A fresh upload is a new content hash, so the host has not seen it before. The co
 | Upload of a new Rust component (`POST /v1/modules`) | 23 ms | 22 ms |
 | Upload of new JavaScript or Python source | 6 ms | 6 ms |
 | First call after upload, in process (Rust / JavaScript / Python) | 0.6 / 1.0 / 0.7 ms | 0.7 / 1.1 / 0.7 ms |
-| First call after upload, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 31 / 188 / 767 ms |
+| First call after upload, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 31–92 / 188–374 / 720–1,572 ms |
 | Host start to `/healthz` answering, in process | 56 ms | 880 ms |
-| Host start to `/healthz` answering, process isolation | 55 ms | 2.2 s |
+| Host start to `/healthz` answering, process isolation | 55 ms | 1.0–2.2 s |
 | First call of a stored verb after a restart, in process (Rust / JavaScript / Python) | 1.7 / 1.3 / 1.6 ms | 16 / 1.3 / 1.4 ms |
-| First call of a stored verb after a restart, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 36 / 203 / 732 ms |
+| First call of a stored verb after a restart, process isolation (Rust / JavaScript / Python) | 21 / 26 / 56 ms | 36–89 / 203–464 / 732–1,796 ms |
 
 In process, the first call after an upload is within 0.3 ms of the second. The cache matters in two places. It cuts host start-up in process from about 0.9 s to about 0.06 s, and under process isolation it saves each worker from compiling the runner: with the cache off, a JavaScript call takes about 190 ms and a Python call about 750 ms, on every request. With process isolation, leave the cache on.
 
@@ -87,7 +87,7 @@ The arguments are the request count, the concurrency and the number of runs. The
 
 - One machine, one workload, one small body. Verbs that read or write objects, compose other verbs, call out over the network or return large bodies behave differently, and the store matters: these runs used the filesystem store and no authentication.
 - The load generator shared the machine with the host. Latency under a separate client and a real network will be higher.
-- Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The rows with the cache off under process isolation were taken while the load rose to about 10, and a repeat of the cold-start set moved the process-isolation first-call figures by up to 25%. Treat them as approximate.
+- Host start-up is timed from just before the process is launched to the first healthy answer to a `curl` poll every 10 ms, so it includes up to one poll. The cache-on figures held within about 25% across three repeats of the cold-start set. The cache-off figures under process isolation varied two to three times with machine load, so they are given as the range of the three repeat medians. The advice does not change: keep the compile cache on.
 - Other work was running on the machine, as stated above. The process-isolation latency rows were taken at a load average of 13 to 23.
 - Memory under process isolation is not tabulated. Workers live for a single request, and the 20 ms sampling misses most of them, so the peaks it produced were not stable enough to publish. Measure it on your own deployment with your own verbs.
 - The PostgreSQL store, OpenTelemetry and authentication add cost that this page does not measure.

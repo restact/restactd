@@ -10,7 +10,7 @@
 #      can be derived (under process isolation the workers' RSS is added).
 # Every verb does the same work: it counts the words of a short body.
 #
-# Needs `oha` (the load generator), `jq`, `curl` and `python3`. The JavaScript and Python tiers
+# Linux only (it reads /proc). Needs `oha` (the load generator), `jq`, `curl` and `python3`. The JavaScript and Python tiers
 # need their runner components (scripts/build-js-runner.sh, scripts/build-py-runner.sh, or
 # RESTACT_JS_RUNNER_WASM / RESTACT_PY_RUNNER_WASM); a tier whose runner is missing is skipped.
 #
@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
+[ -n "${EPOCHREALTIME:-}" ] || { echo "this benchmark needs bash 5 (EPOCHREALTIME)"; exit 2; }
 for t in oha jq curl python3; do
   command -v "$t" >/dev/null 2>&1 || { echo "this benchmark needs $t"; exit 2; }
 done
@@ -121,11 +122,8 @@ deploy() {
             --data-binary "$PY_SRC$extra" "$B/v1/modules?verb=$verb&kind=action&lang=text/x-python" ;;
   esac
 }
-# now_us: wall-clock microseconds ($EPOCHREALTIME on bash 5, else date +%s%N, which forks)
-now_us() {
-  if [ -n "${EPOCHREALTIME:-}" ]; then local t="$EPOCHREALTIME"; echo "${t/[.,]/}"
-  else date +%s%N | awk '{printf "%d\n", $1/1000}'; fi
-}
+# now_us: wall-clock microseconds from $EPOCHREALTIME (bash 5), with no process spawn
+now_us() { local t="$EPOCHREALTIME"; echo "${t/[.,]/}"; }
 # call_ms VERB: one POST, wall milliseconds
 call_ms() {
   curl -gs -o /dev/null -w '%{time_total}' -X POST -H 'Content-Type: application/octet-stream' \
