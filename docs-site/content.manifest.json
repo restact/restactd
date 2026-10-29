@@ -175,6 +175,13 @@
     "label": "Observability"
   },
   {
+    "src": "docs/operate/performance.md",
+    "slug": "operate/performance",
+    "group": "Operate",
+    "order": 35,
+    "label": "Performance"
+  },
+  {
     "src": "docs/operate/production.md",
     "slug": "operate/production",
     "group": "Operate",

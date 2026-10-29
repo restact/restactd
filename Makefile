@@ -398,7 +398,7 @@ postgres-test: ## PostgreSQL active-active backend: two-node + isolation + propa
 	./scripts/postgres-test.sh
 
 .PHONY: bench
-bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
+bench: ## Informational invocation micro-benchmark (needs oha; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
