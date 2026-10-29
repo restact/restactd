@@ -316,7 +316,7 @@ jobs:
       - name: the assets match checksums.txt, exactly
         run: |
           set -eu
-          (cd assets && sha256sum -c checksums.txt)
+          (cd assets && sha256sum -c --strict checksums.txt)
           scripts/release/asset-names.sh assets > /dev/null
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ env.PUBLISH_APPROVED == 'true' }}

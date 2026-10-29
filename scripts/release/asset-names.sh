@@ -3,7 +3,7 @@
 #
 #   asset-names.sh ASSETS_DIR
 #
-# Succeeds only when `sha256sum -c checksums.txt` passes AND ASSETS_DIR holds exactly the listed files
+# Succeeds only when every checksums.txt line is `<sha256> <name>` and `sha256sum --strict -c checksums.txt` passes AND ASSETS_DIR holds exactly the listed files
 # plus checksums.txt: `sha256sum -c` alone ignores a file it does not list. Then prints the listed
 # names, one per line (never checksums.txt itself). Failure: exit 1, `asset-names: <reason>` on stderr
 # naming the offender, nothing on stdout. Usage: exit 2.
@@ -16,6 +16,10 @@ DIR="$1"
 [ -d "$DIR" ] || die "the assets directory $DIR does not exist"
 [ -f "$DIR/checksums.txt" ] && [ ! -L "$DIR/checksums.txt" ] || die "$DIR/checksums.txt is missing or not a regular file"
 
+# Every line must be `<64 hex> <space or *><name>`: sha256sum -c skips a line it cannot parse.
+if grep -qvE '^[0-9a-f]{64} [ *]' "$DIR/checksums.txt"; then
+  die "checksums.txt has a line that is not '<sha256> <name>': $(grep -vE '^[0-9a-f]{64} [ *]' "$DIR/checksums.txt" | head -1)"
+fi
 LISTED="$(sed -E 's/^[0-9a-f]{64} [ *]//' "$DIR/checksums.txt" | sort)" || die "cannot read checksums.txt"
 [ -n "$LISTED" ] || die "checksums.txt lists nothing"
 while IFS= read -r n; do
@@ -31,5 +35,5 @@ while IFS= read -r n; do
   [ -f "$DIR/$n" ] && [ ! -L "$DIR/$n" ] || die "$n is not a regular file"
 done <<<"$LISTED"
 
-(cd "$DIR" && sha256sum -c checksums.txt) >&2 || die "sha256sum -c checksums.txt failed"
+(cd "$DIR" && sha256sum --strict -c checksums.txt) >&2 || die "sha256sum --strict -c checksums.txt failed"
 printf '%s\n' "$LISTED"

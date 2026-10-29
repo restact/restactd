@@ -8,6 +8,8 @@
 #   found, a draft        prints `draft`, exit 0
 #   found, published      exit 1, `release-state: TAG is already published`
 #   any other error       exit 1 with gh's own message: an API failure is never read as "absent"
+# A missing or invisible repository also reads as `absent` ("release not found"), which is harmless:
+# `gh release create` then fails closed against that repository.
 # Usage: exit 2.
 set -u
 export LC_ALL=C

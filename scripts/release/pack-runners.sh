@@ -5,7 +5,7 @@
 #
 # RUNNERS_DIR is build-runners.sh's output (js_runner.wasm, py_runner.wasm, SHA256SUMS). Writes
 # ASSETS_DIR/restactd-runners-v<VERSION>.tar.gz, which unpacks to restactd-runners-v<VERSION>/.
-# Deterministic: sorted names, zero owner and mtime, no gzip header name or time.
+# Deterministic whatever the umask: sorted names, modes go-w,a+rX, owner 0/0, zero mtime, no gzip header name or time.
 # Failure: exit 1, `pack-runners: <reason>` on stderr. Usage: exit 2.
 set -euo pipefail
 export LC_ALL=C
@@ -24,12 +24,13 @@ done
 mkdir -p "$OUT" || die "cannot create $OUT"
 
 NAME="restactd-runners-v$VERSION"
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-runners.XXXXXX")" || die "cannot create a temporary directory"
+# Staged inside OUT so the final mv is a rename on one filesystem.
+STAGE="$(mktemp -d "$OUT/.pack-runners.XXXXXX")" || die "cannot create a temporary directory"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir "$STAGE/$NAME" || die "cannot create $STAGE/$NAME"
 cp -- "$SRC/js_runner.wasm" "$SRC/py_runner.wasm" "$SRC/SHA256SUMS" "$STAGE/$NAME/" || die "cannot copy the runner files"
 # Written beside the final name and moved into place only when tar and gzip both succeeded.
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$STAGE" -cf "$STAGE/$NAME.tar" "$NAME" || die "tar failed"
+tar --sort=name --mode=go-w,a+rX --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$STAGE" -cf "$STAGE/$NAME.tar" "$NAME" || die "tar failed"
 gzip -n < "$STAGE/$NAME.tar" > "$STAGE/$NAME.tar.gz" || die "gzip failed"
 [ -s "$STAGE/$NAME.tar.gz" ] || die "the tarball is empty"
 mv -- "$STAGE/$NAME.tar.gz" "$OUT/$NAME.tar.gz" || die "cannot write $OUT/$NAME.tar.gz"

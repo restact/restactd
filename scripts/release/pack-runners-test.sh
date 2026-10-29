@@ -38,7 +38,7 @@ done
 set -- $shas
 [ $# -eq 3 ] && [ -n "$1" ] && [ "$1" = "$2" ] && [ "$2" = "$3" ] && ok "umask 022, 002 and 077 give one sha" || bad "umask 022, 002 and 077 give one sha" "$shas"
 modes="$(tar -tvzf "$TMP/ou-077/$T" 2>/dev/null | awk '{print $1, $2}' | sort -u | tr '\n' ';')"
-case "$modes" in *"drwxr-xr-x 0/0"*"-rw-r--r-- 0/0"*) ok "modes are normalised (dirs 755, files 644, owner 0/0)" ;; *) bad "modes are normalised" "$modes" ;; esac
+case "$modes" in *"-rw-r--r-- 0/0"*"drwxr-xr-x 0/0"*) ok "modes are normalised (dirs 755, files 644, owner 0/0)" ;; *) bad "modes are normalised" "$modes" ;; esac
 
 # Fake tools that fail. The fake sits first on PATH; everything else is real.
 fake() { # fake NAME BODY

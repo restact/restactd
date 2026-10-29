@@ -395,22 +395,23 @@ def _exec_run(run, files, env, cwd_setup=None):
                 os.chmod(fp, 0o755)
         e = {'PATH': os.environ['PATH'], 'HOME': tmp, 'RUNNER_TEMP': tmp, 'GITHUB_OUTPUT': os.path.join(tmp, 'out')}
         e.update(env)
-        r = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-c', run], cwd=tmp, env=e,
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=tmp, env=e,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return r.returncode
 
 
 PINS_STUB = r"""#!/usr/bin/env bash
 # a stand-in for plugins/tools/update-restact-pins.sh: writes the pins file from the checksums file,
-# or (STUB=bad) a wrong hash for the first target
+# or (STUB=badN) a wrong hash for the Nth target (0, 1 or 2)
 while [ $# -gt 0 ]; do case "$1" in --pins-file) P="$2"; shift ;; --checksums-file) C="$2"; shift ;; esac; shift; done
 : > "$P"
+i=0
 for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
   h="$(grep " restact-v.*-$t.tar.gz\$" "$C" | cut -d' ' -f1)"
-  [ "$STUB" = bad ] && h=0000000000000000000000000000000000000000000000000000000000000000
+  [ "$STUB" = "bad$i" ] && h=0000000000000000000000000000000000000000000000000000000000000000
   v="SHA256_$(printf '%s' "$t" | tr 'a-z-' 'A-Z_')"
   printf '%s="%s"\n' "$v" "$h" >> "$P"
-  if [ "$STUB" = bad ]; then STUB=good; fi
+  i=$((i + 1))
 done
 """
 
@@ -514,13 +515,14 @@ def check_release_r2(t, d):
             if set(w) - {'persist-credentials'}:
                 out.append(f'R40-CHECKOUT publish: checkout must take no ref/repository/path input (the triggering sha only), got {sorted(set(w) - {"persist-credentials"})}')
     # 7. The pins comparison and the digest comparison are behaviour: execute the real steps.
-    good, wrong = exec_pins_step(d, 'good'), exec_pins_step(d, 'bad')
+    good = exec_pins_step(d, 'good')
+    wrong = 0 if any(exec_pins_step(d, f'bad{n}') == 0 for n in (0, 1, 2)) else 1
     if good is None:
         out.append('R41-PINS-EXEC verify: no pins step to execute')
     elif good != 0:
         out.append(f'R41-PINS-EXEC verify: the pins step fails on matching hashes (exit {good})')
     elif wrong == 0:
-        out.append('R41-PINS-EXEC verify: the pins step passes a pins file whose hash is not the tarball\'s (the comparison must be fatal)')
+        out.append('R41-PINS-EXEC verify: the pins step passes a pins file whose hash for ANY target is not the tarball\'s (the comparison must be fatal for every target)')
     dg = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
     ok_, bad_, empty_ = exec_digest_step(d, *dg), exec_digest_step(d, dg[0], 'sha256:' + 'c' * 64), exec_digest_step(d, '', dg[1])
     if ok_ is None:
@@ -700,9 +702,141 @@ R2_MUTANTS = [
 ]
 
 
+FAKE_GH = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$LOG"
+case "$1 $2" in
+  "release view") case "$MODE" in
+    draft) echo '{"isDraft":true}' ;;
+    published) echo '{"isDraft":false}' ;;
+    absent) echo 'release not found' >&2; exit 1 ;;
+    *) echo 'HTTP 502' >&2; exit 1 ;;
+  esac ;;
+esac
+exit 0
+"""
+
+
+def exec_gh_step(d, pred, mode):
+    """Run publish's real step (the one matching pred) under `bash -eo pipefail` with a fake gh in state `mode`;
+    returns (exit code, the gh calls, whether push-images.sh ran), or None if there is no such step."""
+    import subprocess, tempfile, shutil, hashlib
+    i = _find(d['jobs']['publish'], pred)
+    if i is None:
+        return None
+    run = steps(d['jobs']['publish'])[i]['run']
+    with tempfile.TemporaryDirectory(prefix='wst-gh-') as tmp:
+        os.makedirs(tmp + '/bin'); os.makedirs(tmp + '/scripts/release'); os.makedirs(tmp + '/assets')
+        with open(tmp + '/bin/gh', 'w') as f:
+            f.write(FAKE_GH)
+        os.chmod(tmp + '/bin/gh', 0o755)
+        for n in ('release-state.sh', 'asset-names.sh'):
+            shutil.copy(os.path.join(ROOT, 'scripts', 'release', n), tmp + '/scripts/release/' + n)
+        with open(tmp + '/scripts/release/push-images.sh', 'w') as f:
+            f.write('#!/bin/sh\necho PUSHED >> "$LOG"\n')
+        os.chmod(tmp + '/scripts/release/push-images.sh', 0o755)
+        body = b'x'
+        open(tmp + '/assets/restactd-v1.tar.gz', 'wb').write(body)
+        open(tmp + '/assets/checksums.txt', 'w').write(hashlib.sha256(body).hexdigest() + '  restactd-v1.tar.gz\n')
+        open(tmp + '/notes.md', 'w').write('n')
+        env = {'PATH': tmp + '/bin:' + os.environ['PATH'], 'HOME': tmp, 'RUNNER_TEMP': tmp, 'LOG': tmp + '/log', 'MODE': mode,
+               'TAG': 'v1.0.0', 'GH_REPO': 'o/r', 'GH_TOKEN': 'x', 'VERSION': '1.0.0', 'PRERELEASE': 'false', 'REGISTRY_TOKEN': 'x', 'ACTOR': 'a'}
+        r = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=tmp, env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log = open(tmp + '/log').read().split('\n') if os.path.exists(tmp + '/log') else []
+        log = [x for x in log if x]
+        return r.returncode, [x for x in log if x != 'PUSHED'], 'PUSHED' in log
+
+
+def exec_sum_step(d, case):
+    """Exit code of publish's `sha256sum -c` step over a consistent (good) or broken assets directory."""
+    import hashlib, shutil
+    i = _find(d['jobs']['publish'], lambda x: 'sha256sum -c' in x.get('run', ''))
+    if i is None:
+        return None
+    a, b = b'aaa', b'bbb'
+    sums = {'restactd-a.tar.gz': hashlib.sha256(a).hexdigest(), 'restactd-b.tar.gz': hashlib.sha256(b).hexdigest()}
+    files = {'assets/restactd-a.tar.gz': a, 'assets/restactd-b.tar.gz': b}
+    lines = ''.join(f'{h}  {n}\n' for n, h in sums.items())
+    if case == 'bare':
+        lines = f'{sums["restactd-a.tar.gz"]}  restactd-a.tar.gz\nrestactd-b.tar.gz\n'
+    if case == 'stray':
+        files['assets/stray.txt'] = b'x'
+    if case == 'tampered':
+        files['assets/restactd-b.tar.gz'] = b'bbbX'
+    files['assets/checksums.txt'] = lines
+    with open(os.path.join(ROOT, 'scripts/release/asset-names.sh')) as f:
+        files['scripts/release/asset-names.sh'] = f.read()
+    return _exec_run(steps(d['jobs']['publish'])[i]['run'], files, {})
+
+
 def check_release_r3(t, d):
-    """The r3 code-review rules (2026-10-29): the state gate by EXECUTION. Filled in by the fix commit."""
-    return []
+    """The r3 code-review rules (2026-10-29): the state gate by EXECUTION, plus what execution cannot see.
+    REAL release.yml only; mutated deep copies prove each one bites."""
+    out = []
+    pub = d['jobs']['publish']
+    ps = steps(pub)
+    up = 'release upload --clobber v1.0.0 restactd-v1.tar.gz checksums.txt'
+    # R43: the create step and the push step's prefix, run for real against a fake gh in each release state.
+    res = {m: exec_gh_step(d, _is_create, m) for m in ('absent', 'draft', 'published', 'err')}
+    if res['published'] is None:
+        out.append('R43-STATE-EXEC publish: no create step to execute')
+    else:
+        rc, calls, _ = res['published']
+        if rc == 0 or calls != ['release view v1.0.0 --json isDraft']:
+            out.append(f'R43-STATE-EXEC publish: a published release must stop the create step at once with only `release view` called (exit {rc}, calls {calls})')
+        rc, calls, _ = res['err']
+        if rc == 0 or any(c.startswith(('release create', 'release edit', 'release upload')) for c in calls):
+            out.append(f'R43-STATE-EXEC publish: a gh API error must stop the create step before any write (exit {rc}, calls {calls})')
+        rc, calls, _ = res['draft']
+        if rc != 0 or any(c.startswith('release create') for c in calls) or not any(c.startswith('release edit v1.0.0 --notes-file') for c in calls) or calls[-1:] != [up]:
+            out.append(f'R43-STATE-EXEC publish: a draft must be edited and its listed assets uploaded, never created over (exit {rc}, calls {calls})')
+        rc, calls, _ = res['absent']
+        if rc != 0 or not any(c.startswith('release create v1.0.0 --draft') for c in calls) or any(c.startswith('release edit') for c in calls) or calls[-1:] != [up]:
+            out.append(f'R43-STATE-EXEC publish: an absent release must be created as a draft and its listed assets uploaded (exit {rc}, calls {calls})')
+    for m in ('published', 'err', 'absent', 'draft'):
+        r = exec_gh_step(d, _is_push, m)
+        if r is None:
+            out.append('R43-STATE-EXEC publish: no push step to execute')
+            break
+        rc, calls, pushed = r
+        if m == 'draft':
+            if rc != 0 or not pushed:
+                out.append(f'R43-STATE-EXEC publish: the push step must push for a draft (exit {rc}, pushed {pushed})')
+        elif rc == 0 or pushed:
+            out.append(f'R43-STATE-EXEC publish: the push step must refuse and not push when the release is {m} (exit {rc}, pushed {pushed})')
+    # R44: nothing in publish may swallow a failure.
+    for where, node in [('job', pub)] + [(x.get('name') or x.get('uses') or x.get('run', '')[:40], x) for x in ps]:
+        if 'continue-on-error' in node:
+            out.append(f'R44-COE publish: continue-on-error on {where}')
+    # R45: the image download, the digest check and the push are all or nothing together.
+    ifs = {k: (ps[i].get('if') if i is not None else 'MISSING') for k, i in
+           (('download', _find(pub, _is_dl_img)), ('digest', _find(pub, _is_digest)), ('push', _find(pub, _is_push)))}
+    if len(set(map(str, ifs.values()))) != 1 or ifs['push'] in (None, 'MISSING'):
+        out.append(f'R45-IF-EQ publish: the image download, digest and push steps must carry one identical if: {ifs}')
+    # R46: making the release public is the last write step.
+    pubs = [i for i, x in enumerate(ps) if _is_public(x)]
+    if len(pubs) != 1 or pubs[0] != len(ps) - 1:
+        out.append('R46-LAST-WRITE publish: `gh release edit --draft=false` must be the one and last step')
+    # --verify-tag: the draft is created only for a tag that exists.
+    if res['absent'] is not None and not any(c.startswith('release create') and '--verify-tag' in c for c in res['absent'][1]):
+        out.append('R43-STATE-EXEC publish: gh release create must pass --verify-tag')
+    # R48: the pins step runs whenever the repository is not private, nothing narrower.
+    i_pins = _find(d['jobs']['verify'], _is_pins)
+    if i_pins is None or steps(d['jobs']['verify'])[i_pins].get('if') != '${{ !github.event.repository.private }}':
+        out.append('R48-PINS-IF verify: the pins step must carry exactly `if: ${{ !github.event.repository.private }}`')
+    # R49: the assets step, executed: it passes a consistent directory and fails on a bare line, a stray file, a tampered file.
+    for case, ok in (('good', True), ('bare', False), ('stray', False), ('tampered', False)):
+        rc = exec_sum_step(d, case)
+        if rc is None:
+            out.append('R49-SUM-EXEC publish: no assets check step to execute')
+            break
+        if (rc == 0) != ok:
+            out.append(f'R49-SUM-EXEC publish: the assets check step must {"pass" if ok else "fail on"} a {case} assets directory (exit {rc})')
+    # R47: sha256sum -c must be strict (a line without a hash is otherwise skipped).
+    for x in ps:
+        if 'sha256sum -c' in x.get('run', '') and '--strict' not in x['run']:
+            out.append('R47-STRICT publish: sha256sum -c must run with --strict')
+    return out
 
 
 _is_sumc = lambda x: 'sha256sum -c' in x.get('run', '')
@@ -743,6 +877,10 @@ R3_MUTANTS = [
     ('--draft=false moved before the push', _move_before_push, 'R46-LAST-WRITE'),
     ('--draft=false followed by another write step', lambda d: _add_step(d['jobs']['publish'], {'run': 'gh release edit "$TAG" --notes-file notes.md'}), 'R46-LAST-WRITE'),
     ('sha256sum -c without --strict', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, ' --strict', ''), 'R47-STRICT'),
+    ('the sum step: asset-names.sh || true', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, 'scripts/release/asset-names.sh assets > /dev/null', 'scripts/release/asset-names.sh assets > /dev/null || true'), 'R49-SUM-EXEC'),
+    ('the sum step: --ignore-missing', lambda d: _step_sub(d['jobs']['publish'], _is_sumc, 'sha256sum -c --strict', 'sha256sum -c --ignore-missing'), 'R47-STRICT'),
+    ('the pins step narrowed to never run', lambda d: _set_key(d['jobs']['verify'], _is_pins, 'if', '${{ false }}'), 'R48-PINS-IF'),
+    ('create without --verify-tag', lambda d: _step_sub(d['jobs']['publish'], _is_create, ' --verify-tag', ''), 'R43-STATE-EXEC'),
     ('pins: only the x86_64 target compared', lambda d: _step_sub(d['jobs']['verify'], _is_pins, 'for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do', 'for target in x86_64-unknown-linux-gnu; do'), 'R41-PINS-EXEC'),
 ]
 

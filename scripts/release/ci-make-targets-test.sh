@@ -28,7 +28,7 @@ check_dir() { # check_dir DIR : prints one line per missing target
   done
 }
 
-DIR=.github/workflows
+DIR="${1:-.github/workflows}"
 miss="$(check_dir "$DIR")"
 if [ -z "$miss" ]; then ok "every make target a workflow runs exists in the Makefile"; else bad "a workflow runs a make target the Makefile lacks" "$miss"; fi
 
