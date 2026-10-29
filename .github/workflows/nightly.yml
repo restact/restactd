@@ -1,0 +1,46 @@
+# Nightly, informational checks that never gate a PR.
+#
+# pins: reports exact tool pins Dependabot cannot see (mise.toml, `tool:` lists in the
+# workflows) that are behind the newest release past its cooldown, and keeps ONE tracking
+# issue, "Pins behind the cooldown rule", up to date. It opens no PRs.
+name: nightly
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+# Least privilege: the job below adds `issues: write` for itself only.
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    name: pins behind the cooldown rule
+    runs-on: arc-light
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check pins
+        id: check
+        shell: bash
+        run: |
+          set +e
+          bash scripts/ci/check-pins-current.sh > "$RUNNER_TEMP/pins-report.txt"
+          rc=$?
+          cat "$RUNNER_TEMP/pins-report.txt"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: update the tracking issue
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci/update-pins-issue.sh "$RUNNER_TEMP/pins-report.txt" "${CHECK_RC:-1}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_RC: ${{ steps.check.outputs.rc }}

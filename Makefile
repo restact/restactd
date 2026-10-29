@@ -127,7 +127,7 @@ ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs 
 	RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
 
 .PHONY: openapi-validate
-openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
+openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install -r scripts/ci/requirements.txt)
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
@@ -138,9 +138,9 @@ js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; ne
 deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (advisories/licenses/bans/sources)
 	cargo deny check
 	cargo deny --all-features check  # ADR-0100 D12 / C.7a pin 9: re-run with `otel` (and every other feature) on
-	cargo deny --manifest-path $(JS_MANIFEST) check --config deny.toml
-	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
-	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
+	cargo deny --manifest-path $(JS_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(PY_MANIFEST) --config deny.toml check
+	cargo deny --manifest-path $(SDK_MANIFEST) --config deny.toml check
 
 .PHONY: secrets-scan
 secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
@@ -245,7 +245,23 @@ docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELE
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
+
+.PHONY: check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test
+check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
+	bash scripts/ci/test-actions-pinned.sh
+
+check-image-pins-test: ## Self-test of the image-pin guard, then the guard on this tree: every external image is tag+digest
+	bash scripts/ci/test-image-pins.sh
+
+check-toolchain-pin-selftest: ## Self-test of check-toolchain-pin.sh, incl. the Dockerfile builder == mise.toml Rust version rule
+	bash scripts/check-toolchain-pin-selftest.sh
+
+check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.sh against recorded registry fixtures
+	bash scripts/ci/test-pins-current.sh
+
+update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
+	bash scripts/ci/test-update-pins-issue.sh
 
 .PHONY: quickjs-watch quickjs-watch-selftest
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
@@ -534,7 +550,7 @@ help: ## Show this help
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
-STRUCTURIZR_IMAGE ?= structurizr/structurizr@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
 C4_DIR := docs-site/build/c4
 # The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
 C4_DSL := docs/architecture/c4/workspace.dsl
