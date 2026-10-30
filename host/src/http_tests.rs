@@ -8922,7 +8922,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
     assert_eq!(s, StatusCode::OK);
     let _ = demo; // keep artifact gate above
 
-    // bootstrap_docs seeds docs/*.md as object data and deploys docs:renderHTML.
+    // bootstrap_docs seeds the SEEDED_DOCS pages as object data and deploys docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
     let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
     let docs = artifact("scripts/fixtures/docs");
@@ -8934,14 +8934,14 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             Some(pdf.to_str().unwrap()),
         );
         // A seeded doc is readable as the noun and renderable through the verb.
-        let (s, b) = get(&st, "/v1/docs/render-sample").await;
+        let (s, b) = get(&st, "/v1/docs/README").await;
         assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
         assert!(b.contains("document"), "{b}");
         let (s, h, body) = send(
             &st,
             Request::builder()
                 .method("GET")
-                .uri("/v1/docs/render-sample:renderHTML")
+                .uri("/v1/docs/README:renderHTML")
                 .body(Body::empty())
                 .unwrap(),
         )

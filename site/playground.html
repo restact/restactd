@@ -188,7 +188,7 @@
 
     <div class="panel reveal d5" data-n="05 · properties">
       <h2>Data properties</h2>
-      <p class="hint">A verb declares the <b>data properties</b> it owns on its object (ADR-0020).
+      <p class="hint">A verb declares the <b>data properties</b> it owns on its object.
         <code>GET /v1/&lt;verb&gt;/props</code> reads the declarations; <code>PUT</code> replaces the
         whole set. Each has a <code>scope</code> (<code>instance</code> per-object, or
         <code>shared</code> across the collection), a <code>final</code> write-once flag, an advisory
@@ -224,7 +224,7 @@
         <code>GET /v1/&lt;obj&gt;</code> reads it; <code>PUT /v1/&lt;obj&gt;</code> merges a JSON object
         of <b>string</b> values; <code>DELETE</code> removes it. Set the reserved <code>$policy</code>
         key (an object of <code>read</code>/<code>write</code>/<code>delete</code> token arrays) to govern
-        object-level access (ADR-0031). It's kept out of the representation, but a <b>manager</b> reads it
+        object-level access. It's kept out of the representation, but a <b>manager</b> reads it
         back via <code>?meta=policy</code> &mdash; <b>Get</b> folds it into the editor as <code>$policy</code>
         so it round-trips on <b>Save</b>. A restrictive <code>$policy.read</code> still makes the object 404
         for everyone else. Seed an object here, then invoke a verb against it above and watch its data
