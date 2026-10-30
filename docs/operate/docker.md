@@ -18,9 +18,20 @@ The first build compiles the host, the QuickJS runner (it downloads a WASI SDK a
 |---|---|
 | `make docker-build` | Host, example verbs, JavaScript tier and Python tier. |
 | `make docker-build-core` | Host and example verbs only (`WITH_JS=false`, `WITH_PY=false`). The image has no runner, so a JavaScript or Python upload (`lang=text/javascript`, `lang=text/x-python`) answers `415`. |
-| `make docker-build-pg` | Adds the PostgreSQL backend (`WITH_PG=true`). Needed for [active-active clusters](storage.md#postgresql-active-active). |
+| `make docker-build-pg` | Adds the PostgreSQL backend (`WITH_PG=true`). Needed for [active-active clusters](storage.md#postgresql-active-active). A released `-full` image already has it. |
 
 The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao secrets backend. `make help` lists every target. `IMAGE` and `TAG` set the image name and tag (`TAG` defaults to `dev`). This page uses `IMAGE=restactd`; pass the same `IMAGE` to the other targets, or run `docker build -t restactd:dev .` yourself.
+
+## Released images
+
+Releases publish two images to `ghcr.io/stackumi/restactd`, built from the release binaries rather than from source.
+
+| Flavour | Tags | Contents |
+|---|---|---|
+| slim | `X.Y.Z`, `X.Y`, `latest` | Filesystem store only. It refuses to start with `RESTACT_DATABASE_URL` set and names the `-full` image. |
+| full | `X.Y.Z-full`, `X.Y-full`, `full` | Adds the PostgreSQL, OpenBao and OpenTelemetry features. |
+
+A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`. They carry no `/app` directory, site or docs content.
 
 ## Run it
 

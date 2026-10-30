@@ -153,8 +153,7 @@ check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Ca
 	./scripts/check-toolchain-pin.sh
 
 .PHONY: check-version
-check-version: ## Guard: bump-version.sh's own tests, then the lockstep version is consistent across manifests, locks and changelogs (restact#523)
-	./scripts/release/bump-version-test.sh
+check-version: ## Guard: the lockstep version is consistent across manifests, locks and changelogs (restact#523); bump-version.sh's own tests run in release-static
 	./scripts/release/bump-version.sh --check
 
 .PHONY: check-unsafe
@@ -239,25 +238,25 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
 	./scripts/ci/test-workdir.sh
 
-.PHONY: release-yml-version-test
-release-yml-version-test: ## Static check that release.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#638)
-	bash scripts/ci/test-release-yml-version.sh
-
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and mise.toml pins match CI (restact#480)
 	bash scripts/ci/test-bootstrap.sh
 
-.PHONY: docker-release-version-test
-docker-release-version-test: ## Static check that docker.yml passes RESTACT_RELEASE_VERSION only on tag builds, v stripped (restact#523)
-	bash scripts/ci/test-docker-release-version.sh
-
 .PHONY: image-check-test
-image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on the build-only and tag paths
+image-check-test: ## Static check of the image scripts' contract and that docker.yml runs them on its build-only path
 	bash scripts/ci/test-image-check.sh
+
+.PHONY: release-static
+release-static: ## The release tooling's static tests (restact#485): every scripts/release/*-test.sh except package-check-test.sh (it needs the heavy job's warm CARGO_HOME; `make package-check-test`); no Docker, no network
+	@rc=0; for t in scripts/release/*-test.sh; do case "$$t" in */package-check*) continue ;; esac; echo "== $$t"; bash "$$t" || rc=1; done; exit $$rc
+
+.PHONY: image-release-mode-test
+image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): scratch fixture images for image-structure --release, a fake docker for image-boot-smoke --release; needs a docker daemon, port RESTACT_RELMODE_PORT (default 9321)
+	bash scripts/ci/test-image-release-mode.sh
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-internal-refs check-internal-refs-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test docker-release-version-test image-check-test release-yml-version-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-seeded-docs check-seeded-docs-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test package-test check-host-wit check-host-wit-selftest crate-metadata-test
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
 
 .PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
@@ -294,9 +293,14 @@ package-test: ## T6: package.sh (names, layout, modes, determinism, fail-closed)
 	bash scripts/release/release-arch-test.sh
 
 .PHONY: release-local
-release-local: ## T6: build the release tarballs + SHA256SUMS into dist/ and smoke them (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native); VERSION=x.y.z (or x.y.z-dev)
+release-local: ## T6: build the release tarballs into dist/, smoke them and run the verify checks (Linux x86_64/aarch64: Docker manylinux_2_28, native arch only; macOS: native; checksums.txt on Linux x86_64); VERSION=x.y.z (or x.y.z-dev)
 	@test -n "$(VERSION)" || { echo "usage: make release-local VERSION=x.y.z   (or x.y.z-dev)"; exit 2; }
-	bash scripts/release/release-local.sh "$(VERSION)"
+	IMAGES="$(IMAGES)" bash scripts/release/release-local.sh "$(VERSION)"
+
+.PHONY: release-images
+release-images: ## T8: build the slim and -full release images (linux/amd64, Docker, Linux x86_64) from the tarballs `make release-local` left in dist/; VERSION=x.y.z; nothing is pushed
+	@test -n "$(VERSION)" || { echo "usage: make release-images VERSION=x.y.z"; exit 2; }
+	bash scripts/release/images-local.sh "$(VERSION)"
 
 release-runners-test: ## T5: pinned runner build inputs (versions.env, build.Dockerfile runners stage, build-runners.sh, dev-script pin warning); no Docker
 	bash scripts/release/build-runners-test.sh

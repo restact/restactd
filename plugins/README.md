@@ -81,7 +81,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    `restact-<tag>-<target>.tar.gz` from that GitHub Release into
    `${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact/<tag>/`, verify it
    against the pinned sha256, and unpack — a cache hit skips the download
-   entirely. The repo is private, so the download is authenticated:
+   entirely. The tarball unpacks to `restact-<tag>-<target>/` and the script execs its `bin/restact`; a flat layout falls through to step 3. The repo is private, so the download is authenticated:
    `gh release download` when `gh` is on PATH, else the GitHub API asset
    endpoint with `GITHUB_TOKEN`/`GH_TOKEN` (never echoed); with neither, it
    goes straight to step 3.
