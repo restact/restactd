@@ -8,6 +8,7 @@
 use super::*;
 use crate::ancestry_guard::CreateOrigin;
 use crate::policy::Subject;
+use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
@@ -214,7 +215,7 @@ impl WasmtimeExecutor {
         incoming: BTreeMap<String, String>,
         pre: Option<crate::Preconditions>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.object_put_origin(object_path, principal, incoming, pre, CreateOrigin::REQUEST)
+        self.object_put_origin(object_path, principal, incoming, BTreeSet::new(), pre, CreateOrigin::REQUEST)
     }
 
     /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
@@ -223,6 +224,7 @@ impl WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
+        removals: BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
@@ -243,7 +245,7 @@ impl WasmtimeExecutor {
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
         self.ctx
-            .write_object_props_as(object_path, principal, incoming, pre.map(WritePrecondition::Http), origin, 0)
+            .write_object_props_as(object_path, principal, incoming, &removals, false, pre.map(WritePrecondition::Http), origin, 0)
     }
 
     /// Create bare object `object_path` for `principal` while the CALLER holds the
@@ -273,7 +275,9 @@ impl WasmtimeExecutor {
             ));
         }
         let actor = crate::delegation::request_actor();
-        self.ctx.write_object_props_held(object_path, principal, &BTreeMap::new(), None, actor.as_deref(), origin, 0)
+        self.ctx
+            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0)
+            .map(|(created, _)| created)
     }
 
     /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
@@ -1593,20 +1597,30 @@ impl ExecCtx {
         object_path: &str,
         principal: &Principal,
         incoming: &BTreeMap<String, String>,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
         precondition: Option<&WritePrecondition>,
         actor: Option<&str>,
         origin: CreateOrigin,
         pending: u64,
-    ) -> std::result::Result<bool, InvokeError> {
+    ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
+        // A removal is authorized exactly as a write of the same name (ADR-0127 D2), so the
+        // authority gates below see each removed name as a member being written. The creation
+        // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
         // Refusals independent of stored state come first, so they answer alike
         // for an existing unreadable object and an absent path.
-        write_stateless_refusal(&self.registry, object_path, principal, incoming)?;
+        write_stateless_refusal(&self.registry, object_path, principal, &with_removals(incoming, removals, false))?;
         let mut fresh = self
             .store
             .get_attrs(object_path)
             .map_err(|e| store_fault(object_path, "read", &e))?;
         let was_created = fresh.is_empty();
+        // A verb-tier removal (ADR-0127 D1) never creates: no object stored is `not-found`,
+        // decided before authority, as the free path answers.
+        if verb_remove && was_created {
+            return Err(InvokeError::NotFound);
+        }
         // What the same request's precondition answers at a path with nothing stored.
         let free_check = |empty: &BTreeMap<String, String>| match precondition {
             Some(pre) => self.check_write_precondition(object_path, principal, empty, pre),
@@ -1623,20 +1637,26 @@ impl ExecCtx {
         // the manage-tightening gate see exactly what the mediated
         // value-bearing create (`secret_mount_put`) presents.
         let mut incoming = incoming.clone();
+        let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
         // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
-        if !fresh.contains_key("$owner")
+        let birth_stamped = !fresh.contains_key("$owner")
             && !incoming.contains_key("$policy")
-            && self.is_secret_mount_path(object_path)
-        {
+            && self.is_secret_mount_path(object_path);
+        if birth_stamped {
             incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+        }
+        // A policy-less creating write has no policy to remove: `"$policy": null` is `PUT {}`
+        // there (ADR-0127 D4), and on the mount the birth policy stamped above stands.
+        if birth_stamped || fresh.is_empty() {
+            removals.remove("$policy");
         }
         // What the same write presents at an absent path: a secrets-mount object is born with its
         // own `$policy` whatever the body, so a refusal for a stored object the caller may not
         // read is decided against that same presentation.
-        let mut hide_incoming = incoming.clone();
+        let mut hide_incoming = with_removals(&incoming, &removals, true);
         if !hide_incoming.contains_key("$policy") && self.is_secret_mount_path(object_path) {
             hide_incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
         }
@@ -1666,13 +1686,23 @@ impl ExecCtx {
         effective.require_resolved()?;
         // A stored object the caller may not read meets the gates its absent-path write meets.
         let hidden = !fresh.is_empty() && !effective.allows_read(principal);
-        let policy_write_authorized = if incoming.contains_key("$policy") || (hidden && hide_incoming.contains_key("$policy")) {
+        // Where a refusal for authority is answered as at a free path: a verb-tier removal's
+        // free path is `not-found`, since a removal never creates.
+        let hide = |e: InvokeError| -> InvokeError {
+            if verb_remove {
+                if matches!(e, InvokeError::Forbidden(_)) && hidden { InvokeError::NotFound } else { e }
+            } else {
+                self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e)
+            }
+        };
+        let removes_policy = removals.contains("$policy");
+        let policy_write_authorized = if incoming.contains_key("$policy") || removes_policy || (hidden && hide_incoming.contains_key("$policy")) {
             let governed_descendant = self
                 .authorize_governed_policy_write(object_path, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
+                .map_err(hide)?;
             let marked_self = self
                 .authorize_marked_self_policy_rewrite(object_path, &fresh, principal)
-                .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
+                .map_err(hide)?;
             governed_descendant || marked_self
         } else {
             false
@@ -1682,11 +1712,11 @@ impl ExecCtx {
             object_path,
             principal,
             &fresh,
-            &incoming,
+            &with_removals(&incoming, &removals, false),
             &effective,
             WriteFlags { policy_write_authorized, pending_create: false },
         )
-        .map_err(|e| self.hide_unreadable(object_path, &effective, principal, &fresh, &hide_incoming, free_pre, e))?;
+        .map_err(hide)?;
         drop(effective);
         // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
         // reloaded committed state UNDER this lock, so an `If-Match` / `set-at-if`
@@ -1696,6 +1726,11 @@ impl ExecCtx {
         // comparison that would tell them whether the stored value matched.
         if let Some(pre) = precondition {
             self.check_write_precondition(object_path, principal, &fresh, pre)?;
+        }
+        // A verb-tier removal that finds nothing to remove changes nothing: no write, no stamp,
+        // no event, no hook (ADR-0127 D5).
+        if verb_remove && !removals.iter().any(|n| fresh.contains_key(n)) {
+            return Ok((false, false));
         }
         // ADR-0094 amendment item 6: an object CREATED under the declared
         // connector prefix must be born governed — its creating write
@@ -1718,8 +1753,39 @@ impl ExecCtx {
                 detail: e.detail,
             });
         }
+        // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
+        // some paths never allow. Decided after the authority decision, on the path.
+        if removes_policy {
+            if self.is_secret_mount_path(object_path) {
+                return Err(InvokeError::Refused {
+                    code: "invalid-input".to_string(),
+                    detail: format!(
+                        "'{object_path}' is on the secrets mount and cannot lose its policy; \
+                         a slot is always owner-governed"
+                    ),
+                });
+            }
+            if let Some(e) = crate::egress::connector_birth_refusal(
+                self.egress_connector_prefix.as_deref(),
+                object_path,
+                true,
+                None,
+            ) {
+                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
+            }
+            if self.governed_creation
+                && self.nearest_marked_anchor(object_path).map_err(|e| self.anchor_walk_refusal(object_path, &e))?.is_none()
+            {
+                return Err(InvokeError::Forbidden(format!(
+                    "'{object_path}' requires a governing anchor or a '$policy' of its own"
+                )));
+            }
+        }
         for (name, value) in &incoming {
             fresh.insert(name.clone(), value.clone());
+        }
+        for name in &removals {
+            fresh.remove(name);
         }
         // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only. A
         // write to an existing ownerless (legacy) object never records its writer
@@ -1758,7 +1824,7 @@ impl ExecCtx {
             op_start.elapsed().as_secs_f64(),
         );
         result?;
-        Ok(was_created)
+        Ok((was_created, true))
     }
 
     /// [`write_object_props`](Self::write_object_props) with an optional
@@ -1777,16 +1843,19 @@ impl ExecCtx {
         incoming: BTreeMap<String, String>,
         precondition: Option<WritePrecondition>,
     ) -> std::result::Result<bool, InvokeError> {
-        self.write_object_props_as(object_path, principal, incoming, precondition, CreateOrigin::VerbFrame, 0)
+        self.write_object_props_as(object_path, principal, incoming, &BTreeSet::new(), false, precondition, CreateOrigin::VerbFrame, 0)
     }
 
     /// [`Self::write_object_props_pre`] with the origin of the write. Every verb, hook and
     /// native-verb write is a `VerbFrame`; only a direct request can carry an exemption.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_object_props_as(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
+        removals: &BTreeSet<String>,
+        verb_remove: bool,
         precondition: Option<WritePrecondition>,
         origin: CreateOrigin,
         pending: u64,
@@ -1810,6 +1879,7 @@ impl ExecCtx {
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
         let mut was_created = false;
+        let mut wrote = true;
         let actor = crate::delegation::request_actor();
         // The whole reload→validate→merge→persist runs under the object's write lock
         // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
@@ -1817,7 +1887,7 @@ impl ExecCtx {
         // update). A reload error must NOT default to empty — the write-back would
         // then erase every other key on the object (review H1 / M-int1) — so it fails.
         self.coordinator.with_locks(&[object_path], &mut || {
-            was_created = self.write_object_props_held(object_path, principal, &incoming, precondition.as_ref(), actor.as_deref(), origin, pending)?;
+            (was_created, wrote) = self.write_object_props_held(object_path, principal, &incoming, removals, verb_remove, precondition.as_ref(), actor.as_deref(), origin, pending)?;
             Ok(())
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
@@ -1830,7 +1900,9 @@ impl ExecCtx {
         // a hook failure is logged, never failing this write; a no-op when no hook is
         // deployed (the common case, incl. host-initiated seeding). The triggering
         // subject rides in the payload for information only.
-        on_object_write(self, object_path, was_created, principal.subject.as_deref());
+        if wrote {
+            on_object_write(self, object_path, was_created, principal.subject.as_deref());
+        }
         Ok(was_created)
     }
 
@@ -2509,7 +2581,7 @@ impl ExecCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn buffered_prop_write_decide(
+    pub(crate) fn buffered_prop_write_decide(
         &self,
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
@@ -2638,12 +2710,15 @@ impl ExecCtx {
         // losing the write at commit (the commit-time recheck stays as the race
         // backstop). Only an OWNED mount object (born through the mediated PUT or
         // a stamped write) may be written by a bound `set`.
-        if self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
+        let resolved = self.registry.resolve_property(object_path, name);
+        // Shared state writes no object, so the mount's birth rule does not reach it.
+        let shared_name = matches!(&resolved, Some((p, _, _)) if p.scope == PropScope::Shared);
+        if !shared_name && self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
             return Err(Deny::Forbidden(format!(
                 "'{object_path}' is on the secrets mount and is born only through the mediated PUT"
             )));
         }
-        match self.registry.resolve_property(object_path, name) {
+        match resolved {
             Some((p, decl_owner, p_def_path)) => {
                 if p.scope == PropScope::Shared && p_def_path != def_path {
                     // A verb may not write another verb's component-private shared
@@ -2761,7 +2836,38 @@ impl ExecCtx {
         let mut incoming = BTreeMap::new();
         incoming.insert(name.to_string(), value);
         // The capability write does not surface create-vs-change; discard the flag.
-        self.write_object_props_as(path, principal, incoming, None, CreateOrigin::VerbFrame, pending)
+        self.write_object_props_as(path, principal, incoming, &BTreeSet::new(), false, None, CreateOrigin::VerbFrame, pending)
+            .map(|_| ())
+    }
+
+    /// `object.remove-at` (ADR-0127 D1): remove one data property of a FOREIGN object `path`,
+    /// authorized exactly as [`object_set_at`](Self::object_set_at) of the same name, committed
+    /// synchronously. `not-found` when no object is stored (a removal never creates one);
+    /// a removal that finds the property unset succeeds and changes nothing.
+    pub(crate) fn object_remove_at(
+        &self,
+        path: &str,
+        name: &str,
+        principal: &Principal,
+    ) -> std::result::Result<(), InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Err(InvokeError::Forbidden(
+                "object path is empty or uses the reserved '@' namespace".into(),
+            ));
+        }
+        if is_reserved_write_name(name) {
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is a reserved system field"
+            )));
+        }
+        if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
+            return Err(InvokeError::Forbidden(format!(
+                "'{name}' is reserved on the secrets mount at '{path}'"
+            )));
+        }
+        let removals: BTreeSet<String> = std::iter::once(name.to_string()).collect();
+        self.write_object_props_as(path, principal, BTreeMap::new(), &removals, true, None, CreateOrigin::VerbFrame, 0)
             .map(|_| ())
     }
 
@@ -3738,6 +3844,22 @@ pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeErr
         ));
     }
     InvokeError::Unavailable(format!("the object store could not be {what}"))
+}
+
+/// `sets` with each name in `removals` added as an empty member, so the authority gates see a
+/// removal as a write of that name (ADR-0127 D2). `drop_policy` leaves `$policy` out.
+fn with_removals(
+    sets: &BTreeMap<String, String>,
+    removals: &BTreeSet<String>,
+    drop_policy: bool,
+) -> BTreeMap<String, String> {
+    let mut all = sets.clone();
+    for name in removals {
+        if !(drop_policy && name == "$policy") {
+            all.entry(name.clone()).or_default();
+        }
+    }
+    all
 }
 
 /// The two caller-resolved facts [`check_object_write`] cannot derive from its

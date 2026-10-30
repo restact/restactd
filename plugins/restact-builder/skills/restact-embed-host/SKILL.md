@@ -81,7 +81,7 @@ per-tenant quota.
 - **Grants are deny-by-default.** `NativeVerbSpec::new(kind, policy)` grants nothing; opt in
   with `spec.granted_data = true` (the `object` capability), `granted_compose`,
   `granted_event`. A verb that doesn't set `granted_data` provably can't reach object data.
-- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`,
+- **`NativeCtx`** mirrors the sandbox host state: `input()`, `get`/`set`/`get_at`/`set_at`/`remove`/`remove_at`,
   `query(...)` (the ordered collection query), `compose(verb, input)`, `publish`,
   `subject`/`is_anonymous`/`roles`/`scopes`/`groups`/`claim` (run-as-caller identity),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),

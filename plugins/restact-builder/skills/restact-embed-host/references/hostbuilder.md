@@ -85,6 +85,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `object_path() -> &str` | the bound object's path (for accessor verbs) |
 | `get(name) -> Option<String>` / `set(name, value) -> Result<(), _>` | bound-object data (`this`), buffered; commits on success |
 | `get_at(path, name)` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller) |
+| `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
 | `get_bytes(path) -> Option<(String, Vec<u8>)>` | read a binary object value `(content_type, bytes)` |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |

@@ -18,7 +18,8 @@
 //! The user writes `function invoke(input) { ... }`. The runner exposes the host
 //! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
-//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`, and the ambient caller
+//! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
+//! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
 //! identity `caller.subject()`/`caller.isAnonymous()`/`caller.roles()`/
 //! `caller.scopes()`/`caller.groups()`/`caller.claim(name)` (ADR-0027) — each
 //! bridging to the matching WIT import. Per-verb authority (grants, ACLs, call
@@ -427,6 +428,20 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "set",
         Function::new(ctx.clone(), |ctx: Ctx, key: String, val: String| -> rquickjs::Result<()> {
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    // obj.remove / obj.removeAt → the object-remove feature: remove a data property of the
+    // bound object / of another object (same authority and errors as set / setAt).
+    obj.set(
+        "remove",
+        Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
+        })?,
+    )?;
+    obj.set(
+        "removeAt",
+        Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     // obj.setAt / obj.shape / obj.shapeAt → the ADR-0033 increment: cross-object

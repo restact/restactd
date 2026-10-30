@@ -72,6 +72,8 @@ object::get("title")               -> Option<String>          // None if absent 
 object::set("views", "42")         -> Result<(), Error>       // side effect; action-only; `forbidden`, or `not-found` for an object the caller can't read
 object::get_at("docs/intro", "n")  -> Option<String>          // another object, ACL-gated
 object::set_at("docs/intro", "n", "1") -> Result<(), Error>   // cross-object write, gated as caller
+object::remove("views")            -> Result<(), Error>       // remove a property of this; authorized as `set`; unset = Ok; `property-final` if set final
+object::remove_at("docs/intro", "n") -> Result<(), Error>     // remove from another object, gated as caller; `not-found` if no object at the path
 object::shape()                    -> ObjectShape             // { properties, children, verbs }
 object::shape_at("docs/intro")     -> ObjectShape
 object::path()                     -> Option<String>          // the CONCRETE path of this (never the route pattern); None if unbound or no object grant
