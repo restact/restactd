@@ -245,14 +245,17 @@ fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: b
 /// path (the service root, `:verb`) is canonical.
 fn non_canonical_object_path(route: &str) -> bool {
     let (object_path, _verb) = crate::wasm_exec::split_route(route);
-    !object_path.is_empty() && object_path.split('/').any(str::is_empty)
+    !object_path.is_empty()
+        && object_path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
 }
 
 fn non_canonical_problem(route: &str) -> Response {
     problem(
         StatusCode::BAD_REQUEST,
         "invalid-input",
-        "the object path must be canonical: no empty segment and no leading or trailing '/'".into(),
+        "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'".into(),
         route,
     )
 }

@@ -165,6 +165,15 @@ fn validate_target(
     registrant: &Principal,
     noun: &str,
 ) -> Result<(), Box<Response>> {
+    let (target_obj, _) = crate::wasm_exec::split_route(target);
+    if !target_obj.is_empty() && !is_addressable_object_path(target_obj) {
+        return Err(Box::new(problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "the target's object path is not addressable".into(),
+            noun,
+        )));
+    }
     match state.exec.resolve_kind(target) {
         None => Err(Box::new(problem(
             StatusCode::BAD_REQUEST,

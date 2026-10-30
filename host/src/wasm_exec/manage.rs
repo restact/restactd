@@ -579,6 +579,9 @@ impl WasmtimeExecutor {
     /// Resolve a route to its verb kind (function/action), for OPTIONS.
     pub fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
         let (object_path, verb) = split_route(route);
+        if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+            return None;
+        }
         self.ctx.registry.resolve(object_path, verb).map(|dv| dv.kind)
     }
 

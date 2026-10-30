@@ -4405,6 +4405,14 @@ async fn handle_v1_inner(
             "",
         );
     }
+    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path uses the reserved '@' namespace".into(),
+            "",
+        );
+    }
     let (obj, rest) = match path.rsplit_once(':') {
         Some(x) => x,
         None => {

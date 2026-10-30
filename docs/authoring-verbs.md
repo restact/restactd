@@ -143,7 +143,7 @@ See [HTTP API → Management plane](http-api.md#management-plane) for the full d
 
 A verb that only transforms its input is a function. A verb that acts on server-side data, the
 object it is bound to (`this`), does more. Target
-the `plugin-object` world and import the gated `object` interface:
+the `plugin-object` world and import the gated `object` interface. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary name, while a `.` or `..` segment is refused like an `@` segment:
 
 ```rust
 use bindings::rest_act::plugin::object;
