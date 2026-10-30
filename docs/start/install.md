@@ -18,11 +18,11 @@ The examples below use `VERSION` for the release you want, such as `0.1.0`. Subs
 
 ### Pick an archive
 
-The host comes in two flavours. `restactd` is the default: it stores data on the filesystem and refuses to start if `RESTACT_DATABASE_URL` is set. `restactd-full` adds the PostgreSQL backend, the OpenBao secrets backend and OpenTelemetry export, so pick it for a PostgreSQL cluster or for traces and metrics. The OpenTelemetry exporter in the `-full` build starts when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; setting `OTEL_SDK_DISABLED=true` turns it off whatever else is set. See [Observability](../operate/observability.md).
+The host comes in two flavours. `restactd` is the default: it keeps data in memory, or on the filesystem when `RESTACT_DATA_DIR` is set, and refuses to start if `RESTACT_DATABASE_URL` is set. `restactd-full` adds the PostgreSQL backend, the OpenBao secrets backend and OpenTelemetry export, so pick it for a PostgreSQL cluster or for traces and metrics. The OpenTelemetry exporter in the `-full` build starts when an OTLP endpoint is set (`OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal one); setting `OTEL_SDK_DISABLED=true` turns it off whatever else is set. See [Observability](../operate/observability.md).
 
 | Archive | Contents |
 |---|---|
-| `restactd-vVERSION-TARGET.tar.gz` | The host, filesystem store only. |
+| `restactd-vVERSION-TARGET.tar.gz` | The host, without PostgreSQL. |
 | `restactd-full-vVERSION-TARGET.tar.gz` | The host with PostgreSQL, OpenBao and OpenTelemetry. |
 | `restact-vVERSION-TARGET.tar.gz` | The `restact` client and its MCP bridge. |
 | `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
@@ -59,7 +59,9 @@ restactd --version
 restactd                                 # serves http://127.0.0.1:8080
 ```
 
-Each archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md` and `LICENSE`. The host archives hold:
+Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
+
+Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md` and `LICENSE`. The host archives hold:
 
 ```text
 restactd-v0.1.0-x86_64-unknown-linux-gnu/
@@ -75,14 +77,14 @@ A release build reports its version number as the first line on stdout, in place
 
 ### Linux requirements
 
-The Linux binaries need glibc 2.28 or later. That covers Debian 10, Ubuntu 18.10, RHEL 8 and anything newer. On an older system the loader stops with `version 'GLIBC_2.xx' not found`; see [Troubleshooting](../operate/troubleshooting.md#the-system-glibc-is-too-old).
+The Linux binaries need glibc 2.28 or later. That covers Debian 10, Ubuntu 20.04, RHEL 8 and anything newer; Ubuntu 18.04 and Amazon Linux 2 are too old. On an older system the loader stops with `version 'GLIBC_2.xx' not found`; see [Troubleshooting](../operate/troubleshooting.md#the-system-glibc-is-too-old).
 
 ### macOS
 
-The macOS binaries are unsigned and not notarized. After unpacking, clear the quarantine flag or Gatekeeper refuses to open them:
+The macOS binaries are unsigned and not notarized. If you downloaded the archives with a browser, clear the quarantine flag on the unpacked directories, or Gatekeeper refuses to open the binaries:
 
 ```sh
-xattr -d com.apple.quarantine bin/*
+xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET restact-v$VERSION-$TARGET
 ```
 
 ## Run a container image
@@ -97,17 +99,17 @@ Releases publish two images to `ghcr.io/stackumi/restactd`:
 A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:0.1.0
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:$VERSION
 ```
 
 For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:0.1.0
+docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
 docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
 ```
 
-The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:0.1.0 --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
+The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
 
 ## Build from source
 

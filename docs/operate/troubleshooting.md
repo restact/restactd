@@ -14,10 +14,10 @@ The Linux release binaries need glibc 2.28 or later. Run them on a newer distrib
 
 ### macOS refuses to open the binary
 
-The macOS binaries are unsigned and not notarized, so Gatekeeper reports that the developer cannot be verified or that the file is damaged. After unpacking the archive, clear the quarantine flag and run it again:
+The macOS binaries are unsigned and not notarized, so Gatekeeper reports that the developer cannot be verified or that the file is damaged. If the archive came through a browser, clear the quarantine flag on the unpacked directory and run it again:
 
 ```sh
-xattr -d com.apple.quarantine bin/*
+xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET
 ```
 
 ### Address already in use

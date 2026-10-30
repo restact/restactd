@@ -28,19 +28,20 @@ Releases publish two images to `ghcr.io/stackumi/restactd`, built from the relea
 
 | Flavour | Tags | Contents |
 |---|---|---|
-| slim | `X.Y.Z`, `X.Y`, `latest` | Filesystem store only. It refuses to start with `RESTACT_DATABASE_URL` set and names the `-full` image. |
+| slim | `X.Y.Z`, `X.Y`, `latest` | Without PostgreSQL. It refuses to start with `RESTACT_DATABASE_URL` set and names the `-full` image. |
 | full | `X.Y.Z-full`, `X.Y-full`, `full` | Adds the PostgreSQL, OpenBao and OpenTelemetry features. |
+
+A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`. They carry no `/app` directory, site or docs content.
 
 Pin the image you deploy by digest, not by tag, so a re-pushed `latest` or `X.Y` cannot change what runs. The release notes list the digest of each image; the registry gives the same value:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/stackumi/restactd:0.1.0
+VERSION=0.1.0                            # the release you want
+docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
 docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
 ```
 
-`gh attestation verify oci://ghcr.io/stackumi/restactd:0.1.0 --repo stackumi/restactd --deny-self-hosted-runners` checks an image's build provenance.
-
-A release candidate gets only `X.Y.Z-rc.N` and `X.Y.Z-rc.N-full`. Both flavours run as uid 65532, keep data in `/data`, and install `restactd` at `/usr/local/bin/restactd` with the JavaScript and Python runners under `/usr/local/share/restactd/runners/`. They carry no `/app` directory, site or docs content.
+`gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners` checks an image's build provenance.
 
 ## Run it
 

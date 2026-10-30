@@ -15,7 +15,7 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. The
+restactd is pre-1.0 and the HTTP surface may change. The
 `rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
@@ -35,7 +35,7 @@ TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64
 base=https://github.com/stackumi/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/checksums.txt
-sha256sum -c checksums.txt --ignore-missing
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
 tar -xzf restactd-v$VERSION-$TARGET.tar.gz
 ./restactd-v$VERSION-$TARGET/bin/restactd    # serves http://127.0.0.1:8080
 ```
@@ -80,7 +80,7 @@ browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
 
-*No image is published yet; build one from a checkout.*
+Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). To build one from a checkout:
 
 ```sh
 git clone https://github.com/stackumi/restactd
