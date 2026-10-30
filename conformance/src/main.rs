@@ -1214,7 +1214,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
     // in either is refused `400 invalid-input` (a `null` member included, which would otherwise
     // be a removal) and nothing is stored, not even the ordinary members beside it.
-    r.run("OPT/DATAPLANE-04", "§Object data", Optional("data-plane"), |c| {
+    r.run("OPT/DATAPLANE-RESERVED-01", "§Object data", Optional("data-plane"), |c| {
         for (i, body) in [
             r#"{"a":"1","@x":"v"}"#,
             r#"{"@x":null}"#,

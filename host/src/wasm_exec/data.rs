@@ -2680,9 +2680,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
-        if is_reserved_write_name(name) {
+        if is_reserved_property(name) {
             return Err(Deny::Forbidden(format!(
-                "'{name}' is a reserved system field"
+                "'{name}' is in a reserved namespace"
             )));
         }
         // restact#257 / ADR-0109 D12: a bound `set` on a reserved delegation path
@@ -2815,9 +2815,9 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_write_name(name) {
+        if is_reserved_property(name) {
             return Err(InvokeError::Forbidden(format!(
-                "'{name}' is a reserved system field"
+                "'{name}' is in a reserved namespace"
             )));
         }
         // ADR-0087 R1: `value`/`version` are mount-reserved on a configured
@@ -2855,9 +2855,9 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_write_name(name) {
+        if is_reserved_property(name) {
             return Err(InvokeError::Forbidden(format!(
-                "'{name}' is a reserved system field"
+                "'{name}' is in a reserved namespace"
             )));
         }
         if crate::secrets::is_mount_reserved_member(self.secrets_mount_pattern.as_deref(), path, name)
@@ -2895,9 +2895,9 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_write_name(name) {
+        if is_reserved_property(name) {
             return Err(InvokeError::Forbidden(format!(
-                "'{name}' is a reserved system field"
+                "'{name}' is in a reserved namespace"
             )));
         }
         // ADR-0087 R1 — see `object_set_at`'s identical check for the rationale.
@@ -3878,7 +3878,7 @@ pub(crate) struct WriteFlags {
 type DeletePreStep<'a> = dyn FnMut(&BTreeMap<String, String>) -> std::result::Result<(), InvokeError> + 'a;
 
 /// The write refusals that never depend on what is stored at the path: a reserved path, a
-/// reserved system field, a shared-scoped member. They are answered `403` whether or not the
+/// reserved-namespace name, a shared-scoped member. They are answered `403` whether or not the
 /// object exists, so callers run this BEFORE any step that could answer not-found for a
 /// caller who may not read the object.
 pub(crate) fn write_stateless_refusal(
@@ -3913,7 +3913,7 @@ pub(crate) fn write_stateless_refusal(
             None => {
                 if is_reserved_property(name) && name != "$policy" && name != "$owner" {
                     return Err(InvokeError::Forbidden(format!(
-                        "'{name}' is a reserved system field"
+                        "'{name}' is in a reserved namespace"
                     )));
                 }
             }

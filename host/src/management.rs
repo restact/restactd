@@ -2411,9 +2411,9 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     for p in &props {
         // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
         // `$owner` would make the owner's own restatement of it a 409.
-        if p.name.starts_with('$') {
+        if crate::wasm_exec::props::is_reserved_property(&p.name) {
             return Err(format!(
-                "property '{}' is reserved: names beginning '$' cannot be declared",
+                "property '{}' is reserved: names beginning '$' or '@' cannot be declared",
                 p.name
             ));
         }
