@@ -31,11 +31,11 @@ substrate for *user-programmable products*.
 
 ## Setup
 
-`restactd` and `restact-sdk` are **not on crates.io** — depend on the repo:
+`restactd` is on crates.io:
 
 ```toml
 [dependencies]
-restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
+restactd = "0.1"
 anyhow = "1"
 ```
 
