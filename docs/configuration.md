@@ -810,9 +810,9 @@ A two-node local demo lives in [`docker-compose.postgres.yml`](../docker-compose
 The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080`,
 `RESTACT_DATA_DIR=/data` and `RESTACT_ALLOWED_HOSTS=localhost`, so it answers at
 `http://localhost:8080` and refuses any other `Host` until you set the names clients use. Pass any
-other variable with `-e` and persist `/data` with a volume. No prebuilt image is published, so build
-it from a checkout first (`make docker-build IMAGE=restactd`; see
-[Development → Docker](development.md#docker)).
+other variable with `-e` and persist `/data` with a volume. Pull a
+[released image](operate/docker.md#released-images) or build one from a checkout
+(`make docker-build IMAGE=restactd`; see [Development → Docker](development.md#docker)).
 
 ```sh
 # Durable + authenticated + process isolation, mapped to host port 8080.
