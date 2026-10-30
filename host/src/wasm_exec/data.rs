@@ -2587,7 +2587,7 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(Deny::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2719,7 +2719,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2768,7 +2768,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -5189,6 +5189,70 @@ mod tests {
             .object_set_at_if("list/1", "$policy", "{}".into(), None, &anon)
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
+    }
+
+    /// #748: `set-at` and `set-at-if` refuse a property named in either reserved
+    /// namespace (`@` as well as `$`) with `forbidden`, and store nothing.
+    #[test]
+    fn set_at_and_set_at_if_refuse_reserved_property_names() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let anon = Principal::anonymous();
+        for name in ["$x", "@x"] {
+            let err = exec
+                .ctx
+                .object_set_at("res/1", name, "v".into(), &anon, 0)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at {name}: {err:?}");
+            let err = exec
+                .ctx
+                .object_set_at_if("res/1", name, "v".into(), None, &anon)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if {name}: {err:?}");
+            // Create-if-absent is the path most likely to slip past: an expected
+            // value must not turn the refusal into a conflict either.
+            let err = exec
+                .ctx
+                .object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if(expected) {name}: {err:?}");
+            assert!(
+                !store.get_attrs("res/1").unwrap_or_default().contains_key(name),
+                "{name} must not be stored by a refused write"
+            );
+        }
+        // The refusals created no object; a plain name is unaffected.
+        assert!(
+            store.get_attrs("res/1").unwrap_or_default().is_empty(),
+            "refused writes must not create the object"
+        );
+        exec.ctx
+            .object_set_at("res/1", "ok", "v".into(), &anon, 0)
+            .expect("an ordinary name still writes");
+        let attrs = store.get_attrs("res/1").unwrap();
+        assert!(!attrs.contains_key("@x") && !attrs.contains_key("$x"), "{attrs:?}");
+    }
+
+    /// #748: the verb-bound `set` (checked through the buffered write gate) refuses
+    /// `@x` exactly as it refuses `$x`.
+    #[test]
+    fn bound_set_refuses_reserved_property_names() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        let empty = BTreeMap::new();
+        for name in ["$x", "@x"] {
+            let r = exec
+                .ctx
+                .buffered_prop_write_check("res/2", &empty, &empty, "res/2", &anon, name, true);
+            assert!(matches!(r, Err(Deny::Forbidden(_))), "bound set {name} must be Forbidden");
+        }
+        assert!(
+            exec.ctx
+                .buffered_prop_write_check("res/2", &empty, &empty, "res/2", &anon, "ok", true)
+                .is_ok(),
+            "an ordinary name passes the gate"
+        );
     }
 
     /// Acceptance criterion #1 (verb-tier CAS leg): many threads each append a

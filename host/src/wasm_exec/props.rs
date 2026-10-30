@@ -33,6 +33,14 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
     name.starts_with('$')
 }
 
+/// The names a verb's write capability (`set`, `set-at`, `set-at-if`) refuses:
+/// both reserved namespaces, `$` and `@`. The draft's Object Data Access text for
+/// `set-at` says the call refuses "the reserved (`@`/`$`) namespaces"; the data
+/// plane and the read paths reserve `$` only, so they keep `is_reserved_property`.
+pub(crate) fn is_reserved_write_name(name: &str) -> bool {
+    name.starts_with('$') || name.starts_with('@')
+}
+
 /// The value of property `name` honoring its scope and read ACL, or `None` if
 /// absent or read-denied. Undeclared properties default to instance-scoped,
 /// public-read (backward compatible). Reserved (`$`-prefixed) names read as None.
@@ -82,7 +90,7 @@ pub(crate) fn prop_write_check(
     shared: &BTreeMap<String, String>,
     name: &str,
 ) -> Result<bool, Deny> {
-    if is_reserved_property(name) {
+    if is_reserved_write_name(name) {
         return Err(Deny::Forbidden(format!("'{name}' is a reserved system field")));
     }
     match props.get(name) {
@@ -135,6 +143,8 @@ mod tests {
     #[test]
     fn reserved_property_detects_dollar_prefix() {
         assert!(is_reserved_property("$owner"));
+        assert!(!is_reserved_property("@x"));
+        assert!(is_reserved_write_name("@x") && is_reserved_write_name("$x") && !is_reserved_write_name("x"));
         assert!(!is_reserved_property("owner"));
         assert!(!is_reserved_property("document"));
     }
