@@ -10,7 +10,6 @@ readme = "README.md"
 keywords = ["rest", "webassembly", "conformance", "testing", "http"]
 categories = ["development-tools::testing", "command-line-utilities"]
 include = ["src/**", "Cargo.toml", "/README.md"]
-publish = false
 
 [lints]
 workspace = true

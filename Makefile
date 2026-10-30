@@ -283,7 +283,7 @@ check-host-wit: ## T4: host/wit is a byte-identical copy of wit/ in both directi
 check-host-wit-selftest: ## T4: self-test of check-host-wit.sh (edited, missing and extra files), plus the real-tree vendoring
 	bash scripts/check-host-wit-selftest.sh
 
-package-check: ## T4: package the four publishable crates on a scratch copy (publish = false stripped) and check file lists + .crate sizes (offline)
+package-check: ## T4: package the four publishable crates on a scratch copy and check file lists + .crate sizes (offline)
 	bash scripts/release/package-check.sh
 
 package-check-test: ## T4: fixture tests of scripts/release/package-check.sh (file lists and .crate sizes)
