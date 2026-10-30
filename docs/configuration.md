@@ -41,7 +41,7 @@ has no TLS). Use `sslmode=verify-full` (with a CA) for MITM protection in produc
 quota read **fails open** (logged as `restact.pg.quota read_failed fail_open=true`). The prune is
 leader-elected: one node per tick, via `pg_try_advisory_lock`.
 
-The container image has a `-pg` variant (`WITH_PG=true`), and `scripts/postgres-test.sh` verifies
+The released `-full` image and a source build with `WITH_PG=true` (`make docker-build-pg`) include the PostgreSQL backend, and `scripts/postgres-test.sh` verifies
 the backend.
 
 Postgres has no analogue of the in-memory FIFO caps. The `event_log` is bounded on every insert, in
@@ -500,7 +500,7 @@ These are read by the build, never by the running server.
 | Variable | Effect |
 |---|---|
 | `RESTACT_BUILD_COMMIT` | The commit `restactd --version` and the first boot line report. 7 to 40 lowercase hex digits, optionally followed by `-dirty`; the build keeps the first 12 digits and fails on any other value. Set it when building where git history is not available, such as the Docker build (`make docker-build` passes it; by hand, `--build-arg RESTACT_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`). Unset, the build reads the commit from the crate's packaging data (`.cargo_vcs_info.json`, as in a build from crates.io), then from git in any profile; with neither it reports `commit=unknown`. |
-| `RESTACT_RELEASE_VERSION` | The version `restactd --version` and the first boot line report. Unset or empty, the version is `dev`. A release build sets it to the tag without its `v` (`0.1.0`, `0.1.0-rc.1`); the build fails unless it is `MAJOR.MINOR.PATCH` with an optional `-prerelease` and equals the version in `host/Cargo.toml`, so a tag cannot ship a binary that reports another version. The Docker build takes it as `--build-arg RESTACT_RELEASE_VERSION=<version>`; the image workflow (`.github/workflows/docker.yml`) passes it on a tag build. |
+| `RESTACT_RELEASE_VERSION` | The version `restactd --version` and the first boot line report. Unset or empty, the version is `dev`. A release build sets it to the tag without its `v` (`0.1.0`, `0.1.0-rc.1`); the build fails unless it is `MAJOR.MINOR.PATCH` with an optional `-prerelease` and equals the version in `host/Cargo.toml`, so a tag cannot ship a binary that reports another version. The Docker build takes it as `--build-arg RESTACT_RELEASE_VERSION=<version>`; the release workflow (`.github/workflows/release.yml`) sets it from the tag for the binaries it builds. |
 | `RESTACT_BUILD_JS_RUNNER_SHA` | The sha256 of the JavaScript runner a release build trusts. 64 lowercase hex digits; the build fails on any other value, and unless `RESTACT_BUILD_PY_RUNNER_SHA` is set too. Unset or empty, the build has no baked pin (source builds, `cargo install`). A stamped build adds `js-runner=<hash>` to the `--version` line and checks every JavaScript runner it loads against it, unless `RESTACT_JS_RUNNER_SHA` names a different hash. |
 | `RESTACT_BUILD_PY_RUNNER_SHA` | The same for the Python runner: 64 lowercase hex digits, set together with `RESTACT_BUILD_JS_RUNNER_SHA` or not at all. A stamped build adds `py-runner=<hash>` to the `--version` line. |
 

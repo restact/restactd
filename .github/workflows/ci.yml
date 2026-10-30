@@ -212,8 +212,6 @@ jobs:
         run: make check-sdk-wit
       - name: host/wit is a byte-identical copy of wit/ (restact#485)
         run: make check-host-wit check-host-wit-selftest
-      - name: crates.io publish metadata on every publishable crate (restact#485)
-        run: make crate-metadata-test
       - name: wit/ declarations are unchanged (comments excepted)
         run: make check-wit-contract
       # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
@@ -245,16 +243,13 @@ jobs:
         run: make ci-classify-test
       - name: QuickJS advisory watch self-test
         run: make quickjs-watch-selftest
+      # Every scripts/release/*-test.sh but package-check-test.sh: package-test, release-runners-test, crate-metadata-test, build-target-test, ...
+      - name: release tooling static tests
+        run: make release-static
       - name: persistent workdir self-test
         run: make ci-workdir-test
       - name: bootstrap static check
         run: make bootstrap-test
-      - name: docker release-version static check
-        run: make docker-release-version-test
-      - name: release.yml release-version static check
-        run: make release-yml-version-test
-      - name: pinned runner build inputs static check (restact#485)
-        run: make release-runners-test
       - name: env-namespace guard (host vs client)
         run: make check-env-namespaces check-env-namespaces-selftest
       - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
@@ -263,8 +258,6 @@ jobs:
         run: make check-internal-refs check-internal-refs-selftest
       - name: image scripts contract static check
         run: make image-check-test
-      - name: release packaging contract tests (stub inputs, no build)
-        run: make package-test
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
