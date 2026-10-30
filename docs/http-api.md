@@ -1,7 +1,7 @@
 # HTTP API
 
 The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [REST:ACT specification](https://github.com/stackumi/restact-specs), which also covers the conceptual model.
+are in the [REST:ACT specification](https://github.com/stackumi/restact), which also covers the conceptual model.
 
 All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
 unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
@@ -490,7 +490,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact-specs).
+the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact).
 
 ## Cross-cutting semantics
 

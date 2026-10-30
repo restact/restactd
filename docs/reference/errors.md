@@ -86,4 +86,4 @@ A verb returns an error as an `invocation-error` with a `code` and a `message`; 
 
 - [HTTP API](../http-api.md) for the routes that return these errors.
 - [Troubleshooting](../operate/troubleshooting.md) for fixing the common ones.
-- The [REST:ACT specification](https://github.com/stackumi/restact-specs) for the normative error rules.
+- The [REST:ACT specification](https://github.com/stackumi/restact) for the normative error rules.
