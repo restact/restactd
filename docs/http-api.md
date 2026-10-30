@@ -131,9 +131,9 @@ Boundaries:
   percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
   `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
   `404` or `405` and does not echo the path. The `:verb/<property>` management routes and verb
-  deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls, and the
-  verb, schedule, subscription and compose targets it names, refuse it as they refuse an `@`
-  segment. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
+  deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
+  such a path as they refuse an `@` segment, and a compose target with one answers as a target that
+  resolves to no verb; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
   name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).

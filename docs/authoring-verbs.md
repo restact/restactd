@@ -143,7 +143,7 @@ See [HTTP API → Management plane](http-api.md#management-plane) for the full d
 
 A verb that only transforms its input is a function. A verb that acts on server-side data, the
 object it is bound to (`this`), does more. Target
-the `plugin-object` world and import the gated `object` interface. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary name, while a `.` or `..` segment is refused like an `@` segment:
+the `plugin-object` world and import the gated `object` interface.:
 
 ```rust
 use bindings::rest_act::plugin::object;
@@ -153,6 +153,8 @@ let doc = object::get("document");                 // Option<String>: read this.
 object::set("views", &format!("{}", n + 1))        // Result<_, error>: write this.views
     .map_err(|e| InvocationError { code: e.code, message: e.message })?;
 ```
+
+An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary name, while a `.` or `..` segment is refused like an `@` segment.
 
 - `get(name)` returns the property's value, or `None` if it is absent or the caller may not read
   it. A read-denied property is indistinguishable from an absent one.

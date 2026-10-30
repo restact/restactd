@@ -557,8 +557,10 @@ async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
         for target in [format!("{t}/../y:put"), format!("{t}/./y:put"), format!("{t}/1/..:put")] {
             let r = post("/v1/schedules", json!({"target": target, "intervalSeconds": 60})).await;
             assert_400(n, &format!("schedule {target}"), &r);
+            assert!(r.text.contains("not addressable") && !r.text.contains(&t), "[{n}] schedule {target}: the addressability refusal, no echo: {}", r.text);
             let r = post("/v1/subscriptions", json!({"target": target, "topic": format!("{t}/topic")})).await;
             assert_400(n, &format!("subscription {target}"), &r);
+            assert!(r.text.contains("not addressable") && !r.text.contains(&t), "[{n}] subscription {target}: the addressability refusal, no echo: {}", r.text);
         }
         for list in ["/v1/schedules", "/v1/subscriptions"] {
             let r = raw(&st, "GET", list, Some(&tok), None, "").await;
