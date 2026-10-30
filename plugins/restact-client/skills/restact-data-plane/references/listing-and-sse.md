@@ -18,7 +18,7 @@ curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
   readable), ordered by path in byte (code-point) order.
 - `prefix=<P>` keeps paths that begin with P. P is empty or ends in `/` (`ws/7/` lists
   below `ws/7`, not `ws/7` itself). A P without the trailing `/`, or one no path can
-  begin with (leading `/`, `a//`, a segment starting `@`, NUL), is `400 invalid-input`.
+  begin with (leading `/`, `a//`, a `.` or `..` segment, a segment starting `@`, NUL), is `400 invalid-input`.
   Encode a literal `+` as `%2B`. The token is bound to its prefix: repeat the same
   `prefix` on every page. Send it only when discovery advertises
   `object-listing-prefix`; an older host may ignore it.

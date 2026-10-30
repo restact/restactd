@@ -3158,6 +3158,11 @@ fn invoke_core(
     // §Resolution). The concrete `route` is the call-stack identity, so two
     // distinct target objects sharing one `{id}` definition are not a cycle.
     let (object_path, verb) = split_route(route);
+    // A concrete object part that is not addressable (a `.`/`..` or `@` segment) names nothing;
+    // the empty root path stays valid.
+    if !object_path.is_empty() && !is_addressable_object_path(object_path) {
+        return Err(InvokeError::NotFound);
+    }
     // resolve_def_route yields the DEFINITION path (the pattern, e.g.
     // `counters/{id}` — the object a `shared` data property's single value
     // is stored against) AND the full route, rendered from the registry

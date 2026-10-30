@@ -40,7 +40,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"write":["owner","sub:bob"]}}' "$BASE/v1/rooms/lobby"
 ```
 
-Any other `$`/`@` field in a `PUT` → `400` (reserved). `shared`-scoped
+Any other `$`/`@` field in a `PUT` → `400` (reserved). An object path with a `.` or `..` segment
+(literal or `%2e`) is `400 invalid-input` on every data-plane method and on `:verb` calls. `shared`-scoped
 properties are not writable through the data plane (`403`) — they change via a
 verb's `object.set`.
 
