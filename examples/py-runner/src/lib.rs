@@ -47,8 +47,19 @@
 #[allow(warnings)]
 mod bindings;
 
+// The host interfaces the runner calls. A native `cargo test` build cannot call the generated
+// import stubs (they abort), so under `cfg(test)` the same names resolve to the recording
+// double in `test_host.rs` (restact#770). The release component uses the real imports.
+#[cfg(not(test))]
 use bindings::rest_act::plugin::host::{log, LogLevel};
+#[cfg(not(test))]
 use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+#[cfg(test)]
+use test_host::host::{log, LogLevel};
+#[cfg(test)]
+use test_host::{compose, event, identity, llm, object};
+#[cfg(test)]
+mod test_host;
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{MontyRun, RunProgress};
@@ -937,7 +948,18 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
+    use super::test_host::{call, take_calls, Call};
     use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+
+    /// Run `call` as the body of a script that swallows nothing, and return what the host double
+    /// recorded. A valid call returns normally.
+    fn recorded(label: &str, call: &str) -> Vec<Call> {
+        take_calls();
+        let script = format!("def invoke(i):\n    {call}\n    return 'ok'\n");
+        let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(String::from_utf8(out).unwrap(), "ok", "{label}");
+        take_calls()
+    }
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -1159,9 +1181,9 @@ mod tests {
     }
 
     /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
-    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. The host
-    /// imports are wasm-only (a native call would abort), so a call that wrongly got past the
-    /// validation would crash this test instead of passing it.
+    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
+    /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
+    /// that its call log is empty, and the valid rows assert the exact call that reached it.
     #[test]
     fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
@@ -1206,6 +1228,7 @@ mod tests {
             ("set_at_if_positional_and_kwarg", "obj.set_at_if('p', 'n', 'v', path='q')"),
         ];
         for (label, call) in cases {
+            take_calls();
             // Caught in Python: the exception names the code.
             let caught = format!(
                 "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
@@ -1217,13 +1240,26 @@ mod tests {
             let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
             let e = run(uncaught.as_bytes(), b"").expect_err(label);
             assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        let valid: &[(&str, &str, Call)] = &[
+            ("query_defaults", "obj.query()", call("object::query", &["", "<none>", "false", "<none>", "0", "<none>"])),
+            ("query_kwargs", "obj.query(prefix='a/', order_by='n', descending=True, predicate={'key': 'k', 'value': 'v'}, limit=3, cursor={'order_value': 'x', 'path': 'a/b'})", call("object::query", &["a/", "n", "true", "k=v", "3", "x|a/b"])),
+            ("query_positional", "obj.query('a/', None, False, None, 2)", call("object::query", &["a/", "<none>", "false", "<none>", "2", "<none>"])),
+            ("set_at_if_positional", "obj.set_at_if('p', 'n', 'v')", call("object::set_at_if", &["p", "n", "v", "<none>"])),
+            ("set_at_if_expected", "obj.set_at_if('p', 'n', 'v', 'old')", call("object::set_at_if", &["p", "n", "v", "old"])),
+            ("set_at_if_expected_none", "obj.set_at_if('p', 'n', 'v', None)", call("object::set_at_if", &["p", "n", "v", "<none>"])),
+            ("set_at_if_kwargs", "obj.set_at_if(path='p', name='n', value='v', expected='e')", call("object::set_at_if", &["p", "n", "v", "e"])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
         }
     }
 
     /// restact#752: every positional `obj.*` and `caller.*` method reads its arguments as strictly
     /// as `set_at_if` does. A missing argument, a non-string where a string is required, an extra
     /// positional or an unknown keyword is a catchable `invalid-input` raised before any host
-    /// import. A call that got past the check would reach the wasm-only import and abort the test.
+    /// import (the double's call log stays empty). The valid rows pin the exact call a good form makes.
     #[test]
     fn positional_object_and_identity_calls_are_strict_about_their_arguments() {
         let cases: &[(&str, &str)] = &[
@@ -1280,6 +1316,7 @@ mod tests {
             ("actor_unknown_kwarg", "caller.actor(bogus=1)"),
         ];
         for (label, call) in cases {
+            take_calls();
             let caught = format!(
                 "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
             );
@@ -1289,14 +1326,55 @@ mod tests {
             let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
             let e = run(uncaught.as_bytes(), b"").expect_err(label);
             assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        let valid: &[(&str, &str, Call)] = &[
+            ("get", "obj.get('k')", call("object::get", &["k"])),
+            ("get_kwarg", "obj.get(name='k')", call("object::get", &["k"])),
+            ("get_at", "obj.get_at('p', 'k')", call("object::get_at", &["p", "k"])),
+            ("get_bytes", "obj.get_bytes()", call("object::get_bytes", &[])),
+            ("get_bytes_at", "obj.get_bytes_at('p')", call("object::get_bytes_at", &["p"])),
+            ("set", "obj.set('k', 'v')", call("object::set", &["k", "v"])),
+            ("set_kwargs", "obj.set(name='k', value='v')", call("object::set", &["k", "v"])),
+            ("set_at", "obj.set_at(path='p', name='n', value='v')", call("object::set_at", &["p", "n", "v"])),
+            ("set_at_positional", "obj.set_at('p', 'n', 'v')", call("object::set_at", &["p", "n", "v"])),
+            ("shape", "obj.shape()", call("object::shape", &[])),
+            ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
+            ("path", "obj.path()", call("object::path", &[])),
+            ("claim", "caller.claim('x')", call("identity::claim", &["x"])),
+            ("claim_kwarg", "caller.claim(name='x')", call("identity::claim", &["x"])),
+            ("subject", "caller.subject()", call("identity::subject", &[])),
+            ("is_anonymous", "caller.is_anonymous()", call("identity::is_anonymous", &[])),
+            ("roles", "caller.roles()", call("identity::roles", &[])),
+            ("scopes", "caller.scopes()", call("identity::scopes", &[])),
+            ("groups", "caller.groups()", call("identity::groups", &[])),
+            ("invoker", "caller.invoker()", call("identity::invoker", &[])),
+            ("actor", "caller.actor()", call("identity::actor", &[])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
         }
     }
 
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
-    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (a
-    /// native import call aborts, so a call that wrongly gets through crashes this test). The
+    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (the
+    /// double's call log stays empty), while the same method on its own receiver does. The
     /// query row, page and shape receivers need a live host to obtain; `py-parity-test.sh`
     /// covers those.
+    /// The double's canned values reach the script, so a valid call's result is checked too.
+    #[test]
+    fn the_host_double_returns_its_canned_values_and_errors() {
+        use super::test_host::{set_error, set_text};
+        set_text(Some("hello"));
+        let out = run(b"def invoke(i):\n    return obj.get('k') + caller.claim('c')\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "hellohello");
+        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("identity::claim", &["c"])]);
+        set_error("forbidden", "no");
+        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
+        assert_eq!(e.code, "forbidden", "{e:?}");
+        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
+    }
+
     #[test]
     fn a_method_on_the_wrong_receiver_is_an_attribute_error() {
         let cases: &[(&str, &str)] = &[
@@ -1334,6 +1412,7 @@ mod tests {
             ("caller_dot_compose", "caller.compose('v')"),
         ];
         for (label, call) in cases {
+            take_calls();
             let caught = format!(
                 "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except AttributeError:\n        return 'attribute-error'\n"
             );
@@ -1343,6 +1422,20 @@ mod tests {
             let e = run(uncaught.as_bytes(), b"").expect_err(label);
             assert_eq!(e.code, "script-error", "{label}: {e:?}");
             assert!(e.message.contains("AttributeError"), "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        // The same methods on their own receiver do reach the import.
+        let valid: &[(&str, &str, Call)] = &[
+            ("obj_get", "obj.get('a')", call("object::get", &["a"])),
+            ("obj_set", "obj.set('k', 'v')", call("object::set", &["k", "v"])),
+            ("obj_path", "obj.path()", call("object::path", &[])),
+            ("obj_shape", "obj.shape()", call("object::shape", &[])),
+            ("caller_claim", "caller.claim('a')", call("identity::claim", &["a"])),
+            ("caller_subject", "caller.subject()", call("identity::subject", &[])),
+            ("caller_actor", "caller.actor()", call("identity::actor", &[])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
         }
     }
 
