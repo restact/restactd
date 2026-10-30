@@ -49,7 +49,7 @@ RUN fixtures-inner.sh /fixtures
 FROM scratch AS fixtures-export
 COPY --from=fixtures /fixtures/ /
 
-# The Rust toolchain source for the linux stage: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
+# The Rust toolchain source for the linux-x86_64 and linux-aarch64 stages: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
 FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS rust-toolchain
 
 FROM quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff AS linux-x86_64

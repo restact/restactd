@@ -799,7 +799,7 @@ fn query_verb_src(prefix: &str) -> String {
 fn b6c7b_query_store_error_on_get_v1_listing_byte_identical() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[]);
-    assert_eq!(host.get_body("/v1").0, 200, "the listing fails closed to a short page, not an error");
+    assert_eq!(host.get_body("/v1").0, 503, "a store error fails the listing, not a short page");
     assert_line_count(&host.wait_for_line(STORE_ERROR_LISTING), STORE_ERROR_LISTING, 1);
 }
 
@@ -807,7 +807,7 @@ fn b6c7b_query_store_error_on_get_v1_listing_byte_identical() {
 fn b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_LOG_FORMAT", "json")]);
-    assert_eq!(host.get_body("/v1").0, 200);
+    assert_eq!(host.get_body("/v1").0, 503);
     let stderr = host.stderr_when(|s| has_json_message(s, STORE_ERROR_LISTING));
     assert_json_line(&stderr, STORE_ERROR_LISTING, "restact.guest.wasm", "ERROR");
 }
@@ -821,7 +821,10 @@ fn b6c7b_query_store_error_on_the_verb_tier_logs_the_plane_not_the_prefix() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
-    assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()), "presence control: the verb ran its query");
+    let (status, body) = host.post_route_body("c7bq:go");
+    assert_eq!(status, 503, "a store error fails the verb's query as 503 `unavailable`: {body}");
+    assert!(body.contains("unavailable"), "the problem document names the `unavailable` type: {body}");
+    assert!(!body.contains("C7B-SENTINEL-PFX"), "the guest-chosen prefix leaked into the response: {body}");
     let expected = r#"restact.query store_error plane=query err=expected value at line 1 column 1"#.to_string();
     assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
@@ -835,7 +838,9 @@ fn b6c7b_json_format_query_store_error_never_carries_the_guest_prefix() {
         &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")), ("RESTACT_LOG_FORMAT", "json")],
     );
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
-    assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()));
+    let (status, body) = host.post_route_body("c7bq:go");
+    assert_eq!(status, 503, "a store error fails the verb's query as 503 `unavailable`: {body}");
+    assert!(!body.contains("C7B-SENTINEL-PFX"), "the guest-chosen prefix leaked into the response: {body}");
     let line = r#"restact.query store_error plane=query err=expected value at line 1 column 1"#;
     let stderr = host.stderr_when(|s| has_json_message(s, line));
     assert_json_line(&stderr, line, "restact.guest.wasm", "ERROR");
@@ -1039,7 +1044,7 @@ fn b6c7b_restact_guest_wasm_off_silences_the_query_store_error_line() {
         let dir = store_error_store();
         let e: Vec<(&str, &str)> = log.map(|l| ("RESTACT_LOG", l)).into_iter().collect();
         let host = HostProc::start_at(dir.path(), &e);
-        assert_eq!(host.get_body("/v1").0, 200, "the listing itself is the presence of the payload");
+        assert_eq!(host.get_body("/v1").0, 503, "the failing listing is the presence of the payload");
         let stderr = if expect >= 1 { host.wait_for_line(STORE_ERROR_LISTING) } else { host.stderr_text() };
         assert_line_count(&stderr, STORE_ERROR_LISTING, expect);
     }

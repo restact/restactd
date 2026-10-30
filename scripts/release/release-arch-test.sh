@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pins the build-host table of release-local.sh and the arch -> stage/platform mapping of build-linux.sh.
-# `uname` is a PATH shim and `docker` a fake that records its arguments and fails after the first run, so nothing builds.
+# `uname` is a PATH shim and `docker` a fake that records its arguments and always fails, so nothing builds.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -26,12 +26,12 @@ bl() { # arch [extra args] -> runs build-linux.sh under the shim
 }
 bl aarch64; grep -q -- '--platform linux/arm64' "$tmp/docker.log" && grep -q -- '--target linux-aarch64' "$tmp/docker.log" && ok "aarch64 host: arm64 platform, stage linux-aarch64" || bad "aarch64 host mapping: $(cat "$tmp/docker.log")"
 bl x86_64; grep -q -- '--platform linux/amd64' "$tmp/docker.log" && grep -q -- '--target linux-x86_64' "$tmp/docker.log" && ok "x86_64 host: amd64 platform, stage linux-x86_64" || bad "x86_64 host mapping: $(cat "$tmp/docker.log")"
-bl riscv64; rc=$?; [ "$rc" = 2 ] && [ ! -s "$tmp/docker.log" ] && ok "riscv64 host refused before any docker call" || bad "riscv64 not refused (rc=$rc)"
+bl riscv64; rc=$?; [ "$rc" = 2 ] && [ ! -s "$tmp/docker.log" ] && grep -q 'unsupported build host arch' "$tmp/bl.out" && ok "riscv64 host refused before any docker call" || bad "riscv64 not refused (rc=$rc)"
 bl x86_64 --arch aarch64; rc=$?; [ "$rc" = 2 ] && [ ! -s "$tmp/docker.log" ] && grep -q 'never cross' "$tmp/bl.out" && ok "--arch differing from the host is refused" || bad "cross --arch not refused (rc=$rc)"
 
 rl() { # arch [env...] -> release-local.sh up to the first build step
   local a="$1"; shift
-  ( cd "$here/../.." && env FAKE_ARCH="$a" PATH="$tmp/shim:$PATH" OUT="$tmp/rl" SKIP_SMOKE=1 "$@" bash scripts/release/release-local.sh 0.0.0-dev ) >"$tmp/rl.out" 2>&1
+  ( cd "$here/../.." && env FAKE_ARCH="$a" PATH="$tmp/shim:$PATH" RESTACT_RELEASE_WORK="$tmp/work" OUT="$tmp/rl" SKIP_SMOKE=1 "$@" bash scripts/release/release-local.sh 0.0.0-dev ) >"$tmp/rl.out" 2>&1
 }
 mkdir -p "$tmp/rd" "$tmp/fx"; for f in js_runner.wasm py_runner.wasm SHA256SUMS; do echo x >"$tmp/rd/$f"; done
 for f in demo.wasm word_count.wasm netizen.wasm counter.js; do echo x >"$tmp/fx/$f"; done   # build-target.sh refuses missing fixtures before any build
@@ -41,5 +41,5 @@ rl aarch64 RUNNERS_DIR="$tmp/rd"; rc=$?; [ "$rc" = 2 ] && grep -q 'FIXTURES_DIR'
 : >"$tmp/docker.log"; rl aarch64 RUNNERS_DIR="$tmp/rd" FIXTURES_DIR="$tmp/fx"
 grep -q -- '--platform linux/arm64' "$tmp/docker.log" && grep -q -- '--target linux-aarch64' "$tmp/docker.log" && ok "release-local on aarch64 builds the arm64 stage" || bad "release-local aarch64 docker: $(cat "$tmp/docker.log")"
 : >"$tmp/docker.log"; rl x86_64 RUNNERS_DIR="$tmp/rd" FIXTURES_DIR="$tmp/fx"
-grep -q -- '--target linux-x86_64' "$tmp/docker.log" && ok "release-local on x86_64 builds the amd64 stage" || bad "release-local x86_64 docker: $(cat "$tmp/docker.log")"
+grep -q -- '--platform linux/amd64' "$tmp/docker.log" && grep -q -- '--target linux-x86_64' "$tmp/docker.log" && ok "release-local on x86_64 builds the amd64 stage" || bad "release-local x86_64 docker: $(cat "$tmp/docker.log")"
 [ "$fail" = 0 ] && echo "release-arch-test: PASS" || { echo "release-arch-test: FAIL"; exit 1; }

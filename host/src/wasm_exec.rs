@@ -1755,7 +1755,15 @@ impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
         let escaped_message = crate::egress::escape_for_audit(&message);
         let escaped_route = crate::egress::escape_field(&self.route_pattern);
-        let line = format!("[guest {escaped_route} log {level:?}] {escaped_message}");
+        // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
+        let level = match level {
+            LogLevel::Trace => "trace",
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        };
+        let line = format!("[guest {escaped_route} log {level}] {escaped_message}");
         let tenant = self.invoker.label();
         match self.ctx.guest_log_limiter.admit(tenant, &self.route_pattern, &line) {
             crate::guest_log::GuestLogAdmit::Admitted => {
@@ -2979,6 +2987,7 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
                 code: "invalid-input".into(),
                 detail: "query cursor is not one this host issued for this query and caller".into(),
             },
+            PageTokenError::StoreUnavailable => InvokeError::Unavailable(e.to_string()),
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -2986,6 +2995,9 @@ fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
         return match trap {
             wasmtime::Trap::Interrupt => InvokeError::Timeout,
             wasmtime::Trap::OutOfFuel => InvokeError::OutOfFuel,
+            // The wasm stack is bounded guest memory: unbounded recursion is the verb
+            // exhausting its memory, answered `memory-limit` (507) like a heap overrun.
+            wasmtime::Trap::StackOverflow => InvokeError::OutOfMemory,
             _ => InvokeError::Trap(format!("{trap:?}")),
         };
     }
