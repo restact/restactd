@@ -1,13 +1,119 @@
 # Install
 
-You can run restactd by building it from source or by building a Docker image from a checkout. There are no prebuilt restactd binaries or published images yet; both routes start from a clone of the repository.
+The quickest route is to download a release archive, check it against its checksum and unpack it. You can also run a published container image, or build restactd from a clone of the repository.
 
-> [!NOTE]
-> restactd has no tagged release yet. The container image is built for version tags only, so no image or server binary is published yet.
+## Download a release
+
+Releases are on [GitHub](https://github.com/stackumi/restactd/releases). Each one carries archives for three platforms, named by Rust target triple:
+
+| Platform | Target |
+|---|---|
+| Linux, x86-64 | `x86_64-unknown-linux-gnu` |
+| Linux, arm64 | `aarch64-unknown-linux-gnu` |
+| macOS, Apple silicon | `aarch64-apple-darwin` |
+
+Other platforms, Intel Macs included, build from source untested. Windows is not supported.
+
+The examples below use `VERSION` for the release you want, such as `0.1.0`. Substitute your own, and the target for your machine.
+
+### Pick an archive
+
+The host comes in two flavours. `restactd` is the default: it keeps data in memory, or on the filesystem when `RESTACT_DATA_DIR` is set, and refuses to start if `RESTACT_DATABASE_URL` is set. `restactd-full` adds the PostgreSQL backend, the OpenBao secrets backend and OpenTelemetry export, so pick it for a PostgreSQL cluster or for traces and metrics. The OpenTelemetry exporter in the `-full` build starts when an OTLP endpoint is set (`OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal one); setting `OTEL_SDK_DISABLED=true` turns it off whatever else is set. See [Observability](../operate/observability.md).
+
+| Archive | Contents |
+|---|---|
+| `restactd-vVERSION-TARGET.tar.gz` | The host, without PostgreSQL. |
+| `restactd-full-vVERSION-TARGET.tar.gz` | The host with PostgreSQL, OpenBao and OpenTelemetry. |
+| `restact-vVERSION-TARGET.tar.gz` | The `restact` client and its MCP bridge. |
+| `restact-conformance-vVERSION-TARGET.tar.gz` | The conformance runner, for testing another server. |
+| `restactd-runners-vVERSION.tar.gz` | The JavaScript and Python runner components alone. The host archives already contain them. |
+| `checksums.txt` | SHA-256 of every archive above. |
+
+### Verify
+
+Download the archives you want and `checksums.txt` into one directory, then check them:
+
+```sh
+VERSION=0.1.0
+TARGET=x86_64-unknown-linux-gnu
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+```
+
+On macOS, use `shasum -a 256 -c checksums.txt --ignore-missing`. The release workflow also records a build provenance attestation for each archive, which the GitHub CLI checks:
+
+```sh
+gh attestation verify restactd-v$VERSION-$TARGET.tar.gz --repo stackumi/restactd --deny-self-hosted-runners
+```
+
+### Unpack and run
+
+```sh
+tar -xzf restactd-v$VERSION-$TARGET.tar.gz
+tar -xzf restact-v$VERSION-$TARGET.tar.gz
+export PATH="$PWD/restactd-v$VERSION-$TARGET/bin:$PWD/restact-v$VERSION-$TARGET/bin:$PATH"
+restactd --version
+restactd                                 # serves http://127.0.0.1:8080
+```
+
+Data stays in memory until you set `RESTACT_DATA_DIR`, for example `RESTACT_DATA_DIR=$PWD/data restactd`.
+
+Each per-target archive unpacks to one directory named like the archive, holding `bin/`, `share/` where it has one, `README.md`, `CHANGELOG.md` and `LICENSE`. The host archives hold:
+
+```text
+restactd-v0.1.0-x86_64-unknown-linux-gnu/
+  bin/restactd
+  share/restactd/runners/js_runner.wasm
+  share/restactd/runners/py_runner.wasm
+  share/restactd/runners/SHA256SUMS
+```
+
+The host finds the runners by their place next to the binary: a `restactd` in `bin/` looks in the sibling `share/restactd/runners/`, so the JavaScript and Python tiers work from the unpacked directory without any setting. If you copy the binary somewhere else, copy `share/` with it and keep the two side by side, for example `/usr/local/bin/restactd` and `/usr/local/share/restactd/`. The runner variables are in [Configuration](../configuration.md).
+
+A release build reports its version number as the first line on stdout, in place of the `dev` a source build prints. `restactd --version` prints that line without starting the server.
+
+### Linux requirements
+
+The Linux binaries need glibc 2.28 or later. That covers Debian 10, Ubuntu 20.04, RHEL 8 and anything newer; Ubuntu 18.04 and Amazon Linux 2 are too old. On an older system the loader stops with `version 'GLIBC_2.xx' not found`; see [Troubleshooting](../operate/troubleshooting.md#the-system-glibc-is-too-old).
+
+### macOS
+
+The macOS binaries are unsigned and not notarized. If you downloaded the archives with a browser, clear the quarantine flag on the unpacked directories, or Gatekeeper refuses to open the binaries:
+
+```sh
+xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET restact-v$VERSION-$TARGET
+```
+
+## Run a container image
+
+Releases publish two images to `ghcr.io/stackumi/restactd`:
+
+| Image | Tags | Contents |
+|---|---|---|
+| slim | `VERSION`, `X.Y`, `latest` | Filesystem store only. |
+| full | `VERSION-full`, `X.Y-full`, `full` | Adds PostgreSQL, OpenBao and OpenTelemetry. |
+
+A release candidate gets only the exact `VERSION` and `VERSION-full` tags. Run one:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:$VERSION
+```
+
+For production, pin the image by digest rather than by tag. The digests are listed in each release's notes, and you can read one from the registry:
+
+```sh
+docker buildx imagetools inspect ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd@sha256:<digest>
+```
+
+The attestation check also works on an image: `gh attestation verify oci://ghcr.io/stackumi/restactd:$VERSION --repo stackumi/restactd --deny-self-hosted-runners`. [Run with Docker](../operate/docker.md) covers volumes, host names, compose and process isolation.
 
 ## Build from source
 
-restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with `restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs included, build from source untested. Windows is not supported.
+Building from source is for working on restactd itself or for a platform with no archive. restactd is built and tested on x86-64 Linux.
 
 You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and network access. The first build compiles Wasmtime and takes several minutes.
 
@@ -22,7 +128,7 @@ cargo run -p restactd                    # serves http://127.0.0.1:8080
 
 The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`, so `rustup toolchain install` fetches exactly that.
 
-The server prints its build as the first line on stdout. A build from source reports `dev` as its version, and the commit it was built from, read from git in every profile; `commit=unknown` appears only when there is no git checkout and `RESTACT_BUILD_COMMIT` is unset. A published release build reports its version number instead of `dev`. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
+The server prints its build as the first line on stdout. A build from source reports `dev` as its version, and the commit it was built from, read from git in every profile; `commit=unknown` appears only when there is no git checkout and `RESTACT_BUILD_COMMIT` is unset. Without starting it, `cargo run -p restactd -- --version` (or `restactd --version` for an installed binary) prints the same line.
 
 In a second terminal, check that the server is up:
 
@@ -71,7 +177,7 @@ lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill
 
 `make kill` does the same for the configured bind address. Do not use `pkill` on the binary name: it stops every restactd on the machine.
 
-## Run with Docker
+## Build a Docker image
 
 The `Dockerfile` is a multi-stage build. The builder stage compiles the host, the example verbs and both runners. The runtime stage is the distroless `cc-debian13` base, with no shell and no package manager, running as the non-root uid 65532. It contains the binary, the built verbs and the runners. You need Docker, `git` and `make`.
 
@@ -102,7 +208,7 @@ With the server running, discovery lists what this build supports:
 restact discover
 ```
 
-Look for `text/javascript` in the `languages` line (`service.acceptedSourceLanguages` in the raw document, which `curl localhost:8080/.well-known/restact` also returns). If it is missing, the JavaScript runner was not built or was not found; rerun `make build-js-runner` and restart from the repository root.
+Look for `text/javascript` in the `languages` line (`service.acceptedSourceLanguages` in the raw document, which `curl localhost:8080/.well-known/restact` also returns). If it is missing, the JavaScript runner was not built or was not found; for a release archive, check that `share/restactd/runners/` sits next to `bin/`; for a source build, rerun `make build-js-runner` and restart from the repository root.
 
 > [!WARNING]
 > With no authentication configured, every caller is anonymous and may deploy, replace or delete any verb. The default bind address keeps that to your machine. Read [Add authentication](../guides/authentication.md) and the [production checklist](../operate/production.md) before you expose a host.

@@ -15,13 +15,33 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. The
+restactd is pre-1.0 and the HTTP surface may change. The
 `rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
 is in [The problem](https://github.com/stackumi/restact#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
 in the specification repository.
 
 ## Quick start
+
+### Download a release
+
+Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
+archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
+images at `ghcr.io/stackumi/restactd`. The host archive carries the JavaScript and Python runners.
+
+```sh
+VERSION=0.1.0                            # the release you want
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
+tar -xzf restactd-v$VERSION-$TARGET.tar.gz
+./restactd-v$VERSION-$TARGET/bin/restactd    # serves http://127.0.0.1:8080
+```
+
+[Install](docs/start/install.md) covers the other archives, the `-full` flavour, macOS, the glibc floor
+and the images.
 
 ### Build from source
 
@@ -60,7 +80,7 @@ browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
 
-*No image is published yet; build one from a checkout.*
+Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). To build one from a checkout:
 
 ```sh
 git clone https://github.com/stackumi/restactd
