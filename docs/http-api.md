@@ -601,7 +601,9 @@ malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj
 after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
 `If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
 once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
-plane described above.
+plane described above. On a secrets-mount path no method dispatches to an accessor, whether it is
+deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PUT` and `DELETE`, and
+`PATCH` and `POST` answer `405`.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb

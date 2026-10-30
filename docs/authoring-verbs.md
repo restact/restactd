@@ -164,7 +164,8 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).
   A creation the host refuses fails here, at the call. Writes to the bound object
-  are held until the verb returns and dropped if it fails.
+  are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
+  refuse a name starting with `$` or `@` with `forbidden`.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
