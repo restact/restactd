@@ -27,6 +27,7 @@
 //!     `obj.get_at(path, k)` arrive as method calls → the gated `object` interface.
 //!   * `obj.path()` → the concrete path of the bound object (or None);
 //!     `obj.set_at_if(path, name, value, expected=None)` → compare-and-swap write;
+//!     `obj.remove(name)` / `obj.remove_at(path, name)` → remove a property;
 //!     `obj.query(prefix=None, order_by=None, descending=False, predicate=None,
 //!     limit=None, cursor=None)` → one ACL-filtered page (`.objects` rows with
 //!     `.path`/`.properties`/`.order_value`, and `.cursor`, None or a value to pass
@@ -844,6 +845,9 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
         "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
         "set" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
+        // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
+        "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
+        "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
         "set_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
@@ -1142,7 +1146,7 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
+        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "invoker", "is_anonymous", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "shape", "shape_at", "subject"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
@@ -1188,6 +1192,8 @@ mod tests {
             ("path", "on(OBJ_INSTANCE)"),
             ("publish", "bare"),
             ("query", "on(OBJ_INSTANCE)"),
+            ("remove", "on(OBJ_INSTANCE)"),
+            ("remove_at", "on(OBJ_INSTANCE)"),
             ("roles", "on(CALLER_INSTANCE)"),
             ("scopes", "on(CALLER_INSTANCE)"),
             ("set", "on(OBJ_INSTANCE)"),
@@ -1389,6 +1395,10 @@ mod tests {
             ("set_kwargs", "obj.set(name='k', value='v')", call("object::set", &["k", "v"])),
             ("set_at", "obj.set_at(path='p', name='n', value='v')", call("object::set_at", &["p", "n", "v"])),
             ("set_at_positional", "obj.set_at('p', 'n', 'v')", call("object::set_at", &["p", "n", "v"])),
+            ("remove", "obj.remove('k')", call("object::remove", &["k"])),
+            ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
+            ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
+            ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
             ("shape", "obj.shape()", call("object::shape", &[])),
             ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
             ("path", "obj.path()", call("object::path", &[])),

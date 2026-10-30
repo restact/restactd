@@ -1061,10 +1061,11 @@ impl Executor for ProcessExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> Result<bool, InvokeError> {
-        self.inner.object_put_origin(object_path, principal, incoming, pre, origin)
+        self.inner.object_put_origin(object_path, principal, incoming, removals, pre, origin)
     }
     // ADR-0087: the mediated secrets mount is parent-side state (the backend
     // handle lives only on the parent's WasmtimeExecutor, exactly like the

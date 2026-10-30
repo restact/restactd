@@ -26322,6 +26322,164 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
     }
 }
 
+// =========================================================================
+// ADR-0127 phase A: `"$policy": null` and `null` members on the secrets mount and the connector
+// prefix (feature `put-null-removes`). The rest of the data-plane cells are in `put_null_tests.rs`.
+// =========================================================================
+
+/// An existing mount slot cannot lose its policy: 422, and the slot stays owner-only.
+#[tokio::test]
+async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "control: bob cannot read the slot");
+    let versions = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    for body in [&br#"{"$policy":null}"#[..], &br#"{"notes":"x","$policy":null}"#[..]] {
+        let (s, b) = put_json_body(&st, &uri, &alice, body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("invalid-input"), "{b}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "the slot is still owner-only");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads it");
+    assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), versions, "the backend was not reached");
+    // Authority first: an editor who may not even read the slot gets the answer an absent slot gets.
+    let absent = r4_absent_slot_status(&st, &bob, br#"{"$policy":null}"#).await;
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await, absent, "a non-reader gets the free-slot answer");
+}
+
+/// An all-null PUT at a free mount path is `PUT {}` there: a birth-stamped, owner-only, valueless slot.
+#[tokio::test]
+async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (i, body) in [&br#"{"$policy":null}"#[..], &br#"{"notes":null}"#[..]].into_iter().enumerate() {
+        let path = format!("ws/w1/secrets/pn-free-{i}");
+        let (s, b) = put_json_body(&st, &format!("/v1/{path}"), &alice, body).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert_eq!(get_as(&st, &format!("/v1/{path}"), &alice).await.0, StatusCode::OK, "the owner reads the empty slot");
+        assert_eq!(get_as(&st, &format!("/v1/{path}"), &bob).await.0, StatusCode::NOT_FOUND, "born owner-only, not inheriting the anchor's editor grant");
+        assert!(backend.versions.lock().unwrap().get(&path).is_none(), "no value was written to the backend");
+    }
+    let _ = uri;
+}
+
+/// An ownerless legacy slot (attributes, no `$owner`) sent `$policy: null` is answered as `PUT {}`
+/// there: the owner-only birth policy lands, and the slot is hidden from an editor.
+#[tokio::test]
+async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy() {
+    let mut results = Vec::new();
+    for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
+        let (st, backend, alice, bob, store) = rv2_state(false).await;
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("notes".to_string(), "legacy".to_string());
+        store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+        assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "control: planted ownerless");
+        let uri = format!("/v1/{MOUNT_PATH}");
+        let s = put_json_as(&st, &uri, &alice, body).await;
+        let after = store.get_attrs(MOUNT_PATH).unwrap();
+        let bob_read = get_as(&st, &uri, &bob).await.0;
+        assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "[{i}] no value was written to the backend");
+        results.push((s, after.contains_key("$policy"), after.get("$owner").cloned(), bob_read));
+    }
+    assert_eq!(results[0], results[1], "`$policy: null` is answered as `PUT {{}}` on an ownerless slot: {results:?}");
+    assert!(results[1].1 || results[1].0 != StatusCode::NO_CONTENT, "a success must leave the birth policy in place: {results:?}");
+    assert_ne!(results[1].3, StatusCode::OK, "an editor cannot read the slot afterwards: {results:?}");
+}
+
+/// `value` and `version` keep their rules beside a `null`.
+#[tokio::test]
+async fn pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored() {
+    let (st, backend, alice, _bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for body in [
+        &br#"{"value":null}"#[..],
+        &br#"{"value":"sk_x","notes":null}"#[..],
+        &br#"{"version":null}"#[..],
+    ] {
+        let (s, b) = put_json_body(&st, &uri, &alice, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{}: {b}", String::from_utf8_lossy(body));
+        assert!(b.contains("invalid-input"), "{b}");
+    }
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was created");
+    assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "the backend was never reached");
+}
+
+/// An existing connector keeps its born-governed policy: removal is the born-governed refusal.
+#[tokio::test]
+async fn pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal() {
+    let st = egress_state(true);
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // Control: the same creating write without a policy is the refusal the removal must equal.
+    let (cs, cb) = put_json_body(&st, "/v1/ws/1/connectors/free-empty", &alice, b"{}").await;
+    assert_eq!(cs, StatusCode::UNPROCESSABLE_ENTITY, "control: {cb}");
+    assert!(cb.contains("connector-birth-ungoverned"), "{cb}");
+    let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/api", &alice, br#"{"$policy":null}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("connector-birth-ungoverned"), "{b}");
+    let (s, b) = get_as(&st, "/v1/ws/1/connectors/api", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("destination"), "the connector is unchanged: {b}");
+    // A lone `$policy: null` at a free path is `PUT {}` there, and gets that refusal.
+    let (s, b) = put_json_body(&st, "/v1/ws/1/connectors/free-null", &alice, br#"{"$policy":null}"#).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+    assert!(b.contains("connector-birth-ungoverned"), "{b}");
+    assert_eq!(get_as(&st, "/v1/ws/1/connectors/free-null", &alice).await.0, StatusCode::NOT_FOUND, "nothing created");
+}
+
+/// ADR-0127 D1 step 3: on a secrets-mount path a verb may not remove the mount-reserved names
+/// `value` and `version`, bound or by path, any more than it may set them. The refusal is the same
+/// `forbidden` a `set` gets, and the slot is untouched.
+#[test]
+fn verb_remove_refuses_the_mount_reserved_names() {
+    use crate::store::Store;
+    let store = Arc::new(MemStore::new());
+    let mut seed = std::collections::BTreeMap::new();
+    seed.insert("$owner".to_string(), "alice".to_string());
+    seed.insert("$policy".to_string(), r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string());
+    seed.insert("notes".to_string(), "n".to_string());
+    store.put_attrs(MOUNT_PATH, &seed).unwrap();
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        let mut codes = serde_json::Map::new();
+        let code = |r: Result<(), crate::InvocationError>| r.err().map(|e| e.code).unwrap_or_else(|| "ok".to_string());
+        for name in ["value", "version"] {
+            codes.insert(format!("set-at {name}"), code(ctx.set_at(MOUNT_PATH, name, "x")).into());
+            codes.insert(format!("remove-at {name}"), code(ctx.remove_at(MOUNT_PATH, name)).into());
+            codes.insert(format!("set {name}"), code(ctx.set(name, "x")).into());
+            codes.insert(format!("remove {name}"), code(ctx.remove(name)).into());
+        }
+        Ok(serde_json::to_vec(&codes).unwrap_or_default())
+    });
+    for route in ["ws/{ws}/pages/{id}:rm", "ws/{ws}/secrets/{name}:rm"] {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb(route, spec, handler.clone());
+    }
+    for target in ["ws/w1/secrets/stripe-key:rm", "ws/w1/pages/p1:rm"] {
+        let out = exec
+            .invoke(target, Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new())
+            .expect("the script itself succeeds");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        for name in ["value", "version"] {
+            assert_eq!(v[format!("remove-at {name}")], "forbidden", "{target}: remove-at {name}: {v}");
+            assert_eq!(v[format!("remove-at {name}")], v[format!("set-at {name}")], "{target}: parity with set-at {name}: {v}");
+        }
+        if target.contains("secrets") {
+            for name in ["value", "version"] {
+                assert_eq!(v[format!("remove {name}")], "forbidden", "{target}: bound remove {name}: {v}");
+                assert_eq!(v[format!("remove {name}")], v[format!("set {name}")], "{target}: parity with set {name}: {v}");
+            }
+        }
+    }
+    assert_eq!(store.get_attrs(MOUNT_PATH).unwrap(), seed, "the slot is untouched");
+}
+
 /// No guest ever holds a secrets-mount slot's value (ADR-0087 D4/R1): an uploaded accessor deployed
 /// at the slot pattern, or at an ancestor of it, must never receive a `{"value":..}` write aimed at a
 /// slot. Either the deploy is refused, or the write is served by the mediated path (or refused) and

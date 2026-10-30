@@ -238,10 +238,11 @@ impl Executor for WasmtimeExecutor {
         object_path: &str,
         principal: &Principal,
         incoming: BTreeMap<String, String>,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
     ) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_put_origin(self, object_path, principal, incoming, pre, origin)
+        WasmtimeExecutor::object_put_origin(self, object_path, principal, incoming, removals, pre, origin)
     }
     #[allow(clippy::too_many_arguments)]
     fn query_objects(

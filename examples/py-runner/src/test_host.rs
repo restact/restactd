@@ -159,6 +159,14 @@ pub mod object {
         rec("object::set", vec![name.to_string(), value.to_string()]);
         unit()
     }
+    pub fn remove(name: &str) -> Result<(), InvocationError> {
+        rec("object::remove", vec![name.to_string()]);
+        unit()
+    }
+    pub fn remove_at(path: &str, name: &str) -> Result<(), InvocationError> {
+        rec("object::remove_at", vec![path.to_string(), name.to_string()]);
+        unit()
+    }
     pub fn get_at(path: &str, name: &str) -> Option<String> {
         rec("object::get_at", vec![path.to_string(), name.to_string()]);
         text()
@@ -240,6 +248,8 @@ mod pins {
     pin!(fn() -> Option<String>; real::object::path, dbl::object::path);
     pin!(fn(&str) -> Option<String>; real::object::get, dbl::object::get);
     pin!(fn(&str, &str) -> Result<(), E>; real::object::set, dbl::object::set);
+    pin!(fn(&str) -> Result<(), E>; real::object::remove, dbl::object::remove);
+    pin!(fn(&str, &str) -> Result<(), E>; real::object::remove_at, dbl::object::remove_at);
     pin!(fn(&str, &str) -> Option<String>; real::object::get_at, dbl::object::get_at);
     pin!(fn(&str, &str, &str) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
     pin!(fn(&str, &str, &str, Option<&str>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);

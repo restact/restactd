@@ -90,6 +90,14 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `verb-object-query`/`object-binary`: a component importing `path` cannot
         // LINK on an older host, so a client must be able to gate deployment on it.
         "object-self-path",
+        // Verb-tier property removal (`object.remove` / `object.remove-at`, and the runners'
+        // and SDK's bindings of them). Its own token for the same reason as `object-self-path`:
+        // a component importing `remove` cannot LINK on an older host.
+        "object-remove",
+        // Data-plane property removal: a `null` member in a `PUT /v1/<obj>` body removes
+        // that property (the JSON merge-patch meaning of null), under exactly the
+        // authority that sets it. Unconditional, like the other data-plane rules.
+        "put-null-removes",
         // Binary/blob object values (ADR-0053): a non-JSON `PUT /v1/<obj>` stores the
         // body as a content-addressed blob (`$blob` reference); a `GET` serves the
         // bytes with the stored Content-Type. Unconditional — Content-Type-driven.

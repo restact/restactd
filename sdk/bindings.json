@@ -74,6 +74,14 @@
       "js": "obj.setAtIf",
       "py": "obj.set_at_if"
     },
+    "object.remove": {
+      "js": "obj.remove",
+      "py": "obj.remove"
+    },
+    "object.remove-at": {
+      "js": "obj.removeAt",
+      "py": "obj.remove_at"
+    },
     "object.shape": {
       "js": "obj.shape",
       "py": "obj.shape"

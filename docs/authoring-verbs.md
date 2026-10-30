@@ -171,6 +171,12 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
   data-plane `PUT /v1/<path>` is, by the runs-as-caller principal, so a verb can never write what
   its caller could not. Each `set-at` commits when it is called.
+- `remove(name)` removes a property of the bound object and `remove-at(path, name)` removes one
+  from another object (feature `object-remove`). Each is authorized exactly as the matching
+  `set`, so a verb cannot remove what its caller could not write. Removing a property that is not
+  set succeeds. A `final` property that is set returns `property-final`, and `remove-at` returns
+  `not-found` when no object is stored at `path`. `remove` gives `not-found` when the bound object holds no data. `remove` is held until the verb returns, and
+  `remove-at` commits when it is called (buffered under `atomic-invocation`).
 - `shape()` and `shape-at(path)` return an object's shape, `{ properties, children, verbs }`: the
   readable property names, the readable direct child paths and the invokable verb names. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
@@ -277,6 +283,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.remove(name)` / `obj.removeAt(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); throws `property-final` for a set `final` property, and `removeAt` throws `not-found` when no object is stored at `path` |
 | `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the caller's id, or `undefined` when anonymous |
@@ -415,6 +422,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.set(name, value)` | `object.set` | writes it; raises at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
 | `obj.get_at(path, name)` | `object.get-at` | reads another object's property (ACL-gated); note the snake_case name (vs JS `getAt`) |
 | `obj.set_at(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent) |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
 | `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |

@@ -49,6 +49,7 @@ Anonymous writes are `401` once auth is configured.
 
 - **PUT merges, values are strings.** `{"count": "3"}` not `{"count": 3}`;
   booleans come back as `"true"` — compare strings.
+- **A `null` member removes a property; `""` does not.**
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).

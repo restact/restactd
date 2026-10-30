@@ -95,6 +95,14 @@ class Obj:
         """Write a property of the bound object. Raises if the caller may not write it."""
         ...
 
+    def remove(self, name: str, /) -> None:
+        """Remove a property of the bound object. Removing an unset property succeeds. Raises if the caller may not remove it, and raises not-found when the bound object holds no data."""
+        ...
+
+    def remove_at(self, path: str, name: str, /) -> None:
+        """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
+        ...
+
     def set_at(self, path: str, name: str, value: str, /) -> None:
         """Write a property of another object. Raises if the caller may not write it."""
         ...
