@@ -21,20 +21,20 @@ const OPTIONAL_FEATURES = [
   ["object-data-access", "object data access"],
   ["data-plane", "data plane"],
   ["query-input", "query input"],
-  // Data-plane enablers for building applications (ADR-0028/0053).
+  // Data-plane enablers for building applications.
   ["object-listing", "object listing"],
   ["object-query", "object query (filter/read_mask)"],
   ["binary-values", "binary values"],
   ["object-binary", "binary verb capability"],
-  // Object/verb coupling, policy, and accessor dispatch (ADR-0030/0031/0037).
+  // Object/verb coupling, policy, and accessor dispatch.
   ["object-binding", "object binding"],
   ["object-policy", "object policy"],
   ["active-properties", "accessor dispatch"],
-  // Identity, execution, and the scripting tiers (ADR-0027/0044/0024/0025).
+  // Identity, execution, and the scripting tiers.
   ["caller-identity", "caller identity"],
   ["runs-as-owner", "runs-as-owner"],
   ["source-languages", "source languages (JS/Python)"],
-  // Eventing, lifecycle, scheduling (ADR-0039/0035/0045).
+  // Eventing, lifecycle, scheduling.
   ["event-subscriptions", "event subscriptions"],
   ["lifecycle-hooks", "lifecycle hooks"],
   ["schedules", "schedules"],
@@ -138,7 +138,7 @@ function highlightWit(src) {
 async function loadWit() {
   const el = $("wit-src");
   // The core (world.wit) plus the additive object-data capability
-  // (object.wit; ADR-0023), shown as the one package the host actually binds.
+  // (object.wit), shown as the one package the host actually binds.
   const parts = await Promise.all(
     ["/wit/world.wit", "/wit/object.wit"].map((u) =>
       fetch(u).then((r) => (r.ok ? r.text() : "")).catch(() => "")),

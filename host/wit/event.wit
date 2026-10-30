@@ -1,0 +1,50 @@
+package rest-act:plugin@0.1.0;
+
+// REST:ACT event-publish capability.
+//
+// A verb publishes a named event on a topic (an object path); the host appends
+// it to the topic's in-memory event log and pushes it to live subscribers
+// (Server-Sent Events on the topic path, `Accept: text/event-stream`). This is
+// the one genuinely new primitive the event design needs — everything else
+// (lifecycle hooks, handlers) is ordinary verbs.
+//
+// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+// package, exactly like `object` and `identity`: the
+// existing `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
+// worlds in world.wit keep their contract, so already-compiled components keep
+// linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
+// `event` can reach it, exactly as for `compose`/`object`.
+
+/// Event-publish capability: emit a named event on a topic. GATED — the host
+/// links and grants it only for verbs whose world imports it, attenuated down a
+/// composition tree like `compose`/`object`, and subject to the publisher's
+/// quota and per-topic bounds.
+interface event {
+    use types.{invocation-error};
+
+    /// Publish event `name` carrying `data` on `topic` (an object path). `data` is empty or the text
+    /// of one JSON object with no top-level member whose name starts with `$`; the host adds a
+    /// `$publisher` member naming this verb's deployed route. `name` is 1 to 128 bytes with no
+    /// control characters, and `onCreate`, `onChange`, `onDelete` and `gap` are the server's own
+    /// and refused (`forbidden`). Returns an error if the verb is not granted the capability
+    /// (`forbidden`), the topic is not an addressable object path, the name is not valid, or the
+    /// data breaks the rule above (`invalid-input`).
+    publish: func(topic: string, name: string, data: string) -> result<_, invocation-error>;
+}
+
+/// The minimal `plugin` world plus object data and event publish — a leaf data
+/// verb that also emits events (no composition). Carries ambient `identity`.
+world plugin-object-event {
+    include plugin-object;
+    import event;
+}
+
+/// The full superset the reference host binds: object data, gated `compose`,
+/// ambient `identity`, and gated `event` publish. Wasmtime links only the
+/// imports a component actually declares, so a verb built against any narrower
+/// world (`plugin`, `plugin-compose`, `plugin-object`, `plugin-object-compose`,
+/// `plugin-object-event`) still instantiates against this superset.
+world plugin-object-compose-event {
+    include plugin-object-compose;
+    import event;
+}

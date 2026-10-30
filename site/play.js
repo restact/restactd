@@ -112,7 +112,7 @@ function srcLabel(mt) {
 // picker: show only the non-wasm languages the host can actually accept (so a
 // host built without the Python runner won't offer Python), and hide the whole
 // control if there's nothing to choose. Driven by discovery's
-// `acceptedSourceLanguages` (ADR-0010); a brand-new language needs an <li> in
+// `acceptedSourceLanguages`; a brand-new language needs an <li> in
 // playground.html.
 function applyLangs(langs) {
   const sel = $("d-lang");
@@ -245,7 +245,7 @@ async function loadVerb(route) {
 
 // Deploy the editor's source to the host. In CREATE mode this POSTs to
 // /v1/modules; the host stores the source and interprets it server-side via the
-// shared runner (ADR-0024) — no client-side compile. In EDIT mode it PUTs to
+// shared runner — no client-side compile. In EDIT mode it PUTs to
 // …/code with the loaded ETag (If-Match) to update the verb in place.
 async function authorAndDeploy() {
   const out = $("d-out");
@@ -375,7 +375,7 @@ function setSelect(id, value) {
 }
 
 // Example presets: load the source into the editor and wire up route + invoke.
-// `props` (optional) is a data-property declaration (ADR-0020) deployed via a
+// `props` (optional) is a data-property declaration deployed via a
 // PUT to …/props right after the source is POSTed (the host interprets the JS
 // server-side — there is no client-side compile).
 // Each example has a source file per language; `loadExample` picks the file for
@@ -591,7 +591,7 @@ async function objectGet() {
     // The representation is data values only — the host keeps reserved system
     // fields (`$owner`, `$policy`) out of reads (concepts §13). The object-level
     // `$policy` is read back through the manage-gated metadata channel
-    // (`?meta=policy`, ADR-0031): if the caller may manage the object, fold the
+    // (`?meta=policy`): if the caller may manage the object, fold the
     // policy into the editor as `$policy` so it's visible and round-trips on Save.
     // A 404 there just means it's not the caller's to manage — omit it silently.
     let doc;
@@ -620,7 +620,7 @@ async function objectGet() {
 // validation failure. Pure (no DOM, no escaping — the caller esc()s the message
 // at the render boundary) so it is unit-testable. Rules: ordinary members must be
 // string values (the v1 model); the reserved `$policy` may be an object OR the
-// JSON string a GET returns (ADR-0031); every other `$`-prefixed field (e.g.
+// JSON string a GET returns; every other `$`-prefixed field (e.g.
 // `$owner`) is host-managed and dropped rather than rejected, so a GET'd object
 // round-trips cleanly.
 function normalizeOutgoing(parsed) {
@@ -684,7 +684,7 @@ async function objectSave() {
 }
 
 // Delete an object's stored data (DELETE /v1/<obj>). In a coupled object-binding
-// mode the host also cascades to the verbs bound here (ADR-0030); here it's just
+// mode the host also cascades to the verbs bound here; here it's just
 // the data plane.
 async function objectDelete() {
   const out = $("o-out");

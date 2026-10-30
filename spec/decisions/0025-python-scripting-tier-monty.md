@@ -178,9 +178,14 @@ parse-only validation is the contract, consistent with ADR-0024.
     conversion is quadratic), so `return 2**14100` is a `script-error`; a value nested more
     than 200 deep is refused, so a list nested 250 deep returned from `invoke` is a
     `script-error`. The rendered document is capped at 16 MiB.
-  - Calls on `obj` and `caller` are routed by method name alone, not by receiver, so
-    `caller.get()` runs the same import as `obj.get()`. This adds no authority: each is the
-    same gated host import under the verb's own grants.
+  - Method calls on `obj`, `caller` and `llm` are routed by name and receiver; a method on the
+    wrong host object raises `AttributeError`. Their arguments are read strictly: a missing
+    or wrongly typed argument (most take strings; `llm.complete` takes one dict, and `query`
+    also takes a bool, ints and a dict), an extra positional, an unknown keyword or an
+    argument given both ways is `invalid-input`. A required argument may not be `None`; the
+    optional arguments of `query` and `set_at_if` read `None` as left out.
+    `compose` and `publish` read theirs the same way, except that the trailing `input` and
+    `data` may be left out (they read as empty); a given one must be a string.
   - Chris ruled on 2026-10-19: `eval()` and `exec()` stay available and are documented. They
     run inside the same VM, under the same limits and name resolution, so they add no reach
     beyond the script itself; the docs warn against passing caller input to them, since that

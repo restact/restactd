@@ -39,7 +39,7 @@
 //! before ever binding, the same shape as the "NO boot-line wait" group
 //! above).
 //!
-//! **Review round 1 correction (review-C10.md N-1, 2026-09-29): the C.10
+//! **Review round 1 correction (N-1, 2026-09-29): the C.10
 //! commit's own "no reserve-and-drop harness remains" claim was false.**
 //! Migrated in this round, the same way (`RESTACT_BIND=127.0.0.1:0` + THIS
 //! file's [`wait_for_bound_port`], nesting this module):

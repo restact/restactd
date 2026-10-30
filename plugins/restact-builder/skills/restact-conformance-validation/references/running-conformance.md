@@ -46,8 +46,8 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
-| `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; without it the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
-| `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
+| `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
+| `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
@@ -95,7 +95,11 @@ every discovered verb route, ADR-0054). Internally each carries a `Level`: `Must
   (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
   caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,
   verb-private-default, verb conditional requests, operations listing, query input and atomic
-  conditional writes. `conformance/src/main.rs` names every check id, and a run prints each check it
+  conditional writes. Event and hook integrity: reserved event names (`OPT/EVENT-RESERVED-NAMES`), the
+  name and payload rules (`OPT/EVENT-NAME-RULE`, `OPT/EVENT-PAYLOAD-OBJECT`), the server-set
+  `$publisher` stamp on the stream and in subscription deliveries (`OPT/EVENT-PUBLISHER-*`,
+  `REG/SUBSCRIPTION-PUBLISHER`), the `gap` frame (`OPT/EVENT-GAP-*`), and the lifecycle hook read
+  gate (`OPT/HOOK-READ-GATE`). `conformance/src/main.rs` names every check id, and a run prints each check it
   runs or skips with its outcome.
 
 ## Interpreting a run

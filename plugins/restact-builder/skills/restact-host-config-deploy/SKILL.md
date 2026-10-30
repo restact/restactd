@@ -117,8 +117,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `RESTACT_OPENAPI_SPEC` at an OpenAPI 3.1 file (ADR-0055) to have that endpoint MERGE in your own
   base document — the only way to get the bare-object data plane documented there, since the
   generator only ever knows about deployed verbs; a bad file is fatal at startup.
-- **Scripting tiers:** `RESTACT_JS_RUNNER_WASM` / `RESTACT_PY_RUNNER_WASM` (absent → that tier off,
-  its MIME → `415`); optional `_SHA` pins for the untrusted-script TCB.
+- **Scripting tiers:** `RESTACT_JS_RUNNER_WASM` / `RESTACT_PY_RUNNER_WASM` (an installed binary finds them under
+  `share/restactd/runners/`; `off` or an explicit path that can't be registered → that tier off, its MIME → `415`);
+  optional `_SHA` pins for the untrusted-script TCB (a release build bakes its own).
 
 ## Production checklist (before exposing beyond localhost)
 
@@ -131,6 +132,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
 - [ ] `RESTACT_ALLOWED_HOSTS` lists exactly the names clients use (avoid `*` unless the proxy pins `Host`).
 - [ ] Management plane reachable only by trusted principals (policy review).
+- [ ] A filtering proxy that inspects request bodies reads them as restactd does: a data-plane write body carries a media type (`415` otherwise), JSON escapes are decoded, repeated member names get `400` (see `docs/operate/production.md`, "Running behind a filtering proxy").
 - [ ] If OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] If Postgres: `sslmode=verify-full`, `/readyz` as readiness + `/healthz` as liveness,
       `max_connections` sized (see `references/docker-postgres.md`).

@@ -4,8 +4,19 @@ version.workspace = true
 description = "REST:ACT reference host (restactd): management + invocation planes over a pluggable executor"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["rest", "webassembly", "wasm", "server", "sandbox"]
+categories = ["web-programming::http-server", "wasm"]
+# The published crate carries the source, the WIT it binds (host/wit, a byte-identical copy of the
+# canonical wit/, scripts/check-host-wit.sh) and the sqlx migrations (under src/); no tests/.
+include = ["src/**", "build/**", "build.rs", "wit/**", "Cargo.toml", "/README.md"]
+# publish = false stays until the flip-day change that publishes the crates.
 publish = false
+
+[package.metadata.docs.rs]
+features = ["postgres", "otel", "openbao"]
 
 [lints]
 workspace = true
@@ -175,11 +186,11 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 # cache (wasmtime-internal-cache) is not in the build at all; `cargo tree -i
 # wasmtime-internal-cache` finds nothing. Keep this list equal to wasmtime's `default` features
 # without `cache` when bumping wasmtime.
-wasmtime = { version = "50.0.0", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
+wasmtime = { version = "50.0.1", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 # ADR-0119 D7: sealed compile-cache entries; holds the one reviewed `unsafe` call so this
 # crate keeps `unsafe_code = "forbid"`.
 restact-cwasm.workspace = true
-wasmtime-wasi = "50.0.0"
+wasmtime-wasi = "50.0.1"
 anyhow = "1"
 
 # Upload pipeline: content addressing. (Import allow-listing uses Wasmtime's
@@ -297,7 +308,7 @@ tempfile = "3"
 # components exercising wasm features the engine must REFUSE (gc, exceptions,
 # typed function references). Already in the dependency tree via wasmtime.
 wat = "1"
-# ADR-0094 D7/D5.3 (T24b.23): the adversarial fixture needs a TLS origin it
+# ADR-0094 D7/D5.3: the adversarial fixture needs a TLS origin it
 # controls, so the certificate + hostname verification arguments become tests
 # rather than claims. Test-only, `ring` to match the rustls backend already in
 # the tree via ureq, and no default features (no second crypto provider).

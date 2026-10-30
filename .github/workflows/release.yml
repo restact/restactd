@@ -1,25 +1,28 @@
-# Release the `restact` client CLI (cli/, whose `restact mcp` subcommand is the MCP
-# bridge) as prebuilt binaries attached to a GitHub Release, for every `v*` tag.
+# Release restactd, the `restact` client and the conformance runner (restact#485; #727 folded in).
 #
-# The restact-client plugin's MCP bootstrap (plugins/restact-client/mcp/
-# restact-bootstrap.sh) downloads one of these tarballs by target triple,
-# verifies it against the sha256 pinned in
-# plugins/restact-client/mcp/restact-pins.env, and falls back to
-# `cargo install --git` (HEAD, or the pinned tag if one exists) if the pin is
-# empty (pre-first-release) or the download/verify fails. This
-# workflow only produces the release side; the pins file is refreshed
-# separately by running plugins/tools/update-restact-pins.sh <tag> after a release
-# publishes (see "Release ritual" in plugins/README.md) — deliberately not
-# automated here, so a human reviews the sha diff before it's trusted.
+#   push tag v*         the whole graph; `publish` runs only here, only in a public repository.
+#   workflow_dispatch   a dry run with a `version` input: everything up to `verify`, never `publish`.
 #
-#   build   — matrix: native build (no cross toolchain) for three targets, each
-#             packaged as restact-<tag>-<target>.tar.gz.
-#   release — aggregates the three tarballs, generates ONE checksums.txt
-#             (`sha256sum` format), and attaches everything to the GitHub
-#             Release for the tag.
+# Thin workflow, fat scripts: every step calls scripts/release/*.sh (or scripts/ci/*.sh), so a local
+# run (make release-local) executes the same code.
 #
-# workflow_dispatch runs the build matrix only (a runner-image check); the
-# release job runs for `v*` tags alone.
+# Where jobs run (restact#470 routing, the cost switch described in ci.yml):
+#   preflight, verify                          routed arc-light
+#   runners, build-linux-x86_64, image         routed arc-restact
+#   build-hosted (aarch64 linux, macOS arm64)  hosted by necessity (no such ARC node); skipped in the private repository
+#   publish                                    the literal ubuntu-latest, never a self-hosted pool; runs only
+#                                              for a v* tag push in stackumi/restactd, never the private repository
+# Routed jobs resolve to ubuntu-latest in any repository but the private one, and each starts with the
+# fail-closed guard. publish holds every privileged permission and runs on a hosted runner, so the
+# provenance names a hosted runner (`gh attestation verify --deny-self-hosted-runners` accepts it).
+#
+# No cache of any kind (actions/cache, a rust-cache action, buildx gha): a tag build must not read
+# what a pull request could have written. Every artifact is kept for seven days in the public repository, so a
+# re-run of a failed publish still finds them, and for one day in the private one (a dry run only).
+#
+# The asset set is derived in scripts/release/checksums.sh; the release ritual is in plugins/README.md.
+# Verify an asset with
+#   gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners
 
 name: release
 
@@ -27,105 +30,405 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: The workspace version, or an X.Y.Z-dev label, to dry-run without publishing
+        required: true
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+# A re-run or a second tag never cancels a release in flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  preflight:
+    name: version guard
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.p.outputs.version }}
+      prerelease: ${{ steps.p.outputs.prerelease }}
+    steps:
+      # Defence in depth against OUR OWN misconfiguration (a self-hosted runner registered to the public
+      # repository), not against an attacker: see ci.yml. Fails closed.
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the guard checks that the commit is an ancestor of origin/main
+          persist-credentials: false
+      - id: p
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "$EVENT" = push ]; then
+            scripts/release/preflight.sh --tag "$TAG" >> "$GITHUB_OUTPUT"
+          else
+            scripts/release/preflight.sh --dispatch-version "$DISPATCH_VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+  runners:
+    name: runner components
+    needs: preflight
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Builds the two runner components from the pinned inputs in release/versions.env (T5).
+      - run: scripts/release/build-runners.sh dist/runners
+      # The conformance fixtures are built once, here, and every build leg packs them: the hosted legs
+      # (aarch64 Linux, macOS) have no toolchain for them.
+      - run: scripts/release/build-fixtures.sh dist/fixtures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runners
+          path: dist/runners
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixtures
+          path: dist/fixtures
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  build-linux-x86_64:
+    name: build (x86_64-unknown-linux-gnu)
+    needs: [preflight, runners]
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runners
+          path: dist/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixtures
+          path: dist/fixtures
+      - uses: ./.github/actions/release-build
+        with:
+          target: x86_64-unknown-linux-gnu
+          version: ${{ needs.preflight.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-x86_64-unknown-linux-gnu
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  # No ARC node is aarch64 or macOS, so these two legs are hosted (free in a public repository). In the
+  # private repository they are skipped and the dry run covers the x86_64 legs only.
+  build-hosted:
     name: build (${{ matrix.target }})
+    needs: [preflight, runners]
+    if: ${{ !github.event.repository.private }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Native builds only — no cross toolchain, no QEMU: each target runs
-          # on a GitHub-hosted runner of that native architecture.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-14
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: ./.github/actions/rust-toolchain
-        with:
-          extra-target: ${{ matrix.target }}
-
-      # No build cache: a tag run would restore a main-scope cache, and anything that could write one
-      # could then plant a target/ that ends up in the released binary. The build is cold on purpose.
-
-      - name: Release version from the tag
-        id: release
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: |
-          v="${GITHUB_REF_NAME#v}"
-          [ "$v" != "$GITHUB_REF_NAME" ] && [ -n "$v" ] || { echo "tag $GITHUB_REF_NAME is not v<version>" >&2; exit 1; }
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-
-      - name: Build restact (release)
-        env:
-          RESTACT_RELEASE_VERSION: ${{ steps.release.outputs.version }}
-        run: cargo build --release --target ${{ matrix.target }} -p restact
-
-      - name: Package tarball
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME//\//-}"
-          target="${{ matrix.target }}"
-          stage="dist/restact-${tag}-${target}"
-          mkdir -p "$stage"
-          cp "target/${target}/release/restact" "$stage/"
-          # The bridge README ships with the CLI (cli/docs/mcp/README.md); it
-          # should always be present by release time.
-          if [ -f cli/docs/mcp/README.md ]; then
-            cp cli/docs/mcp/README.md "$stage/"
-          else
-            echo "warning: cli/docs/mcp/README.md not found — packaging without it" >&2
-          fi
-          # Include a root LICENSE file if/when one exists; none does today.
-          for f in LICENSE LICENSE.md LICENSE.txt; do
-            if [ -f "$f" ]; then
-              cp "$f" "$stage/"
-              break
-            fi
-          done
-          tar -czf "restact-${tag}-${target}.tar.gz" -C dist "restact-${tag}-${target}"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: restact-${{ matrix.target }}
-          path: restact-*-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-
-  release:
-    name: publish GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: restact-*
-          path: dist
-          merge-multiple: true
-
-      - name: Generate checksums.txt
-        working-directory: dist
-        run: sha256sum -- *.tar.gz > checksums.txt
-
-      - name: Attach release assets
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3  # zizmor: ignore[superfluous-actions] the release job's only publisher; replacing it with `gh release` is deferred (stackumi/restactd#727)
+          name: runners
+          path: dist/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          files: |
-            dist/*.tar.gz
-            dist/checksums.txt
+          name: fixtures
+          path: dist/fixtures
+      - uses: ./.github/actions/release-build
+        with:
+          target: ${{ matrix.target }}
+          version: ${{ needs.preflight.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  # Two images (slim and full) from the tarball binaries, each built twice with a fresh builder and
+  # compared (the #525 ruling), then smoked from the same bytes. Nothing runs on the target platform,
+  # so no emulator is needed; the arm64 binary comes from the native build-hosted leg. The private
+  # dry run builds linux/amd64 only.
+  image:
+    name: release images
+    needs: [preflight, runners, build-linux-x86_64, build-hosted]
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-restact' || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    outputs:
+      slim: ${{ steps.build.outputs.slim }}
+      full: ${{ steps.build.outputs.full }}
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runners
+          path: dist/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: dist/tarballs
+          merge-multiple: true
+      # stage-images.sh creates its own fresh builders; this step only makes sure buildx is installed, and its
+      # builder is pinned to the same BuildKit image (scripts/release/stage-images.sh BUILDKIT_IMAGE) so none floats.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.34.1@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c
+      # Stages the binaries, builds each image twice, compares and smokes: scripts/release/stage-images.sh.
+      - id: build
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          flag=()
+          if [ "$PRIVATE" = true ]; then flag=(--amd64-only); fi
+          scripts/release/stage-images.sh "$VERSION" "$GITHUB_SHA" "${flag[@]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-oci
+          path: a-*.tar
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  verify:
+    name: assemble checksums and notes
+    needs: [preflight, runners, build-linux-x86_64, build-hosted, image]
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ${{ github.repository_id == '1255628624' && 'arc-light' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - name: refuse a non-hosted runner unless the repository is private
+        if: ${{ runner.environment != 'github-hosted' && github.repository_id != '1255628624' }}
+        run: |
+          echo "::error::this repository is not the one the self-hosted runners serve: jobs run on GitHub-hosted runners only" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runners
+          path: runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: assets
+          merge-multiple: true
+      - run: make check-version
+      - name: pack the runners and write checksums.txt (the exact asset set)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -eu
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
+          scripts/release/package.sh --product restactd-runners --version "v$VERSION" --out assets --runners runners
+          flag=()
+          if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
+          scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
+          cat assets/checksums.txt
+      # A dry check that the notes render for these inputs; publish writes the real ones.
+      - name: release notes render
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS --no-images)
+          if [ "$EVENT" != push ]; then args+=(--dispatch); fi
+          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes-check.md"
+      # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
+      - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
+        if: ${{ !github.event.repository.private }}
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          pins="$RUNNER_TEMP/restact-pins.env"
+          plugins/tools/update-restact-pins.sh "v$VERSION" --checksums-file assets/checksums.txt --pins-file "$pins"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            var="SHA256_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')"
+            want="$(sed -n "s/^$var=\"\([0-9a-f]*\)\"\$/\1/p" "$pins")"
+            got="$(sha256sum -- "assets/restact-v$VERSION-$target.tar.gz" | cut -d' ' -f1)"
+            [ -n "$want" ] && [ "$want" = "$got" ] || { echo "::error::the pins file's $var does not match the restact tarball" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets
+          if-no-files-found: error
+          retention-days: ${{ github.event.repository.private && 1 || 7 }}
+
+  # The only job that writes: it creates the release as a draft, uploads, attests, pushes the images
+  # when a maintainer has approved publishing, and only then makes the release public. A hosted
+  # literal (never a routed expression), gated by the `release` environment's required reviewers,
+  # and it never runs on a dispatch or in a private repository.
+  publish:
+    name: publish GitHub Release
+    needs: [preflight, verify, image]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'stackumi/restactd' && github.repository_id != '1255628624' && !github.event.repository.private && !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      packages: write
+    env:
+      # The one read of the switch; publish's notes and image steps test it. verify and the other jobs never branch on it.
+      PUBLISH_APPROVED: ${{ vars.PUBLISH_APPROVED }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runners
+          path: runners
+      # Every check comes before the first write (the draft below): what arrived is what verify hashed,
+      # and the OCI archives are the bytes the image job built.
+      - name: the assets match checksums.txt, exactly
+        run: |
+          set -eu
+          (cd assets && sha256sum -c --strict checksums.txt)
+          scripts/release/asset-names.sh assets > /dev/null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          name: image-oci
+          path: images
+      # The archives are the bytes the image job built and smoked: each index digest must be the one
+      # that job reported, before anything is written.
+      - name: the OCI archives match the image job's digests
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        env:
+          SLIM: ${{ needs.image.outputs.slim }}
+          FULL: ${{ needs.image.outputs.full }}
+        run: |
+          set -eu
+          for which in slim full; do
+            want="$SLIM"; [ "$which" = slim ] || want="$FULL"
+            got="$(tar -xOf "images/a-$which.tar" index.json | jq -r '.manifests[0].digest')"
+            [ -n "$want" ] && [ "$got" = "$want" ] || { echo "::error::the $which archive's index digest is not the image job's" >&2; exit 1; }
+          done
+      # Publish alone knows whether the images are pushed, so it writes the notes: images only when approved.
+      - name: release notes
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SLIM: ${{ needs.image.outputs.slim }}
+          FULL: ${{ needs.image.outputs.full }}
+        run: |
+          set -eu
+          args=(--tag "v$VERSION" --runner-sums runners/SHA256SUMS)
+          if [ "$PUBLISH_APPROVED" = true ]; then
+            args+=(--image-slim "$SLIM" --image-full "$FULL")
+          else
+            args+=(--no-images)
+          fi
+          scripts/release/notes.sh "${args[@]}" > "$RUNNER_TEMP/notes.md"
+          mv "$RUNNER_TEMP/notes.md" notes.md
+      # Idempotent for a draft, never for a published release: release-state.sh exits 1 for a published
+      # release and for any API error, so a re-run after a partial failure finds the draft, refreshes its
+      # notes and re-uploads, and a re-run after publishing stops here.
+      - name: create the draft release and upload the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          state="$(scripts/release/release-state.sh "$TAG")"
+          if [ "$state" = draft ]; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md
+          fi
+          # Exactly the names checksums.txt lists, verified above; never a glob.
+          names="$(scripts/release/asset-names.sh assets)"
+          mapfile -t files <<< "$names"
+          (cd assets && gh release upload --clobber "$TAG" "${files[@]}" checksums.txt)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: assets/checksums.txt
+      - name: push the images
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          # Never push images for a release that is already published.
+          scripts/release/release-state.sh --require-draft "$TAG" > /dev/null
+          scripts/release/push-images.sh "$PWD/images" "$VERSION" "$PRERELEASE"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          subject-name: ghcr.io/stackumi/restactd
+          subject-digest: ${{ needs.image.outputs.slim }}
+          push-to-registry: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ env.PUBLISH_APPROVED == 'true' }}
+        with:
+          subject-name: ghcr.io/stackumi/restactd
+          subject-digest: ${{ needs.image.outputs.full }}
+          push-to-registry: true
+      - name: make the release public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE"

@@ -43,7 +43,7 @@ path = "../../wit"
 # capability a hand-written wasm verb can. Per-verb authority is still gated by
 # allowed_calls + grants + ACLs (same as JS).
 #
-# World bumped to the `llm`-importing superset (ADR-0095, T24b.73) as a
+# World bumped to the `llm`-importing superset (ADR-0095) as a
 # MECHANICAL regen only — no `llm.complete` Python binding is added in this
 # change (the brief's "py-runner may lag" precedent: ADR-0071/0080 already
 # shipped ahead of a py-runner increment). The bump alone is harmless: nothing

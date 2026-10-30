@@ -11,6 +11,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["rest", "webassembly", "cli", "mcp", "http"]
+categories = ["command-line-utilities", "web-programming::http-client"]
+include = ["src/**", "build/**", "build.rs", "tests/fixtures/**", "Cargo.toml", "/README.md"]
 publish = false
 description = "The REST:ACT command line and client core: HostClient, discovery, RFC 9457 problems, the safe route builder"
 

@@ -53,6 +53,13 @@ docker_ fail "FROM untagged"                     "debian"           "FROM debian
 docker_ fail "FROM --platform, tag only"         "alpine:3.20"      "FROM --platform=linux/amd64 alpine:3.20 AS x"
 docker_ fail "bad second stage after good first" "debian:bookworm-slim" "$(printf 'FROM rust:1.99.1-bookworm@%s AS builder\nFROM debian:bookworm-slim AS runtime' "$DG")"
 docker_ fail "digest not 64 hex"                 "postgres:16"      "FROM postgres:16@sha256:abc123"
+# The frontend line (`# syntax=docker/dockerfile:...`) is an external image pull: it needs the digest too.
+docker_ fail "syntax= frontend without a digest"        "docker/dockerfile:1.7" "$(printf '# syntax=docker/dockerfile:1.7\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG")"
+docker_ pass "syntax= frontend with a digest"           ""                 "$(printf '# syntax=docker/dockerfile:1.7@%s\nFROM rust:1.99.1-bookworm@%s AS builder' "$DG" "$DG")"
+docker_ pass "no syntax= line"                          ""                 "FROM rust:1.99.1-bookworm@$DG AS builder"
+# *.Dockerfile names (release/build.Dockerfile) are Dockerfiles too.
+mk; mkdir -p "$D/release"; printf 'FROM rust:1-trixie AS runners\n' > "$D/release/x.Dockerfile"; run "$D"; verdict fail "release/x.Dockerfile, floating FROM" "rust:1-trixie"
+mk; mkdir -p "$D/release"; printf 'FROM rust:1.99.1-trixie@%s AS runners\n' "$DG" > "$D/release/x.Dockerfile"; run "$D"; verdict pass "release/x.Dockerfile, pinned FROM" ""
 # compose
 compose_ pass "compose image tag+digest"         ""                 "image: postgres:16@$DG"
 compose_ pass "compose image quoted"             ""                 "image: \"postgres:16@$DG\""
@@ -114,6 +121,16 @@ mk; mkdir -p "$D/scripts/lib"; printf '#!/usr/bin/env bash\ndocker run --rm post
 verdict fail "scripts/lib/test-host.sh is scanned (test-* exemption is narrow)" "postgres:16"
 mk; mkdir -p "$D/scripts/ci"; printf '#!/usr/bin/env bash\ndocker run --rm postgres:16 true\n' > "$D/scripts/ci/test-image-pins.sh"; run "$D"
 verdict pass "scripts/ci/test-image-pins.sh (the self-test's own probes) is exempt" ""
+
+# BuildKit's own image is an external image: `buildx create --driver-opt image=REF` and setup-buildx's
+# `driver-opts: image=REF` must be tag+digest, or the builder floats on moby/buildkit:buildx-stable-1 (PR-3 review I3).
+script_ fail "buildx create --driver-opt image=, tag only"    "moby/buildkit:v0.34.1" 'docker buildx create --name b --driver docker-container --driver-opt image=moby/buildkit:v0.34.1'
+script_ fail "buildx create --driver-opt \"image=\", floating"  "moby/buildkit:buildx-stable-1" 'docker buildx create --name b --driver docker-container --driver-opt "image=moby/buildkit:buildx-stable-1"'
+script_ pass "buildx create --driver-opt image=, tag+digest"  ""                      "docker buildx create --name b --driver docker-container --driver-opt image=moby/buildkit:v0.34.1@$DG"
+script_ pass "buildx create with no image option"             ""                      'docker buildx create --name b --driver docker-container'
+script_ fail "a BUILDKIT_IMAGE assignment, tag only"           "moby/buildkit:v0.34.1" 'BUILDKIT_IMAGE=moby/buildkit:v0.34.1'
+wf_ fail "workflow setup-buildx driver-opts image=, floating" "moby/buildkit:buildx-stable-1" "$(printf 'jobs:\n  j:\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:buildx-stable-1')"
+wf_ pass "workflow setup-buildx driver-opts image=, pinned"   ""                      "$(printf 'jobs:\n  j:\n    steps:\n      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f\n        with:\n          driver-opts: image=moby/buildkit:v0.34.1@%s' "$DG")"
 
 # One name:tag, one digest across the tree.
 mk; printf 'services:\n  s:\n    image: postgres:16@%s\n' "$DG" > "$D/docker-compose.yml"; printf 'FROM postgres:16@%s AS x\n' "$DG2" > "$D/Dockerfile"; run "$D"

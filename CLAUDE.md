@@ -115,16 +115,16 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
-./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
+./scripts/seed-docs.sh          # over REST: PUT the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data + deploy docs:renderHTML
 make mcp-black-box              # the `restact mcp` bridge's fourteen milestone black-box suites (cli/scripts/mcp/m0..m11); needs the JS runner
 ```
 
 **Container:** the self-contained multi-stage `Dockerfile` builds the host + example verbs + both
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
-(`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds + publishes it to the private GHCR
-package `ghcr.io/stackumi/restactd` on `v*` release tags only (`linux/amd64`; `latest` tracks
-the latest release). `workflow_dispatch` runs a build-only validation without pushing.
+(`make docker-build-core` omits them). `.github/workflows/docker.yml` is a `workflow_dispatch`-only build and
+structure/boot check on ARC; it never pushes. `.github/workflows/release.yml` builds and publishes the
+release images to `ghcr.io/stackumi/restactd` on `v*` tags.
 
 Every host `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR links) is
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The bridge's
@@ -186,7 +186,8 @@ features and runs against any compliant server.
   public release, or earlier if Chris declares it). Until then a change to anything under `wit/`,
   comments included, is discouraged and needs Chris's approval; stop and escalate. A breaking change
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
-  SDK and its vendored copy, both runners, the examples, conformance, docs and cheat-sheets, plus a
+  SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
+  `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
   restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host

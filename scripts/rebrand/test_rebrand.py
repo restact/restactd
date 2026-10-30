@@ -116,17 +116,17 @@ class RebrandTest(unittest.TestCase):
         self.run_tool("--set", "prose", "--apply")
         self.assertIn("title.md:1:", self.run_tool("--set", "prose", "--report").stdout)
 
-    def test_stackumi_config_excludes_logs(self):
-        cfg = TOOL.parent / "stackumi.json"
+    def test_config_excludes_logs(self):
+        cfg = self.d / "exclude-logs.json"
+        cfg.write_text(json.dumps({"exclude": ["*.log"], "sets": {
+            "prose": {"rules": [{"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"}],
+                      "near_miss": "(?i)rest\\s*/\\s*act"}}}))
         (self.d / "bench.log").write_text("REST/ACT\n"); (self.d / "docs").mkdir(exist_ok=True)
         (self.d / "docs/x.log").write_text("REST/ACT\n")
         sh("git", "add", "bench.log", "docs/x.log", cwd=self.d)
         r = sh(sys.executable, str(TOOL), "--config", str(cfg), "--root", ".", "--set", "prose", "--apply", cwd=self.d)
         self.assertEqual(self.read("bench.log"), "REST/ACT\n"); self.assertEqual(self.read("docs/x.log"), "REST/ACT\n")
         self.assertIn("REST:ACT", self.read("README.md"))
-        r = sh(sys.executable, str(TOOL), "--config", str(cfg), "--root", ".", "--set", "urls", "--apply", cwd=self.d)
-        self.assertIn("stackumi/restactd", self.read("refs.md"))
-        self.assertIn("stackumi/restact-specs", self.read("refs.md"))
 
     def test_vendored_manifest_dests_excluded(self):
         manifest = (TOOL.parents[2] / "plugins/tools/vendored.manifest").read_text()
