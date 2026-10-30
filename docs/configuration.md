@@ -525,7 +525,8 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
 - **The built-in site is opt-in.** `RESTACT_BUILTIN_SITE` (unset by default, see above) also
   gates the `repo_doc` fallback, which serves `spec/`, `docs/`, `openapi/`, `examples/`,
   `conformance/` and `wit/` from the process's own working directory — a working-directory
-  disclosure surface that stays off unless the site is explicitly enabled.
+  disclosure surface that stays off unless the site is explicitly enabled. The Docker image
+  copies no `spec/`, so there `/spec/…` answers `404`.
 - **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends.
 - **Host and origin checks.** Every request's `Host` must be a loopback name or listed in
