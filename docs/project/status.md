@@ -20,7 +20,7 @@ The HTTP core follows the draft specification and is checked by the conformance 
 
 ## The specification
 
-REST:ACT is specified in `draft-byrd-restact-protocol-00`, written as an Internet-Draft and not yet submitted to the IETF, in the [Specification repository](https://github.com/stackumi/restact-specs) together with the registries (feature tokens, verb property names, capability interfaces, source languages). The draft is not an adopted standard and can change. restactd is the reference implementation, and the conformance suite is the executable form of the draft's requirements.
+REST:ACT is specified in `draft-byrd-restact-protocol-00`, written as an Internet-Draft and not yet submitted to the IETF, in the [Specification repository](https://github.com/stackumi/restact) together with the registries (feature tokens, verb property names, capability interfaces, source languages). The draft is not an adopted standard and can change. restactd is the reference implementation, and the conformance suite is the executable form of the draft's requirements.
 
 ## Releases and versioning
 

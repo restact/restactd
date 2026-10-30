@@ -35,7 +35,7 @@ In scope:
 - The restactd host (`host/`): the HTTP surface, authentication and authorization, the sandbox and capability confinement, resource metering, the stores and process isolation.
 - The trusted runner components for the JavaScript and Python tiers (`examples/js-runner/`, `examples/py-runner/`).
 - The `restact` client and its `restact mcp` bridge (`cli/`).
-- The confinement claims of the WIT contract (`wit/`) and the security claims in the REST:ACT specification ([restact-specs](https://github.com/stackumi/restact-specs)).
+- The confinement claims of the WIT contract (`wit/`) and the security claims in the REST:ACT specification ([stackumi/restact](https://github.com/stackumi/restact)).
 - The Rust SDK (`sdk/`) and the agent plugins (`plugins/`).
 
 Out of scope:

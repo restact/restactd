@@ -19,7 +19,7 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
 component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
-(the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
+(the pre-commit secret scan), cargo-deny, shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
@@ -266,6 +266,6 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 
 ## Where things live
 
-- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
+- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)
