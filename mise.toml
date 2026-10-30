@@ -31,7 +31,15 @@ gitleaks = "8.30.1"
 # shellcheck and cargo-deny: `make plugins-check` lints the shell scripts and `make deny` runs
 # cargo-deny. cargo-deny is pinned to the version CI's supply-chain job installs
 # (taiki-e/install-action, `tool: cargo-deny@...` in .github/workflows/ci.yml;
-# scripts/ci/test-bootstrap.sh fails if the two differ). shellcheck is pinned at 0.11.0 here and in
-# CI's plugins-static job (`tool: shellcheck@0.11.0`); the same script fails if those differ too.
+# scripts/ci/test-bootstrap.sh fails if the two differ). shellcheck is pinned at 0.11.0 here and at every
+# `tool: shellcheck@...` install in ci.yml (the static job, for actionlint, and plugins-static); the same
+# script fails if any of them differs.
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
+actionlint = "1.7.12"
+zizmor = "1.31.1"
+
+# Workflow lint (`make workflow-lint`, CI's static job): actionlint runs shellcheck over every `run:`
+# block, zizmor audits the workflows for security issues. CI installs zizmor with taiki-e/install-action
+# (`tool: zizmor@...`) and actionlint from its release tarball (ACTIONLINT_VERSION + sha256 in ci.yml);
+# scripts/ci/test-bootstrap.sh fails if either differs from the pin here.

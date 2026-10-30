@@ -48,6 +48,8 @@ SOURCES = {
     "pnpm": ("npm", "pnpm"),
     "gitleaks": ("github", "gitleaks/gitleaks"),
     "shellcheck": ("github", "koalaman/shellcheck"),
+    "actionlint": ("github", "rhysd/actionlint"),
+    "zizmor": ("github", "zizmorcore/zizmor"),
     "rust": ("github", "rust-lang/rust"),
 }
 EXACT = re.compile(r"^\d+\.\d+\.\d+$")

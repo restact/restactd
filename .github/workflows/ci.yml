@@ -22,8 +22,8 @@
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
 #                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
-#                              sdk-wit / bindings guards, the OpenAPI x-restact validator, the playground
-#                              JS tests, adr-check and the classify self-test. Builds no crate.
+#                              sdk-wit / bindings guards, the workflow lint (actionlint + zizmor), the OpenAPI x-restact
+#                              validator, the playground JS tests, adr-check and the classify self-test. Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
@@ -110,6 +110,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && 1 || 0 }}   # 0 (full history) for a PR (merge base) and a push (so the last-green base commit is present); `&& 0 ||` would always yield 1, since 0 is falsy
+          persist-credentials: false
       - id: c
         shell: bash
         env:
@@ -145,6 +146,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -158,6 +161,33 @@ jobs:
         run: python -m pip install --quiet -r scripts/ci/requirements.txt
       - name: every third-party action is pinned to a commit SHA
         run: make check-actions-pinned-test
+      # shellcheck is what actionlint calls over each run: block; pinned like mise.toml.
+      - name: Install shellcheck (pinned like mise.toml)
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: shellcheck@0.11.0
+      - name: Install zizmor (pinned like mise.toml)
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: zizmor@1.31.1
+      - name: Install actionlint (pinned, checksum-verified)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$tmp/$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$tarball"
+          echo "$ACTIONLINT_SHA256  $tmp/$tarball" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$tmp/$tarball" -C "$HOME/.local/bin" actionlint
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: workflows lint clean (actionlint + shellcheck, zizmor)
+        run: make workflow-lint
+      - name: every STATIC_GATES entry has a step in this job
+        run: make check-static-gates
       - name: every external container image is pinned by tag and digest
         run: make check-image-pins-test
       - name: pins-behind-cooldown report self-test (offline)
@@ -172,6 +202,8 @@ jobs:
         run: make check-verb-types
       - name: the retired protocol name has not reappeared
         run: make check-old-name
+      - name: the old-name guard rejects what it should (self-test)
+        run: make check-old-name-selftest
       - name: the host binary is named restactd
         run: make check-bin-name
       - name: the restact CLI's build info matches the host's (restact#486)
@@ -222,6 +254,10 @@ jobs:
         run: make check-env-namespaces check-env-namespaces-selftest
       - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
         run: make check-seeded-docs check-seeded-docs-selftest
+      - name: no internal pointers in the public tree (+ self-test)
+        run: make check-internal-refs check-internal-refs-selftest
+      - name: image scripts contract static check
+        run: make image-check-test
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
@@ -234,6 +270,8 @@ jobs:
     timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
       # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
       # before); there is no extra scheduled run; the weekly wipe (--weekly-wipe, here only) makes the
@@ -331,6 +369,8 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -565,6 +605,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install shellcheck (pinned like mise.toml)
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
@@ -582,6 +624,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -655,6 +699,8 @@ jobs:
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -751,6 +797,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # persistent PR workdir: see lint-test's attach step
       - name: persistent workdir (PR only)
         id: ws
@@ -793,6 +841,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # the gitleaks step scans the whole history, not just the tip
+          persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
