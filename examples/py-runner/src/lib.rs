@@ -1124,6 +1124,127 @@ mod tests {
         }
     }
 
+    /// restact#752: every positional `obj.*` and `caller.*` method reads its arguments as strictly
+    /// as `set_at_if` does. A missing argument, a non-string where a string is required, an extra
+    /// positional or an unknown keyword is a catchable `invalid-input` raised before any host
+    /// import. Today the lax reader turns each of these into `""` and calls the import (which
+    /// aborts natively), so this fails until the readers are strict.
+    #[test]
+    fn positional_object_and_identity_calls_are_strict_about_their_arguments() {
+        let cases: &[(&str, &str)] = &[
+            ("get_none_args", "obj.get()"),
+            ("get_none", "obj.get(None)"),
+            ("get_int", "obj.get(1)"),
+            ("get_list", "obj.get(['a'])"),
+            ("get_two", "obj.get('a', 'b')"),
+            ("get_unknown_kwarg", "obj.get(bogus='a')"),
+            ("get_at_none_args", "obj.get_at()"),
+            ("get_at_one", "obj.get_at('p')"),
+            ("get_at_path_int", "obj.get_at(1, 'k')"),
+            ("get_at_name_none", "obj.get_at('p', None)"),
+            ("get_at_three", "obj.get_at('p', 'k', 'x')"),
+            ("get_bytes_extra", "obj.get_bytes('x')"),
+            ("get_bytes_unknown_kwarg", "obj.get_bytes(bogus=1)"),
+            ("get_bytes_at_none_args", "obj.get_bytes_at()"),
+            ("get_bytes_at_none", "obj.get_bytes_at(None)"),
+            ("get_bytes_at_int", "obj.get_bytes_at(1)"),
+            ("get_bytes_at_two", "obj.get_bytes_at('p', 'x')"),
+            ("set_one", "obj.set('k')"),
+            ("set_none_args", "obj.set()"),
+            ("set_value_int", "obj.set('k', 5)"),
+            ("set_value_none", "obj.set('k', None)"),
+            ("set_name_none", "obj.set(None, 'v')"),
+            ("set_three", "obj.set('k', 'v', 'x')"),
+            ("set_unknown_kwarg", "obj.set('k', 'v', bogus=1)"),
+            ("set_at_two", "obj.set_at('p', 'n')"),
+            ("set_at_none_args", "obj.set_at()"),
+            ("set_at_value_int", "obj.set_at('p', 'n', 5)"),
+            ("set_at_path_none", "obj.set_at(None, 'n', 'v')"),
+            ("set_at_name_int", "obj.set_at('p', 1, 'v')"),
+            ("set_at_four", "obj.set_at('p', 'n', 'v', 'x')"),
+            ("shape_extra", "obj.shape('x')"),
+            ("shape_unknown_kwarg", "obj.shape(bogus=1)"),
+            ("shape_at_none_args", "obj.shape_at()"),
+            ("shape_at_none", "obj.shape_at(None)"),
+            ("shape_at_int", "obj.shape_at(1)"),
+            ("shape_at_two", "obj.shape_at('p', 'x')"),
+            ("path_extra", "obj.path(1)"),
+            ("path_unknown_kwarg", "obj.path(bogus=1)"),
+            ("claim_none_args", "caller.claim()"),
+            ("claim_none", "caller.claim(None)"),
+            ("claim_int", "caller.claim(1)"),
+            ("claim_two", "caller.claim('a', 'b')"),
+            ("claim_unknown_kwarg", "caller.claim('a', bogus=1)"),
+            ("subject_extra", "caller.subject(1)"),
+            ("is_anonymous_extra", "caller.is_anonymous(1)"),
+            ("roles_extra", "caller.roles(1)"),
+            ("scopes_extra", "caller.scopes(1)"),
+            ("groups_extra", "caller.groups(1)"),
+            ("invoker_extra", "caller.invoker(1)"),
+            ("actor_extra", "caller.actor(1)"),
+            ("actor_unknown_kwarg", "caller.actor(bogus=1)"),
+        ];
+        for (label, call) in cases {
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label}: {out}");
+            let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+        }
+    }
+
+    /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
+    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (a
+    /// native import call aborts, so a call that wrongly gets through crashes this test). The
+    /// query row, page and shape receivers need a live host to obtain; `py-parity-test.sh`
+    /// covers those.
+    #[test]
+    fn a_method_on_the_wrong_receiver_is_an_attribute_error() {
+        let cases: &[(&str, &str)] = &[
+            ("caller_get", "caller.get('a')"),
+            ("caller_get_at", "caller.get_at('p', 'k')"),
+            ("caller_set", "caller.set('k', 'v')"),
+            ("caller_set_at", "caller.set_at('p', 'n', 'v')"),
+            ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
+            ("caller_get_bytes", "caller.get_bytes()"),
+            ("caller_shape", "caller.shape()"),
+            ("caller_path", "caller.path()"),
+            ("caller_query", "caller.query()"),
+            ("caller_complete", "caller.complete({})"),
+            ("obj_subject", "obj.subject()"),
+            ("obj_is_anonymous", "obj.is_anonymous()"),
+            ("obj_roles", "obj.roles()"),
+            ("obj_scopes", "obj.scopes()"),
+            ("obj_groups", "obj.groups()"),
+            ("obj_claim", "obj.claim('a')"),
+            ("obj_invoker", "obj.invoker()"),
+            ("obj_actor", "obj.actor()"),
+            ("obj_complete", "obj.complete({})"),
+            ("llm_get", "llm.get('a')"),
+            ("llm_set", "llm.set('k', 'v')"),
+            ("llm_path", "llm.path()"),
+            ("llm_query", "llm.query()"),
+            ("llm_subject", "llm.subject()"),
+            ("llm_claim", "llm.claim('a')"),
+            ("llm_actor", "llm.actor()"),
+        ];
+        for (label, call) in cases {
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except AttributeError:\n        return 'attribute-error'\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "attribute-error", "{label}");
+            let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "script-error", "{label}: {e:?}");
+            assert!(e.message.contains("AttributeError"), "{label}: {e:?}");
+        }
+    }
+
     /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
     #[test]
     fn ambient_authority_names_and_imports_are_refused() {
