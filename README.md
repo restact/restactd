@@ -23,6 +23,26 @@ in the specification repository.
 
 ## Quick start
 
+### Download a release
+
+Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
+archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
+images at `ghcr.io/stackumi/restactd`. The host archive carries the JavaScript and Python runners.
+
+```sh
+VERSION=0.1.0                            # the release you want
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+tar -xzf restactd-v$VERSION-$TARGET.tar.gz
+./restactd-v$VERSION-$TARGET/bin/restactd    # serves http://127.0.0.1:8080
+```
+
+[Install](docs/start/install.md) covers the other archives, the `-full` flavour, macOS, the glibc floor
+and the images.
+
 ### Build from source
 
 restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with

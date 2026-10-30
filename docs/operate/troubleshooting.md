@@ -4,6 +4,22 @@ Find the symptom, read the cause, apply the fix. Errors from the HTTP API are `a
 
 ## Startup
 
+### The system glibc is too old
+
+```text
+./restactd: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.28' not found
+```
+
+The Linux release binaries need glibc 2.28 or later. Run them on a newer distribution, or use the [container image](docker.md#released-images), which brings its own libc. `ldd --version` prints the glibc version of the machine.
+
+### macOS refuses to open the binary
+
+The macOS binaries are unsigned and not notarized, so Gatekeeper reports that the developer cannot be verified or that the file is damaged. After unpacking the archive, clear the quarantine flag and run it again:
+
+```sh
+xattr -d com.apple.quarantine bin/*
+```
+
 ### Address already in use
 
 ```text
@@ -199,7 +215,7 @@ The host started without the scripting tier because the runner component was not
 ./scripts/build-py-runner.sh      # Python runner
 ```
 
-An installed binary (one whose directory has a sibling `share/restactd/`) looks only under `share/restactd/runners/` and never in its working directory. A binary run from a source checkout looks at `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` and `examples/py-runner/…/py_runner.wasm` relative to its working directory. `RESTACT_JS_RUNNER_WASM` and `RESTACT_PY_RUNNER_WASM` override the paths; the first boot line (`layout: installed (share …)` or `layout: checkout (cwd …)`) says which rule applied, and a `javascript:` or `python:` line says what happened to each tier. The Docker image includes both unless built with `make docker-build-core`.
+From a release archive, keep `share/restactd/runners/` next to `bin/` (see [Install](../start/install.md#unpack-and-run)); a `restactd` copied out on its own has no runners and starts without the scripting tiers. An installed binary (one whose directory has a sibling `share/restactd/`) looks only under `share/restactd/runners/` and never in its working directory. A binary run from a source checkout looks at `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` and `examples/py-runner/…/py_runner.wasm` relative to its working directory. `RESTACT_JS_RUNNER_WASM` and `RESTACT_PY_RUNNER_WASM` override the paths; the first boot line (`layout: installed (share …)` or `layout: checkout (cwd …)`) says which rule applied, and a `javascript:` or `python:` line says what happened to each tier. The Docker image includes both unless built with `make docker-build-core`.
 
 A tier can also be off because a runner was refused. If the log says a runner's sha256 does not match its pin, the file at the path is not the one the pin names. A release build pins the runners it shipped with, so a replaced file under `share/restactd/runners/` leaves the tier off: restore the shipped file, or set both `RESTACT_JS_RUNNER_WASM` (or `RESTACT_PY_RUNNER_WASM`) and the matching `RESTACT_JS_RUNNER_SHA` (or `RESTACT_PY_RUNNER_SHA`) to run a different runner. The warning reads:
 

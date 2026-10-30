@@ -6,17 +6,16 @@ The examples assume the host at `localhost:8080`. The default configuration has 
 
 ## 1. Start the host
 
-From the repository root:
+Start the `restactd` you installed ([Install](install.md)):
 
 ```sh
-cargo run -p restactd
+restactd
 ```
 
-In another terminal, build the client and check that the server answers:
+In another terminal, put the `restact` client on your `PATH` and check that the server answers. If you built from a checkout instead, run `cargo run -p restactd` from the repository root, and `cargo build -p restact` followed by `export PATH="$PWD/target/debug:$PATH"` for the client.
 
 ```sh
-cargo build -p restact
-export PATH="$PWD/target/debug:$PATH"
+restact --version
 curl localhost:8080/healthz
 ```
 
