@@ -750,6 +750,20 @@ check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name"
 # documented exceptions $policy (ADR-0031) and $owner, which since ADR-0111 may only
 # RESTATE the current owner (ownership is fixed; it can never be assigned).
 check_code 'data-plane PUT $reserved -> 400' 400 -gX PUT -H "$JA" -d '{"$created":"now"}' "$B/v1/things/1"
+# The `@` prefix is reserved the same way: refused 400 invalid-input, null included (a null member
+# would otherwise be a removal), the whole PUT refused, and nothing created or changed.
+check_code 'data-plane PUT @reserved -> 400'          400 -gX PUT -H "$JA" -d '{"@x":"v"}' "$B/v1/atres/new"
+check_body 'data-plane PUT @reserved is invalid-input' 'invalid-input' -gX PUT -H "$JA" -d '{"@x":"v"}' "$B/v1/atres/new"
+check_code 'data-plane PUT @reserved null -> 400'     400 -gX PUT -H "$JA" -d '{"@x":null}' "$B/v1/atres/new"
+check_code 'refused @ PUT created nothing -> 404'     404 -gX GET "$B/v1/atres/new"
+check_code 'create atres/1 (ordinary member)'         204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/atres/1"
+check_code 'ordinary + @ member refuses the whole PUT' 400 -gX PUT -H "$JA" -d '{"k":"changed","@x":"v"}' "$B/v1/atres/1"
+check_body 'refused mixed PUT changed nothing'        '"k":"v"' -gX GET "$B/v1/atres/1"
+check_code 'ordinary + @ null member -> 400'          400 -gX PUT -H "$JA" -d '{"k":null,"@x":null}' "$B/v1/atres/1"
+check_body 'refused null PUT removed nothing'         '"k":"v"' -gX GET "$B/v1/atres/1"
+check_code 'a non-leading @ stays an ordinary name'   204 -gX PUT -H "$JA" -d '{"a@b":"1"}' "$B/v1/atres/2"
+check_code 'declare @x on confl:a -> 400'             400 -gX PUT -H "$JA" -d '[{"name":"@x"}]' "$B/v1/confl:a/props"
+check_code 'declare $x on confl:a -> 400 (control)'   400 -gX PUT -H "$JA" -d '[{"name":"$x"}]' "$B/v1/confl:a/props"
 # Dedicated object, so a failure here can't lock anonymous out elsewhere.
 check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k":"v"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"

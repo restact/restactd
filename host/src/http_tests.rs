@@ -14071,6 +14071,32 @@ async fn secret_mount_put_dollar_member_alongside_value_is_refused() {
     assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
+/// An `@`-prefixed member is reserved like a `$` one: it may not accompany `value` on the same
+/// PUT (refused outright, nothing created), and a value-less mount PUT carrying one is refused as
+/// the ordinary object write it is. A declared `@x` once reached the mediated PUT and stored an
+/// `@`-named attribute.
+#[tokio::test]
+async fn secret_mount_put_at_member_is_refused_with_or_without_value() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, body) in [
+        ("value + @x", serde_json::json!({"value": "x", "@x": "y"})),
+        ("value + @x null", serde_json::json!({"value": "x", "@x": null})),
+        ("@x alone", serde_json::json!({"@x": "y"})),
+        ("@x null alone", serde_json::json!({"@x": null})),
+    ] {
+        let (status, text) = put_json_body(&st, &uri, &alice, body.to_string().as_bytes()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {text}");
+        assert!(text.contains("invalid-input"), "{label}: {text}");
+        // Nothing was created by the refused attempt.
+        assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "{label}: object exists");
+    }
+    // Control: the same mediated create without an `@` member succeeds.
+    let ok = serde_json::json!({"value": "x"}).to_string();
+    assert_eq!(put_json_as(&st, &uri, &alice, ok.as_bytes()).await, StatusCode::NO_CONTENT);
+}
+
 /// R1: a non-JSON (blob) PUT on a mount path is refused.
 #[tokio::test]
 async fn secret_mount_put_blob_is_refused() {

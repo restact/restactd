@@ -1211,6 +1211,28 @@ fn checks(r: &mut Runner, disc: &Resp) {
         )?;
         status(&r, 400)
     });
+    // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
+    // in either is refused `400 invalid-input` (a `null` member included, which would otherwise
+    // be a removal) and nothing is stored, not even the ordinary members beside it.
+    r.run("OPT/DATAPLANE-04", "§Object data", Optional("data-plane"), |c| {
+        for (i, body) in [
+            r#"{"a":"1","@x":"v"}"#,
+            r#"{"@x":null}"#,
+            r#"{"a":"1","$x":"v"}"#,
+            r#"{"$x":null}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = format!("/v1/conf-reserved/{i}");
+            let resp = c.send("PUT", &path, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+            status(&resp, 400).and_then(|_| contains(&resp.body, "invalid-input"))
+                .map_err(|e| format!("PUT {body}: {e}"))?;
+            let got = c.send("GET", &path, &[], None)?;
+            status(&got, 404).map_err(|e| format!("a refused PUT of {body} left an object: {e}"))?;
+        }
+        Ok(())
+    });
     // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
     // of the representation but a manager reads its effective value through the
     // metadata channel `GET /v1/<obj>?meta=policy`. The caller owns the object it

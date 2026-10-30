@@ -188,6 +188,9 @@ mod put_null_tests;
 // ADR-0127 phase B: object.remove / object.remove-at at the verb tier.
 #[cfg(test)]
 mod object_remove_tests;
+// `@`-prefixed property names are reserved everywhere, as `$` names are.
+#[cfg(test)]
+mod reserved_at_tests;
 #[cfg(test)]
 mod transport_guard_tests;
 #[cfg(test)]
