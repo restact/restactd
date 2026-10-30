@@ -61,10 +61,11 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 1. Run the bump script on a branch and review `git diff`.
 2. Run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
 3. Merge it when CI is green.
-4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images. After the first push, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
+4. Before the first release, set the repository variable `PUBLISH_APPROVED` to `true`; without it `publish` creates the release but pushes no images.
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
-7. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
+7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.
 

@@ -17,7 +17,7 @@ The Linux release binaries need glibc 2.28 or later. Run them on a newer distrib
 The macOS binaries are unsigned and not notarized, so Gatekeeper reports that the developer cannot be verified or that the file is damaged. If the archive came through a browser, clear the quarantine flag on the unpacked directory and run it again:
 
 ```sh
-xattr -dr com.apple.quarantine restactd-v$VERSION-$TARGET
+xattr -dr com.apple.quarantine restactd-v0.1.0-aarch64-apple-darwin   # the directory you unpacked
 ```
 
 ### Address already in use
