@@ -29,10 +29,6 @@ All notable changes to this project are recorded here. The format follows
 - The `restact mcp` switches `RESTACT_MCP_ALLOW_DEPLOY`, `_DATA_WRITES`, `_VERB_ADMIN` and `_REGISTRATIONS` accept `1/true/on/yes` and `0/false/off/no`; any other value exits 2 naming the variable (#650).
 - `make check-env-namespaces` fails when the host and the `restact` crate read the same `RESTACT_*` name, or when the host reads a `RESTACT_MCP_*` name other than `RESTACT_MCP` (#589).
 
-### Fixed
-
-- A verb's `set`, `set-at` and `set-at-if` now refuse a property name starting with `@` with `forbidden`, as they do for `$`, and a data-plane `PUT` or `PATCH` with an `@`-prefixed member answers `400`. A stored `@` name reads as absent and is refused as an `order_by` column.
-
 ### Changed
 
 - **Breaking:** the runtime image is `gcr.io/distroless/cc-debian13:nonroot` (Debian 13, no shell, no package manager) and runs as uid and gid 65532 in place of uid 10001; the builder is `rust:1.99.1-trixie`. An existing `/data` owned by uid 10001, whether a named volume first filled by the old image (such as `make docker-run`'s `restact-data`) or a bind mount, now fails to start with an unwritable-data-directory error. Move its ownership once: `chown -R 65532:65532 <dir>` for a bind mount, or `docker run --rm -v <vol>:/data busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e chown -R 65532:65532 /data` for a named volume. A fresh, empty volume needs nothing, because Docker copies the image's ownership only into an empty volume. `docker exec <container> sh` no longer works; use `restactd` subcommands through `docker exec`, a `--pid`/`--network` sidecar container, or the local-only `make docker-build-debug` image, which replaces `make docker-shell`. The compile cache moves to `/home/nonroot/.cache/restactd`.
@@ -68,3 +64,7 @@ All notable changes to this project are recorded here. The format follows
 - `PUT` with `If-None-Match: *` is a create-only write on objects (JSON, binary and the secrets mount), atomic under the object lock: an existing object returns `412` (#182). `If-Match` and `If-None-Match` on the data plane share one parser (`400` when malformed, repeated lines combined), apply to `GET`, `PUT` and `DELETE`, and are evaluated after the authority check, so a caller who may not write or delete gets `403`, never `412` or `400`. A `GET` or `DELETE` precondition on an absent object is the plain `404`, the secrets mount refuses an unsupported or malformed precondition on `PUT` and `DELETE` only after the authority check and leaves the secret in place, a coupled-mode `DELETE` checks bound-verb authority before the precondition, and `If-Match: *` means a current representation exists, so a write-only caller can use it. Every `405` carries an `Allow` header matching `OPTIONS` for the path, and a method on an undeployed verb is `404` (#245).
 - PostgreSQL subscription delivery is claimed through one cursor per subscription. A subscription is delivered or skipped at most once per event, in order, across the cluster; an event published before the subscription was registered is never delivered; and a node attempts only events published after it connected, so a restart delivers nothing published before it. Migration `0011_subscription_cursors.sql` replaces the per-event claim markers, and nothing needs pruning.
 - The PostgreSQL subscription-claim state is one row per subscription, so it no longer grows with the event rate.
+
+### Fixed
+
+- A verb's `set`, `set-at` and `set-at-if` refuse a property name starting with `@` with `forbidden`, as they already did for `$` (#748).

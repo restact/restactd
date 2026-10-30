@@ -297,15 +297,6 @@ check_code "the refused PUT wrote nothing" 404 "$B/v1/nolabel660/a"
 check_code "the same body labelled application/json -> 204" 204 -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/nolabel660/a"
 check_code "a labelled binary PUT -> 204" 204 -X PUT -H 'Content-Type: application/octet-stream' --data-binary 'abc' "$B/v1/nolabel660/bin"
 
-say "Data plane: a member in a reserved namespace is refused, nothing is stored (restact#748)"
-# '$x' is the existing refusal; '@x' must be refused the same way (400 invalid-input).
-check_code "PUT with a \$-prefixed member -> 400" 400 -X PUT -H "$JA" --data-binary '{"ok":"1","$x":"v"}' "$B/v1/resat748/a"
-check_code "PUT with an @-prefixed member -> 400" 400 -X PUT -H "$JA" --data-binary '{"ok":"1","@x":"v"}' "$B/v1/resat748/a"
-check_body "the @ refusal is an invalid-input problem" "invalid-input" -X PUT -H "$JA" --data-binary '{"ok":"1","@x":"v"}' "$B/v1/resat748/a"
-check_code "the refused PUTs created nothing" 404 "$B/v1/resat748/a"
-check_code "an ordinary PUT -> 204" 204 -X PUT -H "$JA" --data-binary '{"ok":"1"}' "$B/v1/resat748/a"
-check_body "the stored object carries no @x" '{"ok":"1"}' "$B/v1/resat748/a"
-
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"

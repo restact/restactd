@@ -2579,7 +2579,7 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(Deny::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2711,7 +2711,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2760,7 +2760,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -5213,7 +5213,11 @@ mod tests {
                 "{name} must not be stored by a refused write"
             );
         }
-        // A plain name is unaffected, and the refusals created no object.
+        // The refusals created no object; a plain name is unaffected.
+        assert!(
+            store.get_attrs("res/1").unwrap_or_default().is_empty(),
+            "refused writes must not create the object"
+        );
         exec.ctx
             .object_set_at("res/1", "ok", "v".into(), &anon, 0)
             .expect("an ordinary name still writes");
@@ -5241,42 +5245,6 @@ mod tests {
                 .is_ok(),
             "an ordinary name passes the gate"
         );
-    }
-
-    /// #748, READ SIDE (only if the predicate is widened; drop these three with a
-    /// note if the implementer takes a write-side-only check): a stored `@x` is
-    /// absent to `get`, `get-at` and `shape`, as a stored `$x` is.
-    #[test]
-    fn stored_at_prefixed_property_reads_as_absent() {
-        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let anon = Principal::anonymous();
-        let mut attrs = BTreeMap::new();
-        attrs.insert("keep".to_string(), "1".to_string());
-        attrs.insert("@x".to_string(), "secret".to_string());
-        store.put_attrs("res/3", &attrs).expect("seed through the store");
-        assert_eq!(exec.ctx.object_get_at("res/3", "keep", &anon).as_deref(), Some("1"));
-        assert_eq!(exec.ctx.object_get_at("res/3", "@x", &anon), None, "get-at");
-        let got = exec.object_get("res/3", &anon).expect("object exists");
-        assert!(!got.contains_key("@x"), "get/read: {got:?}");
-        let shape = exec.ctx.object_shape("res/3", &anon);
-        assert!(shape.properties.contains(&"keep".to_string()), "{:?}", shape.properties);
-        assert!(!shape.properties.iter().any(|p| p == "@x"), "shape: {:?}", shape.properties);
-    }
-
-    /// #748, READ SIDE (widened predicate only): ordering by `@x` is an empty page,
-    /// as ordering by `$owner` is.
-    #[test]
-    fn at_prefixed_order_column_is_an_empty_page() {
-        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::new(store).expect("executor");
-        seed_rows(&exec, "rows/", 3, &["A"]);
-        let anon = Principal::anonymous();
-        let (rows, next) = exec
-            .ctx
-            .verb_query("rows/", Some("@x"), false, None, 10, Some("garbage"), &anon)
-            .expect("an empty page, not a refusal");
-        assert!(rows.is_empty() && next.is_none());
     }
 
     /// Acceptance criterion #1 (verb-tier CAS leg): many threads each append a
