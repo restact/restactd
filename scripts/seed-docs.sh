@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Seed the project's docs into a RUNNING host entirely over the REST:ACT API
 # (the dogfooding path; the host can also do this at startup via bootstrap_docs).
-# For each docs/*.md it PUTs the markdown as object data at /v1/docs/<name>, then
+# For each page in the list below it PUTs the markdown as object data at /v1/docs/<name>, then
 # uploads the markdown renderer on docs:renderHTML. Afterwards:
 #   GET /v1/docs/architecture            -> {"document": "...", "title": "..."}
 #   GET /v1/docs/architecture:renderHTML -> text/html (rendered by the verb)
@@ -26,8 +26,11 @@ curl -fsS -X POST --data-binary @"$RH" \
   "$B/v1/modules?verb=docs:renderHTML&kind=function&produces=text/html&exec=public" >/dev/null
 echo "    deployed"
 
-for f in docs/*.md; do
-  name="$(basename "$f" .md)"
+# The pages seeded: the same list as SEEDED_DOCS in host/src/bootstrap.rs, which is the
+# source of truth (a test fails when they differ). Other docs/*.md files are never seeded.
+for name in README architecture authoring-verbs building-applications cli configuration development http-api; do
+  f="docs/$name.md"
+  [ -f "$f" ] || continue
   # JSON-encode the markdown + a title (first H1, else the file stem) and PUT it.
   python3 - "$f" "$name" "$B" <<'PY'
 import json, sys, urllib.request
