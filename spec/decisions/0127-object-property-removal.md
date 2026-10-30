@@ -457,9 +457,9 @@ Each task starts with test-engineer's failing tests and ends with code-reviewer.
    and operators rebuild both runners with the host. A verb deployed before the runner gained the
    method never calls it, because changing its source is a redeploy, which picks up the current
    runner.
-4. **Change events name no property.** A subscriber that cares which property went must re-read and
+3. **Change events name no property.** A subscriber that cares which property went must re-read and
    compare, as it already must for a set.
-5. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
+4. **No `remove-at-if`.** A lease or claim that wants to clear a key conditionally must keep using a
    sentinel value through `set-at-if`, which leaves a dead value stored.
 
 ## References
