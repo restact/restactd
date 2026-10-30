@@ -19,7 +19,7 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 This installs (idempotently, without sudo): the Rust toolchain and wasm target, the WebAssembly
 component tooling (`wasm-tools`, `wac`, `wkg`, and `cargo-component` at the version CI uses), and the
 git hooks. The tools `make ci` and your first `git commit` need are pinned in `mise.toml`: gitleaks
-(the pre-commit secret scan), cargo-deny, shellcheck and node. When [mise](https://mise.jdx.dev) is
+(the pre-commit secret scan), cargo-deny, shellcheck, node, actionlint and zizmor. When [mise](https://mise.jdx.dev) is
 installed the script runs `mise install` for them; without mise it lists what is missing and where to
 get it. A tool counts as present only when it is on `PATH`, because `make` runs it from there: if mise
 installed it but your shell cannot see it, the script says so and exits non-zero. Add
@@ -186,6 +186,7 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
+- Release archives are built by the release workflow. `make release-local VERSION=0.1.0-dev` (a `*-dev` label, or exactly the workspace version) builds the same tarballs into `dist/`, smoke-tests them and runs the verify checks, and `make release-images VERSION=0.1.0-dev` builds the two images from them without pushing. The maintainer steps for cutting a release are in [Releasing](project/releasing.md).
 - The `Dockerfile` build above is for development, and it targets `linux/amd64`.
   [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
   Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
@@ -265,6 +266,6 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 
 ## Where things live
 
-- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
+- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

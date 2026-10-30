@@ -76,8 +76,8 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
 }
 
 /// Serve a curated repository document so the static site's in-repo links
-/// resolve same-origin (the OpenAPI extension, the ADRs, the examples
-/// and conformance sources). Read-only and confined to a
+/// resolve same-origin (the OpenAPI extension, the examples, the
+/// conformance sources and the WIT). Read-only and confined to a
 /// safelist of top-level directories, with a canonicalized containment check —
 /// a request can never escape the repo root via `..` or a symlink.
 ///
@@ -154,7 +154,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 /// A minimal dark-themed listing for a safelisted repository directory (the site
-/// links to a few directory roots, e.g. /openapi/ and /spec/decisions/).
+/// links to a few directory roots, e.g. /openapi/ and /conformance/).
 fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
     let esc = |s: &str| {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")

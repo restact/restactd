@@ -4,7 +4,7 @@ The `x-restact-*` OpenAPI 3.1 extension for describing REST:ACT ACT verbs. It le
 OpenAPI document carry the machine-readable verb declarations REST:ACT needs — kind
 (function/action), binding, capability + resource envelope, declared call graph, consistency
 requirement, and async support — aligned field-for-field with the `rest-act:plugin@0.1.0`
-WIT contract and with [`draft-byrd-restact-protocol-00`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md).
+WIT contract and with [`draft-byrd-restact-protocol-00`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md).
 
 ## Artifacts
 
@@ -53,4 +53,4 @@ teeth-tests run during development):
   be functions — draft §Active Properties); a **lifecycle-hook** name begins with `on`.
 
 Names in `capabilities.interfaces`, `properties`, and `sourceMediaType` draw on the IANA-style
-registries in [`registries/`](https://github.com/stackumi/restact-specs/tree/main/registries/).
+registries in [`registries/`](https://github.com/stackumi/restact/tree/main/registries/).

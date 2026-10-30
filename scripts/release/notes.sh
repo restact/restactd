@@ -127,6 +127,6 @@ TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin
     fi
   fi
   printf '## macOS\n\n'
-  printf 'The macOS binaries are unsigned and not notarized. After unpacking, clear the quarantine flag:\n\n'
-  printf '```sh\nxattr -d com.apple.quarantine bin/*\n```\n'
+  printf 'The macOS binaries are unsigned and not notarized. If you downloaded the archives with a browser, clear the quarantine flag on the unpacked directories, or Gatekeeper refuses to open the binaries:\n\n'
+  printf '```sh\nxattr -dr com.apple.quarantine restact*-v%s-aarch64-apple-darwin\n```\n' "$VERSION"
 } 

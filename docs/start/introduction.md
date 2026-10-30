@@ -55,9 +55,9 @@ All three run under the same limits and reach the same capabilities. [Language t
 
 ## Project status
 
-restactd has no tagged release yet, and the HTTP surface may change before 1.0. The WebAssembly interface `rest-act:plugin@0.1.0` only grows, so verbs you compile today keep linking.
+restactd is pre-1.0, and its HTTP surface may still change. The WebAssembly interface `rest-act:plugin@0.1.0` only grows, so verbs you compile today keep linking.
 
-The protocol itself is a draft, kept in the [restact-specs](https://github.com/stackumi/restact-specs) repository along with the conceptual model and the registries. restactd is one implementation of it. The draft is written as an Internet-Draft and not yet submitted to the IETF.
+The protocol itself is a draft, kept in the [stackumi/restact](https://github.com/stackumi/restact) repository along with the conceptual model and the registries. restactd is one implementation of it. The draft is written as an Internet-Draft and not yet submitted to the IETF.
 
 ## Next
 

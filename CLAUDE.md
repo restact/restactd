@@ -1,9 +1,9 @@
 # CLAUDE.md
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
-[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the conceptual model.
+[`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) for the conceptual model.
 The specification (draft, concepts, presentation verbs, registries) is the separate repo
-stackumi/restact-specs. Its checkout sits beside the main checkout, so from any worktree it is
+stackumi/restact (named restact-specs until 2026-10-29; the checkout keeps that name). Its checkout sits beside the main checkout, so from any worktree it is
 `$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
 agent files write it as `restact-specs/<file>`.
 
@@ -189,7 +189,7 @@ features and runs against any compliant server.
   (any edit to an existing declaration) lands as one coordinated change set across the host bindings,
   SDK and its vendored copy, `host/wit` (the packaged copy, kept identical to `wit/` by
   `make check-host-wit`), both runners, the examples, conformance, docs and cheat-sheets, plus a
-  restact-specs PR; main never holds a half-migrated state. Additions stay additive (a new function,
+  stackumi/restact PR; main never holds a half-migrated state. Additions stay additive (a new function,
   interface or world behind its own feature token; e.g. `wit/object.wit`, ADR-0023). After adoption a
   breaking change needs a new package version and `wit/world.wit` is not edited at all. The host
   binds the superset world.
@@ -261,7 +261,7 @@ features and runs against any compliant server.
   Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
   assistant) on behalf of Chris Byrd".
 - **Standard changes escalate.** A change to the draft or a registry (a PR to
-  stackumi/restact-specs), to `wit/`, or to the x-restact schema needs Chris's approval, and so
+  stackumi/restact), to `wit/`, or to the x-restact schema needs Chris's approval, and so
   does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when Chris asks for a board review.
 - **Docs move with the code.** A change that alters behaviour, a configuration surface, or an architectural seam

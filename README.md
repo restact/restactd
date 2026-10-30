@@ -2,12 +2,12 @@
 
 # restactd
 
-restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact-specs), a
+restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact), a
 protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at
 a URL, so an API's clients can add behavior next to the server's data without a server release. It
 is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
-[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact-specs) · [Agent plugins](plugins/README.md)
+[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact) · [Agent plugins](plugins/README.md)
 
 ```http
 GET  /v1/greeter:hello?input=Ada    # a function: called with GET, cannot change state
@@ -15,13 +15,33 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. The
+restactd is pre-1.0 and the HTTP surface may change. The
 `rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first public release, or earlier if the maintainer declares it. The motivation
-is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
-[Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
+is in [The problem](https://github.com/stackumi/restact#the-problem) and
+[Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
 in the specification repository.
 
 ## Quick start
+
+### Download a release
+
+Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
+archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
+images at `ghcr.io/stackumi/restactd`. The host archive carries the JavaScript and Python runners.
+
+```sh
+VERSION=0.1.0                            # the release you want
+TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
+curl -fLO $base/checksums.txt
+sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
+tar -xzf restactd-v$VERSION-$TARGET.tar.gz
+./restactd-v$VERSION-$TARGET/bin/restactd    # serves http://127.0.0.1:8080
+```
+
+[Install](docs/start/install.md) covers the other archives, the `-full` flavour, macOS, the glibc floor
+and the images.
 
 ### Build from source
 
@@ -60,7 +80,7 @@ browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
 
-*No image is published yet; build one from a checkout.*
+Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). To build one from a checkout:
 
 ```sh
 git clone https://github.com/stackumi/restactd
@@ -171,7 +191,7 @@ See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 ## How it works
 
 Verbs, objects, capabilities and the shared budget are explained in
-[How it works](https://github.com/stackumi/restact-specs#how-it-works) in the specification README.
+[How it works](https://github.com/stackumi/restact#how-it-works) in the specification README.
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
@@ -279,7 +299,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
 | [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
-| [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
+| [Specification](https://github.com/stackumi/restact) | the draft, concepts and registries |
 
 ## Contributing
 
