@@ -892,6 +892,14 @@ filled: delete and recreate the slot as the anchor owner"
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidInput {
+                    // `Remote` carries an explicit status; `Refused` would map `invalid-input` to 422.
+                    return InvokeError::Remote {
+                        status: 400,
+                        code: "invalid-input".into(),
+                        detail: "the secrets backend refuses this slot path".into(),
+                    };
+                }
                 InvokeError::Unavailable(format!(
                     "secrets backend unreachable for '{object_path}': {e}"
                 ))

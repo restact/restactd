@@ -230,7 +230,11 @@ R6. **Lifecycle events fire as for any data-plane mutation** (draft §Publishing
     `onCreate` on first PUT, `onChange` on rotation, `onDelete` on removal — zero new event
     machinery, and a watcher observes *rotation* (version bump) with no path to the value.
 R7. **Backend key derivation is mechanical and not user-visible**: the reference object's full
-    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`).
+    concrete path (for OpenBao, the KV v2 key under the mount named in `RESTACT_SECRETS_URL`,
+    encoded segment by segment so OpenBao's single decode yields exactly that path). A mount
+    slot's path must satisfy the connector reference rule (printable ASCII with no space or any
+    of `:?#%\`, and no empty, `.` or `..` segment), or a `PUT` to it is refused `400` before
+    anything is stored.
 
 What this buys over a bespoke route family: ACL-filtered listing with no existence oracle,
 policy evaluation, governed creation, lifecycle events, Problem Details, and `OPTIONS`
