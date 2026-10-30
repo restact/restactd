@@ -136,7 +136,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
         (<code class="inline">get</code>/<code class="inline">set</code>) and reads up the parent chain
         or other ACL-permitted paths (<code class="inline">get-at</code>), all scope- and ACL-aware
         and evaluated against the runs-as-caller principal, gated and attenuated exactly like
-        composition. The <code class="inline">identity</code> capability (ADR-0027) is
+        composition. The <code class="inline">identity</code> capability is
         <strong>ambient</strong>, not gated: a verb may read its caller
         (<code class="inline">subject</code>/<code class="inline">roles</code>/<code class="inline">scopes</code>/<code class="inline">claim</code>)
         with no grant, because it conveys no authority the caller doesn't already hold.</p>
@@ -147,8 +147,7 @@ let base = object.get-at("themes/dark", "css"); <span class="c"># read another o
       <p class="section-lede">The same data is also the object's <strong>representation</strong>:
         <code class="inline">GET /v1/docs/architecture</code> returns it as JSON, and a
         <code class="inline">:renderHTML</code> verb turns it into a page, which is how
-        <a href="docs.html">these docs</a> are served. See
-        <a href="../spec/decisions/0023-object-data-capability.md">ADR-0023</a>.</p>
+        <a href="docs.html">these docs</a> are served.</p>
     </div>
   </section>
 
@@ -212,7 +211,6 @@ def invoke(input):
       <a href="../wit/">WIT contract</a> ·
       <a href="why.html">why</a> ·
       <a href="demos.html">demos</a>
-      <!-- TODO(#471): licence line once the licence is decided -->
     </div>
   </footer>
 </body>

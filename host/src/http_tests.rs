@@ -8922,7 +8922,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
     assert_eq!(s, StatusCode::OK);
     let _ = demo; // keep artifact gate above
 
-    // bootstrap_docs seeds docs/*.md as object data and deploys docs:renderHTML.
+    // bootstrap_docs seeds the SEEDED_DOCS pages as object data and deploys docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
     let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
     let docs = artifact("scripts/fixtures/docs");
@@ -8934,14 +8934,14 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             Some(pdf.to_str().unwrap()),
         );
         // A seeded doc is readable as the noun and renderable through the verb.
-        let (s, b) = get(&st, "/v1/docs/render-sample").await;
+        let (s, b) = get(&st, "/v1/docs/README").await;
         assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
         assert!(b.contains("document"), "{b}");
         let (s, h, body) = send(
             &st,
             Request::builder()
                 .method("GET")
-                .uri("/v1/docs/render-sample:renderHTML")
+                .uri("/v1/docs/README:renderHTML")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -26320,4 +26320,318 @@ async fn tab_in_content_type_put_is_422_and_stores_nothing() {
             assert_eq!(get_as(&st, &uri, &tok).await.0, StatusCode::NOT_FOUND, "[{n}] {ct:?}: nothing stored");
         }
     }
+}
+
+/// No guest ever holds a secrets-mount slot's value (ADR-0087 D4/R1): an uploaded accessor deployed
+/// at the slot pattern, or at an ancestor of it, must never receive a `{"value":..}` write aimed at a
+/// slot. Either the deploy is refused, or the write is served by the mediated path (or refused) and
+/// the accessor does not run. The accessor here is the echo example, so an accessor that ran would
+/// return the caller's body verbatim.
+#[tokio::test]
+async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    // (deployed route, HTTP method that resolves to it)
+    let cases = [
+        ("ws/{ws}/secrets/{name}:update", "PUT"),
+        ("ws/{ws}/secrets/{name}:update", "PATCH"),
+        ("ws/{ws}/secrets/{name}:set", "PATCH"),
+        ("ws/{ws}/secrets/{name}:create", "POST"),
+        ("ws/{ws}/secrets:update", "PUT"),
+        ("ws/{ws}:update", "PUT"),
+        ("ws/{ws}:update", "PATCH"),
+        ("ws/{ws}:set", "PATCH"),
+        ("ws/{ws}:create", "POST"),
+        ("{id}:update", "PUT"),
+    ];
+    let body = serde_json::json!({"value": SENTINEL}).to_string();
+    let mut fails: Vec<String> = Vec::new();
+    for (route, method) in cases {
+        let (st, backend) = secrets_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
+        if ds != StatusCode::CREATED {
+            // Refusing the deploy is an acceptable defence; it must be a client refusal, not a crash.
+            if !ds.is_client_error() {
+                fails.push(format!("[{route} {method}] deploy status {ds}: {dbody}"));
+            }
+            continue;
+        }
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("/v1/{MOUNT_PATH}"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone().into_bytes()))
+            .unwrap();
+        let (s, _h, resp) = send(&st, req).await;
+        let out = String::from_utf8_lossy(&resp);
+        if out.contains(SENTINEL) || out.contains("\"restact_verb\":\":") {
+            fails.push(format!("[{route} {method}] the accessor ran or echoed the slot value ({s}): {out}"));
+        }
+        let want = if method == "PUT" { StatusCode::NO_CONTENT } else { StatusCode::METHOD_NOT_ALLOWED };
+        if s != want {
+            fails.push(format!("[{route} {method}] answered {s}, wanted {want}: {out}"));
+        }
+        let held = backend.versions.lock().unwrap().contains_key(MOUNT_PATH);
+        if held != (method == "PUT") {
+            fails.push(format!("[{route} {method}] backend holds the slot: {held}"));
+        }
+    }
+    assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
+}
+
+/// With `:set`/`:create` accessors deployed on and above the slot, OPTIONS on the slot omits PATCH
+/// and POST, and a PATCH's 405 `Allow` omits PATCH.
+#[tokio::test]
+async fn secret_mount_options_and_allow_ignore_accessors() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for route in ["ws/{ws}:set", "ws/{ws}:create", "ws/{ws}/secrets/{name}:update"] {
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
+        assert_eq!(ds, StatusCode::CREATED, "{route}: {dbody}");
+    }
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(s.is_success(), "OPTIONS {s}");
+    assert!(!allow.contains("PATCH") && !allow.contains("POST"), "OPTIONS Allow: {allow}");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/v1/{MOUNT_PATH}"))
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(b"{}".to_vec()))
+        .unwrap();
+    let (s, h, _) = send(&st, req).await;
+    let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!allow.contains("PATCH") && !allow.contains("POST"), "405 Allow: {allow}");
+    // A non-mount path under the same ancestors still advertises the accessor methods.
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri("/v1/ws/w1/notes")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (_, h, _) = send(&st, req).await;
+    let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(allow.contains("PATCH") && allow.contains("POST"), "control Allow: {allow}");
+}
+
+/// A GET on a slot is served by the data plane even when an ancestor `:get` accessor is deployed.
+#[tokio::test]
+async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    for route in ["ws/{ws}:get", "ws/{ws}/secrets/{name}:get"] {
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=function&wall_ms=30000"), &alice, &demo).await;
+        assert!(ds == StatusCode::CREATED || ds.is_client_error(), "{route}: {ds} {dbody}");
+    }
+    let (s, out) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
+}
+
+/// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
+/// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
+#[tokio::test]
+async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
+    if !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let src = r#"function invoke(i){
+        var me = obj.path();
+        return JSON.stringify({
+            get: obj.get("value") || null,
+            getAt: obj.getAt(me, "value") || null,
+            shape: obj.shape(),
+            shapeAt: obj.shapeAt(me),
+            rows: obj.query({prefix: "ws/w1/secrets/", orderBy: "value", limit: 10}),
+            ctl: obj.get("version") || null
+        });
+    }"#;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws/{ws}/secrets/{name}:probe&kind=action&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, out) = post_as(&st, &format!("/v1/{MOUNT_PATH}:probe"), &alice, b"{}").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains("LEGACY-PLAINTEXT"), "a verb read returned the stored value: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
+    assert!(v.get("get").is_some_and(serde_json::Value::is_null), "bound get: {out}");
+    assert!(v.get("getAt").is_some_and(serde_json::Value::is_null), "get-at: {out}");
+    assert!(!out.contains("\"value\""), "a read surface names the value member: {out}");
+    assert_eq!(v.get("ctl").and_then(|x| x.as_str()), Some("1"), "control: version still readable: {out}");
+}
+
+/// A plaintext `value` member stored before the mount existed is never returned by a read path,
+/// and the next mediated write drops it from storage.
+#[tokio::test]
+async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dropped_on_put() {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    // Plant the pre-mount state directly in the store.
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let (s, out) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!out.contains("LEGACY-PLAINTEXT"), "data-plane GET leaked a stored value member: {out}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"second"}"#).await, StatusCode::NO_CONTENT);
+    assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("value"), "the put dropped the stored member");
+}
+
+/// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
+/// or at an ancestor: the backend purge happens and the accessor does not run.
+#[tokio::test]
+async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let mut fails: Vec<String> = Vec::new();
+    for route in ["ws/{ws}/secrets/{name}:delete", "ws/{ws}/secrets:delete", "ws/{ws}:delete"] {
+        let (st, backend) = secrets_state();
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let put = put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"sk_live_x"}"#).await;
+        if put != StatusCode::NO_CONTENT {
+            fails.push(format!("[{route}] slot create answered {put}"));
+            continue;
+        }
+        let (ds, dbody) = upload_as(&st, &format!("verb={route}&kind=action&wall_ms=30000"), &alice, &demo).await;
+        if ds != StatusCode::CREATED {
+            if !ds.is_client_error() {
+                fails.push(format!("[{route}] deploy status {ds}: {dbody}"));
+            }
+            continue;
+        }
+        let s = delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await;
+        if s != StatusCode::NO_CONTENT {
+            fails.push(format!("[{route} DELETE] answered {s}, not the mediated 204"));
+        }
+        if backend.versions.lock().unwrap().contains_key(MOUNT_PATH) {
+            fails.push(format!("[{route} DELETE] the backend purge never ran"));
+        }
+    }
+    assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
+}
+
+/// Control: an ancestor accessor of the mount still serves a non-mount object under it.
+#[tokio::test]
+async fn ancestor_accessor_still_serves_a_non_mount_object() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (ds, dbody) = upload_as(&st, "verb=ws/{ws}:update&kind=action&wall_ms=30000", &alice, &demo).await;
+    assert_eq!(ds, StatusCode::CREATED, "{dbody}");
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/v1/ws/w1/notes")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"hello":"ACCESSOR-RAN-MARKER"}"#.to_vec()))
+        .unwrap();
+    let (s, _h, resp) = send(&st, req).await;
+    let out = String::from_utf8_lossy(&resp);
+    // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
+    assert!(out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""), "the accessor served the non-mount object: {s} {out}");
+}
+
+/// A pre-mount `value` at a mount path is not inherited by a descendant that declares `value`
+/// `inherit`, and `orderBy:"value"` never ranks the slot by it.
+#[tokio::test]
+async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
+    if !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws/{ws}/secrets/{name}/{c}:rd&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "rd=" + String(obj.get("value")) + "|at=" + String(obj.getAt(obj.path(), "value")); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/{ws}/secrets/{name}/{c}:rd/props",
+            &alice,
+            br#"[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let child = format!("/v1/{MOUNT_PATH}/x");
+    assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::NO_CONTENT);
+    let (s, out) = get_as(&st, &child, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"), "the child inherited the slot's value: {out}");
+    let (s, out) = post_as(&st, &format!("{child}:rd"), &alice, b"{}").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.starts_with("rd=") && !out.contains("LEGACY-PLAINTEXT"), "bound get / get-at inherited it: {out}");
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/a", &alice, br#"{"value":"Z"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/z", &alice, br#"{"value":"A"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws/{ws}:q&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return JSON.stringify(obj.query({prefix: "ws/w1/", orderBy: "value", limit: 10})); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, out) = post_as(&st, "/v1/ws/w1:q", &alice, b"{}").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
+    let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
+    assert!(
+        at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
+        "orderBy value ranked the slot by its stored value: {out}"
+    );
 }

@@ -96,9 +96,22 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/restact-
    MCP stdio JSON-RPC channel the whole script exists to hand off to.
 
 **Cold start:** the pinned-release path is near-instant on a cache hit; a
-cold `cargo install` build can take on the order of 30 seconds — see
+first `cargo install` build compiles restact and its dependencies from source and can take several minutes — see
 [`restact-client/README.md`](restact-client/README.md) for the client-facing
 note (`MCP_TIMEOUT`, reconnect-after-cold-build).
+
+**Intel Macs** have no prebuilt, so the bootstrap always builds from source
+(a shell running under Rosetta on Apple silicon is detected and gets the
+arm64 prebuilt). Build once ahead of time instead of during the first MCP
+connect:
+
+```sh
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/stackumi/restactd --root "${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact/cargo-install" restact
+```
+
+Add `--tag <release tag>` (the one in `restact-pins.env`) to match the pinned
+release. The bootstrap picks the binary up from that directory, so no override is
+needed. Set `RESTACT_MCP_BOOTSTRAP_BIN` only for a binary you built somewhere else.
 
 ## Release ritual (restact binaries)
 

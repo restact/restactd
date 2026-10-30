@@ -3,7 +3,7 @@
 //! Deploys the demo component, registers the shared interpreter runtimes (JS via
 //! QuickJS / Python via monty) when their components are present, pre-deploys the
 //! playground example verbs, and dogfoods the object-data capability by seeding
-//! the project's own `docs/*.md` and deploying the markdown renderer. Every step
+//! the project's own docs pages (an explicit list, not every `docs/*.md`) and deploying the markdown renderer. Every step
 //! degrades gracefully when an artifact is absent — a fresh checkout that skipped
 //! the example builds just starts with fewer verbs.
 
@@ -22,6 +22,12 @@ use crate::AppState;
 const MEDIA_JS: &str = "text/javascript";
 const MEDIA_PY: &str = "text/x-python";
 const MEDIA_WASM: &str = "application/wasm";
+
+/// The docs pages the bootstrap seeds as `docs/<stem>` objects: top-level files of the docs
+/// directory, by stem. Nothing else in that directory is seeded, whatever `RESTACT_DOCS_DIR`
+/// points at. `site/docs.html` (its `DOCS` array) and `scripts/seed-docs.sh` name the same
+/// pages; this const is the source of truth and a test fails when they drift.
+pub(crate) const SEEDED_DOCS: &[&str] = &["README", "architecture", "authoring-verbs", "building-applications", "cli", "configuration", "development", "http-api"];
 
 /// In a coupled object-binding mode (ADR-0030) the object owns its verbs, so a
 /// bootstrapped verb needs a backing object to exist — otherwise the demo server
@@ -285,28 +291,24 @@ impl BootPaths {
         v
     }
 
-    /// The `docs/<stem>` objects the bootstrap writes: each `.md` file of the docs directory with
-    /// the attributes `{document, title}`. Empty when the HTML renderer is unreadable (the docs
-    /// demo is skipped without it) or the directory is.
+    /// The `docs/<stem>` objects the bootstrap writes: one per page named in [`SEEDED_DOCS`] that
+    /// exists as `<docs dir>/<stem>.md`, with the attributes `{document, title}`. A listed page
+    /// that is missing or unreadable is skipped, and a `.md` file not on the list is never seeded.
+    /// Empty when the HTML renderer is unreadable (the docs demo is skipped without it).
     pub(crate) fn docs(&self) -> Vec<BootDoc> {
         let (Some(render_wasm), Some(docs_dir)) = (&self.render_wasm, &self.docs_dir) else { return Vec::new() };
         if std::fs::metadata(render_wasm).is_err() {
             return Vec::new();
         }
-        let Ok(entries) = std::fs::read_dir(docs_dir) else { return Vec::new() };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else { continue };
+        for stem in SEEDED_DOCS {
+            let path = std::path::Path::new(docs_dir).join(format!("{stem}.md"));
             let Ok(content) = std::fs::read_to_string(&path) else { continue };
             let mut attrs = std::collections::BTreeMap::new();
-            let title = doc_title(&content, &stem);
+            let title = doc_title(&content, stem);
             attrs.insert("document".to_string(), content);
             attrs.insert("title".to_string(), title);
-            out.push(BootDoc { stem, attrs });
+            out.push(BootDoc { stem: (*stem).to_string(), attrs });
         }
         out.sort_by(|a, b| a.stem.cmp(&b.stem));
         out
@@ -558,8 +560,8 @@ fn doc_title(md: &str, stem: &str) -> String {
     format!("{stem} — REST:ACT")
 }
 
-/// Dogfood the object-data capability (ADR-0023): load the project's own
-/// `docs/*.md` as object data under `docs/<name>` and deploy the markdown
+/// Dogfood the object-data capability (ADR-0023): load the listed docs pages
+/// (`SEEDED_DOCS`) as object data under `docs/<name>` and deploy the markdown
 /// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
 /// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
 /// sandboxed REST:ACT verb (resolved on `docs` via the inheritance walk).

@@ -1067,6 +1067,60 @@ fn checks(r: &mut Runner, disc: &Resp) {
             "needs a JS source tier and object-data-access to author the probe",
         );
     }
+    if has_js_purity && r.features.contains("object-data-access") {
+        // A verb may not write a property named in a reserved namespace: `set` and
+        // `set-at` refuse a name starting with `@` or `$` with `forbidden`, and store
+        // nothing. The control write of an ordinary name through the same verbs proves
+        // the probe reaches the write, so the refusals are attributable to the name.
+        r.run("OPT/OBJWRITE-RESERVED-NAME", "§Object Data Access", Optional("source-languages"), |c| {
+            let hj = [("content-type", "application/json")];
+            let hs = [("content-type", "text/javascript")];
+            status(&c.send("PUT", "/v1/cres748/1", &hj, Some(br#"{"seed":"0"}"#))?, 204)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=cres748tool:setat&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(br#"function invoke(i){ obj.setAt("cres748/1", String(i), "z"); return "ok"; }"#),
+                )?,
+                201,
+            )?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=cres748/%7Bid%7D:setbound&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(br#"function invoke(i){ obj.set(String(i), "z"); return "ok"; }"#),
+                )?,
+                201,
+            )?;
+            // Control: an ordinary name is written by both verbs.
+            status(&c.send("POST", "/v1/cres748tool:setat", &[], Some(b"fine_at"))?, 200)?;
+            status(&c.send("POST", "/v1/cres748/1:setbound", &[], Some(b"fine_bound"))?, 200)?;
+            for name in ["@x", "$x"] {
+                let foreign = c.send("POST", "/v1/cres748tool:setat", &[], Some(name.as_bytes()))?;
+                status(&foreign, 403).and_then(|_| contains(&foreign.body, "forbidden"))
+                    .map_err(|e| format!("set-at of '{name}': {e}"))?;
+                let bound = c.send("POST", "/v1/cres748/1:setbound", &[], Some(name.as_bytes()))?;
+                status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden"))
+                    .map_err(|e| format!("bound set of '{name}': {e}"))?;
+            }
+            let got = c.send("GET", "/v1/cres748/1", &[], None)?;
+            status(&got, 200)?;
+            contains(&got.body, "fine_at")?;
+            contains(&got.body, "fine_bound")?;
+            if got.body.contains("@x") || got.body.contains("$x") {
+                return Err(format!("a refused reserved-name write persisted: {}", truncate(&got.body)));
+            }
+            Ok(())
+        });
+    } else {
+        r.skip(
+            "OPT/OBJWRITE-RESERVED-NAME",
+            "§Object Data Access",
+            "needs a JS source tier and object-data-access to author the probe",
+        );
+    }
     if has_js_purity && r.features.contains("event-subscriptions") {
         r.run("CORE/METH-07", "§Event subscriptions", Must, |c| {
             let hs = [("content-type", "text/javascript")];

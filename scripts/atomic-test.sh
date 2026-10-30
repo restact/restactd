@@ -58,6 +58,10 @@ start_host() {
 # The "trade": a bound write + a foreign set-at, then an optional abort.
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
 
+# A reserved-name foreign write caught inline: the bound write still commits and the
+# refused `@x` lands nowhere (the atomic buffered foreign path refuses before buffering).
+RESV='function invoke(i){ obj.set("a","1"); try { obj.setAt("o/2","@x","v"); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
+
 # A single-shot CAS verb that CATCHES the host error inline (rather than
 # letting it trap the invocation), so the returned body proves `set-at-if`
 # ITSELF performed no compare and no write — independent of the atomic
@@ -95,6 +99,13 @@ matrix() {
   code "[$p] the invocation itself does not trap (200)" 200 -X POST --data-binary 'go' "$B/v1/cas:refused"
   body "[$p] the guest sees unsupported-consistency" "unsupported-consistency" -X POST --data-binary 'go' "$B/v1/cas:refused"
   code "[$p] set-at-if wrote nothing (404)" 404 "$B/v1/cas/refused"
+
+  say "[$p] set-at of an @-prefixed name is refused inside the atomic frame"
+  code "[$p] deploy resv:probe" 201 -X POST -H 'Content-Type: text/javascript' \
+    --data-binary "$RESV" "$B/v1/modules?verb=resv:probe&kind=action&lang=text/javascript&$WALL"
+  body "[$p] the guest sees forbidden" "forbidden" -X POST --data-binary 'go' "$B/v1/resv:probe"
+  body "[$p] the bound write committed" '"a":"1"' "$B/v1/resv"
+  code "[$p] the refused @x created no object (404)" 404 "$B/v1/o/2"
 }
 
 say "Build host"

@@ -48,11 +48,21 @@ for tok in 'git archive' '--workspace' '--no-verify' '--offline' '--locked'; do
   else bad "make package-check / package-check.sh must use '$tok' (git archive -> strip publish = false -> cargo package --workspace --no-verify --offline --locked)"; fi
 done
 if python3 -I - "$R/.github/workflows/ci.yml" <<'PY'
-import sys, yaml
-d = yaml.safe_load(open(sys.argv[1]))
-hit = [(n, j.get("runs-on")) for n, j in d["jobs"].items()
-       if any("make package-check" in str(s.get("run", "")) for s in j.get("steps", []))]
-sys.exit(0 if hit and all(str(r).startswith("arc-") for _, r in hit) else 1)
+# A text scan, not PyYAML: this test runs in the heavy job, whose runner has no PyYAML.
+import re, sys
+jobs, cur, injobs = {}, None, False
+for line in open(sys.argv[1]):
+    if re.match(r"^jobs:\s*$", line): injobs = True; continue
+    if injobs and re.match(r"^\S", line): injobs = False
+    if not injobs: continue
+    m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+    if m: cur = jobs.setdefault(m.group(1), {"runs-on": None, "pc": False}); continue
+    if cur is None: continue
+    m = re.match(r"^    runs-on:\s*(\S+)", line)
+    if m: cur["runs-on"] = m.group(1)
+    if re.search(r"\bmake package-check(\s|$)", line) and not line.lstrip().startswith("#"): cur["pc"] = True
+hit = [j["runs-on"] for j in jobs.values() if j["pc"]]
+sys.exit(0 if hit and all(str(r).startswith("arc-") for r in hit) else 1)
 PY
 then ok "ci.yml runs 'make package-check' in a job on an arc-* runner"
 else bad "ci.yml has no step running 'make package-check' on an arc-* (self-hosted) runner"; fi

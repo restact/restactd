@@ -892,6 +892,14 @@ filled: delete and recreate the slot as the anchor owner"
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidInput {
+                    // `Remote` carries an explicit status; `Refused` would map `invalid-input` to 422.
+                    return InvokeError::Remote {
+                        status: 400,
+                        code: "invalid-input".into(),
+                        detail: "the secrets backend refuses this slot path".into(),
+                    };
+                }
                 InvokeError::Unavailable(format!(
                     "secrets backend unreachable for '{object_path}': {e}"
                 ))
@@ -904,6 +912,9 @@ filled: delete and recreate the slot as the anchor owner"
             if stamp_policy {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
+            // The value lives only in the backend: drop any `value` member stored before the
+            // mount was configured.
+            fresh.remove("value");
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1156,11 +1167,15 @@ impl ExecCtx {
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
+        // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
+        // pre-mount value would rank its row).
         let order_by = order_by.filter(|col| {
-            self.registry
-                .declarations_named(col)
-                .iter()
-                .all(|d| acl_statically_admits_read(&d.acl, principal))
+            !(*col == "value" && self.secrets_mount_pattern.is_some())
+                && self
+                    .registry
+                    .declarations_named(col)
+                    .iter()
+                    .all(|d| acl_statically_admits_read(&d.acl, principal))
         });
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
@@ -1388,6 +1403,10 @@ impl ExecCtx {
         principal: &Principal,
     ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
+            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+                continue;
+            }
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
                     let Some(v) = attrs.get(&decl.name) else { continue };
@@ -1484,6 +1503,11 @@ impl ExecCtx {
         // declaring verb's owner.
         let acl_owner = acl_owner_of(attrs, None);
         for (name, value) in attrs {
+            // A mount slot's value lives only in the backend: a `value` member stored
+            // before the mount was configured is never returned.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name) {
+                continue;
+            }
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
             // the representation (concepts §13 / ADR-0023 / ADR-0031) — EXCEPT
             // the founding `$create_time`/`$update_time` OUTPUT-ONLY system
@@ -2236,7 +2260,10 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         pending_create: bool,
     ) -> Option<String> {
-        if !is_addressable_object_path(path) || is_reserved_property(name) {
+        if !is_addressable_object_path(path)
+            || is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
@@ -2345,7 +2372,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<String> {
-        if is_reserved_property(name) {
+        if is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
@@ -2579,7 +2608,7 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Result<bool, Deny> {
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(Deny::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2711,7 +2740,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -2760,7 +2789,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
@@ -5181,6 +5210,70 @@ mod tests {
             .object_set_at_if("list/1", "$policy", "{}".into(), None, &anon)
             .unwrap_err();
         assert!(matches!(err, InvokeError::Forbidden(_)), "reserved name rejected");
+    }
+
+    /// #748: `set-at` and `set-at-if` refuse a property named in either reserved
+    /// namespace (`@` as well as `$`) with `forbidden`, and store nothing.
+    #[test]
+    fn set_at_and_set_at_if_refuse_reserved_property_names() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let anon = Principal::anonymous();
+        for name in ["$x", "@x"] {
+            let err = exec
+                .ctx
+                .object_set_at("res/1", name, "v".into(), &anon, 0)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at {name}: {err:?}");
+            let err = exec
+                .ctx
+                .object_set_at_if("res/1", name, "v".into(), None, &anon)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if {name}: {err:?}");
+            // Create-if-absent is the path most likely to slip past: an expected
+            // value must not turn the refusal into a conflict either.
+            let err = exec
+                .ctx
+                .object_set_at_if("res/1", name, "v".into(), Some("old".into()), &anon)
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "set-at-if(expected) {name}: {err:?}");
+            assert!(
+                !store.get_attrs("res/1").unwrap_or_default().contains_key(name),
+                "{name} must not be stored by a refused write"
+            );
+        }
+        // The refusals created no object; a plain name is unaffected.
+        assert!(
+            store.get_attrs("res/1").unwrap_or_default().is_empty(),
+            "refused writes must not create the object"
+        );
+        exec.ctx
+            .object_set_at("res/1", "ok", "v".into(), &anon, 0)
+            .expect("an ordinary name still writes");
+        let attrs = store.get_attrs("res/1").unwrap();
+        assert!(!attrs.contains_key("@x") && !attrs.contains_key("$x"), "{attrs:?}");
+    }
+
+    /// #748: the verb-bound `set` (checked through the buffered write gate) refuses
+    /// `@x` exactly as it refuses `$x`.
+    #[test]
+    fn bound_set_refuses_reserved_property_names() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        let empty = BTreeMap::new();
+        for name in ["$x", "@x"] {
+            let r = exec
+                .ctx
+                .buffered_prop_write_check("res/2", &empty, &empty, "res/2", &anon, name, true);
+            assert!(matches!(r, Err(Deny::Forbidden(_))), "bound set {name} must be Forbidden");
+        }
+        assert!(
+            exec.ctx
+                .buffered_prop_write_check("res/2", &empty, &empty, "res/2", &anon, "ok", true)
+                .is_ok(),
+            "an ordinary name passes the gate"
+        );
     }
 
     /// Acceptance criterion #1 (verb-tier CAS leg): many threads each append a

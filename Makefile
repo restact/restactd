@@ -249,7 +249,7 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest
 
 .PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA
@@ -337,6 +337,14 @@ check-env-namespaces: ## Guard: the host and the client crate read disjoint REST
 .PHONY: check-env-namespaces-selftest
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not (restact#589)
 	./scripts/check-env-namespaces-selftest.sh
+
+.PHONY: check-seeded-docs
+check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
+	python3 scripts/check-seeded-docs.py
+
+.PHONY: check-seeded-docs-selftest
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
+	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
 check-cli-buildinfo: ## Guard: cli/build/buildinfo.rs is identical to host/build/buildinfo.rs (restact#486)
@@ -509,7 +517,7 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 
 ##@ Docs
 .PHONY: seed-docs
-seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
+seed-docs: ## Over REST: PUT the listed docs pages (SEEDED_DOCS) as object data + deploy docs:renderHTML (needs a running host)
 	./scripts/seed-docs.sh
 
 .PHONY: adr-index-test
