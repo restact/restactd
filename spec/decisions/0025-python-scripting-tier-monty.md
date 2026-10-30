@@ -179,10 +179,11 @@ parse-only validation is the contract, consistent with ADR-0024.
     than 200 deep is refused, so a list nested 250 deep returned from `invoke` is a
     `script-error`. The rendered document is capped at 16 MiB.
   - Method calls on `obj`, `caller` and `llm` are routed by name and receiver; a method on the
-    wrong host object raises `AttributeError`. Their string arguments are read strictly: a
-    missing, `None` or non-string argument, an extra positional or an unknown keyword is
-    `invalid-input`. `compose` and `publish` read theirs the same way, except that the trailing
-    `input` and `data` may be left out (they read as empty); a given one must be a string.
+    wrong host object raises `AttributeError`. Their arguments are read strictly: a missing,
+    `None` or wrongly typed argument (a string, or for `llm.complete` one dict), an extra
+    positional, an unknown keyword or an argument given both ways is `invalid-input`.
+    `compose` and `publish` read theirs the same way, except that the trailing `input` and
+    `data` may be left out (they read as empty); a given one must be a string.
   - Chris ruled on 2026-10-19: `eval()` and `exec()` stay available and are documented. They
     run inside the same VM, under the same limits and name resolution, so they add no reach
     beyond the script itself; the docs warn against passing caller input to them, since that

@@ -526,9 +526,16 @@ fn read_completion_request(arg: Option<ObjectRef<'_>>) -> Result<llm::Completion
     Ok(llm::CompletionRequest { connector, system, messages, model, max_output_tokens, temperature })
 }
 
-/// `llm.complete(request)`: validate, then one bounded host call.
-fn complete(arg: Option<ObjectRef<'_>>) -> ExtFunctionResult {
-    let request = match read_completion_request(arg) {
+/// `llm.complete(request)`: validate, then one bounded host call. The one parameter is given
+/// positionally or as `req` (the WIT name); an extra positional, an unknown keyword or both
+/// forms at once is `invalid-input`.
+fn complete(args: &CallArgs) -> ExtFunctionResult {
+    let arg = if args.args().len() > 1 || args.kwargs().any(|(k, _)| k.as_str() != Some("req")) {
+        Err("`llm.complete` takes one dict argument".to_string())
+    } else {
+        arg_or_kw(args, 0, "req")
+    };
+    let request = match arg.and_then(read_completion_request) {
         Ok(r) => r,
         Err(detail) => return ExtFunctionResult::Error(host_exc("invalid-input", &detail)),
     };
@@ -846,7 +853,7 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
         "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
         "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
-        "complete" if on(LLM_INSTANCE) => complete(a(0)),
+        "complete" if on(LLM_INSTANCE) => complete(args),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
         "subject" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
@@ -1111,8 +1118,8 @@ mod tests {
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
-    /// call reaches a host import, and it cannot be driven natively (the imports are wasm-only),
-    /// so the pin reads its method arms from the source: adding a method means editing this list
+    /// call reaches a host import, and it drives the cfg(test) host double (`test_host.rs`) but the pin
+    /// reads its method arms from the source: adding a method means editing this list
     /// in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
     /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
     #[test]
@@ -1412,11 +1419,6 @@ mod tests {
         }
     }
 
-    /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
-    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (the
-    /// double's call log stays empty), while the same method on its own receiver does. The
-    /// query row, page and shape receivers need a live host to obtain; `py-parity-test.sh`
-    /// covers those.
     /// The double's canned values reach the script, so a valid call's result is checked too.
     #[test]
     fn the_host_double_returns_its_canned_values_and_errors() {
@@ -1431,6 +1433,11 @@ mod tests {
         assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
     }
 
+    /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
+    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (the
+    /// double's call log stays empty), while the same method on its own receiver does. The
+    /// query row, page and shape receivers need a live host to obtain; `py-parity-test.sh`
+    /// covers those.
     #[test]
     fn a_method_on_the_wrong_receiver_is_an_attribute_error() {
         let cases: &[(&str, &str)] = &[
@@ -1628,8 +1635,8 @@ mod tests {
 
     /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
     /// `invalid-input` code and names the field, before any host call (the imports are
-    /// wasm-only, so a native run can only reach the reader's refusals). Same rules as the
-    /// JavaScript binding's `read_completion_request`.
+    /// a host double records any call that gets through, so the log must stay empty). Same rules
+    /// as the JavaScript binding's `read_completion_request`.
     #[test]
     fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
         let good = r#"[{"role": "user", "content": "hi"}]"#;
@@ -1657,6 +1664,7 @@ mod tests {
             let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {req}"));
             assert_eq!(e.code, "invalid-input", "{req}: {e:?}");
             assert!(e.message.contains(field), "{req}: the detail must name `{field}`: {e:?}");
+            assert_eq!(take_calls(), vec![], "{req}: reached the host");
         }
     }
 
@@ -1669,18 +1677,38 @@ mod tests {
         let e = run(script.as_bytes(), b"").expect_err("messages is still required");
         assert_eq!(e.code, "invalid-input", "{e:?}");
         assert!(e.message.contains("messages"), "{e:?}");
+        assert_eq!(take_calls(), vec![], "reached the host");
     }
 
-    /// restact#558: a call that is not one dict argument never reaches the host either.
+    /// restact#558: a call that is not one dict argument never reaches the host either, and an
+    /// extra positional, an unknown keyword or the argument given twice is refused too. The
+    /// keyword is the WIT name, `req`.
     #[test]
     fn llm_complete_refuses_a_non_dict_argument() {
-        for call in ["llm.complete()", "llm.complete('hi')", "llm.complete(['hi'])", "llm.complete(1, 2)"] {
-            let script = format!("def invoke(i):\n    return {call}\n");
-            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {call}"));
-            assert!(
-                !e.message.contains("NameError") && !e.message.contains("is not defined"),
-                "{call}: refused as an undefined name, not as a bad argument: {e:?}"
-            );
+        let ok = r#"{"connector": "ws/1/connectors/c", "messages": [{"role": "user", "content": "hi"}]}"#;
+        for src in [
+            "llm.complete()".to_string(),
+            "llm.complete('hi')".into(),
+            "llm.complete(['hi'])".into(),
+            "llm.complete(None)".into(),
+            "llm.complete(1, 2)".into(),
+            format!("llm.complete({ok}, 2)"),
+            format!("llm.complete({ok}, {ok})"),
+            format!("llm.complete({ok}, bogus=1)"),
+            format!("llm.complete(req={ok}, bogus=1)"),
+            format!("llm.complete({ok}, req={ok})"),
+            "llm.complete(bogus=1)".into(),
+        ] {
+            let script = format!("def invoke(i):\n    return {src}\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {src}"));
+            assert_eq!(e.code, "invalid-input", "{src}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{src}: reached the host");
+        }
+        // The valid forms reach the host once, with the connector.
+        for src in [format!("llm.complete({ok})"), format!("llm.complete(req={ok})")] {
+            let script = format!("def invoke(i):\n    return {src}\n");
+            let _ = run(script.as_bytes(), b"");
+            assert_eq!(take_calls(), vec![call("llm::complete", &["ws/1/connectors/c"])], "{src}");
         }
     }
 
@@ -1690,8 +1718,8 @@ mod tests {
     const TAG: &str = "\u{1}restact-host-error\u{1}";
 
     /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
-    /// so `ct, data = obj.get_bytes()` unpacks. (The host imports are wasm-only, so this drives
-    /// the conversion seam `binary_result`, which `get_bytes`/`get_bytes_at` return through.)
+    /// so `ct, data = obj.get_bytes()` unpacks. (This drives
+    /// the conversion seam `binary_result` directly, without the host double, which `get_bytes`/`get_bytes_at` return through.)
     #[test]
     fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];

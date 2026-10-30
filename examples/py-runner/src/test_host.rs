@@ -209,3 +209,46 @@ pub mod object {
         QueryPage { objects: Vec::new(), cursor: None }
     }
 }
+
+/// Each double has the signature of the import it stands in for. A changed binding signature
+/// fails `cargo test --no-run` here, not in a release build.
+#[allow(clippy::type_complexity)]
+mod pins {
+    use crate::bindings::rest_act::plugin::{self as real, types::InvocationError as E};
+    use crate::test_host as dbl;
+
+    /// Pin the real binding `$r` and its double `$d` to the same function-pointer type.
+    macro_rules! pin {
+        ($ty:ty; $r:path, $d:path) => {
+            const _: $ty = $r;
+            const _: $ty = $d;
+        };
+    }
+
+    pin!(fn(real::host::LogLevel, &str); real::host::log, dbl::host::log);
+    pin!(fn(&str, &[u8]) -> Result<Vec<u8>, E>; real::compose::invoke, dbl::compose::invoke);
+    pin!(fn(&str, &str, &str) -> Result<(), E>; real::event::publish, dbl::event::publish);
+    pin!(fn(&real::llm::CompletionRequest) -> Result<real::llm::Completion, E>; real::llm::complete, dbl::llm::complete);
+    pin!(fn() -> Option<String>; real::identity::subject, dbl::identity::subject);
+    pin!(fn() -> bool; real::identity::is_anonymous, dbl::identity::is_anonymous);
+    pin!(fn() -> Vec<String>; real::identity::roles, dbl::identity::roles);
+    pin!(fn() -> Vec<String>; real::identity::scopes, dbl::identity::scopes);
+    pin!(fn() -> Vec<String>; real::identity::groups, dbl::identity::groups);
+    pin!(fn(&str) -> Option<String>; real::identity::claim, dbl::identity::claim);
+    pin!(fn() -> Option<String>; real::identity::invoker, dbl::identity::invoker);
+    pin!(fn() -> Option<String>; real::identity::actor, dbl::identity::actor);
+    pin!(fn() -> Option<String>; real::object::path, dbl::object::path);
+    pin!(fn(&str) -> Option<String>; real::object::get, dbl::object::get);
+    pin!(fn(&str, &str) -> Result<(), E>; real::object::set, dbl::object::set);
+    pin!(fn(&str, &str) -> Option<String>; real::object::get_at, dbl::object::get_at);
+    pin!(fn(&str, &str, &str) -> Result<(), E>; real::object::set_at, dbl::object::set_at);
+    pin!(fn(&str, &str, &str, Option<&str>) -> Result<(), E>; real::object::set_at_if, dbl::object::set_at_if);
+    pin!(fn() -> real::object::ObjectShape; real::object::shape, dbl::object::shape);
+    pin!(fn(&str) -> real::object::ObjectShape; real::object::shape_at, dbl::object::shape_at);
+    pin!(fn() -> Option<(String, Vec<u8>)>; real::object::get_bytes, dbl::object::get_bytes);
+    pin!(fn(&str) -> Option<(String, Vec<u8>)>; real::object::get_bytes_at, dbl::object::get_bytes_at);
+    pin!(
+        fn(&str, Option<&str>, bool, Option<(&str, &str)>, u32, Option<&real::object::QueryCursor>) -> real::object::QueryPage;
+        real::object::query, dbl::object::query
+    );
+}
