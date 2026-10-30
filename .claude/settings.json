@@ -1,29 +1,4 @@
 {
-  "permissions": {
-    "allow": [
-      "Bash(cargo build:*)",
-      "Bash(cargo test:*)",
-      "Bash(cargo clippy:*)",
-      "Bash(cargo component build:*)",
-      "Bash(make:*)",
-      "Bash(git status:*)",
-      "Bash(git diff:*)",
-      "Bash(git log:*)",
-      "Bash(git show:*)",
-      "Bash(ls:*)",
-      "Bash(grep:*)",
-      "Bash(rg:*)",
-      "Bash(gh run list:*)",
-      "Bash(gh run view:*)",
-      "Bash(gh run watch:*)",
-      "Bash(gh issue view:*)",
-      "Bash(gh issue list:*)",
-      "Bash(curl http://127.0.0.1:9180/*)",
-      "Bash(curl http://localhost:9180/*)",
-      "Bash(curl -g http://127.0.0.1:9180/*)",
-      "mcp__plugin_playwright_playwright__*"
-    ]
-  },
   "hooks": {
     "PreCompact": [
       {

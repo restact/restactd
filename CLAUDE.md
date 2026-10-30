@@ -289,8 +289,9 @@ features and runs against any compliant server.
 | `docs-keeper` | README, CLAUDE.md, `docs/`, ADRs, plugin cheat-sheets. | Every program close; after non-obvious decisions. |
 | `board-*` (6 experts + researcher) | The expert board. | Only via the `expert-board` skill. |
 
-Skills: `verify-green` (which gate to run, flake triage), `run-host` (a local host on :9180),
-`expert-board`.
+Skills: `verify-green` (which gate to run, flake triage), `expert-board`. `run-host` (a local host on
+:9180), `release-version` and the project permission rules ship in stackumi/agent-config's
+`restactd-dev` plugin (`install.sh` sets them up).
 
 # Compact instructions
 
