@@ -286,7 +286,7 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         "exactly one guest-log line for stderr:logger expected; full stderr:\n{stderr}"
     );
     assert_eq!(
-        guest_lines[0], "[guest stderr:logger log LogLevel::Info] hello from B.5's stderr gate",
+        guest_lines[0], "[guest stderr:logger log info] hello from B.5's stderr gate",
         "the guest-log grammar must be byte-identical to B.4's; full stderr:\n{stderr}"
     );
 
@@ -385,7 +385,7 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
     assert_eq!(guest_lines.len(), 1, "full stderr:\n{stderr}");
     assert_eq!(
         guest_lines[0],
-        "[guest stderr:accesslogger log LogLevel::Info] byte-exact check",
+        "[guest stderr:accesslogger log info] byte-exact check",
         "the guest-log grammar must stay byte-identical even with the access log ALSO active; \
          full stderr:\n{stderr}"
     );

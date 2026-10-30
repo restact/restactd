@@ -114,3 +114,22 @@ pub fn resolve_git_path(dir: &Path, git_output: &str) -> PathBuf {
     let p = PathBuf::from(git_output.trim());
     if p.is_absolute() { p } else { dir.join(p) }
 }
+
+/// `RESTACT_BUILD_{JS,PY}_RUNNER_SHA` (design release.md 5.2): the runner hashes a release build bakes in.
+/// Empty means unset; each is exactly 64 lowercase hex digits; both or neither. Returns the pair when
+/// stamped, `None` when neither is set, and an error naming the variable otherwise.
+pub fn parse_runner_pins(js: &str, py: &str) -> Result<Option<(String, String)>, String> {
+    const JS: &str = "RESTACT_BUILD_JS_RUNNER_SHA";
+    const PY: &str = "RESTACT_BUILD_PY_RUNNER_SHA";
+    for (name, v) in [(JS, js), (PY, py)] {
+        if !v.is_empty() && !(v.len() == 64 && is_hex(v)) {
+            return Err(format!("{name} must be 64 lowercase hex digits; got {v:?}"));
+        }
+    }
+    match (js.is_empty(), py.is_empty()) {
+        (true, true) => Ok(None),
+        (false, false) => Ok(Some((js.to_string(), py.to_string()))),
+        (false, true) => Err(format!("{PY} must be set together with {JS}: a release build bakes both runner hashes or neither")),
+        (true, false) => Err(format!("{JS} must be set together with {PY}: a release build bakes both runner hashes or neither")),
+    }
+}
