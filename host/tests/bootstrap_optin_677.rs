@@ -196,8 +196,8 @@ fn assert_examples_present(name: &str, h: &Host) {
     assert_eq!(h.demo_run() / 100, 2, "[{name}] demo:run is deployed");
     assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] hello:greet is deployed");
     assert_eq!(h.get("/v1/whoami:me"), 200, "[{name}] whoami:me is deployed");
-    assert_eq!(h.get("/v1/docs/render-sample"), 200, "[{name}] the docs object is seeded");
-    assert_eq!(h.get("/v1/docs/render-sample:renderHTML"), 200, "[{name}] docs:renderHTML is deployed");
+    assert_eq!(h.get("/v1/docs/README"), 200, "[{name}] the docs object is seeded");
+    assert_eq!(h.get("/v1/docs/README:renderHTML"), 200, "[{name}] docs:renderHTML is deployed");
 }
 
 /// The switch is off: none of the example surfaces exist, and no boot line claims they do.
@@ -207,9 +207,8 @@ fn assert_examples_absent(name: &str, h: &Host) {
     assert_eq!(h.demo_run(), 404, "[{name}] no demo:run");
     assert_eq!(h.get("/v1/hello:greet"), 404, "[{name}] no hello:greet");
     assert_eq!(h.get("/v1/whoami:me"), 404, "[{name}] no whoami:me");
-    assert_eq!(h.get("/v1/docs/render-sample"), 404, "[{name}] no docs/<page> object");
     assert_eq!(h.get("/v1/docs/README"), 404, "[{name}] no docs/<page> object");
-    assert_eq!(h.get("/v1/docs/render-sample:renderHTML"), 404, "[{name}] no docs:renderHTML");
+    assert_eq!(h.get("/v1/docs/README:renderHTML"), 404, "[{name}] no docs:renderHTML");
     let disc = ureq::get(&format!("{}/.well-known/restact", h.base)).call().unwrap().into_body().read_to_string().unwrap();
     assert!(!disc.contains("docs:renderHTML"), "[{name}] discovery does not list docs:renderHTML");
     assert!(!disc.contains("hello:greet"), "[{name}] discovery does not list hello:greet");
@@ -288,6 +287,6 @@ fn admin_reset_with_the_switch_off_reseeds_nothing_and_with_it_on_reseeds() {
         assert_eq!(h.reset(), 200);
         assert_eq!(h.demo_run() / 100, 2, "[{name}] on: reset re-seeds demo:run");
         assert_eq!(h.get("/v1/hello:greet"), 200, "[{name}] on: reset re-seeds hello:greet");
-        assert_eq!(h.get("/v1/docs/render-sample:renderHTML"), 200, "[{name}] on: reset re-seeds docs");
+        assert_eq!(h.get("/v1/docs/README:renderHTML"), 200, "[{name}] on: reset re-seeds docs");
     }
 }
