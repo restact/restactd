@@ -1118,9 +1118,8 @@ mod tests {
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
-    /// call reaches a host import, and it drives the cfg(test) host double (`test_host.rs`) but the pin
-    /// reads its method arms from the source: adding a method means editing this list
-    /// in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
+    /// call reaches a host import; the pin reads its method arms from the source, so adding a
+    /// method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
     /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
     #[test]
     fn dataclass_method_names_are_exactly_the_pinned_set() {
@@ -1634,8 +1633,8 @@ mod tests {
     }
 
     /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
-    /// `invalid-input` code and names the field, before any host call (the imports are
-    /// a host double records any call that gets through, so the log must stay empty). Same rules
+    /// `invalid-input` code and names the field, before any host call (the host
+    /// double records any call that gets through, so its log must stay empty). Same rules
     /// as the JavaScript binding's `read_completion_request`.
     #[test]
     fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
@@ -1718,8 +1717,8 @@ mod tests {
     const TAG: &str = "\u{1}restact-host-error\u{1}";
 
     /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
-    /// so `ct, data = obj.get_bytes()` unpacks. (This drives
-    /// the conversion seam `binary_result` directly, without the host double, which `get_bytes`/`get_bytes_at` return through.)
+    /// so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
+    /// `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
     #[test]
     fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];
