@@ -280,6 +280,6 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 
 ## Where things live
 
-- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
-- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md)
+- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

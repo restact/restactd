@@ -51,7 +51,7 @@ Both the smoke suite and the conformance suite must pass on both executor backen
 - Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
 - The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
 - In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
-- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact-specs). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
 
 ## Secrets
 
