@@ -157,9 +157,11 @@ updates:
       github-actions:
         patterns: ["*"]
 
-  # --- Docker: the host image base layers ----------------------------------
+  # --- Docker: the host image (/Dockerfile) and the release build container (/release/build.Dockerfile) -----
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/release"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -171,6 +173,9 @@ updates:
     # take the WHOLE file down with them (every ecosystem's updates stop).
     cooldown:
       default-days: 3
+    groups:
+      docker-images:
+        patterns: ["*"]
 
   # --- Docker Compose: the postgres and openbao demo stacks -----------------
   # Same cooldown rule as the docker entry above: `default-days` only.

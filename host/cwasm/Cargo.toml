@@ -1,10 +1,15 @@
 [package]
 name = "restact-cwasm"
 version.workspace = true
-description = "ADR-0119: sealed (HMAC-verified) compiled-component entries; the workspace's one reviewed unsafe call lives here"
+description = "Internal support crate of restactd (ADR-0119): sealed, HMAC-verified compiled-component entries; not a public API"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["wasmtime", "webassembly", "wasm", "cache", "restactd"]
+categories = ["wasm", "caching"]
+include = ["src/**", "Cargo.toml", "/README.md"]
 publish = false
 
 # ADR-0119 D7: a copy of the workspace lint tables, except `unsafe_code`, which is
