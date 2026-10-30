@@ -409,8 +409,9 @@ mod tests {
         for (path, why) in [
             ("/", "empty first segment"),
             ("/src/main.rs", "non-safelisted dir"),
-            ("/spec/../Cargo.toml", "traversal segment"),
-            ("/spec/does-not-exist.md", "missing file"),
+            ("/docs/../Cargo.toml", "traversal segment"),
+            ("/docs/does-not-exist.md", "missing file"),
+            ("/spec/does-not-exist.md", "spec is not safelisted"),
         ] {
             let resp = repo_doc(path.parse().unwrap()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{why}");
@@ -429,8 +430,29 @@ mod tests {
         let resp = repo_doc_in(r.clone(), "/docs/a.md".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_string(resp).await, "fixture");
-        let resp = repo_doc_in(r, "/docs/leak.md".parse().unwrap()).await;
+        let resp = repo_doc_in(r.clone(), "/docs/leak.md".parse().unwrap()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
+    /// same-origin, whether or not the file exists, and its listing is refused too.
+    #[tokio::test]
+    async fn repo_doc_in_refuses_spec_even_when_it_exists() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
+        std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
+        let r = Some(root.path().to_path_buf());
+        for path in ["/spec/decisions/0001-x.md", "/spec", "/spec/", "/spec/decisions", "/spec/decisions/"] {
+            let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
+            let body = body_string(resp).await;
+            assert!(!body.contains("ADR-FIXTURE-CONTENT") && !body.contains("0001-x"), "{path} leaked: {body}");
+        }
+        // Control: a safelisted dir in the same root is still served.
+        std::fs::create_dir(root.path().join("wit")).unwrap();
+        std::fs::write(root.path().join("wit/w.wit"), "package x;").unwrap();
+        let resp = repo_doc_in(r, "/wit/w.wit".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]

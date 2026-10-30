@@ -6841,7 +6841,7 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
 /// proving the fixture CAN disclose.
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    const SAFE_DIRS: &[&str] = &["spec/decisions", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE_DIRS: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let tree = tempfile::tempdir().expect("fixture repo tree");
     for dir in SAFE_DIRS {
         std::fs::create_dir_all(tree.path().join(dir)).unwrap();
@@ -6850,6 +6850,18 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
             format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
         )
         .unwrap();
+    }
+    // `spec/` exists in the tree but is not safelisted: 404 even with the site on.
+    std::fs::create_dir_all(tree.path().join("spec/decisions")).unwrap();
+    std::fs::write(tree.path().join("spec/decisions/README.md"), "# Fixture spec-decisions marker\n").unwrap();
+    {
+        let app = crate::build_router_rooted(fresh_state(), Vec::new(), true, false, Some(tree.path().to_path_buf()));
+        let (status, _h, body) = adr0106_send(app, "GET", "/spec/decisions/README.md").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "/spec/decisions/README.md must 404 even with the site on");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("Fixture spec-decisions marker"),
+            "spec content must never be served"
+        );
     }
     for dir in SAFE_DIRS {
         let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
