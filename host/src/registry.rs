@@ -614,7 +614,7 @@ impl Registry {
     /// Read-only existence check with the EXACT SAME filter [`Self::remove_exact`]
     /// applies (uploaded entry only, no ancestor walk, no native default) — used
     /// to decide whether a durable-store write is even attempted BEFORE any
-    /// registry mutation (I-1, review-F2.md: the store write must happen first,
+    /// registry mutation (I-1: the store write must happen first,
     /// so the "does this exist" question has to be answerable without removing
     /// it). A route with only a native default (no uploaded verb) reports
     /// `false` here, matching `remove_exact`'s own no-op outcome for that case —
@@ -1242,7 +1242,7 @@ mod tests {
         assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
     }
 
-    // ---- R2-M1 (review-F2.md round 2): `exists_exact_uploaded`'s `!e.is_native`
+    // ---- R2-M1: `exists_exact_uploaded`'s `!e.is_native`
     // filter is a hand-kept copy of `remove_exact`'s own filter (F2's
     // `wasm_exec/manage.rs::remove` and `wasm_exec/data.rs`'s cascade both call
     // it as the pre-check before a store-first delete). If the two filters ever

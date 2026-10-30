@@ -1,5 +1,4 @@
-//! F-PORT (`.superpowers/sdd/observability-2026-09/brief-hardening-pins.md`
-//! part B): `lib.rs`'s boot line prints the CONFIGURED `RESTACT_BIND`
+//! F-PORT (part B): `lib.rs`'s boot line prints the CONFIGURED `RESTACT_BIND`
 //! string, not the address the OS actually bound. That is invisible for a
 //! fixed port (the two happen to be the same string) but breaks completely
 //! for `RESTACT_BIND=<host>:0` — an OS-chosen ephemeral port — where the

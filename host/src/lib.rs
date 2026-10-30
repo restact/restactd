@@ -51,7 +51,7 @@ mod bootstrap;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
-// into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
+// into the `llm` typed-connector call path by `llm.rs`.
 mod budget;
 mod checkpoint;
 mod compile_cache;
@@ -77,7 +77,7 @@ mod http_util;
 mod install_layout;
 mod invoke;
 mod runner_pin;
-// ADR-0095 part 2 (T24b.71): the `llm` typed-connector's real dispatch —
+// ADR-0095 part 2: the `llm` typed-connector's real dispatch —
 // resolves + validates the D2 connector record, builds the
 // `anthropic-messages/v1` wire request, and sends it through `egress`'s own
 // D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
@@ -195,6 +195,8 @@ mod ijson_tests;
 mod ancestry_guard_tests;
 #[cfg(test)]
 mod secret_slot_path_tests;
+#[cfg(test)]
+mod dot_segment_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;
@@ -908,7 +910,7 @@ impl HostBuilder {
                 // subscriber exists, where an event would be lost, not merely
                 // routed differently (`telemetry` is `pub`, and an embedder MAY
                 // install its own subscriber first, so "no subscriber exists" is
-                // not always true — review-B6-c6.md m-3b).
+                // not always true).
                 eprintln!("restact: register_route ignored — invalid HTTP method {method:?}");
                 return self;
             }
@@ -1358,7 +1360,7 @@ async fn serve(
     // for the same reason. (`select_fs_coordinator`'s own lock-establishment
     // failure is NOT parent-only the same way — it is ALSO reachable from
     // the `RESTACT_WORKER` re-exec path via `build_worker_executor`, so it
-    // is not cited as a same-reason precedent here; review-B6-c6.md n-2.)
+    // is not cited as a same-reason precedent here.)
     if governed_creation_refused() {
         std::process::exit(1);
     }
@@ -1574,7 +1576,7 @@ async fn serve(
         wexec.set_secrets_backend(backend);
     }
     // Mediated outbound calls (ADR-0094 D8), read + interlocked HERE — moved up
-    // from its original later position (T24b.71) so the boot-verified config can
+    // from its original later position so the boot-verified config can
     // be wired into `wexec` (`set_egress_config`, mirroring `set_secrets_backend`
     // just above) BEFORE the executor is moved into the `Executor` arc below —
     // after that move it is no longer a concrete `WasmtimeExecutor` a setter can
@@ -1587,7 +1589,7 @@ async fn serve(
     // reads, so the two halves cannot disagree. Parent-only, like every other
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some());
-    // ADR-0095 (T24b.71): wire the SAME `EgressConfig` into the engine so
+    // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
     // `set_secrets_backend`'s own comment: unreachable there, since `llm.complete`
@@ -1916,7 +1918,7 @@ async fn serve(
         }
         None => None,
     };
-    // `egress` was computed earlier (T24b.71 moved it up, see the comment there)
+    // `egress` was computed earlier (moved up, see the comment there)
     // so it could be wired into `wexec` before the executor moved into the
     // `Executor` arc; used here unchanged for the `AppState` field below.
     // 0 = unbounded — the reset quiesce skips permit acquisition.
@@ -3883,8 +3885,7 @@ pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: Status
         // is `RESTACT_LOG=error` hiding this exact line) — it is NOT exempt
         // from that; ON TOP OF that filter, this call only happens at all
         // when `RESTACT_ACCESS_LOG` is itself on (`access_log_enabled()`
-        // above), which the other converted lines have no equivalent of
-        // (review-B6-c6.md m-3c).
+        // above), which the other converted lines do not have.
         tracing::info!(
             target: telemetry::facade::TARGET_ACCESS,
             method,
@@ -4391,6 +4392,26 @@ async fn handle_v1_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // An object path with a `.` or `..` segment is not addressable: refused before any other
+    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
+    // the path. A `:verb` request is judged on the object part only.
+    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
+    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path has a '.' or '..' segment".into(),
+            "",
+        );
+    }
+    if path.contains(':') && obj_part.split('/').any(|seg| seg.starts_with('@')) {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path uses the reserved '@' namespace".into(),
+            "",
+        );
+    }
     let (obj, rest) = match path.rsplit_once(':') {
         Some(x) => x,
         None => {

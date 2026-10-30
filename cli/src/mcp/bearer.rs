@@ -6,7 +6,7 @@
 /// Extract the caller's own bearer from a Streamable HTTP MCP request, if this request
 /// arrived that way at all: rmcp's `StreamableHttpService` injects the raw
 /// `http::request::Parts` of the POST that carried this JSON-RPC request into
-/// `RequestContext.extensions` (see `.superpowers/sdd/m4-spike-report.md`, the settled
+/// `RequestContext.extensions` (the settled
 /// M4 spike — not shipped, gitignored) — absent entirely on stdio, where `extensions`
 /// never gets this typed entry, so callers degrade to the env-configured bearer with
 /// no transport-specific branching of their own.

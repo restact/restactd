@@ -1,4 +1,4 @@
-//! ADR-0100 C.7a fix round (review-C7a.md I-1 and M-2).
+//! ADR-0100 C.7a fix round (I-1 and M-2).
 //!
 //! - **I-1**: the `telemetry: otlp …` boot-line cell an EXPORTING `otel`
 //!   host prints — exactly one `telemetry:` line, character for character,

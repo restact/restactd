@@ -111,7 +111,7 @@ pub(crate) fn list_objects_op(
             return problem(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
-                "prefix cannot begin any object path (a leading '/', an empty segment, a segment starting with '@', or U+0000)".into(),
+                "prefix cannot begin any object path (a leading '/', an empty segment, a '.' or '..' segment, a segment starting with '@', or U+0000)".into(),
                 "",
             );
         }

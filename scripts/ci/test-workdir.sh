@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Self-test for scripts/ci/workdir.sh, the persistent PR work directory (restact#367 part b; design
-# .superpowers/sdd/ci-review/DESIGN-367b-persistent-workdir.md). Run by `make ci-workdir-test` and
+# Self-test for scripts/ci/workdir.sh, the persistent PR work directory (restact#367 part b). Run by `make ci-workdir-test` and
 # CI's `static` job. Everything lives under a tmpdir: no network, no real /restact-ci.
 #
 # Interface this test pins for workdir.sh (the design leaves these open):
@@ -468,7 +467,7 @@ tracked = subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=Tr
 allowed = {"scripts/ci/workdir.sh", "scripts/ci/test-workdir.sh"}
 for f in tracked:
     p = repo / f
-    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/")): continue
+    if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/")): continue  # internal-refs:allow (untracked agent dirs)
     try: txt = p.read_text()
     except Exception: continue
     if f == ".github/workflows/ci.yml":  # a header comment may name the volume; code may not

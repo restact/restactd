@@ -650,7 +650,7 @@ fn adr0100_d6_guest_log_defaults_are_200_20_50_4096() {
     let runner = require_js_runner!();
     let host = HostProc::start(&runner, &[]); // nothing set — defaults apply
     assert_eq!(host.deploy_js("defaults:t9a", "action", LOG_LOOP, &[], None), 201);
-    // review-B6-c12.md B-1: a 51-line loop cannot pin an upper bound, because
+    // Review B-1: a 51-line loop cannot pin an upper bound, because
     // the loop itself supplies the only ceiling (`landed <= 51` always holds
     // once 51 lines are emitted, whatever the burst default actually is) —
     // a default burst of 51, 5000, or an unlimited bucket all pass. Emit
@@ -1031,8 +1031,8 @@ fn adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// ADR-0100 fix round 1 — pins for review-A2A3.md's Blocking/Important/Minor
-// findings, per the orchestrator's R1-R7 rulings (brief-A2A3-fix1.md). Each
+// ADR-0100 fix round 1 — pins for the review's Blocking/Important/Minor
+// findings, per the orchestrator's R1-R7 rulings. Each
 // test below is a PROCESS-level pin against the REAL binary, matching this
 // file's house convention. Every one of these is expected to be RED at
 // d36a1fe for the review's stated reason — see the handoff report for which

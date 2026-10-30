@@ -638,6 +638,35 @@ check_nbody "GET /v1?prefix=nothing-here/ omits it"   '"things/1"' -X GET "$B/v1
 check_code "GET /v1?prefix=/things/ (leading slash) -> 400"  400 -X GET "$B/v1?prefix=/things/"
 check_code "GET /v1?prefix=things (no trailing slash) -> 400" 400 -X GET "$B/v1?prefix=things"
 
+# restact#750: an object path with a `.` or `..` segment, literal or percent-encoded, is a 400
+# invalid-input on every method and in the listing prefix; names that only contain dots stay valid.
+# --path-as-is keeps curl from squashing the literal `../` before it leaves the client.
+say "Dot segments in an object path are refused (restact#750)"
+for P in "dots750/../x" "dots750/./x" "dots750/%2e%2e/x" "dots750/%2E%2E/x" "dots750/%2e%2E/x" "dots750/%2e/x" "dots750/x/.." "dots750/x/%2e%2e"; do
+  check_code "PUT /v1/$P -> 400" 400 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_body "PUT /v1/$P is invalid-input" "invalid-input" --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_code "GET /v1/$P -> 400" 400 --path-as-is "$B/v1/$P"
+  check_code "DELETE /v1/$P -> 400" 400 --path-as-is -X DELETE "$B/v1/$P"
+  check_code "PATCH /v1/$P -> 400" 400 --path-as-is -X PATCH -H "$JA" --data-binary '{"k":"v"}' "$B/v1/$P"
+  check_code "OPTIONS /v1/$P -> 400" 400 --path-as-is -X OPTIONS "$B/v1/$P"
+  check_code "POST /v1/$P:go -> 400" 400 --path-as-is -X POST "$B/v1/$P:go"
+done
+for Q in "dots750/../" "dots750/./" "dots750/%2e%2e/" "../" "%2E%2E/"; do
+  check_code "GET /v1?prefix=$Q -> 400" 400 --path-as-is -X GET "$B/v1?prefix=$Q"
+done
+for N in "a.b" "..." ".hidden" "x..y"; do
+  check_code "control: PUT /v1/dots750ok/$N -> 204" 204 --path-as-is -X PUT -H "$JA" --data-binary '{"k":"v"}' "$B/v1/dots750ok/$N"
+  check_code "control: GET /v1/dots750ok/$N -> 200" 200 --path-as-is "$B/v1/dots750ok/$N"
+done
+check_code "control: GET /v1?prefix=dots750ok/.../ -> 200" 200 -X GET "$B/v1?prefix=dots750ok/.../"
+# A verb deployed at a dot-segment or `@` object route is refused, and nothing is deployed (#750, #766).
+for V in "dots750dep/..:go" "dots750dep/.:go" "dots750dep/../{id}:go" "@shared:put" "@shared/dots750dep/{id}:put"; do
+  check_code "deploy $V -> 400" 400 --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+  check_body "deploy $V is invalid-input" "invalid-input" --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+done
+check_code "management GET /v1/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/v1/dots750dep/..:go/code"
+check_code "invoke on an @ object path -> 400" 400 -X POST "$B/v1/dots750dep/@x:go"
+
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action&$WALL"

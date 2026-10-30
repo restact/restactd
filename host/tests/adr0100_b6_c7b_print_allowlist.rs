@@ -3,8 +3,8 @@
 //! ANY `host/src/**/*.rs` production region unless it is on the named
 //! stderr allowlist below, and no `println!`/`print!` (and no direct
 //! `std::io::stdout` handle) unless it is on the SEPARATE, named D3 stdout
-//! residual allowlist. Per `brief-B6-c7b-pins.md` (B) and conversion rule 7
-//! (`brief-B6-conversion.md`): once cluster 7b lands, every stderr
+//! residual allowlist. Per the cluster 7b pins brief (B) and conversion rule 7
+//! (conversion brief): once cluster 7b lands, every stderr
 //! diagnostic this crate prints is a `tracing` event except the handful
 //! that CANNOT be (the pre-subscriber boot path), and the stdout residual
 //! (ADR-0100 D3, recorded at close-out) is enumerated here so it can never
@@ -22,7 +22,7 @@
 //! test_capture;` in `telemetry.rs` -> `telemetry/test_capture.rs`, or
 //! `#[cfg(test)] mod http_tests;` / `#[cfg(test)] mod spans_tests;` in
 //! `lib.rs`) -- resolved from the DECLARATION, never from the file's own
-//! name (m-3, review-B6-c7b.md: a production file merely NAMED `*_tests.rs`
+//! name (m-3, the review: a production file merely NAMED `*_tests.rs`
 //! but declared as an ordinary `mod foo_tests;` with no `#[cfg(test)]`
 //! attribute is scanned like any other production file -- the prior name-based
 //! exclusion missed exactly that shape, attack A18). An unresolvable
@@ -38,7 +38,7 @@
 //! visits under `host/src` in path order, or vice versa smuggle a
 //! `#[cfg(test)]` file's on-disk name past the by-name conventions this
 //! file no longer relies on). None of these has ever been seen in this
-//! crate; they are named here, per review-B6-c7b.md m-3 item 5, so a future
+//! crate; they are named here, per the review m-3 item 5, so a future
 //! author who reaches for one knows the pin will not catch it.
 //!
 //! Two spellings are LOUD false REDs, not silent slips, and so are safe
@@ -59,7 +59,7 @@
 //! functions between them, e.g. `handle_v1_inner` after
 //! `event_to_sse_frame_tests`) is still scanned. It never stops at the
 //! first marker and never relies on a column-0 `}` (the c1-c7a
-//! `count_production_eprintln` convention, which review-B6-c7a.md n-7
+//! `count_production_eprintln` convention, which the review n-7
 //! showed misses `#[cfg(test)] pub(crate) mod conformance`). Comments
 //! (line, doc, nested block) and string/char/byte/raw-string literals are
 //! blanked before any match, so an `eprintln!` spelled inside a comment or
@@ -72,11 +72,11 @@
 //! ## Allowlist matching
 //!
 //! Each allowlist entry is (file, fragment, one-line reason) -- never a line
-//! number. Every entry must match EXACTLY ONE site (review-B6-c6.md n-1:
+//! number. Every entry must match EXACTLY ONE site (n-1:
 //! "some allowlisted substring" is not enough), so a stale entry fails, and
 //! a second site sharing an entry's fragment fails too.
 //!
-//! The two lists match differently (m-5, review-B6-c7b.md: the STDOUT list
+//! The two lists match differently (m-5, the review: the STDOUT list
 //! was tight on the literal but blind to the argument list -- a site could
 //! gain an unreviewed new argument, including a leaked secret, and stay
 //! GREEN, attack A25):
@@ -108,7 +108,7 @@
 //! header) found NO pre-init-reachable site, so it PROPOSES no addition to
 //! this list.** This pin's stderr test was RED before cluster 7b's
 //! conversion landed, naming exactly the 14 cluster-7b sites (n-6,
-//! review-B6-c7b.md: stale in the present tense at the implementation
+//! the review: stale in the present tense at the implementation
 //! commit); it is GREEN now that they are `tracing` events.
 //!
 //! ## The stdout D3 residual allowlist
@@ -213,7 +213,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ),
     // -- secrets.rs (2) --
     ("src/secrets.rs", r#"println!("secrets: file backend at {path}")"#, "D3 residual: secrets backend posture (file)"),
-    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 D10/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
+    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url}")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 D10/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL the review R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
     ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable)")"#, "D3 residual: store posture (pg)"),
     ("src/lib.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
@@ -273,7 +273,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
             cfg.header,
             crate::telemetry::redact_url(&cfg.jwks_url)
         )"#,
-        "D3 residual: OIDC auth posture (ADR-0100 D10/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
+        "D3 residual: OIDC auth posture (ADR-0100 D10/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, the review B-1)",
     ),
     (
         "src/lib.rs",
@@ -787,7 +787,7 @@ fn child_module_file(decl_file: &Path, name: &str) -> PathBuf {
 /// `src_dir` is walked for `.rs` files; `base` is stripped as the prefix for
 /// each file's label (normally `src_dir`'s parent, so labels read
 /// `src/foo.rs`). A file is excluded ONLY by a `#[cfg(test)] mod NAME;`
-/// DECLARATION resolving to it -- NEVER by its own name (m-3, review-B6-c7b.md:
+/// DECLARATION resolving to it -- NEVER by its own name (m-3, the review:
 /// the prior name-based `*_tests.rs` shortcut missed a production file
 /// merely NAMED that way but declared as an ordinary `mod foo_tests;`,
 /// attack A18; `production_print_sites_in`'s own test below proves it).
@@ -825,7 +825,7 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// (m-5, review-B6-c7b.md) The two lists match differently. STDERR_ALLOWLIST
+/// (m-5) The two lists match differently. STDERR_ALLOWLIST
 /// matches a fragment as a SUBSTRING of the site's raw text (some stderr
 /// entries are deliberately partial: a bare handle reference, or a
 /// `\`-continued literal's first line). STDOUT_RESIDUAL_D3 matches by
@@ -933,7 +933,7 @@ fn b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_module
     let cors = lib.find("mod cors_tests {").expect("lib.rs's cors_tests");
     assert!(in_test(cors), "cors_tests (the SECOND inline test mod) must be recognized too");
 
-    // secrets.rs's `#[cfg(test)] pub(crate) mod conformance {` (review-B6-c7a.md
+    // secrets.rs's `#[cfg(test)] pub(crate) mod conformance {` (the review
     // n-7: the column-0 convention missed it).
     let secrets = std::fs::read_to_string(src.join("secrets.rs")).expect("read secrets.rs");
     let items = find_test_items(&blank_comments_and_literals(&secrets));
@@ -1013,7 +1013,7 @@ fn b6c7b_scanner_skips_cfg_test_fns_and_impls_but_not_other_cfg_test_items() {
     assert_eq!(scan(src), vec![(8, Family::Stderr), (13, Family::Stderr)]);
 }
 
-// ── m-3 (review-B6-c7b.md): self-tests for each new scanner rule ──────────
+// ── m-3: self-tests for each new scanner rule ──────────
 
 #[test]
 fn b6c7b_scanner_walks_back_over_whitespace_and_a_blanked_comment_before_double_colon() {
@@ -1074,7 +1074,7 @@ fn b6c7b_production_print_sites_scans_a_tests_rs_named_file_not_declared_under_c
     );
 }
 
-// ── m-4 (review-B6-c7b.md): self-tests for BOTH halves of the matcher ─────
+// ── m-4: self-tests for BOTH halves of the matcher ─────
 
 #[test]
 fn b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_sites() {
@@ -1113,7 +1113,7 @@ fn b6c7b_check_family_requires_the_entrys_own_file_not_just_a_matching_fragment(
     assert!(bad[0].contains("matched 0 site(s)"), "{bad:?}");
 }
 
-// ── m-5 (review-B6-c7b.md): the stdout residual pins the whole call ───────
+// ── m-5: the stdout residual pins the whole call ───────
 
 #[test]
 fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silently_accepted() {

@@ -87,8 +87,8 @@ pub struct DeploymentRecord {
     // like `granted_compose`/`granted_data`/`granted_event` above. `llm` is
     // credentialed and spend-bearing (D6); a capability that can spend money
     // is never granted by default, and the AND with `declares_llm` at reload
-    // time is not by itself enough protection — the T24b.70 review's I-2
-    // finding: with `grant_true`, the moment a rebuilt runner (T24b.73)
+    // time is not by itself enough protection — the earlier review's I-2
+    // finding: with `grant_true`, the moment a rebuilt runner
     // declares `llm`, every PRE-EXISTING source-language manifest on disk —
     // including a `function`-kind one — reloads granted, because
     // `declares_llm` reads the RUNNER's imports, not the verb's own. See
@@ -2377,7 +2377,7 @@ impl FsStore {
         // holds data is ADOPTED (refusing would brick every pre-stamp
         // deployment) and stamped going forward.
         //
-        // R2-M2 (review-F2.md round 2): when a stamp is ALREADY present, this
+        // R2-M2: when a stamp is ALREADY present, this
         // half of the check is read-only (parse + compare, no write), so it
         // runs FIRST — before the two manifest tripwires below. Run after
         // them, a foreign-format root with a coincidentally-unparseable
@@ -2409,7 +2409,7 @@ impl FsStore {
                 ));
             }
         }
-        // M-2 (review-F2.md): validate BOTH manifests BEFORE any side effect —
+        // M-2: validate BOTH manifests BEFORE any side effect —
         // a refused corrupt manifest must never leave `blobs/`, `state/` or a
         // freshly-written `format.json` behind first. The refusal's own
         // remediation text ("restore <kind> from a backup, or move the file
@@ -4557,7 +4557,7 @@ mod tests {
         );
     }
 
-    /// M-2 (review-F2.md): a refused `open` must never change the data dir
+    /// M-2: a refused `open` must never change the data dir
     /// first. `open` used to `create_dir_all(blobs/)`/`create_dir_all(state/)`
     /// and write a fresh `format.json` BEFORE validating the manifests — live
     /// on a stampless dir holding only a corrupt `deployments.json`, that
@@ -4726,7 +4726,7 @@ mod tests {
         );
     }
 
-    /// I-2 (review-F2.md): the on-disk byte-unchanged pins above don't prove
+    /// I-2: the on-disk byte-unchanged pins above don't prove
     /// the in-memory CACHE stayed untouched too — `deployments()` reads
     /// `self.manifest` (the cache), never the disk file, so a refusal that
     /// mutated `map` before the tripwire check would still show `after ==
@@ -5535,7 +5535,7 @@ mod tests {
         assert!(FsStore::open(dir.path()).is_err());
     }
 
-    /// R2-M2 (review-F2.md round 2): the read-only foreign-format check must run
+    /// R2-M2: the read-only foreign-format check must run
     /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
     /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
     /// refusal and wording ("declares format … this host reads

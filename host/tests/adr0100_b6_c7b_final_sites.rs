@@ -1,8 +1,8 @@
 //! ADR-0100 B.6 cluster 7b -- the LAST host `eprintln!` sites become
 //! `tracing` events: `wasm_exec/lifecycle.rs`, `wasm_exec/data.rs`,
 //! `wasm_exec/native.rs`, `quota.rs`, `policy.rs`. Pins per
-//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md` (rules
-//! 1-9) and `brief-B6-c7b-pins.md` (A)/(C). The crate-wide structural pin
+//! the conversion brief (rules
+//! 1-9) and the cluster 7b pins brief (A)/(C). The crate-wide structural pin
 //! (brief (B)) is its own file, `adr0100_b6_c7b_print_allowlist.rs`.
 //!
 //! Tests only. Production is UNCONVERTED at authoring time: every
@@ -73,14 +73,14 @@
 //! | Site | Level | Target | Pre-init | Rule-8 trace | Why |
 //! |---|---|---|---|---|---|
 //! | `lifecycle.rs:96` `"warning: pooling allocator unavailable ({e}); using on-demand"` | WARN | `TARGET_WASM` | NO | `{e}` is `wasmtime::Engine::new`'s own error text over the host's pool config, whose only variable input is the OPERATOR's `RESTACT_MAX_VERB_MEMORY_MB` (live: `maximum memory size of 0x5f5e10000000 bytes exceeds the configured memory reservation of 0x100000000 bytes`) -- host. | Degraded (falls back to on-demand), not a failure. **Worker-reachable** (every worker builds its own engine). |
-//! | `lifecycle.rs:205` `"warning: could not read deployments from store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` is `Store::deployments()`'s error: `FsStore`/`MemStore` read an in-memory manifest and never fail; only the PG backend can. **Corrected 2026-09-24 (ADR-0100 D10, m-1, review-B6-c7b.md):** this row previously said "(`sqlx` text)" as if that were the only shape -- FALSE. `pg/store.rs::deployments()` also surfaces a `serde_json` error over each row's stored JSON; a `Category::Data` mismatch Displayed the offending DEPLOYER-chosen scalar (`route`, `owner`, a policy subject, an `allowed_calls`/`imports` entry) verbatim -- a live leak on this HOST target. Fixed by `pg/store.rs::map_deployment_row_err` (the F-2/`secrets.rs::read_map` S-1 shape): a `Category::Data` error is now a fixed, position-FREE message (n-4, review-B6-c7b-sec.md: it names no line/column -- `from_value` parses an already-decoded `Value`, which carries none -- unlike the JWKS/OpenBao "position-only" siblings; corrected from a prior "position-only" mischaracterization); `sqlx` text and `Category::Syntax`/`Eof` text are unchanged (neither ever quoted input). -- host (now, in every case). | Lost work: the verb index starts empty. Worker-reachable. |
+//! | `lifecycle.rs:205` `"warning: could not read deployments from store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` is `Store::deployments()`'s error: `FsStore`/`MemStore` read an in-memory manifest and never fail; only the PG backend can. **Corrected 2026-09-24 (ADR-0100 D10, m-1):** this row previously said "(`sqlx` text)" as if that were the only shape -- FALSE. `pg/store.rs::deployments()` also surfaces a `serde_json` error over each row's stored JSON; a `Category::Data` mismatch Displayed the offending DEPLOYER-chosen scalar (`route`, `owner`, a policy subject, an `allowed_calls`/`imports` entry) verbatim -- a live leak on this HOST target. Fixed by `pg/store.rs::map_deployment_row_err` (the F-2/`secrets.rs::read_map` S-1 shape): a `Category::Data` error is now a fixed, position-FREE message (n-4, the review: it names no line/column -- `from_value` parses an already-decoded `Value`, which carries none -- unlike the JWKS/OpenBao "position-only" siblings; corrected from a prior "position-only" mischaracterization); `sqlx` text and `Category::Syntax`/`Eof` text are unchanged (neither ever quoted input). -- host (now, in every case). | Lost work: the verb index starts empty. Worker-reachable. |
 //! | `lifecycle.rs:212` `"restored {loaded} verb(s) from {}"` (arg `self.store.label()`) | INFO | `TARGET_WASM` | NO | `{loaded}` a count; `label()` a `&'static str` (`"filesystem (durable)"`, …) -- host. | A success notice ("everything else"). **Worker-reachable -- fires on EVERY worker spawn once a verb exists** (the rule-6 pin below). |
 //! | `lifecycle.rs:230` `"warning: registry reload of '{route}' failed to read store: {e}"` | WARN | `TARGET_GUEST_WASM` | NO | `{route}` is a PEER's `pg_notify` payload = the route a DEPLOYER chose on `POST /v1/modules` -> caller-chosen (rule 8); `{e}` `sqlx` text. | Lost work (the route stays stale). postgres listener only. |
-//! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | **Corrected 2026-09-24 (ADR-0100 D10, m-1, review-B6-c7b.md):** this row previously said "`{e}` `sqlx` text only" -- FALSE, same defect as `:205` above: `pg/store.rs::deployment()` also surfaces a `serde_json` `Category::Data` error that Displayed a deployer-chosen record scalar verbatim. Fixed by the same `pg/store.rs::map_deployment_row_err` mapping. `{e}` is now always `sqlx` text, or a fixed, position-FREE message (n-4: it names no line/column) for `Category::Data`, or `Category::Syntax`/`Eof` text (never quoted) -- host. | Lost work. postgres listener only. |
-//! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8; F-1 fixed 2026-09-24, ADR-0100 D10 -- `index_one` now escapes it once, `route_esc`, shared by all three rows here); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, review-B6-c7a.md m-6). | Lost work (verb not indexed). Worker-reachable. |
+//! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | **Corrected 2026-09-24 (ADR-0100 D10, m-1):** this row previously said "`{e}` `sqlx` text only" -- FALSE, same defect as `:205` above: `pg/store.rs::deployment()` also surfaces a `serde_json` `Category::Data` error that Displayed a deployer-chosen record scalar verbatim. Fixed by the same `pg/store.rs::map_deployment_row_err` mapping. `{e}` is now always `sqlx` text, or a fixed, position-FREE message (n-4: it names no line/column) for `Category::Data`, or `Category::Syntax`/`Eof` text (never quoted) -- host. | Lost work. postgres listener only. |
+//! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8; F-1 fixed 2026-09-24, ADR-0100 D10 -- `index_one` now escapes it once, `route_esc`, shared by all three rows here); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, the review m-6). | Lost work (verb not indexed). Worker-reachable. |
 //! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, route_esc`, was `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8), escaped. | Lost work. Worker-reachable. |
 //! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen, escaped; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
-//! | `data.rs:839` `"{} store_error plane={} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /v1`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (review-B6-c7b-sec.md: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
+//! | `data.rs:839` `"{} store_error plane={} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: the line now logs `plane=listing|query` and never the prefix; the rest of this cell is the earlier analysis.) `{prefix:?}` was GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /v1`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. **n-2 (the review: recorded choice** -- `{:?}` closes the newline-forging vector (`Debug` for `&str` backslash-escapes a raw `\n`) but leaves a literal space unescaped, unlike `escape_field`'s stricter guarantee. Accepted here: `prefix` is this line's LAST field before `err={e}`, itself a free-form tail rather than another `key=value` a space-splitter must read positionally, so an embedded space in `prefix` cannot shadow a field to its right the way it would in the `access_log`/guest-route lines `escape_field` protects. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
 //! | `data.rs:918` `"{} scan_cap_hit plane={} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | (Superseded by ADR-0028 L6: `plane=listing|query`, no prefix.) `{prefix:?}` was guest-chosen (verb tier, live-probed) or `""`; the rest host counts. **n-2: same recorded Debug-quote choice as `:839` above** -- the `scanned=`/`returned=` fields that follow are host-computed numbers, not guest content a leading space in `prefix` could impersonate. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
 //! | `quota.rs:186` `"warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"` | WARN | `TARGET_BOOT` | NO | `{raw}` the OPERATOR's env value; `MAX_WINDOW_SECS` a const -- host. | Degraded (window off). Parent-only (`serve`). **`\`-continued in source today; the pin's fragment is the FLATTENED literal (the c6/c7a convention) -- the implementer flattens it; the byte pin proves the runtime bytes do not move.** |
@@ -121,8 +121,8 @@
 //! reload, `:230`) on that verb prints a second, deployer-authored line
 //! (`fatal x:go'`). The guest target keeps it off any exporter and JSON mode
 //! escapes it; the forged line cannot open `fatal:` because `:` is the verb
-//! separator. Same class as review-B6-c7a.md m-4 (fixed there with
-//! `escape_field`). **Corrected 2026-09-24 (ADR-0100 D10, m-2, review-B6-c7b.md):**
+//! separator. Same class as the review m-4 (fixed there with
+//! `escape_field`). **Corrected 2026-09-24 (ADR-0100 D10, m-2):**
 //! this row originally said "three" and named only `:283`/`:288`/`:292` --
 //! FALSE, it omitted `:230`'s own `'{route}'` interpolation (the SAME
 //! deployer-chosen `pg_notify` payload, on the registry-reload path).
@@ -138,7 +138,7 @@
 //! `{"k":5,…}` prints `err=invalid type: integer `5`, expected a string at
 //! line 1 column 6`). Reaching it needs on-disk corruption (the host only
 //! writes valid state), and the guest target keeps it off exporters, but
-//! stderr would carry it. The S-1 shape (review-B6-c7a.md), much lower
+//! stderr would carry it. The S-1 shape, much lower
 //! stakes: object data, not secrets. **FIXED 2026-09-24:**
 //! `FsStore::get_attrs` now maps a `Category::Data` error to a fixed
 //! position-only message (`secrets.rs::read_map`'s S-1 shape); `Category::
@@ -169,7 +169,7 @@
 //!   binary. The in-crate unit test `run_off_reactor_refuses_inside_a_runtime`
 //!   (`native.rs:326`) drives the branch but asserts only the return value.
 //!
-//! ## CI reach (carried from review-B6-c7a.md R2-n6)
+//! ## CI reach (carried from the review R2-n6)
 //!
 //! Every test here that needs the JS runner SKIPs (and passes) when the
 //! artifact is absent and `RESTACT_REQUIRE_JS` is unset -- the state of
@@ -260,7 +260,7 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> Arc<Mutex<Vec<u8>>> {
 }
 
 /// The bound on [`HostProc::stderr_when`] / [`HostProc::wait_for_line`]'s
-/// condition wait (review-B6-c7b.md m-8; the same bound as c7a's
+/// condition wait (m-8; the same bound as c7a's
 /// `STDERR_WAIT`, 4b47a14).
 const STDERR_WAIT: Duration = Duration::from_secs(30);
 
@@ -326,7 +326,7 @@ impl HostProc {
         Self { child, base, err, out, _owned: None }
     }
 
-    /// Poll until BOTH captured streams stop growing. review-B6-c7b.md m-8:
+    /// Poll until BOTH captured streams stop growing. the review m-8:
     /// this is a STOP-GROWING heuristic, not a condition wait -- if the
     /// reader thread is starved for as little as 200ms while bytes sit in
     /// the pipe, it returns early and a presence assertion downstream reads
@@ -334,7 +334,7 @@ impl HostProc {
     /// must never appear regardless of how long we wait), each paired with
     /// a presence control in the same test; every PRESENCE assertion below
     /// uses [`Self::stderr_when`] / [`Self::wait_for_line`] instead, which
-    /// wait on the EXACT condition the assertion reads (review-B6-c7a.md
+    /// wait on the EXACT condition the assertion reads (the review
     /// R2-n3's mechanism, commit 4b47a14).
     fn settle(&self) {
         let len = || self.err.lock().expect("log mutex").len() + self.out.lock().expect("log mutex").len();
@@ -353,7 +353,7 @@ impl HostProc {
         }
     }
 
-    /// review-B6-c7b.md m-8 (the c7a R2-n3 / 4b47a14 mechanism): poll for
+    /// Review m-8 (the c7a R2-n3 / 4b47a14 mechanism): poll for
     /// `ready` over the captured stderr's COMPLETE LINES ONLY (a half-read
     /// event can neither satisfy nor falsify it), bounded by
     /// [`STDERR_WAIT`]. Returns the text either way, so a condition that
@@ -435,7 +435,7 @@ fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, St
 }
 
 /// Line-anchored byte pin: exactly `n` stderr lines are byte-equal to
-/// `expected` (never a substring match -- review-B6-c7a.md n-4).
+/// `expected` (never a substring match -- the review n-4).
 fn assert_line_count(stderr: &str, expected: &str, n: usize) {
     let hits = stderr.lines().filter(|l| *l == expected).count();
     assert_eq!(
@@ -933,7 +933,7 @@ fn b6c7b_worker_path_sites_never_reach_worker_stdout_and_do_reach_stderr() {
     assert_line_count(&stderr, RESTORED_LINE, 1); // the worker's own rehydration
     assert_line_count(&stderr, POOL_WARNING, 2); // parent boot + the worker's engine
     let stdout = host.stdout_text();
-    // n-7 (review-B6-c7b.md): THIS check sees only the PARENT's stdout --
+    // n-7: THIS check sees only the PARENT's stdout --
     // `HostProc` never captures the worker child's own stdout stream
     // separately. The worker half of "no diagnostic may ever reach
     // stdout" is proven above instead: a `200 "ok"` is only reachable if
@@ -973,7 +973,7 @@ fn b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm() {
 // ═════════════════════════════════════════════════════════════════════════
 // Filter pins -- each absence has a same-payload presence control, and each
 // target-keyed absence has a second control silencing a DIFFERENT target
-// (review-B6-c7a.md m-3).
+// (m-3).
 // ═════════════════════════════════════════════════════════════════════════
 
 /// Level: `RESTACT_LOG=warn` hides the INFO posture line but keeps the WARN

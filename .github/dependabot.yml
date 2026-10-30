@@ -148,11 +148,10 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "ci(deps)"
+    # Same cooldown rule as the docker entry below: the github-actions ecosystem
+    # accepts only `default-days`, and a semver-*-days key stops every ecosystem.
     cooldown:
       default-days: 3
-      semver-patch-days: 3
-      semver-minor-days: 5
-      semver-major-days: 7
     groups:
       github-actions:
         patterns: ["*"]

@@ -226,7 +226,7 @@ fn splice_userinfo(s: &str) -> Option<String> {
 /// which percent-encodes the WHATWG userinfo-percent-encode set
 /// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`) -- so a
 /// raw-prefix match keyed on the CONFIGURED (unencoded) userinfo misses a
-/// password containing any of those bytes (review-B6-c7b-sec.md B-1).
+/// password containing any of those bytes.
 ///
 /// A GENERIC scrub instead: for every `://` found in `text`, drop everything
 /// from there up to the LAST `@` before the next `/`, `?`, `#`, whitespace,
@@ -272,8 +272,7 @@ pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::C
 
 /// Sibling of [`redact_url_in`] for OpenBao's Transport-error text
 /// (`secrets_openbao.rs`'s `map_ureq_err`) — ADR-0100 hardening fix round 1
-/// (I-1 defence in depth, 2026-09-28,
-/// `.superpowers/sdd/observability-2026-09/review-hardening.md`). Strips
+/// (I-1 defence in depth, 2026-09-28). Strips
 /// userinfo (via [`redact_url_in`]) AND truncates any embedded URL's query
 /// string or fragment, the same way [`redact_secrets_url`] extends
 /// [`redact_url`] for the OpenBao domain — a query can carry a bearer
@@ -1461,7 +1460,7 @@ mod otlp {
                         return vec![sd];
                     };
                     drop(shard);
-                    // Fix round 2 (m5, review-C8-r2.md): an AGED-out root
+                    // Fix round 2 (m5): an AGED-out root
                     // already had its concurrent-root slot freed by
                     // `sweep_aged` at age-out time — freeing it again here
                     // would double-decrement `self.roots` (eventually
@@ -1486,7 +1485,7 @@ mod otlp {
                     return vec![sd];
                 }
                 root.buffered_spans.push(sd);
-                // Fix round 2 (m2, review-C8-r2.md): the per-root check
+                // Fix round 2 (m2): the per-root check
                 // counts spans AND logs together against the SAME
                 // `max_items_per_root` budget (the ADR's "256 spans+logs"),
                 // matching the log side's own `total_here` below — before
@@ -1837,7 +1836,7 @@ mod otlp {
                 assert!(t.drop_count() >= 1, "a global-budget overflow must be counted");
             }
 
-            /// Fix round 2 (m2, review-C8-r2.md): the per-root check counts
+            /// Fix round 2 (m2): the per-root check counts
             /// SPANS and LOGS together against the SAME budget (the ADR's
             /// "256 spans+logs") — before this fix the SPAN side compared
             /// only `buffered_spans.len()`, so a root could hold up to
@@ -2036,7 +2035,7 @@ mod otlp {
                     "the first 5 records are buffered-then-flushed-via-sink (never returned to the caller); \
                      only the 6th, arriving AFTER `overflowed` was set, is forwarded directly"
                 );
-                // m6 (review-C8-r2.md): the global budget counter must
+                // m6: the global budget counter must
                 // return to its starting value — every buffered-then-flushed
                 // record was counted going in and must be uncounted coming
                 // out, or a log-only overflow would leak budget forever.
@@ -2340,7 +2339,7 @@ mod otlp {
                 );
                 span.add_link(link_sc);
             }
-            // Fix round 1, item 6 (review-C8.md check-list 4a): the
+            // Fix round 1, item 6: the
             // continuation is a NEW ROOT, never a child of the kickoff, so
             // `LogAppenderLayer::on_event`'s ancestor walk
             // (`ctx.event_scope`) finds no `http.server`/`restact.auth`
@@ -2401,7 +2400,7 @@ mod otlp {
         /// the async continuation's new root (above) with the kickoff's
         /// merged [`RouteSubjectExt`], since it is a new root with no
         /// ancestors of its own for `on_event`'s walk to find anything on.
-        /// Fix round 2 (m1, review-C8-r2.md): `ExtensionsMut::insert` PANICS
+        /// Fix round 2 (m1): `ExtensionsMut::insert` PANICS
         /// if the type is already present (tracing-subscriber 0.3.23,
         /// `extensions.rs:84-87`) — safe today because this is only ever
         /// called once, immediately after the continuation span is minted,
@@ -2506,7 +2505,7 @@ mod otlp {
                 });
             }
 
-            /// Fix round 2 (m1, review-C8-r2.md): calling
+            /// Fix round 2 (m1): calling
             /// `set_route_subject_ext` twice on the SAME span must not
             /// panic (the raw `ExtensionsMut::insert` it used to call does,
             /// once the type is already present) — the second call replaces
@@ -2627,7 +2626,7 @@ mod otlp {
         }
 
         /// ADR-0100 D8's last bullet, dropped in the original
-        /// round (S1, review-C8.md) — the behaviour was always correct
+        /// round (S1) — the behaviour was always correct
         /// (confirmed live by the reviewer's own boot probes); only the
         /// pins were missing.
         #[cfg(test)]
@@ -4674,7 +4673,7 @@ mod tests {
 
     // ── ADR-0100 hardening fix round 1 (I-1/I-2, 2026-09-28): direct unit
     // pins on redact_secrets_url / redact_secrets_url_in, the two functions
-    // review-hardening.md's I-2 flagged as guarded only through a process
+    // a review's I-2 flagged as guarded only through a process
     // boot that I-1 now makes impossible to construct with a query or
     // fragment in RESTACT_SECRETS_URL at all (it refuses at the front
     // door). These test the pure functions directly, bypassing that
@@ -4813,7 +4812,7 @@ mod tests {
         assert_eq!(redact_url_in(text, raw), text);
     }
 
-    // ── review-B6-c7b-sec.md Round 2, R2-B1 (2026-09-24): the lenient hand-
+    // ── Round 2, R2-B1 (2026-09-24): the lenient hand-
     // scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
     // `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
     // has empty username AND no password despite raw carrying an `@` (the
@@ -4875,7 +4874,7 @@ mod tests {
 
     #[test]
     fn redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo() {
-        // review-B6-c7b-sec.md m-2's original repro, re-pinned to the R2-B1
+        // m-2's original repro, re-pinned to the R2-B1
         // ruling: an unencoded '#' inside the userinfo is InvalidPort, same
         // family as the slash case above.
         assert_eq!(
@@ -4964,7 +4963,7 @@ mod tests {
 
     #[test]
     fn redact_url_returns_the_placeholder_for_a_credential_retention_shape_review_b6_c7b_sec_r3_m2() {
-        // review-B6-c7b-sec.md R3-m2 / MUT-L (weakening this file's step-3
+        // R3-m2 / MUT-L (weakening this file's step-3
         // check from full `Url` equality to `host_str() == host_str()`):
         // every OTHER pin here happens to reach step 3 through a host-SHIFT
         // shape (the splice cuts a DIFFERENT span than the real userinfo, so
@@ -5000,7 +4999,7 @@ mod tests {
 
     #[test]
     fn redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1() {
-        // review-B6-c7b-sec.md R3-n1 (RULED accepted cost, pinned here): an
+        // R3-n1 (RULED accepted cost, pinned here): an
         // ordinary URL with a literal `@` in its PATH or QUERY -- never
         // userinfo at all -- is syntactically indistinguishable from
         // `scheme://user[:pass]@host` at the point `url::Url::parse` has

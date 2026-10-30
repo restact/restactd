@@ -809,13 +809,17 @@ run_literal_route_round() {
   say "M9 task 3 — a literal route (%2F, dot segments, facet-bearing verb) never reaches a DIFFERENT verb"
   start_host "$HOSTENV" || exit 1
   # `a%252Fb` in the query decodes to the literal route `a%2Fb:pol`; `a/b:pol` is the verb a raw
-  # interpolation of it would hit, `demo:real` the one `demo/../demo` would collapse to.
+  # interpolation of it would hit, `demo:pol` the one `demo/../demo` would collapse to. The host
+  # itself refuses a `demo/../demo` deploy, so only the verb it would collapse to is seeded.
   local R1='function invoke(i){return {real:1}}' R2='function invoke(i){return {real:2}}'
-  for spec in "a%252Fb:pol|function invoke(i){return {lit:1}}" "a/b:pol|$R1" "demo/../demo:pol|function invoke(i){return {lit:2}}" "demo:pol|$R2"; do
+  for spec in "a%252Fb:pol|function invoke(i){return {lit:1}}" "a/b:pol|$R1" "demo:pol|$R2"; do
     RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "${spec#*|}" \
       "$BASE/v1/modules?verb=${spec%%|*}&kind=function&lang=text/javascript")
     [ "$RC" = "201" ] || bad "seed of ${spec%%|*} failed (RC=$RC)"
   done
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){return {lit:2}}' "$BASE/v1/modules?verb=demo/../demo:pol&kind=function&lang=text/javascript")
+  [ "$RC" = "400" ] && ok "the host refuses a deploy at 'demo/../demo:pol' (400)" || bad "a dot-segment deploy must be 400, got $RC"
   req GET "$BASE/.well-known/restact"
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | (index("a%2Fb:pol") != null) and (index("a/b:pol") != null)' >/dev/null 2>&1 \
     || bad "precondition: both the literal and the real route should be listed: $(printf '%s' "$BODY" | jq -c '[.verbs[].route]')"
