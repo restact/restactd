@@ -126,7 +126,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # component artifacts mode 0600, which the non-root runtime user could not read (and an
 # unreadable render_html.wasm silently skips the docs bootstrap).
 FROM builder AS prep
-RUN chmod -R a+rX /out /src/site /src/docs /src/spec /src/openapi /src/wit /src/conformance && \
+RUN chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
     chmod 0755 /restactd && \
     mkdir -p /prep/data
 
@@ -142,14 +142,14 @@ COPY --from=prep /restactd        /usr/local/bin/restactd
 # RESTACT_*_WASM paths resolve with cwd=/app.
 COPY --from=prep /out/examples        /app/examples
 
-# The built-in static site + the read-only repo docs it serves same-origin
-# (repo_doc SAFE list: spec, openapi, examples, conformance, wit, docs) — both
-# OFF by default (ADR-0106); an operator turns them on with
-# `-e RESTACT_BUILTIN_SITE=1`. Copied unconditionally: site/examples also
-# feeds the example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
+# The built-in static site + the read-only repo docs it links same-origin
+# (openapi, examples, conformance, wit) — both OFF by default (ADR-0106); an
+# operator turns them on with `-e RESTACT_BUILTIN_SITE=1`. docs/ is the default
+# RESTACT_DOCS_DIR the example bootstrap seeds from. spec/ is left out: the site
+# links nothing under it. Copied unconditionally: site/examples also feeds the
+# example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
 COPY --from=prep /src/site            /app/site
 COPY --from=prep /src/docs            /app/docs
-COPY --from=prep /src/spec            /app/spec
 COPY --from=prep /src/openapi         /app/openapi
 COPY --from=prep /src/wit             /app/wit
 COPY --from=prep /src/conformance     /app/conformance
