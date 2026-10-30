@@ -29,6 +29,10 @@ All notable changes to this project are recorded here. The format follows
 - The `restact mcp` switches `RESTACT_MCP_ALLOW_DEPLOY`, `_DATA_WRITES`, `_VERB_ADMIN` and `_REGISTRATIONS` accept `1/true/on/yes` and `0/false/off/no`; any other value exits 2 naming the variable (#650).
 - `make check-env-namespaces` fails when the host and the `restact` crate read the same `RESTACT_*` name, or when the host reads a `RESTACT_MCP_*` name other than `RESTACT_MCP` (#589).
 
+### Fixed
+
+- A verb's `set`, `set-at` and `set-at-if` now refuse a property name starting with `@` with `forbidden`, as they do for `$`, and a data-plane `PUT` or `PATCH` with an `@`-prefixed member answers `400`. A stored `@` name reads as absent and is refused as an `order_by` column.
+
 ### Changed
 
 - **Breaking:** the runtime image is `gcr.io/distroless/cc-debian13:nonroot` (Debian 13, no shell, no package manager) and runs as uid and gid 65532 in place of uid 10001; the builder is `rust:1.99.1-trixie`. An existing `/data` owned by uid 10001, whether a named volume first filled by the old image (such as `make docker-run`'s `restact-data`) or a bind mount, now fails to start with an unwritable-data-directory error. Move its ownership once: `chown -R 65532:65532 <dir>` for a bind mount, or `docker run --rm -v <vol>:/data busybox:1.38.0@sha256:fd7dc98638c8e305f4dc34e979f1c0fdfdcaeb0fbf8fcff77ae834b6da3d7e6e chown -R 65532:65532 /data` for a named volume. A fresh, empty volume needs nothing, because Docker copies the image's ownership only into an empty volume. `docker exec <container> sh` no longer works; use `restactd` subcommands through `docker exec`, a `--pid`/`--network` sidecar container, or the local-only `make docker-build-debug` image, which replaces `make docker-shell`. The compile cache moves to `/home/nonroot/.cache/restactd`.

@@ -513,8 +513,9 @@ pub(crate) fn data_plane_op(
                     }
                 }
                 // Every other `$`-prefixed name is a reserved system field,
-                // host-managed and not client-writable (ADR-0023 / §13).
-                if k.starts_with('$') {
+                // host-managed and not client-writable (ADR-0023 / §13); the
+                // `@` namespace is reserved the same way.
+                if k.starts_with('$') || k.starts_with('@') {
                     return problem(
                         StatusCode::BAD_REQUEST,
                         "invalid-input",

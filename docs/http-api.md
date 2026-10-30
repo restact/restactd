@@ -98,7 +98,7 @@ Boundaries:
   with an `acl`/`final` to restrict reads or open writes. **Do not expose a host beyond localhost
   without auth** (see [Configuration → Security](configuration.md#security)).
 - **Object policy + ownership.** Two `$`-prefixed fields are client-writable
-  through the data plane (every other is a reserved system field — `400`):
+  through the data plane (every other `$` or `@` member is reserved — `400`):
   - `$policy` — a `{read, write, delete}` baseline policy (canonical matchers), gated by the object's
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
