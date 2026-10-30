@@ -137,7 +137,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         if ci > g_access_idx {
             failures.push("(3) the correlation event must be written at graft time, before the access line".into());
         }
-        // Fix round 1 (B1, review-C8.md): a candidate pre-decision line must
+        // Fix round 1 (B1): a candidate pre-decision line must
         // be THE production event, not merely any line whose `trace_id`
         // happens to coincide with a local id — an `opentelemetry_sdk`
         // internal diagnostic (e.g. its lazy first-instrument-creation

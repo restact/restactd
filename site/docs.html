@@ -82,14 +82,14 @@
     // We embed that response in a sandboxed iframe so the (untrusted) verb output
     // is isolated from the site while still appearing within the site chrome.
     const DOCS = [
-      ["getting-started",       "Getting Started",       "Install, run, invoke your first verb"],
+      ["README",                "Docs Index",             "Overview and pointers"],
       ["building-applications", "Building Applications",  "Embed the host; native verbs, routes, a whole app"],
       ["architecture",          "Architecture",          "Components, host internals, capabilities"],
       ["authoring-verbs",       "Authoring Verbs",        "Write a verb; act on object data; compose"],
       ["http-api",              "HTTP API",               "Invocation, management, data plane, errors"],
       ["configuration",         "Configuration",          "Env vars, security posture, prod checklist"],
       ["development",           "Development",            "Build, run, test; extend the host"],
-      ["README",                "Docs Index",             "Overview and pointers"],
+      ["cli",                   "CLI",                    "The restact client: commands and flags"],
     ];
     const frame = document.getElementById("doc-frame");
     const route = document.getElementById("stage-route");

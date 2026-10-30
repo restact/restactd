@@ -100,7 +100,7 @@ fn new_runtime() -> Result<Runtime, InvocationError> {
     // recursion ultimately surfaces as a wasm StackOverflow trap rather than a
     // catchable RangeError. That trap is still fully CONTAINED by the wasm sandbox
     // (the request fails; the host is unaffected) — the recursion-DoS bound holds;
-    // only the error shape is coarser (host-fault `trap`/500, not `script-error`).
+    // only the error shape is coarser (`memory-limit`/507, not `script-error`).
     rt.set_max_stack_size(512 * 1024);
     Ok(rt)
 }
@@ -184,8 +184,8 @@ impl<'js> IntoJs<'js> for JsQueryPage {
 /// `{ text, stopReason, model, usage: { inputTokens, outputTokens,
 /// cacheReadTokens, estimatedUsdMicros, meterTier } }` — the D3 illustrative
 /// js-runner binding's exact shape. `estimatedUsdMicros` is `null`, not
-/// `undefined`, when the connector's meter tier reports none (T24b.71/.72:
-/// tier 0, or a connector with no `pricing`) — same "structural fact, not an
+/// `undefined`, when the connector's meter tier reports none
+/// (tier 0, or a connector with no `pricing`) — same "structural fact, not an
 /// absent property" reasoning as `page.cursor` and `obj.path()` above.
 struct JsCompletion(llm::Completion);
 
@@ -519,10 +519,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )?;
     g.set("obj", obj)?;
 
-    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3,
-    // T24b.73): ONE bounded, synchronous, text-only model completion through a
+    // llm.complete(req) → { text, stopReason, model, usage } (ADR-0095 D3):
+    // ONE bounded, synchronous, text-only model completion through a
     // governed connector object, named by `req.connector`. Present in every
-    // runner build from T24b.73 on (the runner's world is the SUPERSET
+    // runner build from the `llm` import on (the runner's world is the SUPERSET
     // `plugin-object-compose-event-llm`), exactly like `publish`/`obj.*` — a
     // script on an OLDER runner build (bound to a verb deployed before this
     // change) sees no `llm` global at all, since that runner's own compiled

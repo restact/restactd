@@ -8,7 +8,8 @@
 //! Config (env): `RESTACT_BASE_URL` (default http://127.0.0.1:8080),
 //! `RESTACT_CONFORMANCE_TOKEN` (bearer), `RESTACT_CONFORMANCE_NO_SETUP=1` to skip
 //! deploying fixtures (assume they exist), and fixture component paths
-//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET`.
+//! `RESTACT_FIX_DEMO` / `RESTACT_FIX_WC` / `RESTACT_FIX_NET` / `RESTACT_FIX_COUNTER`; unset, each falls back to
+//! `<exe dir>/../share/restact-conformance/fixtures/` (`demo.wasm`, `word_count.wasm`, `netizen.wasm`, `counter.js`).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -204,10 +205,35 @@ fn truncate(s: &str) -> String {
 /// needing it SKIP (naming the variable) instead of aborting the run, so a server without the wasm
 /// tier can still be judged on the rest of the suite.
 fn fixture(var: &str) -> Result<Vec<u8>, String> {
-    match std::env::var(var) {
-        Ok(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={p} is unreadable ({e})")),
-        Err(_) => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
+    match fix_path(var) {
+        Some(p) => std::fs::read(&p).map_err(|e| format!("{UNAVAILABLE}fixture {var}={} is unreadable ({e})", p.display())),
+        None => Err(format!("{UNAVAILABLE}fixture path env {var} is not set")),
     }
+}
+
+/// Where a fixture comes from: the explicit variable always wins (even when broken); otherwise the file
+/// shipped beside the binary, `<exe dir>/../share/restact-conformance/fixtures/<file>`, if it exists.
+fn fix_path(var: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os(var) {
+        return Some(p.into());
+    }
+    let file = match var {
+        "RESTACT_FIX_DEMO" => "demo.wasm",
+        "RESTACT_FIX_WC" => "word_count.wasm",
+        "RESTACT_FIX_NET" => "netizen.wasm",
+        "RESTACT_FIX_COUNTER" => "counter.js",
+        _ => return None,
+    };
+    let exe = std::env::current_exe().ok()?;
+    // Resolve a symlinked binary to its real location so the fixtures beside it are found.
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let p = exe.parent()?.join("..").join("share/restact-conformance/fixtures").join(file);
+    p.is_file().then_some(p)
+}
+
+/// The bytes of an optional fixture, or None when it is neither set nor installed nor readable.
+fn fixture_opt(var: &str) -> Option<Vec<u8>> {
+    fix_path(var).and_then(|p| std::fs::read(p).ok())
 }
 
 /// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
@@ -1041,6 +1067,60 @@ fn checks(r: &mut Runner, disc: &Resp) {
             "needs a JS source tier and object-data-access to author the probe",
         );
     }
+    if has_js_purity && r.features.contains("object-data-access") {
+        // A verb may not write a property named in a reserved namespace: `set` and
+        // `set-at` refuse a name starting with `@` or `$` with `forbidden`, and store
+        // nothing. The control write of an ordinary name through the same verbs proves
+        // the probe reaches the write, so the refusals are attributable to the name.
+        r.run("OPT/OBJWRITE-RESERVED-NAME", "§Object Data Access", Optional("source-languages"), |c| {
+            let hj = [("content-type", "application/json")];
+            let hs = [("content-type", "text/javascript")];
+            status(&c.send("PUT", "/v1/cres748/1", &hj, Some(br#"{"seed":"0"}"#))?, 204)?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=cres748tool:setat&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(br#"function invoke(i){ obj.setAt("cres748/1", String(i), "z"); return "ok"; }"#),
+                )?,
+                201,
+            )?;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=cres748/%7Bid%7D:setbound&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
+                    &hs,
+                    Some(br#"function invoke(i){ obj.set(String(i), "z"); return "ok"; }"#),
+                )?,
+                201,
+            )?;
+            // Control: an ordinary name is written by both verbs.
+            status(&c.send("POST", "/v1/cres748tool:setat", &[], Some(b"fine_at"))?, 200)?;
+            status(&c.send("POST", "/v1/cres748/1:setbound", &[], Some(b"fine_bound"))?, 200)?;
+            for name in ["@x", "$x"] {
+                let foreign = c.send("POST", "/v1/cres748tool:setat", &[], Some(name.as_bytes()))?;
+                status(&foreign, 403).and_then(|_| contains(&foreign.body, "forbidden"))
+                    .map_err(|e| format!("set-at of '{name}': {e}"))?;
+                let bound = c.send("POST", "/v1/cres748/1:setbound", &[], Some(name.as_bytes()))?;
+                status(&bound, 403).and_then(|_| contains(&bound.body, "forbidden"))
+                    .map_err(|e| format!("bound set of '{name}': {e}"))?;
+            }
+            let got = c.send("GET", "/v1/cres748/1", &[], None)?;
+            status(&got, 200)?;
+            contains(&got.body, "fine_at")?;
+            contains(&got.body, "fine_bound")?;
+            if got.body.contains("@x") || got.body.contains("$x") {
+                return Err(format!("a refused reserved-name write persisted: {}", truncate(&got.body)));
+            }
+            Ok(())
+        });
+    } else {
+        r.skip(
+            "OPT/OBJWRITE-RESERVED-NAME",
+            "§Object Data Access",
+            "needs a JS source tier and object-data-access to author the probe",
+        );
+    }
     if has_js_purity && r.features.contains("event-subscriptions") {
         r.run("CORE/METH-07", "§Event subscriptions", Must, |c| {
             let hs = [("content-type", "text/javascript")];
@@ -1608,7 +1688,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
     // Declared data properties (ADR-0020), gated on the feature token AND a
     // JavaScript counter fixture (source) that increments a `count` attribute.
-    match std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()) {
+    match fixture_opt("RESTACT_FIX_COUNTER") {
         None => {
             for id in ["OPT/DATAPROP-01", "OPT/DATAPROP-02", "OPT/DATAPROP-03", "OPT/PUTNULL-FINAL"] {
                 r.skip(id, "§Data Properties", "no RESTACT_FIX_COUNTER JavaScript fixture / runtime");
@@ -2668,7 +2748,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
     // itself is host-specific and is not tested here.)
     match (
         std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()),
-        std::env::var("RESTACT_FIX_COUNTER").ok().and_then(|p| std::fs::read(p).ok()),
+        fixture_opt("RESTACT_FIX_COUNTER"),
     ) {
         (Some(op), Some(counter)) => {
             let oh = format!("Bearer {op}");

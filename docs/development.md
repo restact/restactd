@@ -186,8 +186,9 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- No prebuilt image is published; build it from a checkout as above. The image targets
-  `linux/amd64`. [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) holds the CI build.
+- The `Dockerfile` build above is for development, and it targets `linux/amd64`.
+  [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) runs it on demand as a build and boot check; it publishes nothing.
+  Released images are assembled from the release tarballs by [`release/image.Dockerfile`](../release/image.Dockerfile); see [Releasing](project/releasing.md).
 
 ## Pull requests
 
@@ -216,7 +217,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
   release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
   approval, and a breaking one lands as a single change set across every component built against
-  the package. New
+  the package, including `host/wit/`, the packaged copy the host compiles against; `make
+  check-host-wit` fails when it differs from `wit/`. New
   capabilities arrive as new, individually gated worlds and interfaces. See
   [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend

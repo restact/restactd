@@ -29,10 +29,32 @@ The script checks everything before it edits anything, so a refused bump leaves 
 
 ```sh
 scripts/release/bump-version.sh --check
-make check-version          # the script's own tests, then --check
+make check-version          # the same --check, as the CI gate
+scripts/release/preflight.sh --tag vX.Y.Z   # what the release workflow runs first
 ```
 
-`--check` edits nothing. It fails when a member has its own version, an `=` requirement or a lock entry differs from the workspace version, an SDK lock differs from `sdk/rust/Cargo.toml`, or a changelog has no `## [Unreleased]` heading. CI runs `make check-version` in the `static` job on every pull request.
+`--check` edits nothing. The bump script's own tests run in `make release-static`. It fails when a member has its own version, an `=` requirement or a lock entry differs from the workspace version, an SDK lock differs from `sdk/rust/Cargo.toml`, or a changelog has no `## [Unreleased]` heading. CI runs `make check-version` in the `static` job on every pull request.
+
+## Local dry runs
+
+```sh
+make release-local VERSION=0.1.0-dev    # build the tarballs into dist/, smoke them and run the verify checks
+make release-images VERSION=0.1.0-dev   # build the slim and -full images from those tarballs; nothing is pushed
+```
+
+`release-local` builds the Linux x86_64 tarballs in Docker (macOS builds natively) with the same scripts the workflow calls. `release-images` needs Docker and the tarballs `release-local` left in `dist/`, and builds `linux/amd64` only.
+
+## The release workflow
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. The jobs:
+
+1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty and that the commit is on `main`.
+2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners.
+3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
+4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
+5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
+
+Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
 ## Release steps
 
@@ -40,7 +62,7 @@ make check-version          # the script's own tests, then --check
 2. Run `scripts/release/bump-version.sh --check`, commit, and open the pull request.
 3. Merge it when CI is green.
 4. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
-5. Approve the workflow's protected environments when the run reaches them.
+5. Approve the `release` environment when `publish` reaches it.
 6. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`).
 
 Each release candidate has its own bump and tag (`v0.1.0-rc.1`), so a candidate binary never reports the final version.

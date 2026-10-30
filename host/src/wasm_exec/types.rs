@@ -75,7 +75,7 @@ pub(crate) const MAX_OBJECT_KEYS: usize = 1024;
 pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized attrs per object
 
 /// Is `path` a client-addressable object path? Rejects the empty path, any path
-/// with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
+/// with a `.` or `..` segment, any path with a segment in the reserved `@`-namespace (the internal `@shared/<def>`
 /// storage keys), and any path with an empty segment. This is the confinement
 /// boundary for the data plane and `object.get-at`: a client/verb must never name
 /// an internal storage key directly and thereby bypass the declaring property's ACL
@@ -84,7 +84,7 @@ pub(crate) const MAX_OBJECT_BYTES: usize = 1024 * 1024; // 1 MiB of serialized a
 /// with `@`" rule and removing any reserved-namespace ambiguity below the root.
 pub fn is_addressable_object_path(path: &str) -> bool {
     !path.is_empty()
-        && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@'))
+        && !path.split('/').any(|seg| seg.is_empty() || seg.starts_with('@') || seg == "." || seg == "..")
 }
 
 /// ADR-0048: the host-reserved event namespace. Guests can never publish here

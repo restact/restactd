@@ -48,8 +48,19 @@
 #[allow(warnings)]
 mod bindings;
 
+// The host interfaces the runner calls. A native `cargo test` build cannot call the generated
+// import stubs (they abort), so under `cfg(test)` the same names resolve to the recording
+// double in `test_host.rs` (restact#770). The release component uses the real imports.
+#[cfg(not(test))]
 use bindings::rest_act::plugin::host::{log, LogLevel};
+#[cfg(not(test))]
 use bindings::rest_act::plugin::{compose, event, identity, llm, object};
+#[cfg(test)]
+use test_host::host::{log, LogLevel};
+#[cfg(test)]
+use test_host::{compose, event, identity, llm, object};
+#[cfg(test)]
+mod test_host;
 use bindings::{Guest, InvocationError, Payload};
 
 use monty::{MontyRun, RunProgress};
@@ -370,20 +381,17 @@ fn as_text(v: Option<ObjectRef<'_>>) -> String {
     }
 }
 
-fn as_str(v: Option<ObjectRef<'_>>) -> String {
-    v.and_then(|r| r.as_str().map(str::to_string)).unwrap_or_default()
-}
-
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
 
 /// Fixed ids of the host classes and their single instances. A call on an
 /// instance arrives as a `FunctionCall` with `object_id` set (the receiver is not
-/// among the args). `dispatch` routes on the method NAME alone and does not look at
-/// the id, so `caller.get(..)` runs the same code as `obj.get(..)`. That grants
-/// nothing extra: every method is a gated host import called with the verb's own
-/// authority.
+/// among the args). `dispatch` routes a method call on the method name AND the
+/// receiver's instance id: an `obj.*` import runs only on `OBJ_INSTANCE`, a
+/// `caller.*` import only on `CALLER_INSTANCE`, `complete` only on `LLM_INSTANCE`.
+/// A method name on any other receiver (the shape, query and completion
+/// dataclasses included) is an `AttributeError`, and never reaches an import.
 const OBJ_CLASS: u128 = 1;
 const CALLER_CLASS: u128 = 2;
 const SHAPE_CLASS: u128 = 3;
@@ -519,9 +527,16 @@ fn read_completion_request(arg: Option<ObjectRef<'_>>) -> Result<llm::Completion
     Ok(llm::CompletionRequest { connector, system, messages, model, max_output_tokens, temperature })
 }
 
-/// `llm.complete(request)`: validate, then one bounded host call.
-fn complete(arg: Option<ObjectRef<'_>>) -> ExtFunctionResult {
-    let request = match read_completion_request(arg) {
+/// `llm.complete(request)`: validate, then one bounded host call. The one parameter is given
+/// positionally or as `req` (the WIT name); an extra positional, an unknown keyword or both
+/// forms at once is `invalid-input`.
+fn complete(args: &CallArgs) -> ExtFunctionResult {
+    let arg = if args.args().len() > 1 || args.kwargs().any(|(k, _)| k.as_str() != Some("req")) {
+        Err("`llm.complete` takes one dict argument".to_string())
+    } else {
+        arg_or_kw(args, 0, "req")
+    };
+    let request = match arg.and_then(read_completion_request) {
         Ok(r) => r,
         Err(detail) => return ExtFunctionResult::Error(host_exc("invalid-input", &detail)),
     };
@@ -720,89 +735,145 @@ fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
+/// Strict positional reader for the object, identity, compose and publish calls: exactly the
+/// named string parameters, each given positionally or by keyword. The first `required` are
+/// mandatory; the rest may be left out (`None` in the result). A missing required one, a
+/// non-string (Python `None` included, for an optional one too), an extra positional or an
+/// unknown keyword is `invalid-input`. An empty `names` is a method that takes no arguments.
+fn strict_strs_opt<const N: usize>(method: &str, args: &CallArgs, names: [&str; N], required: usize) -> Result<[Option<String>; N], String> {
+    let takes = || {
+        if N == 0 { format!("`{method}` takes no arguments") } else { format!("`{method}` takes {}", names.join(", ")) }
+    };
+    if args.args().len() > N || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(takes());
+    }
+    let mut out: [Option<String>; N] = std::array::from_fn(|_| None);
+    for (i, n) in names.iter().enumerate() {
+        let v = match (args.arg(i), args.kwarg(n)) {
+            (Some(_), Some(_)) => return Err(format!("`{n}` was given twice")),
+            (a, k) => a.or(k),
+        };
+        out[i] = match v {
+            None if i < required => return Err(format!("`{n}` is required")),
+            None => None,
+            Some(v) if is_none(v) && i < required => return Err(format!("`{n}` is required")),
+            Some(v) => Some(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?),
+        };
+    }
+    Ok(out)
+}
+
+/// `strict_strs_opt` with every parameter required.
+fn strict_strs<const N: usize>(method: &str, args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
+    let got = strict_strs_opt(method, args, names, N)?;
+    Ok(got.map(Option::unwrap_or_default))
+}
+
+/// Read the named string parameters of `method` strictly, then run `f` (which makes the host import).
+/// A bad argument is `invalid-input` and `f` is never called.
+fn with_strs<const N: usize>(
+    method: &str,
+    args: &CallArgs,
+    names: [&str; N],
+    f: impl FnOnce([String; N]) -> ExtFunctionResult,
+) -> ExtFunctionResult {
+    match strict_strs(method, args, names) {
+        Ok(v) => f(v),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// `with_strs` for calls whose trailing parameters are optional (the first `required` are
+/// mandatory); a left-out optional one reaches `f` as `""`.
+fn with_strs_opt<const N: usize>(
+    method: &str,
+    args: &CallArgs,
+    names: [&str; N],
+    required: usize,
+    f: impl FnOnce([String; N]) -> ExtFunctionResult,
+) -> ExtFunctionResult {
+    match strict_strs_opt(method, args, names, required) {
+        Ok(v) => f(v.map(Option::unwrap_or_default)),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// A host `result<_, invocation-error>` with no value, as the script sees it.
+fn unit_result(r: Result<(), InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+fn compose_result(r: Result<Vec<u8>, InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(out) => ExtFunctionResult::Return(MontyObject::string(String::from_utf8_lossy(&out).into_owned())),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+fn ret(v: MontyObject) -> ExtFunctionResult {
+    ExtFunctionResult::Return(v)
+}
+
 /// Top-level external function names the host resolves as callables.
 const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
-/// Resolve one external/method call to its `ExtFunctionResult`.
-fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
-    // A method call's receiver is not among the args; the receiver's `object_id` is
-    // only used to tell a method call from a bare function call, not to pick a class.
+/// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
+/// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
+/// "obj instance only" with `on(OBJ_INSTANCE)` in its guard, a `caller.*` method
+/// with `on(CALLER_INSTANCE)`; its arguments are read with `with_strs`.
+fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -> ExtFunctionResult {
     let a = |i: usize| args.arg(i);
+    let on = |instance: u128| receiver == Some(MontyUuid::from_u128(instance));
+    let bare = receiver.is_none();
     match function_name {
         // log(message) → host.log
-        "log" if !method_call => {
+        "log" if bare => {
             log(LogLevel::Info, &as_text(a(0)));
             ExtFunctionResult::Return(MontyObject::none())
         }
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
-        "compose" if !method_call => {
-            let verb = as_str(a(0));
-            let input = as_str(a(1));
-            match compose::invoke(&verb, input.as_bytes()) {
-                Ok(out) => ExtFunctionResult::Return(MontyObject::string(String::from_utf8_lossy(&out).into_owned())),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
-        // publish(topic, name, data) → event.publish (ADR-0030); gated by the
+        "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| compose_result(compose::invoke(&v, i.as_bytes()))),
+        // publish(topic, name, data?) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
-        "publish" if !method_call => {
-            let topic = as_str(a(0));
-            let name = as_str(a(1));
-            let data = as_str(a(2));
-            match event::publish(&topic, &name, &data) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
+        "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::get(&as_str(a(0))))),
-        "get_at" if method_call => {
-            ExtFunctionResult::Return(opt_string_to_obj(object::get_at(&as_str(a(0)), &as_str(a(1)))))
-        }
-        "get_bytes" if method_call => binary_result(object::get_bytes()),
-        "get_bytes_at" if method_call => binary_result(object::get_bytes_at(&as_str(a(0)))),
-        "set" if method_call => match object::set(&as_str(a(0)), &as_str(a(1))) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
+        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
+        "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
+        "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
+        "set" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
         // obj.remove(name) / obj.remove_at(path, name): remove a data property (feature object-remove).
-        "remove" if method_call => match object::remove(&as_str(a(0))) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
-        "remove_at" if method_call => match object::remove_at(&as_str(a(0)), &as_str(a(1))) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
+        "remove" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| unit_result(object::remove(&n))),
+        "remove_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| unit_result(object::remove_at(&p, &n))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
-        "set_at" if method_call => {
-            match object::set_at(&as_str(a(0)), &as_str(a(1)), &as_str(a(2))) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
+        "set_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
-        "path" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::path())),
-        "query" if method_call => query_call(args),
-        "set_at_if" if method_call => set_at_if_call(args),
-        "shape" if method_call => ExtFunctionResult::Return(shape_to_monty(object::shape())),
-        "shape_at" if method_call => {
-            ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a(0)))))
-        }
+        "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
+        "query" if on(OBJ_INSTANCE) => query_call(args),
+        "set_at_if" if on(OBJ_INSTANCE) => set_at_if_call(args),
+        "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
+        "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
-        "complete" if method_call => complete(a(0)),
+        "complete" if on(LLM_INSTANCE) => complete(args),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
-        "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
-        "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::bool(identity::is_anonymous())),
-        "roles" if method_call => ExtFunctionResult::Return(string_list(identity::roles())),
-        "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
-        "groups" if method_call => ExtFunctionResult::Return(string_list(identity::groups())),
-        "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a(0))))),
+        "subject" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
+        "is_anonymous" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::bool(identity::is_anonymous()))),
+        "roles" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::roles()))),
+        "scopes" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::scopes()))),
+        "groups" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::groups()))),
+        "claim" if on(CALLER_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n)))),
         // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
-        "invoker" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::invoker())),
-        "actor" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::actor())),
+        "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
+        "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
+            ExcType::AttributeError,
+            Some(format!("object has no attribute '{other}'")),
+        )),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
@@ -841,7 +912,11 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
         match progress {
             RunProgress::Complete(v) => return value_to_bytes(v),
             RunProgress::NameLookup(lookup) => {
-                let result = if lookup.name == "obj" {
+                // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
+                // lookup on a host object and is undefined (an `AttributeError`).
+                let result = if lookup.object_id().is_some() {
+                    NameLookupResult::Undefined
+                } else if lookup.name == "obj" {
                     NameLookupResult::Value(obj_dataclass())
                 } else if lookup.name == "llm" {
                     NameLookupResult::Value(llm_dataclass())
@@ -855,7 +930,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 progress = lookup.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             RunProgress::FunctionCall(call) => {
-                let result = dispatch(&call.function_name, &call.args, call.object_id.is_some());
+                let result = dispatch(&call.function_name, &call.args, call.object_id);
                 progress = call.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             // An import nobody serves is a missing module: answer it exactly as
@@ -902,7 +977,18 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
+    use super::test_host::{call, take_calls, Call};
     use super::{parse_frame, run, validate, MontyObject, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+
+    /// Run `call` as the body of a script that swallows nothing, and return what the host double
+    /// recorded. A valid call returns normally.
+    fn recorded(label: &str, call: &str) -> Vec<Call> {
+        take_calls();
+        let script = format!("def invoke(i):\n    {call}\n    return 'ok'\n");
+        let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(String::from_utf8(out).unwrap(), "ok", "{label}");
+        take_calls()
+    }
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -1036,9 +1122,9 @@ mod tests {
     ];
 
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
-    /// call reaches a host import, and it cannot be driven natively (the imports are wasm-only),
-    /// so the pin reads its method arms from the source: adding a method means editing this list
-    /// in the same change. `obj` and `caller` share `dispatch`; the pin is their union.
+    /// call reaches a host import; the pin reads its method arms from the source, so adding a
+    /// method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
+    /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
     #[test]
     fn dataclass_method_names_are_exactly_the_pinned_set() {
         const SRC: &str = include_str!("lib.rs");
@@ -1072,10 +1158,62 @@ mod tests {
         );
     }
 
+    /// restact#752: each method arm names the one receiver it answers to. Widening a guard (or
+    /// dropping it) would let a method run on another host object, so the pairs are pinned.
+    #[test]
+    fn dispatch_arm_receivers_are_pinned() {
+        const SRC: &str = include_str!("lib.rs");
+        let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
+        let body = body.split("\n}\n").next().expect("dispatch body");
+        let mut pairs: Vec<(String, String)> = body
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with('"'))
+            .filter_map(|l| l.split_once("=>").map(|(pat, _)| pat.trim()))
+            .map(|pat| {
+                let (name, guard) = pat.split_once(" if ").expect("every arm has a guard");
+                (name.trim_matches('"').to_string(), guard.to_string())
+            })
+            .collect();
+        pairs.sort();
+        let mut expected: Vec<(String, String)> = [
+            ("actor", "on(CALLER_INSTANCE)"),
+            ("claim", "on(CALLER_INSTANCE)"),
+            ("complete", "on(LLM_INSTANCE)"),
+            ("compose", "bare"),
+            ("get", "on(OBJ_INSTANCE)"),
+            ("get_at", "on(OBJ_INSTANCE)"),
+            ("get_bytes", "on(OBJ_INSTANCE)"),
+            ("get_bytes_at", "on(OBJ_INSTANCE)"),
+            ("groups", "on(CALLER_INSTANCE)"),
+            ("invoker", "on(CALLER_INSTANCE)"),
+            ("is_anonymous", "on(CALLER_INSTANCE)"),
+            ("log", "bare"),
+            ("path", "on(OBJ_INSTANCE)"),
+            ("publish", "bare"),
+            ("query", "on(OBJ_INSTANCE)"),
+            ("remove", "on(OBJ_INSTANCE)"),
+            ("remove_at", "on(OBJ_INSTANCE)"),
+            ("roles", "on(CALLER_INSTANCE)"),
+            ("scopes", "on(CALLER_INSTANCE)"),
+            ("set", "on(OBJ_INSTANCE)"),
+            ("set_at", "on(OBJ_INSTANCE)"),
+            ("set_at_if", "on(OBJ_INSTANCE)"),
+            ("shape", "on(OBJ_INSTANCE)"),
+            ("shape_at", "on(OBJ_INSTANCE)"),
+            ("subject", "on(CALLER_INSTANCE)"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        expected.sort();
+        assert_eq!(pairs, expected, "a dispatch arm's receiver guard changed: review it, then update this pin");
+    }
+
     /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
-    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. The host
-    /// imports are wasm-only (a native call would abort), so a call that wrongly got past the
-    /// validation would crash this test instead of passing it.
+    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
+    /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
+    /// that its call log is empty, and the valid rows assert the exact call that reached it.
     #[test]
     fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
@@ -1120,6 +1258,7 @@ mod tests {
             ("set_at_if_positional_and_kwarg", "obj.set_at_if('p', 'n', 'v', path='q')"),
         ];
         for (label, call) in cases {
+            take_calls();
             // Caught in Python: the exception names the code.
             let caught = format!(
                 "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
@@ -1131,6 +1270,244 @@ mod tests {
             let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
             let e = run(uncaught.as_bytes(), b"").expect_err(label);
             assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        let valid: &[(&str, &str, Call)] = &[
+            ("query_defaults", "obj.query()", call("object::query", &["", "<none>", "false", "<none>", "0", "<none>"])),
+            ("query_kwargs", "obj.query(prefix='a/', order_by='n', descending=True, predicate={'key': 'k', 'value': 'v'}, limit=3, cursor={'order_value': 'x', 'path': 'a/b'})", call("object::query", &["a/", "n", "true", "k=v", "3", "x|a/b"])),
+            ("query_positional", "obj.query('a/', None, False, None, 2)", call("object::query", &["a/", "<none>", "false", "<none>", "2", "<none>"])),
+            ("set_at_if_positional", "obj.set_at_if('p', 'n', 'v')", call("object::set_at_if", &["p", "n", "v", "<none>"])),
+            ("set_at_if_expected", "obj.set_at_if('p', 'n', 'v', 'old')", call("object::set_at_if", &["p", "n", "v", "old"])),
+            ("set_at_if_expected_none", "obj.set_at_if('p', 'n', 'v', None)", call("object::set_at_if", &["p", "n", "v", "<none>"])),
+            ("set_at_if_kwargs", "obj.set_at_if(path='p', name='n', value='v', expected='e')", call("object::set_at_if", &["p", "n", "v", "e"])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
+        }
+    }
+
+    /// restact#752: every positional `obj.*` and `caller.*` method reads its arguments as strictly
+    /// as `set_at_if` does. A missing argument, a non-string where a string is required, an extra
+    /// positional or an unknown keyword is a catchable `invalid-input` raised before any host
+    /// import (the double's call log stays empty). The valid rows pin the exact call a good form makes.
+    #[test]
+    fn positional_object_and_identity_calls_are_strict_about_their_arguments() {
+        let cases: &[(&str, &str)] = &[
+            ("get_none_args", "obj.get()"),
+            ("get_none", "obj.get(None)"),
+            ("get_int", "obj.get(1)"),
+            ("get_list", "obj.get(['a'])"),
+            ("get_two", "obj.get('a', 'b')"),
+            ("get_unknown_kwarg", "obj.get(bogus='a')"),
+            ("get_at_none_args", "obj.get_at()"),
+            ("get_at_one", "obj.get_at('p')"),
+            ("get_at_path_int", "obj.get_at(1, 'k')"),
+            ("get_at_name_none", "obj.get_at('p', None)"),
+            ("get_at_three", "obj.get_at('p', 'k', 'x')"),
+            ("get_bytes_extra", "obj.get_bytes('x')"),
+            ("get_bytes_unknown_kwarg", "obj.get_bytes(bogus=1)"),
+            ("get_bytes_at_none_args", "obj.get_bytes_at()"),
+            ("get_bytes_at_none", "obj.get_bytes_at(None)"),
+            ("get_bytes_at_int", "obj.get_bytes_at(1)"),
+            ("get_bytes_at_two", "obj.get_bytes_at('p', 'x')"),
+            ("set_one", "obj.set('k')"),
+            ("set_none_args", "obj.set()"),
+            ("set_value_int", "obj.set('k', 5)"),
+            ("set_value_none", "obj.set('k', None)"),
+            ("set_name_none", "obj.set(None, 'v')"),
+            ("set_three", "obj.set('k', 'v', 'x')"),
+            ("set_unknown_kwarg", "obj.set('k', 'v', bogus=1)"),
+            ("set_at_two", "obj.set_at('p', 'n')"),
+            ("set_at_none_args", "obj.set_at()"),
+            ("set_at_value_int", "obj.set_at('p', 'n', 5)"),
+            ("set_at_path_none", "obj.set_at(None, 'n', 'v')"),
+            ("set_at_name_int", "obj.set_at('p', 1, 'v')"),
+            ("set_at_four", "obj.set_at('p', 'n', 'v', 'x')"),
+            ("shape_extra", "obj.shape('x')"),
+            ("shape_unknown_kwarg", "obj.shape(bogus=1)"),
+            ("shape_at_none_args", "obj.shape_at()"),
+            ("shape_at_none", "obj.shape_at(None)"),
+            ("shape_at_int", "obj.shape_at(1)"),
+            ("shape_at_two", "obj.shape_at('p', 'x')"),
+            ("path_extra", "obj.path(1)"),
+            ("path_unknown_kwarg", "obj.path(bogus=1)"),
+            ("claim_none_args", "caller.claim()"),
+            ("claim_none", "caller.claim(None)"),
+            ("claim_int", "caller.claim(1)"),
+            ("claim_two", "caller.claim('a', 'b')"),
+            ("claim_unknown_kwarg", "caller.claim('a', bogus=1)"),
+            ("subject_extra", "caller.subject(1)"),
+            ("is_anonymous_extra", "caller.is_anonymous(1)"),
+            ("roles_extra", "caller.roles(1)"),
+            ("scopes_extra", "caller.scopes(1)"),
+            ("groups_extra", "caller.groups(1)"),
+            ("invoker_extra", "caller.invoker(1)"),
+            ("actor_extra", "caller.actor(1)"),
+            ("actor_unknown_kwarg", "caller.actor(bogus=1)"),
+            ("compose_no_args", "compose()"),
+            ("compose_none", "compose(None)"),
+            ("compose_verb_int", "compose(1)"),
+            ("compose_verb_list", "compose(['v'])"),
+            ("compose_input_int", "compose('v', 1)"),
+            ("compose_input_none", "compose('v', None)"),
+            ("compose_input_list", "compose('v', ['x'])"),
+            ("compose_three", "compose('v', 'i', 'x')"),
+            ("compose_unknown_kwarg", "compose('v', bogus='x')"),
+            ("compose_wrong_kwarg_names", "compose(name='v')"),
+            ("compose_positional_and_kwarg", "compose('v', verb='w')"),
+            ("compose_input_twice", "compose('v', 'i', input='j')"),
+            ("compose_kwarg_input_int", "compose(verb='v', input=1)"),
+            ("publish_no_args", "publish()"),
+            ("publish_one", "publish('t')"),
+            ("publish_topic_none", "publish(None, 'n')"),
+            ("publish_topic_int", "publish(1, 'n')"),
+            ("publish_name_none", "publish('t', None)"),
+            ("publish_name_int", "publish('t', 1)"),
+            ("publish_data_int", "publish('t', 'n', 1)"),
+            ("publish_data_none", "publish('t', 'n', None)"),
+            ("publish_data_list", "publish('t', 'n', ['x'])"),
+            ("publish_four", "publish('t', 'n', 'd', 'x')"),
+            ("publish_unknown_kwarg", "publish('t', 'n', bogus='x')"),
+            ("publish_wrong_kwarg_names", "publish(topic='t', event='n')"),
+            ("publish_positional_and_kwarg", "publish('t', 'n', topic='u')"),
+            ("publish_data_twice", "publish('t', 'n', 'd', data='e')"),
+        ];
+        for (label, call) in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except Exception as e:\n        return 'caught:' + str(e)\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label}: {out}");
+            let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        let valid: &[(&str, &str, Call)] = &[
+            ("get", "obj.get('k')", call("object::get", &["k"])),
+            ("get_kwarg", "obj.get(name='k')", call("object::get", &["k"])),
+            ("get_at", "obj.get_at('p', 'k')", call("object::get_at", &["p", "k"])),
+            ("get_bytes", "obj.get_bytes()", call("object::get_bytes", &[])),
+            ("get_bytes_at", "obj.get_bytes_at('p')", call("object::get_bytes_at", &["p"])),
+            ("set", "obj.set('k', 'v')", call("object::set", &["k", "v"])),
+            ("set_kwargs", "obj.set(name='k', value='v')", call("object::set", &["k", "v"])),
+            ("set_at", "obj.set_at(path='p', name='n', value='v')", call("object::set_at", &["p", "n", "v"])),
+            ("set_at_positional", "obj.set_at('p', 'n', 'v')", call("object::set_at", &["p", "n", "v"])),
+            ("remove", "obj.remove('k')", call("object::remove", &["k"])),
+            ("remove_kwargs", "obj.remove(name='k')", call("object::remove", &["k"])),
+            ("remove_at", "obj.remove_at('p', 'n')", call("object::remove_at", &["p", "n"])),
+            ("remove_at_kwargs", "obj.remove_at(path='p', name='n')", call("object::remove_at", &["p", "n"])),
+            ("shape", "obj.shape()", call("object::shape", &[])),
+            ("shape_at", "obj.shape_at('p')", call("object::shape_at", &["p"])),
+            ("path", "obj.path()", call("object::path", &[])),
+            ("claim", "caller.claim('x')", call("identity::claim", &["x"])),
+            ("claim_kwarg", "caller.claim(name='x')", call("identity::claim", &["x"])),
+            ("subject", "caller.subject()", call("identity::subject", &[])),
+            ("is_anonymous", "caller.is_anonymous()", call("identity::is_anonymous", &[])),
+            ("roles", "caller.roles()", call("identity::roles", &[])),
+            ("scopes", "caller.scopes()", call("identity::scopes", &[])),
+            ("groups", "caller.groups()", call("identity::groups", &[])),
+            ("invoker", "caller.invoker()", call("identity::invoker", &[])),
+            ("actor", "caller.actor()", call("identity::actor", &[])),
+            ("compose", "compose('v', 'i')", call("compose::invoke", &["v", "i"])),
+            ("compose_verb_only", "compose('v')", call("compose::invoke", &["v", ""])),
+            ("compose_kwargs", "compose(verb='v', input='i')", call("compose::invoke", &["v", "i"])),
+            ("compose_verb_kwarg_only", "compose(verb='v')", call("compose::invoke", &["v", ""])),
+            ("compose_mixed", "compose('v', input='i')", call("compose::invoke", &["v", "i"])),
+            ("compose_empty_input", "compose('v', '')", call("compose::invoke", &["v", ""])),
+            ("publish", "publish('t', 'n', 'd')", call("event::publish", &["t", "n", "d"])),
+            ("publish_no_data", "publish('t', 'n')", call("event::publish", &["t", "n", ""])),
+            ("publish_kwargs", "publish(topic='t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
+            ("publish_kwargs_no_data", "publish(topic='t', name='n')", call("event::publish", &["t", "n", ""])),
+            ("publish_mixed", "publish('t', name='n', data='d')", call("event::publish", &["t", "n", "d"])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
+        }
+    }
+
+    /// The double's canned values reach the script, so a valid call's result is checked too.
+    #[test]
+    fn the_host_double_returns_its_canned_values_and_errors() {
+        use super::test_host::{set_error, set_text};
+        set_text(Some("hello"));
+        let out = run(b"def invoke(i):\n    return obj.get('k') + caller.claim('c')\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "hellohello");
+        assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("identity::claim", &["c"])]);
+        set_error("forbidden", "no");
+        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
+        assert_eq!(e.code, "forbidden", "{e:?}");
+        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
+    }
+
+    /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
+    /// `claim` on `obj`, and the like raise `AttributeError` and never reach a host import (the
+    /// double's call log stays empty), while the same method on its own receiver does. The
+    /// query row, page and shape receivers need a live host to obtain; `py-parity-test.sh`
+    /// covers those.
+    #[test]
+    fn a_method_on_the_wrong_receiver_is_an_attribute_error() {
+        let cases: &[(&str, &str)] = &[
+            ("caller_get", "caller.get('a')"),
+            ("caller_get_at", "caller.get_at('p', 'k')"),
+            ("caller_set", "caller.set('k', 'v')"),
+            ("caller_set_at", "caller.set_at('p', 'n', 'v')"),
+            ("caller_set_at_if", "caller.set_at_if('p', 'n', 'v')"),
+            ("caller_get_bytes", "caller.get_bytes()"),
+            ("caller_shape", "caller.shape()"),
+            ("caller_path", "caller.path()"),
+            ("caller_query", "caller.query()"),
+            ("caller_complete", "caller.complete({})"),
+            ("obj_subject", "obj.subject()"),
+            ("obj_is_anonymous", "obj.is_anonymous()"),
+            ("obj_roles", "obj.roles()"),
+            ("obj_scopes", "obj.scopes()"),
+            ("obj_groups", "obj.groups()"),
+            ("obj_claim", "obj.claim('a')"),
+            ("obj_invoker", "obj.invoker()"),
+            ("obj_actor", "obj.actor()"),
+            ("obj_complete", "obj.complete({})"),
+            ("llm_get", "llm.get('a')"),
+            ("llm_set", "llm.set('k', 'v')"),
+            ("llm_path", "llm.path()"),
+            ("llm_query", "llm.query()"),
+            ("llm_subject", "llm.subject()"),
+            ("llm_claim", "llm.claim('a')"),
+            ("llm_actor", "llm.actor()"),
+            ("caller_get_bytes_at", "caller.get_bytes_at('p')"),
+            ("caller_shape_at", "caller.shape_at('p')"),
+            ("class_get", "type(obj).get('a')"),
+            ("caller_dot_obj", "caller.obj"),
+            ("obj_dot_caller", "obj.caller"),
+            ("caller_dot_compose", "caller.compose('v')"),
+        ];
+        for (label, call) in cases {
+            take_calls();
+            let caught = format!(
+                "def invoke(i):\n    try:\n        {call}\n        return 'no-error'\n    except AttributeError:\n        return 'attribute-error'\n"
+            );
+            let out = run(caught.as_bytes(), b"").unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(String::from_utf8(out).unwrap(), "attribute-error", "{label}");
+            let uncaught = format!("def invoke(i):\n    {call}\n    return 'no-error'\n");
+            let e = run(uncaught.as_bytes(), b"").expect_err(label);
+            assert_eq!(e.code, "script-error", "{label}: {e:?}");
+            assert!(e.message.contains("AttributeError"), "{label}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{label}: an import was reached");
+        }
+        // The same methods on their own receiver do reach the import.
+        let valid: &[(&str, &str, Call)] = &[
+            ("obj_get", "obj.get('a')", call("object::get", &["a"])),
+            ("obj_set", "obj.set('k', 'v')", call("object::set", &["k", "v"])),
+            ("obj_path", "obj.path()", call("object::path", &[])),
+            ("obj_shape", "obj.shape()", call("object::shape", &[])),
+            ("caller_claim", "caller.claim('a')", call("identity::claim", &["a"])),
+            ("caller_subject", "caller.subject()", call("identity::subject", &[])),
+            ("caller_actor", "caller.actor()", call("identity::actor", &[])),
+        ];
+        for (label, src, want) in valid {
+            assert_eq!(recorded(label, src), vec![want.clone()], "{label}");
         }
     }
 
@@ -1266,9 +1643,9 @@ mod tests {
     }
 
     /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
-    /// `invalid-input` code and names the field, before any host call (the imports are
-    /// wasm-only, so a native run can only reach the reader's refusals). Same rules as the
-    /// JavaScript binding's `read_completion_request`.
+    /// `invalid-input` code and names the field, before any host call (the host
+    /// double records any call that gets through, so its log must stay empty). Same rules
+    /// as the JavaScript binding's `read_completion_request`.
     #[test]
     fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
         let good = r#"[{"role": "user", "content": "hi"}]"#;
@@ -1296,6 +1673,7 @@ mod tests {
             let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {req}"));
             assert_eq!(e.code, "invalid-input", "{req}: {e:?}");
             assert!(e.message.contains(field), "{req}: the detail must name `{field}`: {e:?}");
+            assert_eq!(take_calls(), vec![], "{req}: reached the host");
         }
     }
 
@@ -1308,18 +1686,38 @@ mod tests {
         let e = run(script.as_bytes(), b"").expect_err("messages is still required");
         assert_eq!(e.code, "invalid-input", "{e:?}");
         assert!(e.message.contains("messages"), "{e:?}");
+        assert_eq!(take_calls(), vec![], "reached the host");
     }
 
-    /// restact#558: a call that is not one dict argument never reaches the host either.
+    /// restact#558: a call that is not one dict argument never reaches the host either, and an
+    /// extra positional, an unknown keyword or the argument given twice is refused too. The
+    /// keyword is the WIT name, `req`.
     #[test]
     fn llm_complete_refuses_a_non_dict_argument() {
-        for call in ["llm.complete()", "llm.complete('hi')", "llm.complete(['hi'])", "llm.complete(1, 2)"] {
-            let script = format!("def invoke(i):\n    return {call}\n");
-            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {call}"));
-            assert!(
-                !e.message.contains("NameError") && !e.message.contains("is not defined"),
-                "{call}: refused as an undefined name, not as a bad argument: {e:?}"
-            );
+        let ok = r#"{"connector": "ws/1/connectors/c", "messages": [{"role": "user", "content": "hi"}]}"#;
+        for src in [
+            "llm.complete()".to_string(),
+            "llm.complete('hi')".into(),
+            "llm.complete(['hi'])".into(),
+            "llm.complete(None)".into(),
+            "llm.complete(1, 2)".into(),
+            format!("llm.complete({ok}, 2)"),
+            format!("llm.complete({ok}, {ok})"),
+            format!("llm.complete({ok}, bogus=1)"),
+            format!("llm.complete(req={ok}, bogus=1)"),
+            format!("llm.complete({ok}, req={ok})"),
+            "llm.complete(bogus=1)".into(),
+        ] {
+            let script = format!("def invoke(i):\n    return {src}\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {src}"));
+            assert_eq!(e.code, "invalid-input", "{src}: {e:?}");
+            assert_eq!(take_calls(), vec![], "{src}: reached the host");
+        }
+        // The valid forms reach the host once, with the connector.
+        for src in [format!("llm.complete({ok})"), format!("llm.complete(req={ok})")] {
+            let script = format!("def invoke(i):\n    return {src}\n");
+            let _ = run(script.as_bytes(), b"");
+            assert_eq!(take_calls(), vec![call("llm::complete", &["ws/1/connectors/c"])], "{src}");
         }
     }
 
@@ -1329,8 +1727,8 @@ mod tests {
     const TAG: &str = "\u{1}restact-host-error\u{1}";
 
     /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
-    /// so `ct, data = obj.get_bytes()` unpacks. (The host imports are wasm-only, so this drives
-    /// the conversion seam `binary_result`, which `get_bytes`/`get_bytes_at` return through.)
+    /// so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
+    /// `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
     #[test]
     fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];

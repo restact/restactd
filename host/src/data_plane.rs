@@ -149,11 +149,7 @@ pub(crate) fn data_plane_op(
     // byte-identical to before this ADR. Computed once here since both PUT
     // (create/rotate + the reserved-member refusals) and DELETE (purge-before-
     // reference) branch on it.
-    let mount_match = state
-        .secrets_mount
-        .as_deref()
-        .map(|pattern| crate::secrets::mount_matches(pattern, object_path))
-        .unwrap_or(false);
+    let mount_match = crate::secrets::is_mount_path(state, object_path);
     match *method {
         Method::GET => {
             // One `get_attrs` → binary | JSON | absent (review Perf-M1): a single read
@@ -262,6 +258,18 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
+            // ADR-0087: a slot on the mount must be nameable in a connector's `secretRefs`;
+            // any other path is refused before a body is read, anything is created or a
+            // backend is asked. The check reads the path alone, so it answers alike whether or
+            // not the slot exists.
+            if mount_match && !crate::egress::valid_object_path(object_path) {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    "a secrets mount path must be printable ASCII with no space or any of ':?#%\\', and no empty, '.' or '..' segment".into(),
+                    object_path,
+                );
+            }
             // A blank or malformed media type (`Content-Type:`, `;charset=...`, a comma-joined
             // list, `x+json`) is no type.
             // A control character (a tab is legal in a field value) passes through to the blob
@@ -761,6 +769,7 @@ pub(crate) fn options_data_plane(state: &Arc<AppState>, object_path: &str) -> Re
 pub(crate) fn data_plane_methods(state: &Arc<AppState>, object_path: &str) -> Vec<&'static str> {
     let resolves = |verb: &str| {
         state.accessor_dispatch
+            && !crate::secrets::is_mount_path(state, object_path)
             && state.exec.resolve_kind(&format!("{object_path}:{verb}")).is_some()
     };
     let mut methods: Vec<&'static str> = vec!["GET"];

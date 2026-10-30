@@ -1602,7 +1602,7 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
-    // --- resolve_route_kind: template-aware resolution (fix for T21.47) -------------------
+    // --- resolve_route_kind: template-aware resolution -------------------
 
     #[test]
     fn resolve_route_kind_exact_match_still_resolves() {

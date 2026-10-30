@@ -2,11 +2,12 @@
 # Guard: every external container image reference is `name:tag@sha256:<64 hex>` (tag for the
 # reader, digest for immutability; Dependabot's docker ecosystem bumps both).
 #
-# Scans, under ROOT: Dockerfile* (FROM, with the default of any ARG a FROM uses, and the image of
+# Scans, under ROOT: Dockerfile* and *.Dockerfile (a `# syntax=` frontend line, FROM, with the default of any ARG a FROM uses, and the image of
 # `COPY|ADD --from=` or `--mount ...from=` unless it names a stage), docker-compose*.yml /
 # compose*.yml (image:), .github/workflows/*.yml and .github/actions/*/action.yml (image:,
 # container:, and the shell lines below), scripts/**/*.sh, plugins/**/*.sh and the Makefile (the
-# image argument of `docker run`/`docker pull`, and `*_IMAGE ?=`/`:=`/`=` assignments). A
+# image argument of `docker run`/`docker pull`, `*_IMAGE ?=`/`:=`/`=` assignments, and the BuildKit image of a
+# `--driver-opt image=` / `driver-opts: image=`). A
 # `${VAR:-default}` ref is checked by its default. One name:tag must carry one digest everywhere.
 # Exempt: `scratch`, a stage name or index, a ref still containing `$` after defaults are
 # resolved, a line carrying `# image-pin: local` (an image built earlier in the same job), and
@@ -63,6 +64,10 @@ def dockerfile(rel, text):
     for n, line in logical_lines(text):
         if MARK in line:
             continue
+        sx = re.match(r"\s*#\s*syntax\s*=\s*(\S+)", line, re.I)
+        if sx:
+            check(rel, n, sx.group(1))
+            continue
         a = re.match(r"\s*ARG\s+(.*)$", line, re.I)
         if a:
             for pair in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)=(\S*)", a.group(1)):
@@ -111,6 +116,10 @@ def shellish(rel, text):
         m = re.match(r"\s*[A-Za-z0-9_]*_IMAGE\s*[?:]?=\s*(\S+)", line)
         if m:
             check(rel, n, m.group(1)); continue
+        # BuildKit's own image: `buildx create --driver-opt image=REF`, `driver-opts: image=REF` (setup-buildx-action), or a
+        # block-scalar line `image=REF` under driver-opts.
+        for m in re.finditer(r"(?:--driver-opt[= ]\s*|driver-opts:\s*[|>-]?\s*|^\s*)[\"']?image=([^\s\"']+)", line):
+            check(rel, n, m.group(1))
         for m in re.finditer(r"docker\s+(run|create|pull)\b(.*)", line):
             verb, rest = m.group(1), m.group(2)
             toks = rest.replace("$(", " $(").split()
@@ -137,7 +146,7 @@ for d, dirs, files in os.walk(root):
             continue
         if rel == SELFTEST:
             continue
-        if f.startswith("Dockerfile"):
+        if f.startswith("Dockerfile") or f.endswith(".Dockerfile"):
             dockerfile(rel, text)
         elif re.fullmatch(r"(docker-)?compose[\w.-]*\.ya?ml", f):
             compose(rel, text)

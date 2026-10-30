@@ -65,7 +65,7 @@ A verb is a function or an action. A function has no side effects, is called wit
    {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
    ```
 
-What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log LogLevel::Info] greeting Ada`.
+What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log info] greeting Ada`.
 
 ## Return structured data
 

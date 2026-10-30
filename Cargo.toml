@@ -19,6 +19,7 @@ edition = "2021"
 # Provisional license — conventional Rust dual-license. Confirm before any
 # public release / RFC submission (see /spec/decisions).
 license = "Apache-2.0 OR MIT"
+repository = "https://github.com/stackumi/restactd"
 rust-version = "1.99"
 
 # Exact requirements on the lockstep crates, so a published crate can only build against the
@@ -85,3 +86,10 @@ debug = "line-tables-only"
 [profile.dev.package.wasmtime]
 opt-level = 1
 debug = "line-tables-only"
+
+# The release tarballs (release.md 4.1, scripts/release/): `cargo build --profile dist --locked`.
+# Release plus thin LTO and stripped debuginfo (symbol names stay for backtraces); panic stays unwind (the host catches guest panics).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "debuginfo"

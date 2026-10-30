@@ -126,7 +126,16 @@ Boundaries:
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
-  read or written through the data plane or `get-at`.
+  read or written through the data plane or `get-at`, and no verb can be deployed or invoked under
+  an `@` segment.
+- **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
+  percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
+  `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
+  `404` or `405` and does not echo the path. The `:verb/<property>` management routes and verb
+  deploy refuse such a path (and an `@` segment) the same way. A verb's own `object` calls refuse
+  such a path as they refuse an `@` segment, and a compose target with one answers as a target that
+  resolves to no verb; a schedule or subscription `target` with one is `400 invalid-input`. An object path a verb names is never percent-decoded, so `%2e%2e` there is an ordinary
+  name. Other names with dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
@@ -194,8 +203,8 @@ means the first page. `pageSize` may change between pages.
 string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not
 `ws/7` itself, which you read with `GET /v1/ws/7`. The value is form-decoded, so send a literal `+`
 as `%2B`. Two cases answer `400 invalid-input`: a prefix that does not end in `/` (`ws/7`), and one
-no listable path can begin with (a leading `/`, an empty segment such as `a//`, a segment that starts
-with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
+no listable path can begin with (a leading `/`, an empty segment such as `a//`, a `.` or `..` segment,
+a segment that starts with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
 page; a different prefix, or none, is the same `400`. Send `prefix` only when discovery advertises
 `object-listing-prefix`: a host without the token may ignore it and return the whole listing. On
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
@@ -510,7 +519,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `507` | memory limit exceeded |
+| `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
@@ -593,7 +602,9 @@ malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj
 after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
 `If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
 once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
-plane described above.
+plane described above. On a secrets-mount path no method dispatches to an accessor, whether it is
+deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PUT` and `DELETE`, and
+`PATCH` and `POST` answer `405`.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
@@ -716,7 +727,7 @@ POST /admin/reown   Content-Type: application/json
 A body is `400` when it has an unknown member; when `from` or `to` is missing, not a string, empty
 after trimming, has leading or trailing whitespace, or contains a control character; when
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
-data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
+data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `.` or `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
 boolean. `from: "anonymous"` is allowed.
 

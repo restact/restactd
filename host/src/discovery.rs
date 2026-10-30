@@ -367,7 +367,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // Reads `state.egress` through the SAME shared predicate
     // (`egress::llm_connector_available`) `wasm_exec::deploy`'s
     // `disallowed-import` upload gate for a component declaring `llm` uses,
-    // so the token and the gate can never drift from each other (T24b.74b).
+    // so the token and the gate can never drift from each other.
     if crate::egress::llm_connector_available(state.egress.as_ref()) {
         features.push("llm-connector");
     }
@@ -452,7 +452,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // meaning). Derived from the SAME `interfaces` list the caller already
 // assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
-// says was granted (T24b.74b — this narrowing is unconditional on the
+// says was granted (this narrowing is unconditional on the
 // `llm-connector` discovery token itself, which gates only whether a verb
 // could ever be GRANTED `llm` in the first place, per `wasm_exec::deploy`'s
 // upload gate).
@@ -504,7 +504,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
             ifaces.push("rest-act:plugin/event".to_string());
         }
         // `llm` typed connector (ADR-0095), gated like compose/object/event —
-        // shown when granted. (T24b.74b: the `llm-connector` discovery TOKEN
+        // shown when granted. (The `llm-connector` discovery TOKEN
         // is `service_config_json`'s job, above; the `networkAccess:
         // "outbound"` narrowing this capability drives is `capabilities_json`'s,
         // just below `verb_descriptor_json_inner` — both now implemented.)
@@ -837,15 +837,15 @@ mod tests {
         }
     }
 
-    /// ADR-0095 D8 (T24b.74b — the gap T24b.70–.74 left, found live by a
-    /// downstream embedder's version bump, T24b.75): the `llm-connector` discovery
+    /// ADR-0095 D8 (the gap the earlier llm work left, found live by a
+    /// downstream embedder's version bump): the `llm-connector` discovery
     /// token is advertised on its OWN condition. Reads `state.egress`
     /// through the SAME shared predicate (`egress::llm_connector_available`)
     /// the upload-time `disallowed-import` gate (`wasm_exec::deploy`, tested
     /// below) uses, so the two can never drift.
     ///
     /// Checked on the SAME two states `mediated_egress_is_advertised_iff_the_feature_exists`
-    /// uses, for the T24b.70 review's I-1 finding this pin inherits:
+    /// uses, for an earlier review's I-1 finding this pin inherits:
     /// `fresh_state()` alone only catches an UNCONDITIONAL push (mutation
     /// M4b) — a push gated on some OTHER condition (e.g. `if
     /// state.mcp_enabled`, mutation M4) survives it, since that condition is

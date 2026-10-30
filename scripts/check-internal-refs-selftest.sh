@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Selftest for scripts/check-internal-refs.sh: each rule fires on a planted fixture in a throwaway
+# git repository, the ADR-0022 file name and spec/decisions paths are exempt, bare M3/M4 pass,
+# and a clean fixture passes.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/internal-refs.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp" || exit 2
+git init -q . && mkdir -p scripts host/src
+cp "$here/check-internal-refs.sh" scripts/
+fail=0
+ok()  { echo "ok   - $1"; }
+bad() { echo "FAIL - $1"; fail=1; }
+
+run() { # run <content>: stage host/src/f.rs with content, run the guard; sets RC, OUT
+  printf '%s\n' "$1" > host/src/f.rs
+  git add -f host/src/f.rs
+  OUT="$(bash scripts/check-internal-refs.sh 2>&1)"; RC=$?
+}
+fires() { # fires <label> <content>
+  run "$2"
+  if [ "$RC" -eq 1 ] && printf '%s' "$OUT" | grep -q 'host/src/f.rs:1:'; then ok "$1: refused with file:line"
+  else bad "$1: wanted exit 1 naming host/src/f.rs:1; rc=$RC out=$OUT"; fi
+}
+passes() { # passes <label> <content>
+  run "$2"
+  if [ "$RC" -eq 0 ]; then ok "$1: passes"; else bad "$1: wanted exit 0; rc=$RC out=$OUT"; fi
+}
+
+passes 'clean fixture' '// nothing internal here; the M3 auth posture and M4 are fine'
+fires '.superpowers path' '// see .superpowers/sdd/x/HANDOFF.md'
+fires 'review-*.md file' '// see review-security.md for details'
+fires 'allow marker on a comment-only token' '// see .superpowers/x.md  internal-refs:allow'
+fires 'allow marker, token only in trailing comment' 'x = 1  # .superpowers/x internal-refs:allow'
+passes 'allow marker on a logic line' 'skip = f.startswith(".superpowers/")  # internal-refs:allow'
+fires 'brief-*.md file' '// Rule 9 (brief-B6-conversion.md): every site'
+fires 'task id with letter' '// fixed in T24b.75'
+fires 'task id plain' '// the T19.40 fix'
+fires 'milestone task marker' '// M19 T19 follow-up'
+fires 'private file name' '// mirrors ws_budgetCharge.js:300'
+passes 'ADR-0022 file name' '// see 0022-review-hardening-decisions.md'
+passes 'spec/decisions path' '// see spec/decisions/0035-something-review-notes.md'
+fires 'review-md beside an exempt one' '// 0022-review-hardening-decisions.md and review-x.md'
+
+exit "$fail"

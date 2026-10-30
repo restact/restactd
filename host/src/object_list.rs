@@ -111,7 +111,7 @@ pub(crate) fn list_objects_op(
             return problem(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
-                "prefix cannot begin any object path (a leading '/', an empty segment, a segment starting with '@', or U+0000)".into(),
+                "prefix cannot begin any object path (a leading '/', an empty segment, a '.' or '..' segment, a segment starting with '@', or U+0000)".into(),
                 "",
             );
         }
@@ -137,6 +137,14 @@ pub(crate) fn list_objects_op(
                 StatusCode::BAD_REQUEST,
                 "invalid-input",
                 "pageToken is not a token this server issued for this listing and caller".into(),
+                "",
+            );
+        }
+        Err(crate::PageTokenError::StoreUnavailable) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the object store could not be read (see the server log)".into(),
                 "",
             );
         }

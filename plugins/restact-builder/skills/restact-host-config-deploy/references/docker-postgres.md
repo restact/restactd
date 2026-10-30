@@ -4,7 +4,7 @@ Verified against `Dockerfile`, `docker-compose.postgres.yml`, and `docs/configur
 
 ## The image
 
-No prebuilt image is published: build it from a checkout with `make docker-build IMAGE=restactd`
+Build the development image from a checkout with `make docker-build IMAGE=restactd`
 (`linux/amd64`). It is a self-contained multi-stage build: the
 native host + example verbs + both scripting runners, in a slim distroless non-root (uid 65532) image.
 
@@ -19,8 +19,21 @@ native host + example verbs + both scripting runners, in a slim distroless non-r
 | healthcheck | `restactd healthcheck` (exec form) | Liveness: one GET of `/healthz` on `RESTACT_BIND`. The image has no `curl`. |
 
 The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=false` /
-`WITH_PY=false` build a lighter image whose host simply starts without that tier. A `-pg` image
-variant (built `--build-arg WITH_PG=true`) compiles the PostgreSQL backend.
+`WITH_PY=false` build a lighter image whose host simply starts without that tier.
+`--build-arg WITH_PG=true` (`make docker-build-pg`) compiles the PostgreSQL backend.
+
+### Released images
+
+Releases publish two images to `ghcr.io/stackumi/restactd`, assembled from the release binaries:
+
+| Flavour | Tags |
+|---|---|
+| slim | `X.Y.Z`, `X.Y`, `latest` |
+| full (PostgreSQL, OpenBao, OpenTelemetry) | `X.Y.Z-full`, `X.Y-full`, `full` |
+
+Both run as uid 65532 with `restactd` at `/usr/local/bin/restactd`, the runners under
+`/usr/local/share/restactd/runners/`, data in `/data`, and no `/app`. Slim refuses to start with
+`RESTACT_DATABASE_URL` set and names `-full`; use `-full` for PostgreSQL.
 
 ### Run
 

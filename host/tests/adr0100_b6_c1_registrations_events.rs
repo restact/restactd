@@ -1,6 +1,6 @@
 //! ADR-0100 B.6 cluster 1 (`host/src/registrations.rs` + `host/src/events.rs`)
 //! — the `eprintln!` → `tracing` conversion pins, per
-//! `.superpowers/sdd/observability-2026-09/brief-B6-conversion.md`'s
+//! the conversion brief's
 //! "Per-cluster pins" and "Conversion rules".
 //!
 //! Cluster sites (brief's own list; source line numbers below are the
@@ -62,7 +62,7 @@
 //! `b6c1_not_independently_driven_sites_keep_their_message_text` near the
 //! bottom of this file. **All eight** sites — driven and not — additionally
 //! get a LEVEL/TARGET/ARGS structural pin via the shared `site_pin` helper
-//! (rule 9, review-B6-c1.md I-1's fix) in `SITE_TABLE`/
+//! (rule 9, the review I-1's fix) in `SITE_TABLE`/
 //! `b6c1_every_converted_site_has_pinned_level_target_and_args` below: the
 //! message-text-only checks (here and in the JSON pins) cannot see `:683`
 //! quietly dropped to `debug!`, `:618`'s args swapped, or `:799` retargeted
@@ -109,7 +109,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Root detection via `id -u` (review-B6-c1.md Minor m-3): `$USER` is unset
+/// Root detection via `id -u` (the review Minor m-3): `$USER` is unset
 /// in the Docker default environment even when running as uid 0, which would
 /// make the chmod-based fault-injection tests false-red there (and the
 /// quota-hide sibling's absence pin would then pass vacuously). `id -u`
@@ -872,7 +872,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 /// line (WARN, per the 2026-09-22 refinement above) once it is a real
 /// `tracing` event.
 ///
-/// m-4 (review-B6-c1.md): the absence pin alone can pass VACUOUSLY under load
+/// m-4: the absence pin alone can pass VACUOUSLY under load
 /// if no tick ever actually reaches the quota check inside `fire` in the
 /// 2500ms window. `fire_due_schedules` advances and PERSISTS
 /// `last_fired_unix` to `now` (via `claim_schedule`) BEFORE calling `fire`,
@@ -1138,7 +1138,7 @@ fn b6c1_not_independently_driven_sites_keep_their_message_text() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// Rule 9 (brief-B6-conversion.md) + review-B6-c1.md I-1: EVERY converted
+// Rule 9 of the conversion brief + the review I-1: EVERY converted
 // site in this cluster — not only the four above that cannot be driven
 // end-to-end — gets its LEVEL, TARGET and exact trailing ARGS checked via
 // the shared `site_pin` helper, structurally, from source. The byte/JSON/
@@ -1249,7 +1249,7 @@ fn b6c1_every_converted_site_has_pinned_level_target_and_args() {
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
-        "ADR-0100 B.6 rule 9 (review-B6-c1.md I-1): every converted site's level, target and \
+        "ADR-0100 B.6 rule 9 (I-1): every converted site's level, target and \
          args must match — mismatches:\n{failures:#?}"
     );
 }

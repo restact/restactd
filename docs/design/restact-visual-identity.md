@@ -2,11 +2,7 @@
 
 **Status: adopted.** This is the identity for restact.org and the protocol's own surfaces (README,
 docs, the draft's site). Nothing in the code or the spec is renamed by this document. It lands the
-SVG assets under [`docs/images/`](../images/) and a self-contained brand board,
-[`restact-brand-board.html`](restact-brand-board.html), which renders every decision below in both
-colour schemes. Read the board first; this file is the record of _why_, and the numbers. The
-design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
-`canvas/MarkRisingDashed.dc.html`).
+SVG assets under [`docs/images/`](../images/). This file is the record of _why_, and the numbers.
 
 ## 1. The name
 
@@ -170,9 +166,8 @@ that do not render SVG.
 2. **restact.org / restact.dev placeholder**: done in
    [`stackumi/restact-site`](https://github.com/stackumi/restact-site), built the same way as the
    stackumi.com placeholder (one static Astro page with the mark and wordmark, `noindex`).
-3. **restact.org, the real site**: built from the A′ homepage on the canvas
-   (`canvas/AddressHome.dc.html`), with this mark and the ACT-lit wordmark in place of the older
-   ones those boards still show, and without the board's `REST:VIEW` navigation label (§1).
+3. **restact.org, the real site**: built with this mark and the ACT-lit wordmark, and without a
+   `REST:VIEW` navigation label (§1).
 4. **README**: done — the PNG lockup at the top of `README.md`.
 5. **The rename**: REST/ACT → REST:ACT in prose across the README, the spec and the draft's title,
    the docs, `plugins/`, and stackumi's docs; `restact-host` → `restactd`; the spec documents move
