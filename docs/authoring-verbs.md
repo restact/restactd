@@ -425,6 +425,8 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.actor()` | `identity.actor` | the subject acting for the caller under delegation, or `None` |
 | `caller.invoker()` | `identity.invoker` | the subject that invoked the verb, when it was deployed with the invoker grant, else `None` |
 
+The `obj` and `caller` methods check their arguments before they call the host: a missing argument, a value that is not a string where one is required (`None` included), an extra positional argument or an unknown keyword raises `invalid-input`, as the JavaScript tier does. A method belongs to its own object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`.
+
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
 the `Content-Type` selects it:

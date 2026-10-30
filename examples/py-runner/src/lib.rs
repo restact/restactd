@@ -379,10 +379,11 @@ fn opt_string_to_obj(v: Option<String>) -> MontyObject {
 
 /// Fixed ids of the host classes and their single instances. A call on an
 /// instance arrives as a `FunctionCall` with `object_id` set (the receiver is not
-/// among the args). `dispatch` routes on the method NAME alone and does not look at
-/// the id, so `caller.get(..)` runs the same code as `obj.get(..)`. That grants
-/// nothing extra: every method is a gated host import called with the verb's own
-/// authority.
+/// among the args). `dispatch` routes a method call on the method name AND the
+/// receiver's instance id: an `obj.*` import runs only on `OBJ_INSTANCE`, a
+/// `caller.*` import only on `CALLER_INSTANCE`, `complete` only on `LLM_INSTANCE`.
+/// A method name on any other receiver (the shape, query and completion
+/// dataclasses included) is an `AttributeError`, and never reaches an import.
 const OBJ_CLASS: u128 = 1;
 const CALLER_CLASS: u128 = 2;
 const SHAPE_CLASS: u128 = 3;
@@ -719,22 +720,67 @@ fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
+/// Strict positional reader for the object and identity methods: exactly the named string
+/// parameters, each given positionally or by keyword. A missing one, a non-string (Python
+/// `None` counts as missing), an extra positional or an unknown keyword is `invalid-input`.
+/// An empty `names` is a method that takes no arguments.
+fn strict_strs<const N: usize>(args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
+    let takes = || if N == 0 { "takes no arguments".to_string() } else { format!("takes {}", names.join(", ")) };
+    if args.args().len() > N || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
+        return Err(takes());
+    }
+    let mut out: [String; N] = std::array::from_fn(|_| String::new());
+    for (i, n) in names.iter().enumerate() {
+        let v = arg_or_kw(args, i, n)?.ok_or_else(|| format!("`{n}` is required"))?;
+        out[i] = v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?;
+    }
+    Ok(out)
+}
+
+/// Read the named string parameters strictly, then run `f` (which makes the host import).
+/// A bad argument is `invalid-input` and `f` is never called.
+fn with_strs<const N: usize>(
+    args: &CallArgs,
+    names: [&str; N],
+    f: impl FnOnce([String; N]) -> ExtFunctionResult,
+) -> ExtFunctionResult {
+    match strict_strs(args, names) {
+        Ok(v) => f(v),
+        Err(m) => invalid_input(m),
+    }
+}
+
+/// A host `result<_, invocation-error>` with no value, as the script sees it.
+fn unit_result(r: Result<(), InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+fn ret(v: MontyObject) -> ExtFunctionResult {
+    ExtFunctionResult::Return(v)
+}
+
 /// Top-level external function names the host resolves as callables.
 const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
-/// Resolve one external/method call to its `ExtFunctionResult`.
-fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
-    // A method call's receiver is not among the args; the receiver's `object_id` is
-    // only used to tell a method call from a bare function call, not to pick a class.
+/// Resolve one external/method call to its `ExtFunctionResult`. `receiver` is the instance id
+/// of a method call's receiver, `None` for a bare function call. An `obj.*` method states
+/// "obj instance only" with `on(OBJ_INSTANCE)` in its guard, a `caller.*` method
+/// with `on(CALLER_INSTANCE)`; its arguments are read with `with_strs`.
+fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -> ExtFunctionResult {
     let a = |i: usize| args.arg(i);
+    let on = |instance: u128| receiver == Some(MontyUuid::from_u128(instance));
+    let bare = receiver.is_none();
     match function_name {
         // log(message) → host.log
-        "log" if !method_call => {
+        "log" if bare => {
             log(LogLevel::Info, &as_text(a(0)));
             ExtFunctionResult::Return(MontyObject::none())
         }
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
-        "compose" if !method_call => {
+        "compose" if bare => {
             let verb = as_str(a(0));
             let input = as_str(a(1));
             match compose::invoke(&verb, input.as_bytes()) {
@@ -744,7 +790,7 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
         }
         // publish(topic, name, data) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
-        "publish" if !method_call => {
+        "publish" if bare => {
             let topic = as_str(a(0));
             let name = as_str(a(1));
             let data = as_str(a(2));
@@ -754,45 +800,37 @@ fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunct
             }
         }
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::get(&as_str(a(0))))),
-        "get_at" if method_call => {
-            ExtFunctionResult::Return(opt_string_to_obj(object::get_at(&as_str(a(0)), &as_str(a(1)))))
-        }
-        "get_bytes" if method_call => binary_result(object::get_bytes()),
-        "get_bytes_at" if method_call => binary_result(object::get_bytes_at(&as_str(a(0)))),
-        "set" if method_call => match object::set(&as_str(a(0)), &as_str(a(1))) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-            Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-        },
+        "get" if on(OBJ_INSTANCE) => with_strs(args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
+        "get_bytes" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| binary_result(object::get_bytes())),
+        "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
+        "set" if on(OBJ_INSTANCE) => with_strs(args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
-        "set_at" if method_call => {
-            match object::set_at(&as_str(a(0)), &as_str(a(1)), &as_str(a(2))) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
+        "set_at" if on(OBJ_INSTANCE) => with_strs(args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
-        "path" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::path())),
-        "query" if method_call => query_call(args),
-        "set_at_if" if method_call => set_at_if_call(args),
-        "shape" if method_call => ExtFunctionResult::Return(shape_to_monty(object::shape())),
-        "shape_at" if method_call => {
-            ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a(0)))))
-        }
+        "path" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(object::path()))),
+        "query" if on(OBJ_INSTANCE) => query_call(args),
+        "set_at_if" if on(OBJ_INSTANCE) => set_at_if_call(args),
+        "shape" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| ret(shape_to_monty(object::shape()))),
+        "shape_at" if on(OBJ_INSTANCE) => with_strs(args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
-        "complete" if method_call => complete(a(0)),
+        "complete" if on(LLM_INSTANCE) => complete(a(0)),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
-        "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
-        "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::bool(identity::is_anonymous())),
-        "roles" if method_call => ExtFunctionResult::Return(string_list(identity::roles())),
-        "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
-        "groups" if method_call => ExtFunctionResult::Return(string_list(identity::groups())),
-        "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a(0))))),
+        "subject" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
+        "is_anonymous" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(MontyObject::bool(identity::is_anonymous()))),
+        "roles" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::roles()))),
+        "scopes" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::scopes()))),
+        "groups" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::groups()))),
+        "claim" if on(CALLER_INSTANCE) => with_strs(args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n)))),
         // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
-        "invoker" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::invoker())),
-        "actor" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::actor())),
+        "invoker" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
+        "actor" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
+            ExcType::AttributeError,
+            Some(format!("object has no attribute '{other}'")),
+        )),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
@@ -845,7 +883,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 progress = lookup.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             RunProgress::FunctionCall(call) => {
-                let result = dispatch(&call.function_name, &call.args, call.object_id.is_some());
+                let result = dispatch(&call.function_name, &call.args, call.object_id);
                 progress = call.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             // An import nobody serves is a missing module: answer it exactly as
