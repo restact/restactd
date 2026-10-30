@@ -4393,6 +4393,18 @@ async fn handle_v1_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // An object path with a `.` or `..` segment is not addressable: refused before any other
+    // outcome (the 404 of an unknown verb, PATCH's 405, OPTIONS' 204). The detail does not echo
+    // the path. A `:verb` request is judged on the object part only.
+    let obj_part = path.rsplit_once(':').map_or(path.as_str(), |(o, _)| o);
+    if obj_part.split('/').any(|seg| seg == "." || seg == "..") {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid-input",
+            "object path has a '.' or '..' segment".into(),
+            "",
+        );
+    }
     let (obj, rest) = match path.rsplit_once(':') {
         Some(x) => x,
         None => {

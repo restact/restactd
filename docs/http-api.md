@@ -126,6 +126,11 @@ Boundaries:
   (they aren't part of a concrete object's representation).
 - **The reserved `@` namespace is not addressable** (`400`): `@shared/<def>` storage keys can't be
   read or written through the data plane or `get-at`.
+- **A `.` or `..` path segment is not addressable** (`400 invalid-input`), whether sent literally or
+  percent-encoded (`%2e`, `%2E`). This applies to every data-plane method including `OPTIONS` and
+  `PATCH`, to `:verb` invocation, and to the `prefix` of `GET /v1`; the refusal comes before any
+  `404` or `405` and does not echo the path. A verb's own `object` calls refuse such a path as they
+  refuse an `@` segment. Names that only contain dots (`a.b`, `...`, `.hidden`, `x..y`) are valid.
 - **Per-object caps:** at most 1024 properties and 1 MiB of data per object (`413` beyond), and
   data-plane writes are metered against the per-tenant quota (`RESTACT_QUOTA_CALLS`).
 
@@ -193,8 +198,8 @@ means the first page. `pageSize` may change between pages.
 string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not
 `ws/7` itself, which you read with `GET /v1/ws/7`. The value is form-decoded, so send a literal `+`
 as `%2B`. Two cases answer `400 invalid-input`: a prefix that does not end in `/` (`ws/7`), and one
-no listable path can begin with (a leading `/`, an empty segment such as `a//`, a segment that starts
-with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
+no listable path can begin with (a leading `/`, an empty segment such as `a//`, a `.` or `..` segment,
+a segment that starts with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
 page; a different prefix, or none, is the same `400`. Send `prefix` only when discovery advertises
 `object-listing-prefix`: a host without the token may ignore it and return the whole listing. On
 PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
@@ -715,7 +720,7 @@ POST /admin/reown   Content-Type: application/json
 A body is `400` when it has an unknown member; when `from` or `to` is missing, not a string, empty
 after trimming, has leading or trailing whitespace, or contains a control character; when
 `from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
-data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
+data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `.` or `..` or empty
 segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
 boolean. `from: "anonymous"` is allowed.
 

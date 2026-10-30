@@ -105,6 +105,14 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
+        if prefix.split('/').any(|seg| seg == "." || seg == "..") {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "object path has a '.' or '..' segment".into(),
+                "",
+            );
+        }
         if prefix.contains('\0')
             || !crate::wasm_exec::is_addressable_object_path(prefix.strip_suffix('/').unwrap_or(prefix))
         {
