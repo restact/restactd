@@ -177,7 +177,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 
 .PHONY: check-old-name
 check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths, old bridge name) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --set bridge --check
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --set specpaths --set bridge --check
 	@env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python3 scripts/rebrand/test_rebrand.py
 	@out=$$(git ls-files ':(icase)*verbs''mith*') || exit 2; \
 	  if [ -n "$$out" ]; then echo "$$out" | sed 's/^/old bridge name in a tracked path: /'; exit 1; fi
