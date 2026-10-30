@@ -8,6 +8,7 @@
 //! the example builds just starts with fewer verbs.
 
 use crate::auth::Principal;
+use crate::install_layout::{self, Pin, RunnerChoice, Tier};
 use crate::policy::Policy;
 use crate::store;
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind};
@@ -195,44 +196,53 @@ pub(crate) struct BootPaths {
     /// docs objects, renderers) is seeded at all. The one place the switch is read, so the server
     /// and the ancestry audit cannot disagree. The runner registrations do not depend on it.
     pub(crate) examples: bool,
-    pub(crate) demo_wasm: String,
-    pub(crate) js_runner: String,
-    pub(crate) py_runner: String,
-    pub(crate) site_examples: String,
-    pub(crate) docs_dir: String,
-    pub(crate) render_wasm: String,
-    pub(crate) pdf_wasm: String,
+    /// In an installed layout (release.md 5.1, resolved once per process by `install_layout::layout`)
+    /// the demo, site and docs paths below are `None` unless their variable is set: an installed
+    /// binary never seeds from its working directory.
+    pub(crate) demo_wasm: Option<String>,
+    pub(crate) js_runner: RunnerChoice,
+    pub(crate) py_runner: RunnerChoice,
+    pub(crate) site_examples: Option<String>,
+    pub(crate) docs_dir: Option<String>,
+    pub(crate) render_wasm: Option<String>,
+    pub(crate) pdf_wasm: Option<String>,
 }
 
 impl BootPaths {
     pub(crate) fn from_env() -> Self {
-        let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let layout = install_layout::layout().clone();
+        let env = |k: &str| std::env::var(k).ok();
+        let default = |k: &str, d: &str| {
+            install_layout::bootstrap_default(&layout, env(k).as_deref(), d).map(|p| p.to_string_lossy().into_owned())
+        };
         BootPaths {
             examples: crate::env_bool("RESTACT_EXAMPLES"),
-            demo_wasm: var("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
-            js_runner: var("RESTACT_JS_RUNNER_WASM", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
-            py_runner: var("RESTACT_PY_RUNNER_WASM", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
-            site_examples: format!("{}/examples", var("RESTACT_SITE_DIR", "site")),
-            docs_dir: var("RESTACT_DOCS_DIR", "docs"),
-            render_wasm: var("RESTACT_RENDER_WASM", "examples/render-html/target/wasm32-wasip1/release/render_html.wasm"),
-            pdf_wasm: var("RESTACT_RENDER_PDF_WASM", "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"),
+            demo_wasm: default("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
+            js_runner: install_layout::runner_choice(Tier::Js, env("RESTACT_JS_RUNNER_WASM").as_deref(), &layout),
+            py_runner: install_layout::runner_choice(Tier::Py, env("RESTACT_PY_RUNNER_WASM").as_deref(), &layout),
+            site_examples: default("RESTACT_SITE_DIR", "site").map(|d| format!("{d}/examples")),
+            docs_dir: default("RESTACT_DOCS_DIR", "docs"),
+            render_wasm: default("RESTACT_RENDER_WASM", "examples/render-html/target/wasm32-wasip1/release/render_html.wasm"),
+            pdf_wasm: default("RESTACT_RENDER_PDF_WASM", "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"),
         }
     }
 
     /// `demo:run`, which may call `demo:other`, and `demo:other`.
     pub(crate) fn demo_verbs(&self) -> Vec<BootVerb> {
+        let Some(demo_wasm) = &self.demo_wasm else { return Vec::new() };
         let mk = |route: &str, calls: &'static [&'static str]| BootVerb {
             allowed_calls: calls,
             grant_compose: true,
-            ..BootVerb::new(route, self.demo_wasm.clone(), MEDIA_WASM, VerbKind::Action)
+            ..BootVerb::new(route, demo_wasm.clone(), MEDIA_WASM, VerbKind::Action)
         };
         vec![mk("demo:run", &["demo:other"]), mk("demo:other", &[])]
     }
 
     fn example_verbs(&self, media: &'static str, table: &[(&str, &str, VerbKind)]) -> Vec<BootVerb> {
+        let Some(dir) = &self.site_examples else { return Vec::new() };
         table
             .iter()
-            .map(|(file, route, kind)| BootVerb::new(route, format!("{}/{file}", self.site_examples), media, *kind))
+            .map(|(file, route, kind)| BootVerb::new(route, format!("{dir}/{file}"), media, *kind))
             .collect()
     }
 
@@ -261,25 +271,29 @@ impl BootPaths {
     }
 
     /// The markdown renderers on `docs`: HTML first (it gates the docs demo), then PDF.
+    /// Empty without the HTML renderer's path; the PDF one is an optional second entry.
     pub(crate) fn render_verbs(&self) -> Vec<BootVerb> {
         let mk = |route: &str, file: &str, produces: &'static str| BootVerb {
             produces: Some(produces),
             ..BootVerb::new(route, file.to_string(), MEDIA_WASM, VerbKind::Function)
         };
-        vec![
-            mk("docs:renderHTML", &self.render_wasm, "text/html"),
-            mk("docs:renderPDF", &self.pdf_wasm, "application/pdf"),
-        ]
+        let Some(html) = &self.render_wasm else { return Vec::new() };
+        let mut v = vec![mk("docs:renderHTML", html, "text/html")];
+        if let Some(pdf) = &self.pdf_wasm {
+            v.push(mk("docs:renderPDF", pdf, "application/pdf"));
+        }
+        v
     }
 
     /// The `docs/<stem>` objects the bootstrap writes: each `.md` file of the docs directory with
     /// the attributes `{document, title}`. Empty when the HTML renderer is unreadable (the docs
     /// demo is skipped without it) or the directory is.
     pub(crate) fn docs(&self) -> Vec<BootDoc> {
-        if std::fs::metadata(&self.render_wasm).is_err() {
+        let (Some(render_wasm), Some(docs_dir)) = (&self.render_wasm, &self.docs_dir) else { return Vec::new() };
+        if std::fs::metadata(render_wasm).is_err() {
             return Vec::new();
         }
-        let Ok(entries) = std::fs::read_dir(&self.docs_dir) else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(docs_dir) else { return Vec::new() };
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -329,7 +343,7 @@ impl BootPaths {
         verbs.extend(self.py_verbs());
         // The renderers gate on the HTML one, as `bootstrap_docs` does.
         let render = self.render_verbs();
-        if render[0].code_hash().is_some() {
+        if render.first().is_some_and(|v| v.code_hash().is_some()) {
             verbs.extend(render);
         }
         for v in verbs {
@@ -356,7 +370,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
     // Deploy is idempotent (content-addressed + write-through), so re-running
     // bootstrap over a durable store just refreshes the same records. The demo
     // verbs are anonymous-owned with the default public-execute policy.
-    let paths = BootPaths { demo_wasm: path.to_string(), ..BootPaths::from_env() };
+    let paths = BootPaths { demo_wasm: Some(path.to_string()), ..BootPaths::from_env() };
     for v in paths.demo_verbs() {
         ensure_backing_object(state, &v.route);
         state.exec.deploy(&v.route, &bytes, v.options())?;
@@ -365,116 +379,120 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Is a runner pin (`RESTACT_{JS,PY}_RUNNER_SHA`) set to a non-empty value?
-fn runner_pin_set(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+/// Register one script tier's runner under the lookup rule and pin (design release.md 5.1-5.3):
+/// the runner (ADR-0024, ADR-0025) is the untrusted-code TCB, so `choice` names the file, `pin`
+/// gates its sha256, and a runner that is not registered from a file at this boot is withdrawn
+/// when the tier is `Off`, when the operator named an unreadable file, or when any pin is in force
+/// (a runner re-affirmed from a stored verb must not stand in for it). With no pin and a default
+/// file that is absent or cannot be registered the re-affirmed runner stays, as in a source build. Returns whether
+/// a runner was registered from a file.
+pub(crate) fn bootstrap_tier(state: &AppState, tier: Tier, choice: &RunnerChoice, pin: &Pin) -> bool {
+    let (kind, tier_name, wasm_var, media) = (tier.kind(), tier.tier_name(), tier.wasm_var(), tier.media());
+    // The line is derived from the real state: `off` only when the tier is no longer served, else
+    // the stored runner a default boot left standing.
+    let off = |reason: String| {
+        if state.exec.script_languages().iter().any(|l| l == media) {
+            println!("{}: stored runner kept ({})", tier.label(), reason);
+        } else {
+            println!("{}: off ({})", tier.label(), reason);
+        }
+        false
+    };
+    let (file, explicit) = match choice {
+        RunnerChoice::Off => {
+            state.exec.withdraw_script_runtime(media);
+            return off(format!("{wasm_var}=off"));
+        }
+        RunnerChoice::Explicit(f) => (f, true),
+        RunnerChoice::Default(f) => (f, false),
+    };
+    // Canonical when the file exists, as given otherwise.
+    let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone()).display().to_string();
+    let source = pin.source(tier);
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) => {
+            if explicit {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: {kind} runner file {path} named by {wasm_var} cannot be read: {e}; {tier_name} tier off"
+                );
+                state.exec.withdraw_script_runtime(media);
+                return off(format!("cannot read {path}: {e}"));
+            }
+            // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
+            // this runner", and a runner re-registered from a stored verb is not it.
+            if pin.is_set() {
+                let pin_note = match pin {
+                    Pin::Env(_) => format!("{source} is set"),
+                    _ => format!("{source} pins a runner"),
+                };
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_BOOT,
+                    "warning: {kind} runner file {path} not found but {pin_note}; {tier_name} tier withdrawn"
+                );
+                state.exec.withdraw_script_runtime(media);
+            }
+            return off(format!("no runner at {path}"));
+        }
+    };
+    // Integrity gate (review 4B-F3 / security-S1): the file's sha256 MUST match the pin before we
+    // register it, so a swapped/rebuilt artifact cannot silently become the interpreter. On mismatch
+    // we refuse and leave the tier OFF rather than run unverified bytes. With no pin we register
+    // whatever is at the path; the printed sha is what an operator pins.
+    let actual = store::sha256_hex(&bytes);
+    if !pin.matches(&actual) {
+        let expected = pin.expected();
+        let hint = match pin {
+            Pin::Release(_) => format!("; to run a different runner set both {wasm_var} and {}", tier.sha_var()),
+            _ => String::new(),
+        };
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: {kind} runner at {path} sha256 is {actual} but {source} pins {expected}; refusing to register ({tier_name} tier disabled){hint}"
+        );
+        state.exec.withdraw_script_runtime(media);
+        return off(format!("sha256 does not match the pin from {source}"));
+    }
+    match state.exec.register_script_runtime(media, &bytes) {
+        Ok(_) if pin.is_set() => {
+            println!("{}: {} sha256 {}… (pin: {})", tier.label(), path, &actual[..12], source);
+            true
+        }
+        Ok(_) => {
+            println!("{}: {} sha256 {}…", tier.label(), path, &actual[..12]);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: could not register {kind} runtime from {path}: {e}"
+            );
+            // Pinned or named explicitly and not registered from the file: the tier is withdrawn,
+            // so a runner reloaded from the store does not stand in for it.
+            if pin.is_set() || explicit {
+                state.exec.withdraw_script_runtime(media);
+            }
+            off(format!("could not register {path}"))
+        }
+    }
 }
 
-/// Register the shared embedded-QuickJS JavaScript runtime (ADR-0024) if its
-/// component is present (built by `scripts/build-js-runner.sh`). Absent is fine:
-/// the host then starts without the JavaScript tier (PUT `text/javascript` →
-/// 415; discovery omits the language).
+/// The pin in force for `tier`: its `RESTACT_{JS,PY}_RUNNER_SHA`, else the baked release pin.
+fn tier_pin(tier: Tier) -> Pin {
+    install_layout::effective_pin(std::env::var(tier.sha_var()).ok().as_deref(), install_layout::baked_runner_sha(tier))
+}
+
+/// Test helper: register a runner file the way the boot does, with the environment's pin.
+#[cfg(test)]
 pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => {
-            // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
-            // this runner", and a runner re-registered from a stored verb is not it.
-            if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: JS runner file {path} not found but RESTACT_JS_RUNNER_SHA is set; JavaScript tier withdrawn"
-                );
-                state.exec.withdraw_script_runtime(MEDIA_JS);
-            }
-            return;
-        }
-    };
-    // Integrity gate (review 4B-F3 / security-S1): this runner is the untrusted-JS
-    // TCB. If RESTACT_JS_RUNNER_SHA is set it is a pin — the file's sha256 MUST
-    // match before we register it, so a swapped/rebuilt artifact (the WASI-SDK
-    // build is not yet bit-reproducible) cannot silently become the interpreter.
-    // On mismatch we refuse and leave the JS tier OFF rather than run unverified
-    // bytes. Unset → register whatever is at `path` (dev default); the printed
-    // sha is what an operator pins.
-    let actual = store::sha256_hex(&bytes);
-    if let Ok(expected) = std::env::var("RESTACT_JS_RUNNER_SHA") {
-        let expected = expected.trim();
-        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"
-            );
-            state.exec.withdraw_script_runtime(MEDIA_JS);
-            return;
-        }
-    }
-    match state.exec.register_script_runtime(MEDIA_JS, &bytes) {
-        Ok(sha) => println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: could not register JS runtime from {path}: {e}"
-            );
-            // Pinned and not registered from the file: the tier is withdrawn, so a runner
-            // reloaded from the store does not stand in for it.
-            if runner_pin_set("RESTACT_JS_RUNNER_SHA") {
-                state.exec.withdraw_script_runtime(MEDIA_JS);
-            }
-        }
-    }
+    bootstrap_tier(state, Tier::Js, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Js));
 }
 
-/// Register the shared embedded-monty Python runtime (ADR-0025) if its component
-/// is present (built by `scripts/build-py-runner.sh`). Absent is fine: the host
-/// then starts without the Python tier (PUT `text/x-python` → 415; discovery
-/// omits the language). Mirrors `bootstrap_js_runner` — same TCB integrity gate.
+/// Test helper: the Python twin of [`bootstrap_js_runner`].
+#[cfg(test)]
 pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => {
-            // A pinned tier whose runner file is absent is withdrawn too: a pin means "only
-            // this runner", and a runner re-registered from a stored verb is not it.
-            if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: Python runner file {path} not found but RESTACT_PY_RUNNER_SHA is set; Python tier withdrawn"
-                );
-                state.exec.withdraw_script_runtime(MEDIA_PY);
-            }
-            return;
-        }
-    };
-    // Integrity gate (security-S1): this runner is the untrusted-Python TCB. If
-    // RESTACT_PY_RUNNER_SHA is set it is a pin — the file's sha256 MUST match
-    // before we register it, so a swapped/rebuilt artifact cannot silently become
-    // the interpreter. On mismatch we refuse and leave the Python tier OFF.
-    let actual = store::sha256_hex(&bytes);
-    if let Ok(expected) = std::env::var("RESTACT_PY_RUNNER_SHA") {
-        let expected = expected.trim();
-        if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"
-            );
-            state.exec.withdraw_script_runtime(MEDIA_PY);
-            return;
-        }
-    }
-    match state.exec.register_script_runtime(MEDIA_PY, &bytes) {
-        Ok(sha) => println!("registered Python runtime: {}…", &sha[..12.min(sha.len())]),
-        Err(e) => {
-            tracing::warn!(
-                target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: could not register Python runtime from {path}: {e}"
-            );
-            // Pinned and not registered from the file: the tier is withdrawn, so a runner
-            // reloaded from the store does not stand in for it.
-            if runner_pin_set("RESTACT_PY_RUNNER_SHA") {
-                state.exec.withdraw_script_runtime(MEDIA_PY);
-            }
-        }
-    }
+    bootstrap_tier(state, Tier::Py, &RunnerChoice::Explicit(path.into()), &tier_pin(Tier::Py));
 }
 
 /// Pre-deploy the JavaScript example verbs (`hello:greet`, the counter on
@@ -482,7 +500,7 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
 /// offers — so discovery and the demos page are non-empty on first load. Skipped
 /// per-example if the file is absent or the JS runtime isn't registered.
 pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
-    let paths = BootPaths { site_examples: dir.to_string(), ..BootPaths::from_env() };
+    let paths = BootPaths { site_examples: Some(dir.to_string()), ..BootPaths::from_env() };
     let mut done = Vec::new();
     for v in paths.js_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
@@ -509,7 +527,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
 /// from the JS examples so both tiers coexist in discovery. Skipped per-example
 /// if the file is absent or the Python runtime isn't registered.
 pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
-    let paths = BootPaths { site_examples: dir.to_string(), ..BootPaths::from_env() };
+    let paths = BootPaths { site_examples: Some(dir.to_string()), ..BootPaths::from_env() };
     let mut done = Vec::new();
     for v in paths.py_verbs() {
         let Ok(bytes) = std::fs::read(&v.file) else { continue };
@@ -547,11 +565,11 @@ fn doc_title(md: &str, stem: &str) -> String {
 /// sandboxed REST:ACT verb (resolved on `docs` via the inheritance walk).
 /// Skipped gracefully if the renderer wasm or the docs dir is absent (a checkout
 /// that didn't build the example). Honors `RESTACT_DATA_DIR` for persistence.
-pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str, pdf_wasm: &str) {
+pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str, pdf_wasm: Option<&str>) {
     let paths = BootPaths {
-        docs_dir: docs_dir.to_string(),
-        render_wasm: render_wasm.to_string(),
-        pdf_wasm: pdf_wasm.to_string(),
+        docs_dir: Some(docs_dir.to_string()),
+        render_wasm: Some(render_wasm.to_string()),
+        pdf_wasm: pdf_wasm.map(str::to_string),
         ..BootPaths::from_env()
     };
     // Deploy a renderer verb on `docs` with a declared output media type. Each is
@@ -574,10 +592,13 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
     // The HTML renderer gates the demo (no renderer → nothing to show); the PDF
     // renderer is a bonus deployed alongside it when present.
     let renderers = paths.render_verbs();
-    if !deploy_renderer(&renderers[0]) {
+    let Some(html) = renderers.first() else { return };
+    if !deploy_renderer(html) {
         return;
     }
-    deploy_renderer(&renderers[1]);
+    if let Some(pdf) = renderers.get(1) {
+        deploy_renderer(pdf);
+    }
     let anon = Principal::anonymous();
     let mut loaded: Vec<String> = Vec::new();
     for doc in paths.docs() {
@@ -606,30 +627,39 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// idempotent (content-addressed deploys + write-through records).
 pub(crate) fn bootstrap_all(state: &AppState) {
     let paths = BootPaths::from_env();
+    let tier = |t: Tier, choice: &RunnerChoice| bootstrap_tier(state, t, choice, &tier_pin(t));
     // The scripting-tier runners are not example content: they register whenever built.
     if !paths.examples {
-        bootstrap_js_runner(state, &paths.js_runner);
-        bootstrap_py_runner(state, &paths.py_runner);
+        tier(Tier::Js, &paths.js_runner);
+        tier(Tier::Py, &paths.py_runner);
         return;
     }
-    if let Err(e) = bootstrap_demo(state, &paths.demo_wasm) {
-        let demo_path = &paths.demo_wasm;
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_BOOT,
-            "warning: could not bootstrap demo from {demo_path}: {e}"
-        );
+    // In an installed layout each of these steps runs only when its own variable is set.
+    if let Some(demo_path) = &paths.demo_wasm {
+        if let Err(e) = bootstrap_demo(state, demo_path) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: could not bootstrap demo from {demo_path}: {e}"
+            );
+        }
     }
     // Register the embedded-QuickJS JavaScript runtime (ADR-0024), if built, and
     // pre-deploy the JS example verbs (the same sources the playground offers).
-    bootstrap_js_runner(state, &paths.js_runner);
-    bootstrap_js_examples(state, &paths.site_examples);
+    tier(Tier::Js, &paths.js_runner);
+    if let Some(dir) = &paths.site_examples {
+        bootstrap_js_examples(state, dir);
+    }
     // Register the embedded-monty Python runtime (ADR-0025), if built, and
     // pre-deploy the Python example verbs (the same sources the playground offers).
-    bootstrap_py_runner(state, &paths.py_runner);
-    bootstrap_py_examples(state, &paths.site_examples);
+    tier(Tier::Py, &paths.py_runner);
+    if let Some(dir) = &paths.site_examples {
+        bootstrap_py_examples(state, dir);
+    }
     // Dogfood the object-data capability: render the project's own docs through
     // a sandboxed verb (ADR-0023). Skipped if the renderer isn't built.
-    bootstrap_docs(state, &paths.docs_dir, &paths.render_wasm, &paths.pdf_wasm);
+    if let (Some(docs_dir), Some(render)) = (&paths.docs_dir, &paths.render_wasm) {
+        bootstrap_docs(state, docs_dir, render, paths.pdf_wasm.as_deref());
+    }
 }
 
 #[cfg(test)]

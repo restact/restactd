@@ -117,8 +117,9 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   `RESTACT_OPENAPI_SPEC` at an OpenAPI 3.1 file (ADR-0055) to have that endpoint MERGE in your own
   base document — the only way to get the bare-object data plane documented there, since the
   generator only ever knows about deployed verbs; a bad file is fatal at startup.
-- **Scripting tiers:** `RESTACT_JS_RUNNER_WASM` / `RESTACT_PY_RUNNER_WASM` (absent → that tier off,
-  its MIME → `415`); optional `_SHA` pins for the untrusted-script TCB.
+- **Scripting tiers:** `RESTACT_JS_RUNNER_WASM` / `RESTACT_PY_RUNNER_WASM` (an installed binary finds them under
+  `share/restactd/runners/`; `off` or an explicit path that can't be registered → that tier off, its MIME → `415`);
+  optional `_SHA` pins for the untrusted-script TCB (a release build bakes its own).
 
 ## Production checklist (before exposing beyond localhost)
 
