@@ -485,7 +485,7 @@ async fn create_registration(
         grant,
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
-        // R3-I1 (review-F2.md round 3): route through the same generic-body
+        // R3-I1: route through the same generic-body
         // treatment `management.rs`'s deploy paths got (M-1) — the raw store
         // error can carry an absolute data-dir path and an operator
         // remediation ("restore … from a backup"), neither of which belongs
@@ -601,7 +601,7 @@ async fn registration_item(
             {
                 let mut live = state.regs.live.write_safe();
                 if let Err(e) = state.regs.store.delete_registration(&rec.id) {
-                    // R3-I1 (review-F2.md round 3): same generic-body treatment as
+                    // R3-I1: same generic-body treatment as
                     // the create path above.
                     return crate::management::store_error_problem(
                         "remove a schedule/subscription",
@@ -1077,7 +1077,7 @@ mod r3_i1_tests {
     use crate::wasm_exec::WasmtimeExecutor;
     use std::fs;
 
-    /// R3-I1 (review-F2.md round 3): a refused schedule/subscription
+    /// R3-I1: a refused schedule/subscription
     /// persist must NOT leak the raw store error (an absolute data-dir path
     /// plus "restore … from a backup") into the HTTP response body — that
     /// text is written for an operator reading a log, not a caller reading a

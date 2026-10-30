@@ -120,7 +120,7 @@ fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() 
         ("RESTACT_ACCESS_LOG", "1"),
     ]);
     off_host.drive_traffic("pin5off");
-    // Fix round 1 (B2, review-C8.md): a bounded wait races the batch
+    // Fix round 1 (B2): a bounded wait races the batch
     // processor's own default 5 s schedule delay (`c7a_host.rs` scrubs
     // `OTEL_BSP_SCHEDULE_DELAY`, so it stays at that default) — a 3 s window
     // proved nothing, because the first export simply hadn't ticked yet

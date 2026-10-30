@@ -451,8 +451,7 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
 ///   carries is scrubbed the same way `redact_url_in` scrubs a JWKS fetch
 ///   error in `oidc.rs`.
 ///
-/// ADR-0100 hardening fix round 1 (I-1 defence in depth, 2026-09-28,
-/// `.superpowers/sdd/observability-2026-09/review-hardening.md`):
+/// ADR-0100 hardening fix round 1 (I-1 defence in depth, 2026-09-28):
 /// `redact_secrets_url_in`, not plain `redact_url_in`, so a query string or
 /// fragment riding along the dialed URL never reaches this line either --
 /// `redact_url_in` alone stops the userinfo but leaves the query/fragment
@@ -473,7 +472,7 @@ fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
 }
 
 /// Map a `serde_json::Error` from parsing a 200-body OpenBao response
-/// (review-B6-c7b-sec.md m-1) to an
+/// to an
 /// `io::Error` fit to reach the same two destinations `map_ureq_err`'s
 /// errors reach (stderr, and an anonymous caller's HTTP 503 `detail`). A
 /// `Category::Data` error (a wrong-typed field, e.g. `current_version` sent
@@ -561,7 +560,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// `SecretMeta` timestamps are second-resolution, matching the file backend's
 /// `store::now_unix()`).
 fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
-    // review-B6-c7b-sec.md m-1 (ADR-0100 D10): `s` is a
+    // ADR-0100 D10: `s` is a
     // 200-body scalar a non-conformant server or proxy controls -- never
     // echoed, matching `map_openbao_parse_err`'s shape-only sibling.
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "openbao: not a valid RFC3339 UTC timestamp");
@@ -592,7 +591,7 @@ mod tests {
     use std::thread;
 
     // --- ADR-0100 hardening fix round 1 (I-2, 2026-09-28): map_ureq_err's
-    // Transport arm, guarded DIRECTLY -- review-hardening.md's I-2 flagged
+    // Transport arm, guarded DIRECTLY -- I-2 flagged
     // this redaction as unguarded once I-1 makes it impossible to construct
     // a live boot with a query/fragment/userinfo in RESTACT_SECRETS_URL at
     // all (I-1 refuses it at the front door, before any network call). This

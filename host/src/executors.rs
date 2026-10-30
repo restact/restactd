@@ -297,7 +297,7 @@ pub trait Executor: Send + Sync {
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
-    /// durable store refused the write (I-1, review-F2.md) — same house
+    /// durable store refused the write (I-1) — same house
     /// shape as `set_policy`/`set_properties`/`rollback` above.
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>>;
 
