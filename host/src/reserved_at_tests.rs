@@ -17,7 +17,8 @@
 //! (`object_remove_tests`, `wasm_exec::data::tests`). So there is no `PATCH` cell here.
 //!
 //! Every behaviour test loops [`backends`]. The cells that deploy a verb need the JS runner and
-//! print a SKIP without it. Process isolation is exercised black-box in `scripts/spike-smoke.sh`.
+//! print a SKIP without it. The conformance checks for reserved members run in-process and under
+//! process isolation in `scripts/conformance-test.sh`.
 
 use std::sync::Arc;
 
@@ -344,6 +345,7 @@ async fn object_get_hides_an_at_attribute() {
         assert!(got.get("@x").is_none() && !r.body.contains(AT_SECRET), "[{}] the representation shows an @ attribute: {}", be.name, r.body);
         // The same holds for a read mask naming it.
         let masked = fx.get(&format!("/v1/{path}?read_mask=a,@x")).await;
+        assert_eq!(masked.status, StatusCode::OK, "[{}] {}", be.name, masked.body);
         assert!(!masked.body.contains(AT_SECRET), "[{}] read_mask exposed an @ attribute: {}", be.name, masked.body);
     }
 }
@@ -363,8 +365,10 @@ async fn listing_does_not_count_filter_or_project_an_at_attribute() {
         assert_eq!(entry["properties"], 1, "[{}] the count includes the @ attribute: {}", be.name, r.body);
 
         let r = fx.get(&format!("{uri}&filter=@x%3D{AT_SECRET}")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.body);
         assert!(!r.body.contains(&path), "[{}] filter matched on an @ attribute: {} {}", be.name, r.status, r.body);
         let r = fx.get(&format!("{uri}&read_mask=a,@x")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.body);
         assert!(!r.body.contains(AT_SECRET), "[{}] read_mask projected an @ attribute: {}", be.name, r.body);
     }
 }

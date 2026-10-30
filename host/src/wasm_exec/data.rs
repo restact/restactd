@@ -3909,7 +3909,7 @@ pub(crate) fn write_stateless_refusal(
             }
             Some(_) => {}
             // `$policy` and `$owner` are the only reserved fields a client may write
-            // (ADR-0031/ADR-0034); every other `$`-name is host-managed.
+            // (ADR-0031/ADR-0034); every other `$`- or `@`-name is reserved.
             None => {
                 if is_reserved_property(name) && name != "$policy" && name != "$owner" {
                     return Err(InvokeError::Forbidden(format!(

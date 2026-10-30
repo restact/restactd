@@ -1212,26 +1212,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
         status(&r, 400)
     });
     // The `$` and `@` prefixes are reserved property namespaces: a PUT whose body has a member
-    // in either is refused `400 invalid-input` (a `null` member included, which would otherwise
-    // be a removal) and nothing is stored, not even the ordinary members beside it.
+    // in either is refused `400 invalid-input` and nothing is stored, not even the ordinary
+    // members beside it.
     r.run("OPT/DATAPLANE-RESERVED-01", "§Object data", Optional("data-plane"), |c| {
-        for (i, body) in [
-            r#"{"a":"1","@x":"v"}"#,
-            r#"{"@x":null}"#,
-            r#"{"a":"1","$x":"v"}"#,
-            r#"{"$x":null}"#,
-        ]
-        .iter()
-        .enumerate()
-        {
-            let path = format!("/v1/conf-reserved/{i}");
-            let resp = c.send("PUT", &path, &[("content-type", "application/json")], Some(body.as_bytes()))?;
-            status(&resp, 400).and_then(|_| contains(&resp.body, "invalid-input"))
-                .map_err(|e| format!("PUT {body}: {e}"))?;
-            let got = c.send("GET", &path, &[], None)?;
-            status(&got, 404).map_err(|e| format!("a refused PUT of {body} left an object: {e}"))?;
-        }
-        Ok(())
+        reserved_member_puts(c, "conf-reserved", &[r#"{"a":"1","@x":"v"}"#, r#"{"a":"1","$x":"v"}"#])
+    });
+    // A `null` reserved member is refused the same way. Only a server where `null` removes gives
+    // `null` a meaning to refuse; elsewhere a non-string value may answer `422`.
+    r.run("OPT/DATAPLANE-RESERVED-02", "§Object data (null removes)", Optional("put-null-removes"), |c| {
+        reserved_member_puts(c, "conf-reserved-null", &[r#"{"@x":null}"#, r#"{"$x":null}"#])
     });
     // Object policy read-back (draft §Representations, ADR-0031): `$policy` stays out
     // of the representation but a manager reads its effective value through the
@@ -6164,6 +6153,21 @@ fn report_and_exit(records: &[Record]) {
     }
 }
 
+/// PUT each body to a fresh path under `/v1/<root>/` and require `400 invalid-input` with no
+/// object left behind.
+fn reserved_member_puts(c: &Client, root: &str, bodies: &[&str]) -> Result<(), String> {
+    for (i, body) in bodies.iter().enumerate() {
+        let path = format!("/v1/{root}/{i}");
+        let resp = c.send("PUT", &path, &[("content-type", "application/json")], Some(body.as_bytes()))?;
+        status(&resp, 400)
+            .and_then(|_| contains(&resp.body, "invalid-input"))
+            .map_err(|e| format!("PUT {body}: {e}"))?;
+        let got = c.send("GET", &path, &[], None)?;
+        status(&got, 404).map_err(|e| format!("a refused PUT of {body} left an object: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::openapi_path_key;
@@ -6564,3 +6568,4 @@ mod tests {
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }
+
