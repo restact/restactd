@@ -354,6 +354,16 @@ def invoke(i):
         "shape_set": t(lambda: obj.shape().set("k", "v")),
         "page_get": t(lambda: obj.query(limit=1).get("a")),
         "page_subject": t(lambda: obj.query(limit=1).subject()),
+        "caller_obj": t(lambda: caller.obj),
+        "obj_caller": t(lambda: obj.caller),
+    }'
+# The keyword forms (the WIT parameter names) work for the methods that take strings.
+VAL_KW='def invoke(i):
+    obj.set(name="kw", value="v")
+    c = caller.claim(name="sub")
+    return {
+        "set_get": "ok" if obj.get(name="kw") == "v" else "wrong",
+        "claim_kw": "ok" if c is None or isinstance(c, str) else "wrong",
     }'
 VAL_UNCAUGHT='def invoke(i):
     return obj.query(limit=-1)'
@@ -369,6 +379,7 @@ validation_matrix() {
   say "[$p] argument validation: malformed calls are invalid-input, stale swap 412, function swap 403"
   dep "[$p] deploy val:catch"    'val:catch'    action   "$VAL_CATCH"
   dep "[$p] deploy val:recv"     'val:recv'     action   "$VAL_RECV"
+  dep "[$p] deploy val:kw"       'val:kw'       action   "$VAL_KW"
   dep "[$p] deploy val:uncaught" 'val:uncaught' function "$VAL_UNCAUGHT"
   dep "[$p] deploy val:stale"    'val:stale'    action   "$VAL_STALE"
   dep "[$p] deploy val:fncas"    'val:fncas'    function "$VAL_FNCAS"
@@ -380,8 +391,12 @@ validation_matrix() {
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
   done
   out="$(curl -gs -X POST --data x "$B/v1/val:recv")"
-  for k in caller_get caller_set obj_subject obj_claim shape_get shape_set page_get page_subject; do
+  for k in caller_get caller_set obj_subject obj_claim shape_get shape_set page_get page_subject caller_obj obj_caller; do
     case "$out" in *"\"$k\":\"attribute-error\""*) ok "[$p] $k on the wrong receiver is an AttributeError";; *) bad "[$p] $k — got '$out'";; esac
+  done
+  out="$(curl -gs -X POST --data x "$B/v1/val:kw")"
+  for k in set_get claim_kw; do
+    case "$out" in *"\"$k\":\"ok\""*) ok "[$p] $k by keyword works";; *) bad "[$p] $k by keyword — got '$out'";; esac
   done
   code "[$p] an uncaught malformed query is 422"          422 "$B/v1/val:uncaught"
   body "[$p] ...naming invalid-input"                     '"restact_code":"invalid-input"' "$B/v1/val:uncaught"

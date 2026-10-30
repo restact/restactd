@@ -724,8 +724,10 @@ fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
 /// parameters, each given positionally or by keyword. A missing one, a non-string (Python
 /// `None` counts as missing), an extra positional or an unknown keyword is `invalid-input`.
 /// An empty `names` is a method that takes no arguments.
-fn strict_strs<const N: usize>(args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
-    let takes = || if N == 0 { "takes no arguments".to_string() } else { format!("takes {}", names.join(", ")) };
+fn strict_strs<const N: usize>(method: &str, args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
+    let takes = || {
+        if N == 0 { format!("`{method}` takes no arguments") } else { format!("`{method}` takes {}", names.join(", ")) }
+    };
     if args.args().len() > N || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
         return Err(takes());
     }
@@ -737,14 +739,15 @@ fn strict_strs<const N: usize>(args: &CallArgs, names: [&str; N]) -> Result<[Str
     Ok(out)
 }
 
-/// Read the named string parameters strictly, then run `f` (which makes the host import).
+/// Read the named string parameters of `method` strictly, then run `f` (which makes the host import).
 /// A bad argument is `invalid-input` and `f` is never called.
 fn with_strs<const N: usize>(
+    method: &str,
     args: &CallArgs,
     names: [&str; N],
     f: impl FnOnce([String; N]) -> ExtFunctionResult,
 ) -> ExtFunctionResult {
-    match strict_strs(args, names) {
+    match strict_strs(method, args, names) {
         Ok(v) => f(v),
         Err(m) => invalid_input(m),
     }
@@ -800,33 +803,33 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             }
         }
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if on(OBJ_INSTANCE) => with_strs(args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
-        "get_at" if on(OBJ_INSTANCE) => with_strs(args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
-        "get_bytes" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| binary_result(object::get_bytes())),
-        "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
-        "set" if on(OBJ_INSTANCE) => with_strs(args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
+        "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
+        "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
+        "get_bytes" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| binary_result(object::get_bytes())),
+        "get_bytes_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| binary_result(object::get_bytes_at(&p))),
+        "set" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name", "value"], |[n, v]| unit_result(object::set(&n, &v))),
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
-        "set_at" if on(OBJ_INSTANCE) => with_strs(args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
+        "set_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name", "value"], |[p, n, v]| unit_result(object::set_at(&p, &n, &v))),
         // obj.path() (ADR-0080) / obj.query(...) (ADR-0071) / obj.set_at_if(...) (ADR-0061).
-        "path" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(object::path()))),
+        "path" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(object::path()))),
         "query" if on(OBJ_INSTANCE) => query_call(args),
         "set_at_if" if on(OBJ_INSTANCE) => set_at_if_call(args),
-        "shape" if on(OBJ_INSTANCE) => with_strs(args, [], |[]| ret(shape_to_monty(object::shape()))),
-        "shape_at" if on(OBJ_INSTANCE) => with_strs(args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
+        "shape" if on(OBJ_INSTANCE) => with_strs(function_name, args, [], |[]| ret(shape_to_monty(object::shape()))),
+        "shape_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path"], |[p]| ret(shape_to_monty(object::shape_at(&p)))),
         // llm.complete(request) → llm.complete (ADR-0095 D3); gated by the verb's llm grant.
         "complete" if on(LLM_INSTANCE) => complete(a(0)),
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
-        "subject" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
-        "is_anonymous" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(MontyObject::bool(identity::is_anonymous()))),
-        "roles" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::roles()))),
-        "scopes" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::scopes()))),
-        "groups" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(string_list(identity::groups()))),
-        "claim" if on(CALLER_INSTANCE) => with_strs(args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n)))),
+        "subject" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::subject()))),
+        "is_anonymous" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(MontyObject::bool(identity::is_anonymous()))),
+        "roles" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::roles()))),
+        "scopes" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::scopes()))),
+        "groups" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(string_list(identity::groups()))),
+        "claim" if on(CALLER_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(identity::claim(&n)))),
         // caller.invoker() (ADR-0084): None unless deployed with the invoker grant; the host
         // enforces that. caller.actor() (ADR-0109): ambient delegation actor.
-        "invoker" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
-        "actor" if on(CALLER_INSTANCE) => with_strs(args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
+        "invoker" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::invoker()))),
+        "actor" if on(CALLER_INSTANCE) => with_strs(function_name, args, [], |[]| ret(opt_string_to_obj(identity::actor()))),
         other if receiver.is_some() => ExtFunctionResult::Error(MontyException::new(
             ExcType::AttributeError,
             Some(format!("object has no attribute '{other}'")),
@@ -869,7 +872,11 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
         match progress {
             RunProgress::Complete(v) => return value_to_bytes(v),
             RunProgress::NameLookup(lookup) => {
-                let result = if lookup.name == "obj" {
+                // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
+                // lookup on a host object and is undefined (an `AttributeError`).
+                let result = if lookup.object_id().is_some() {
+                    NameLookupResult::Undefined
+                } else if lookup.name == "obj" {
                     NameLookupResult::Value(obj_dataclass())
                 } else if lookup.name == "llm" {
                     NameLookupResult::Value(llm_dataclass())
@@ -1066,7 +1073,8 @@ mod tests {
     /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
     /// call reaches a host import, and it cannot be driven natively (the imports are wasm-only),
     /// so the pin reads its method arms from the source: adding a method means editing this list
-    /// in the same change. `obj` and `caller` share `dispatch`; the pin is their union.
+    /// in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
+    /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
     #[test]
     fn dataclass_method_names_are_exactly_the_pinned_set() {
         const SRC: &str = include_str!("lib.rs");
@@ -1098,6 +1106,56 @@ mod tests {
             names, expected,
             "the dispatch arm set changed: review the new name's authority, then update this pin"
         );
+    }
+
+    /// restact#752: each method arm names the one receiver it answers to. Widening a guard (or
+    /// dropping it) would let a method run on another host object, so the pairs are pinned.
+    #[test]
+    fn dispatch_arm_receivers_are_pinned() {
+        const SRC: &str = include_str!("lib.rs");
+        let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
+        let body = body.split("\n}\n").next().expect("dispatch body");
+        let mut pairs: Vec<(String, String)> = body
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with('"'))
+            .filter_map(|l| l.split_once("=>").map(|(pat, _)| pat.trim()))
+            .map(|pat| {
+                let (name, guard) = pat.split_once(" if ").expect("every arm has a guard");
+                (name.trim_matches('"').to_string(), guard.to_string())
+            })
+            .collect();
+        pairs.sort();
+        let mut expected: Vec<(String, String)> = [
+            ("actor", "on(CALLER_INSTANCE)"),
+            ("claim", "on(CALLER_INSTANCE)"),
+            ("complete", "on(LLM_INSTANCE)"),
+            ("compose", "bare"),
+            ("get", "on(OBJ_INSTANCE)"),
+            ("get_at", "on(OBJ_INSTANCE)"),
+            ("get_bytes", "on(OBJ_INSTANCE)"),
+            ("get_bytes_at", "on(OBJ_INSTANCE)"),
+            ("groups", "on(CALLER_INSTANCE)"),
+            ("invoker", "on(CALLER_INSTANCE)"),
+            ("is_anonymous", "on(CALLER_INSTANCE)"),
+            ("log", "bare"),
+            ("path", "on(OBJ_INSTANCE)"),
+            ("publish", "bare"),
+            ("query", "on(OBJ_INSTANCE)"),
+            ("roles", "on(CALLER_INSTANCE)"),
+            ("scopes", "on(CALLER_INSTANCE)"),
+            ("set", "on(OBJ_INSTANCE)"),
+            ("set_at", "on(OBJ_INSTANCE)"),
+            ("set_at_if", "on(OBJ_INSTANCE)"),
+            ("shape", "on(OBJ_INSTANCE)"),
+            ("shape_at", "on(OBJ_INSTANCE)"),
+            ("subject", "on(CALLER_INSTANCE)"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        expected.sort();
+        assert_eq!(pairs, expected, "a dispatch arm's receiver guard changed: review it, then update this pin");
     }
 
     /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
@@ -1165,8 +1223,7 @@ mod tests {
     /// restact#752: every positional `obj.*` and `caller.*` method reads its arguments as strictly
     /// as `set_at_if` does. A missing argument, a non-string where a string is required, an extra
     /// positional or an unknown keyword is a catchable `invalid-input` raised before any host
-    /// import. Today the lax reader turns each of these into `""` and calls the import (which
-    /// aborts natively), so this fails until the readers are strict.
+    /// import. A call that got past the check would reach the wasm-only import and abort the test.
     #[test]
     fn positional_object_and_identity_calls_are_strict_about_their_arguments() {
         let cases: &[(&str, &str)] = &[
@@ -1269,6 +1326,12 @@ mod tests {
             ("llm_subject", "llm.subject()"),
             ("llm_claim", "llm.claim('a')"),
             ("llm_actor", "llm.actor()"),
+            ("caller_get_bytes_at", "caller.get_bytes_at('p')"),
+            ("caller_shape_at", "caller.shape_at('p')"),
+            ("class_get", "type(obj).get('a')"),
+            ("caller_dot_obj", "caller.obj"),
+            ("obj_dot_caller", "obj.caller"),
+            ("caller_dot_compose", "caller.compose('v')"),
         ];
         for (label, call) in cases {
             let caught = format!(
