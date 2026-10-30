@@ -105,6 +105,24 @@ run_data_tools_round() {
     bad "put_object library/author/1 ($BODY)"
   fi
 
+  # -- a null member in put_object removes that property and keeps the others (put-null-removes) --
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/nullrm/1", value:{a:"1",b:"2"}}}')"
+  mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"library/nullrm/1", value:{b:null}}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "put_object with a null member: success"
+  else
+    bad "put_object with a null member ($BODY)"
+  fi
+  mcp_req tools/call "$(jq -nc '{name:"get_object", arguments:{path:"library/nullrm/1"}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true and (.result.structuredContent.a == "1")
+      and ((.result.structuredContent | has("b")) | not)
+    ' >/dev/null 2>&1; then
+    ok "put_object {b:null}: b removed, a kept"
+  else
+    bad "put_object {b:null} should remove b and keep a ($BODY)"
+  fi
+
   mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError != true

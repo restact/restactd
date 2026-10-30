@@ -71,6 +71,15 @@ impl NativeCtx {
         )
     }
 
+    /// Remove a property of the bound object `this` (`object.remove`).
+    pub fn remove(&mut self, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove(&mut self.inner, name.to_string())
+    }
+    /// Remove a property of ANOTHER object by path (`object.remove-at`), ACL-gated.
+    pub fn remove_at(&mut self, path: &str, name: &str) -> Result<(), InvocationError> {
+        _ObjectHost::remove_at(&mut self.inner, path.to_string(), name.to_string())
+    }
+
     // ---- compose (ADR-0009/0022) -----------------------------------------------
 
     /// Invoke another verb (`compose.invoke`): deny-by-default (declared calls),

@@ -80,7 +80,7 @@ After each data-plane write, the host looked up a verb with the reserved name on
 | `object` | the concrete path of the object that changed |
 | `subject` | the caller who made the write, for information only |
 
-Hooks also fire when a verb changes object data with `obj.set` or `obj.setAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
+Hooks also fire when a verb changes object data with `obj.set`, `obj.setAt`, `obj.remove` or `obj.removeAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
 
 The discovery document advertises the behaviour as `service.lifecycleHooks: true`, the `lifecycle-hooks` feature, and `"role": "lifecycle-hook"` on each hook verb.
 

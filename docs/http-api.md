@@ -75,7 +75,7 @@ The response body is the verb's output payload (`200`). Send `Prefer: respond-as
 Besides verbs, an object has **data** — its representation. With the `data-plane` feature, a bare object path (no `:verb`) is that representation:
 
 ```sh
-PUT /v1/docs/architecture        # store a JSON object of string-valued properties
+PUT /v1/docs/architecture        # store a JSON object of string properties; a null member removes one
 GET /v1/docs/architecture        # -> {"document": "# Architecture…", "title": "…"}
 ```
 
@@ -85,7 +85,7 @@ curl -X PUT -H 'Content-Type: application/json' \
 curl localhost:8080/v1/docs/page          # -> {"document":"# Hello\n\nbody"}
 ```
 
-`GET` returns the properties the caller may read; `PUT` merges its string-valued fields (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
+`GET` returns the properties the caller may read; `PUT` merges its string-valued fields, and a `null` member removes that property (feature `put-null-removes`; a `null` for an unset property changes nothing, `"$policy": null` removes the object's own policy (below), for `$owner` or any other `$` attribute it is `400`, and for a set `final` property `409` `property-final`; any other non-string value is `400`) (a non-empty body needs a `Content-Type`: `application/json` or a `+json` type for a merge, else the value's own media type), honoring
 per-property write ACL and `final`. `GET` of an object with no stored data is `404`. On a path no `:update` accessor serves, a `PUT` with a non-empty body and no usable `Content-Type` (none, a blank media type, or one that is not a single `type/subtype`, or has a comma anywhere in it) is `415` `invalid-input` and writes nothing; more than one `Content-Type` line is refused the same way whatever the body. An accessor receives the body unparsed. `DELETE` removes the object (`204`). A caller who may not read an existing object gets the answer an absent one gets: `404` from `DELETE`, and from `PUT` the answer the same `PUT` gets at an absent path (the creation rules' `403` or `404` where they refuse it, else `404`, and nothing is written); a caller who may read it but not change it gets `403`. `POST` and
 `PATCH` go to an accessor verb (`:create`, or `:set` then `:update`) and answer `405` without one. This is the data that [object-capable verbs](authoring-verbs.md#acting-on-object-data)
 read and write via the `object` interface.
@@ -103,6 +103,7 @@ Boundaries:
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+    `"$policy": null` (feature `put-null-removes`) removes the object's own policy, so it falls back to its governing anchor's policy or the defaults. It needs the authority a `$policy` rewrite needs, and is refused on a secrets-mount slot (`422` `invalid-input`), under the connector prefix (`422` `connector-birth-ungoverned`), and with `RESTACT_GOVERNED_CREATION=1` at a path no anchor governs (`403`).
   - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a

@@ -11,7 +11,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
 
 ## Write, read and delete an object
 
-1. Store properties with `PUT`. The body is a JSON object of string values, and the write merges into whatever is already there.
+1. Store properties with `PUT`. The body is a JSON object whose members are strings, or `null` to remove a property, and the write merges into whatever is already there.
 
    ```sh
    curl -X PUT -H 'Content-Type: application/json' \
@@ -45,7 +45,20 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    {"extra":"1","kind":"note","title":"Hello"}
    ```
 
-4. Delete the object.
+4. Remove a property. A `null` member removes that property and leaves the others alone.
+
+   ```sh
+   curl -X PUT -H 'Content-Type: application/json' --data '{"extra":null}' localhost:8080/v1/notes/n1
+   curl localhost:8080/v1/notes/n1
+   ```
+
+   ```json
+   {"kind":"note","title":"Hello"}
+   ```
+
+   A `null` for a property that is not set changes nothing. Removing needs the same authority as setting: the object's write policy and the property's write ACL decide, and a `final` property that is set answers `409` with code `property-final`. A `null` for `$policy` removes the object's own policy, so the object falls back to its governing anchor's policy or the default. It needs the authority to rewrite the policy, and it is refused on a secrets-mount slot (`422`), under the connector prefix (`422`) and, with governed creation on, at a path no anchor governs (`403`). A `null` for `$owner` or any other `$` attribute is `400`, and so is any other value that is not a string. A `PUT` with several members is one write, so a refused member refuses all of it. A property that has been removed reads as one that was never set, so an `inherit` property falls back to its ancestor's value or its default. Writing an empty string is not a removal, because the property stays present. Removing the last property leaves the object in place (`GET` answers `{}`) and fires `onChange`; `DELETE` deletes it.
+
+5. Delete the object.
 
    ```sh
    curl -X DELETE localhost:8080/v1/notes/n1       # 204
@@ -143,6 +156,8 @@ An entity verb such as `pages/{id}:view` is bound to the object in its URL, so `
 | Write a property of this object | `obj.set(n, v)` | `obj.set(n, v)` | `set(n, v)` |
 | Read a property of another object | `obj.getAt(p, n)` | `obj.get_at(p, n)` | `get_at(p, n)` |
 | Write a property of another object | `obj.setAt(p, n, v)` | `obj.set_at(p, n, v)` | `set_at(p, n, v)` |
+| Remove a property of this object | `obj.remove(n)` | `obj.remove(n)` | `remove(n)` |
+| Remove a property of another object | `obj.removeAt(p, n)` | `obj.remove_at(p, n)` | `remove_at(p, n)` |
 | Write only if the value is unchanged | `obj.setAtIf(p, n, v, expected)` | `obj.set_at_if(p, n, v, expected)` | `set_at_if(p, n, v, expected)` |
 | List property, child and verb names | `obj.shape()`, `obj.shapeAt(p)` | `obj.shape()`, `obj.shape_at(p)` | `shape()`, `shape_at(p)` |
 | Page of objects under a prefix | `obj.query(opts)` | `obj.query(prefix=…, order_by=…, limit=…, cursor=…)` | `query(…)` |
@@ -235,9 +250,13 @@ Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) 
 
 `setAtIf(path, name, value, expected)` writes only if the property still equals `expected`, and throws `precondition-failed` otherwise; pass `null` to mean "only if absent". The [JavaScript guide](javascript.md#handle-errors) has a complete retry loop. The check and write are atomic on the target object, and the write commits at once. The host advertises it as `object-cas`.
 
+### Remove a property
+
+`remove` and `remove_at` are authorized exactly as `set` and `set_at` of the same name, so a verb never removes what its caller could not. Removing a property that is not set succeeds and changes nothing. A `final` property that is set fails with `property-final`. `remove` on the bound object is held until the verb returns and dropped if it fails, and gives `not-found` when the bound object holds no data; `remove_at` commits at the call, as `set_at` does, and fails with `not-found` when no object is stored at the path, because a removal never creates one. Verbs cannot touch `$` attributes, so a verb cannot remove a policy. A caller who may not read the object gets `not-found` in place of `forbidden`. The host advertises the verb functions as `object-remove`.
+
 ## Make an invocation atomic
 
-By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt` and `removeAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 

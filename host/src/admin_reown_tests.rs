@@ -1470,6 +1470,9 @@ impl Executor for ConflictExec {
     fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, pre)
     }
+    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+        self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
+    }
     fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
         -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)

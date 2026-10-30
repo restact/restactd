@@ -40,7 +40,7 @@ discovery descriptor.
 
 | What | Request | Notes |
 |---|---|---|
-| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties; per-property write ACL + `final` honored |
+| Write object data | `PUT /v1/<obj>` with `Content-Type: application/json` | merges string-valued properties, a `null` member removes one; per-property write ACL + `final` honored |
 | Read object data | `GET /v1/<obj>` | properties the caller may read; no stored data → `404` |
 | Delete object | `DELETE /v1/<obj>` | in coupled binding modes cascades to anchored verbs |
 | Binary value | `PUT /v1/<obj>` with a non-JSON `Content-Type` | features `binary-values`/`object-binary`: stores the bytes as a blob; `GET` serves them back with the stored type + content-hash ETag; capped by the server (`413` over) |

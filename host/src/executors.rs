@@ -358,19 +358,18 @@ pub trait Executor: Send + Sync {
         pre: Option<crate::Preconditions>,
     ) -> Result<bool, InvokeError>;
 
-    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided.
-    /// The default ignores the origin (never more permissive).
+    /// [`Self::object_put`] for a request whose operator-exemption status the edge decided,
+    /// and which may name properties to remove (`removals`, the `null` members of the body;
+    /// feature `put-null-removes`).
     fn object_put_origin(
         &self,
         object_path: &str,
         principal: &Principal,
         incoming: std::collections::BTreeMap<String, String>,
+        removals: std::collections::BTreeSet<String>,
         pre: Option<crate::Preconditions>,
         origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_put(object_path, principal, incoming, pre)
-    }
+    ) -> Result<bool, InvokeError>;
 
     /// Ordered, prefix-scoped, ACL-filtered object query — the Collections query
     /// conventions (AIP-160 `order_by`/`filter`, AIP-158 keyset paging). Returns each
