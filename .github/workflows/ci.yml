@@ -225,6 +225,8 @@ jobs:
         run: make release-runners-test
       - name: env-namespace guard (host vs client)
         run: make check-env-namespaces check-env-namespaces-selftest
+      - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
+        run: make check-seeded-docs check-seeded-docs-selftest
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check

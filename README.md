@@ -25,9 +25,9 @@ in the specification repository.
 
 ### Build from source
 
-restactd runs on Linux, which is where CI builds and tests it. restactd is not built or tested on
-macOS yet; only the `restact` client (with `restact mcp`) is built for Apple silicon at release. Windows is not
-supported.
+restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with
+`restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs
+included, build from source untested. Windows is not supported.
 
 You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
 first build. The checkout pins Rust 1.99.1 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
@@ -55,7 +55,7 @@ The examples below call the client as `restact`; put `target/debug` on your `PAT
 
 The first build compiles Wasmtime and takes a few minutes. A plain start seeds no example
 content. `make build-all` adds the Python runner and the example verbs, and `make run` starts the
-host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the docs objects) and a
+host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the main docs pages as objects) and a
 browser playground at `http://127.0.0.1:8080/playground.html`.
 
 ### Run with Docker
@@ -247,8 +247,6 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
   library.
 - The built-in site has a demo page at `/demos.html` when the server runs with
   `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` too (also set by `make docker-run`) and return 404 without it.
-
-There are no hosted demos yet.
 
 ## Embedding restactd
 

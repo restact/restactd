@@ -7,6 +7,8 @@ You can run restactd by building it from source or by building a Docker image fr
 
 ## Build from source
 
+restactd is built and tested on x86-64 Linux. Each release builds the `restact` client (with `restact mcp`) for x86-64 and arm64 Linux and for Apple-silicon macOS. Other platforms, Intel Macs included, build from source untested. Windows is not supported.
+
 You need `rustup` 1.28 or later, `git`, `make`, `curl`, a C toolchain and network access. The first build compiles Wasmtime and takes several minutes.
 
 ```sh
