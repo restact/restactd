@@ -191,6 +191,13 @@ check-old-name: ## Fail if a retired name (slash-form protocol name, old host cr
 check-old-name-selftest: ## Contract test for check-old-name: the retired restact-mcp binary name is refused in shell and JSON files, the names that stay are not (restact#486)
 	./scripts/check-old-name-selftest.sh
 
+.PHONY: check-internal-refs check-internal-refs-selftest
+check-internal-refs: ## Fail if code under host/ cli/ conformance/ scripts/ sdk/ examples/ references .superpowers/, review-*.md, downstream task ids or private downstream files (restact#472)
+	./scripts/check-internal-refs.sh
+
+check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fires on a planted fixture, the ADR-0022 name is exempt, a clean fixture passes
+	./scripts/check-internal-refs-selftest.sh
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -249,7 +256,7 @@ image-release-mode-test: ## Release mode of the image scripts (restact#485 T8): 
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest
 
 .PHONY: package-test release-runners check-actions-pinned-test check-image-pins-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test release-runners-test check-host-wit check-host-wit-selftest package-check-test crate-metadata-test
 check-actions-pinned-test: ## Self-test of the SHA-pin guard, then the guard on this tree: every third-party `uses:` is a 40-hex SHA

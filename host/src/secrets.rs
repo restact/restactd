@@ -153,7 +153,7 @@ impl FileSecretsBackend {
             // the `{version,...,value_b64}` struct, say) would otherwise quote
             // the stored secret's own bytes into this fn's `io::Error`, which
             // reaches both stderr (`fatal:`, TARGET_SECRETS) and, on a live
-            // backend error, an HTTP 503 `detail` (S-1, review-B6-c7a.md).
+            // backend error, an HTTP 503 `detail` (S-1).
             // Substitute a position-only message here; `Category::Syntax`/
             // `Category::Eof` never quote input (`"EOF while parsing a value at
             // line 1 column 0"`, `"expected value"`, ...), so those keep
@@ -549,8 +549,7 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 ///   host — never a query string or the configured mount/path.
 #[cfg(feature = "openbao")]
 fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
-    // ADR-0100 hardening fix round 1 (I-1, 2026-09-28,
-    // `.superpowers/sdd/observability-2026-09/review-hardening.md`): both
+    // ADR-0100 hardening fix round 1 (I-1, 2026-09-28): both
     // checks below run on the RAW string, before `url::Url::parse` is ever
     // attempted. The previous shape gated the userinfo check on a
     // successful `url::Url::parse`, which an out-of-range port (e.g.
@@ -628,8 +627,8 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
                 // ADR-0100 D10: `redact_secrets_url`
                 // so a query string never rides along either.
                 //
-                // CORRECTION (hardening fix round 1, 2026-09-28,
-                // review-hardening.md m-1): 48d94f0's commit message and an
+                // CORRECTION (hardening fix round 1, 2026-09-28):
+                // 48d94f0's commit message and an
                 // earlier version of this comment claimed userinfo "can no
                 // longer reach this closure at all post-A2" — false as of
                 // that commit: A2 ran only after `url::Url::parse`
@@ -857,7 +856,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str) {
     // `object_path` is the HTTP caller's own once-decoded route parameter and
     // `principal` is the caller's subject -- both influenced by the caller as
-    // far as the identity authority/router permit (review-B6-c7a.md m-4, the
+    // far as the identity authority/router permit (the
     // one D8 audit line ADR-0100 D10's `access_log` escaping did not yet
     // reach). Unescaped, a `%0A` splits this line into a truncated real
     // record plus a caller-authored second `secrets-audit` line, and a `%20`

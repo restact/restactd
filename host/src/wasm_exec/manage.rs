@@ -408,7 +408,7 @@ impl WasmtimeExecutor {
 
     /// Remove a verb (its `code` property → the verb on that object).
     /// `None` if it didn't exist; `Some(Ok(()))` on success; `Some(Err(_))` if
-    /// the durable store refused the write (I-1, review-F2.md) — the same
+    /// the durable store refused the write (I-1) — the same
     /// `Option<Result<(), DeployError>>` house shape `set_policy`/
     /// `set_properties`/`rollback` already use. The store write happens
     /// FIRST and its error propagates; the registry entry (and the peer
@@ -726,7 +726,7 @@ mod remove_tests {
         }
     }
 
-    /// I-1 (review-F2.md): a refused `remove()` must (a) return an error
+    /// I-1: a refused `remove()` must (a) return an error
     /// rather than the old bare `false`/`true`, (b) leave the verb still
     /// served (the registry entry survives — a caller's next invocation of
     /// the route still resolves), and (c) leave `deployments.json`

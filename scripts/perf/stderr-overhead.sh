@@ -23,7 +23,7 @@
 # exactly (enforced PER RUN, not just totalled at the end — see below), while
 # `guest` lines are expected to be far fewer and bounded by the ceiling,
 # never by `N`. Re-run this same script (same flags) after the LAST B.6
-# cluster lands to fill in docs/notes/observability-overhead-2026-09.md's
+# cluster lands to fill in the observability-overhead record's
 # "after" row — by then EVERY line here goes through `tracing`, so this same
 # measurement recipe becomes the fair pre/post comparison.
 #

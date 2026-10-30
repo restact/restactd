@@ -308,7 +308,7 @@ tempfile = "3"
 # components exercising wasm features the engine must REFUSE (gc, exceptions,
 # typed function references). Already in the dependency tree via wasmtime.
 wat = "1"
-# ADR-0094 D7/D5.3 (T24b.23): the adversarial fixture needs a TLS origin it
+# ADR-0094 D7/D5.3: the adversarial fixture needs a TLS origin it
 # controls, so the certificate + hostname verification arguments become tests
 # rather than claims. Test-only, `ring` to match the rustls backend already in
 # the tree via ureq, and no default features (no second crypto provider).

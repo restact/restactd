@@ -325,8 +325,8 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
 
 /// The same gate, under `RESTACT_ISOLATION=process` — the worker hop
 /// (`restact.worker`) must be equally silent in text mode, on BOTH the
-/// parent's stderr and the child's (inherited, per D9). Minor 9
-/// (review-B5-final.md): renamed — the prior name claimed "byte-identical
+/// parent's stderr and the child's (inherited, per D9). Minor 9:
+/// renamed — the prior name claimed "byte-identical
 /// to the B.4 baseline", but the assertions below only check the exactly-
 /// one-`telemetry:`-line count and the absence of `restact.` anywhere, not
 /// an actual byte-for-byte comparison against a captured B.4 baseline.
@@ -354,7 +354,7 @@ fn adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_ne
     );
 }
 
-/// I2 (review-B5a.md): neither test above ever sets `RESTACT_ACCESS_LOG=1`,
+/// I2: neither test above ever sets `RESTACT_ACCESS_LOG=1`,
 /// so the access-log formatter (`lib.rs`'s `access_log`, target
 /// `telemetry::facade::TARGET_ACCESS`) is never actually exercised in THIS
 /// file — the reviewer's mutation "the formatter prints the span name
@@ -403,7 +403,7 @@ fn adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_
     );
 }
 
-/// B-2 (review-B5-final.md): the SSE-subscribe event (`lib.rs`'s
+/// B-2: the SSE-subscribe event (`lib.rs`'s
 /// `sse_subscribe`, target `telemetry::facade::TARGET_SSE`) fires at
 /// `tracing::info!`, so on the DEFAULT posture (no `RESTACT_LOG`, i.e. the
 /// `info` floor) it prints a bare `sse subscribe` line with no recognisable

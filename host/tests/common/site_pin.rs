@@ -1,7 +1,7 @@
 //! ADR-0100 B.6 rule 9 — the ONE shared helper both cluster pin files
 //! (`adr0100_b6_c1_registrations_events.rs`, `adr0100_b6_c2_store_pg.rs`) use
 //! to check a converted site's LEVEL, TARGET and ARGS, not only its message
-//! text. Per `review-B6-c1.md` I-1: a substring-only check (`.contains(msg)`)
+//! text. Per the review I-1: a substring-only check (`.contains(msg)`)
 //! is satisfied by `:673` lowered to `debug!`, `:612`'s args swapped, or
 //! `:784` retargeted to the wrong constant — none of those move the message
 //! TEXT, so a text-only pin cannot see them. This module locates the
@@ -48,7 +48,7 @@
 //!   that has no message-literal substring to anchor on in the first place.
 //!
 //! **Layout constraint (ADR-0100 B.6 cluster 6, orchestrator ruling on
-//! review-B6-c6.md's Check 2): a [`SitePin::fragment`] matches RAW SOURCE
+//! the review's Check 2): a [`SitePin::fragment`] matches RAW SOURCE
 //! TEXT, not an evaluated/unescaped string value.** [`locate_and_extract`]
 //! never unescapes anything — it slices `source` bytes directly — so a
 //! `fragment` must be written EXACTLY as the literal appears in the `.rs`
@@ -64,7 +64,7 @@
 //! next line's indentation included (cluster 2's `pg/mod.rs` pins do this) —
 //! a fragment derived from the evaluated message never matches it. Cluster 6
 //! accepted this constraint rather than
-//! reverting its flattened literals (review-B6-c6.md's Check 2
+//! reverting its flattened literals (the review's Check 2
 //! recommendation); a small EVALUATING helper (unescape-then-compare
 //! instead of match-raw-text) that would retire this constraint and let
 //! production keep idiomatic wrapping is queued for cluster 7 or its own
@@ -185,7 +185,7 @@ struct LocatedCall {
     target_value: String,
     /// Whitespace-collapsed text between `target: <expr>,` and the message
     /// literal's opening quote — empty for every site this helper covers
-    /// today (review-B6-c12.md I-1). A non-empty value means the site grew a
+    /// today (I-1). A non-empty value means the site grew a
     /// structured field this helper does not yet know how to check.
     fields: String,
     args: String,
@@ -199,7 +199,7 @@ const LEVEL_NAMES: &[&str] = &["error", "warn", "info", "debug", "trace"];
 /// byte-identical message itself contains an unescaped `"`) is recognized
 /// rather than mis-parsed as a normal string whose first embedded `"` would
 /// end it early. [`locate_call_by_anchor`] does NOT call this — its own
-/// quote-aware scan has no raw-string state at all (review-B6-c6.md m-3e;
+/// quote-aware scan has no raw-string state at all (m-3e;
 /// every `AuditSitePin` anchor to date sits in the call's ARGUMENTS, never
 /// inside a raw-string message literal, so it has never needed one).
 fn raw_string_prefix_hashes(bytes: &[u8], i: usize) -> Option<usize> {
@@ -247,7 +247,7 @@ fn locate_and_extract(
     // backwards so nothing else (`tracing::Instrument`, `tracing::field::Empty`,
     // an unrelated `tracing::` path) can be mistaken for it, and so no OTHER
     // `tracing::`/`eprintln!` call can lie between the one we pick and the
-    // fragment (review-B6-c1.md I-1's fix step 2).
+    // fragment (I-1's fix step 2).
     let mut search_end = fragment_pos;
     let (call_start, bang_pos, level) = loop {
         let Some(rel) = source[..search_end].rfind("tracing::") else {
@@ -325,7 +325,7 @@ fn locate_and_extract(
     // "not raw": a plain `usize` cannot distinguish "normal string" from
     // "raw string opened with zero hashes", and conflating them is exactly
     // what let `r"…"`'s own `r` prefix leak into the `fields` region below,
-    // a false RED on a legal spelling (review-B6-c6.md m-5).
+    // a false RED on a legal spelling (m-5).
     let mut string_spans: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut string_open_at = 0usize;
     let mut i = open_paren;
@@ -446,7 +446,7 @@ fn locate_and_extract(
          at least one byte of the literal AFTER it that no pin checks"
     );
 
-    // review-B6-c12.md I-1: the text between `target: <expr>,` and the
+    // Review I-1: the text between `target: <expr>,` and the
     // message literal's OPENING quote is where a structured field (e.g.
     // `sub_body = ?e,`) would sit — rule 4 (never-list fields) governs
     // exactly this region, and neither the level/target check above nor the
@@ -467,7 +467,7 @@ fn locate_and_extract(
     // a `r#"…"#`'s. A `> 0` test here previously treated `Some(0)` the same
     // as `None` (no such literal existed at the time, so it was
     // indistinguishable from "not raw"), which left that `r` byte inside
-    // `fields` and falsely reddened a legal spelling (review-B6-c6.md m-5;
+    // `fields` and falsely reddened a legal spelling (m-5;
     // regression-tested by `m5_zero_hash_raw_string_is_not_misread_as_a_
     // field` below).
     let literal_start = match raw_hash_count {
@@ -566,7 +566,7 @@ pub fn check_sites(sites: &[SitePin]) -> Vec<String> {
         if !located.fields.is_empty() {
             failures.push(format!(
                 "{}: fragment {:?}: found a structured field between `target:` and the message \
-                 literal ({:?}), but this pin lists none — review-B6-c12.md I-1",
+                 literal ({:?}), but this pin lists none — the review I-1",
                 pin.file, pin.fragment, located.fields
             ));
         }
@@ -792,7 +792,7 @@ pub fn check_audit_sites(sites: &[AuditSitePin]) -> Vec<String> {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0100 B.6 cluster 6 fix round 1 (review-B6-c6.md m-5): a synthetic
+// ADR-0100 B.6 cluster 6 fix round 1 (m-5): a synthetic
 // self-test for `locate_and_extract`'s raw-string handling — no live
 // `.rs` source or `facade.rs` file is needed, since `locate_and_extract`
 // takes both `source` and `facade` as plain arguments. This is compiled
@@ -820,7 +820,7 @@ mod tests {
     /// `literal_start`'s `if raw_hash_count > 0 { … } else { 0 }` guard
     /// left this literal's own `r` prefix INSIDE the `fields` slice, so a
     /// wholly legal, unchanged raw-string site falsely reddened as "found
-    /// a structured field ... (\"r\")" — review-B6-c6.md's Check 2 case C,
+    /// a structured field ... (\"r\")" — the review's Check 2 case C,
     /// attacked live there and reproduced here as a standing test.
     #[test]
     fn m5_zero_hash_raw_string_is_not_misread_as_a_field() {
