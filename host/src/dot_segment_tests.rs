@@ -52,7 +52,7 @@ fn the_addressable_path_validator_refuses_dot_segments() {
 
 #[test]
 fn the_other_object_path_validators_agree() {
-    // Admin re-own grammar (ADR-0111 D3): `..` is already refused; `.` is not.
+    // Admin re-own grammar (ADR-0111 D3): a `.` or `..` segment is refused like every other object path.
     for p in BAD_PATHS {
         assert!(!crate::reown::is_object_path(p), "reown::is_object_path({p:?}) must refuse a dot segment");
     }
@@ -379,5 +379,270 @@ fn native_ctx_refuses_dot_segments() {
         assert_eq!(native(&exec, "get", p), "none", "get_at {p} reads through");
         assert_eq!(native(&exec, "query", &format!("{p}/")), want_query, "query {p}/");
         assert_eq!(store.get_attrs(p).unwrap().get("k").map(String::as_str), Some("secretval"), "{p}: write refused");
+    }
+}
+
+// ---- round 2: deploy, management plane, compose, registrations, `@`, pre-auth -----------------
+
+type Rsp = crate::anchored_definitions_tests::R;
+
+async fn deploy_js(st: &Arc<AppState>, route: &str, src: &str, extra: &str) -> Rsp {
+    let q = format!("verb={route}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000{extra}");
+    raw(st, "POST", &format!("/v1/modules?{q}"), Some(&token("alice")), Some("text/javascript"), src).await
+}
+
+fn assert_400(n: &str, what: &str, r: &Rsp) {
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {what}: {}", r.text);
+    assert_eq!(r.json["restact_code"], "invalid-input", "[{n}] {what}: {}", r.text);
+}
+
+const SET_K: &str = r#"function invoke(i){ obj.set("k","v"); return "ran"; }"#;
+
+/// A deploy whose route names a dot-segment object is refused and nothing is deployed.
+#[tokio::test]
+async fn deploying_a_verb_at_a_dot_segment_route_is_refused() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
+        let t = tag();
+        for route in [format!("{t}/..:go"), format!("{t}/.:go"), format!("{t}/../{{id}}:go"), format!("{t}/./{{id}}:go"), "..:go".to_string()] {
+            let r = deploy_js(&st, &route, SET_K, "").await;
+            assert_400(n, &format!("deploy {route}"), &r);
+            assert!(st.exec.resolve_kind(&route).is_none(), "[{n}] {route}: nothing deployed");
+        }
+        // Controls: a dotted name and a plain route deploy.
+        for route in [format!("{t}/a.b/{{id}}:go"), format!("{t}/{{id}}:go"), format!("{t}/.../{{id}}:go")] {
+            let r = deploy_js(&st, &route, SET_K, "").await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] control deploy {route}: {}", r.text);
+        }
+    }
+}
+
+/// The `:verb/<prop>` management routes judge the object part too, ahead of auth and 404.
+#[tokio::test]
+async fn the_management_plane_refuses_a_dot_segment_verb_route() {
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        let tok = token("alice");
+        for obj in [format!("{t}/.."), format!("{t}/.")] {
+            for prop in ["code", "props", "policy", "meta"] {
+                for method in ["GET", "PUT", "DELETE", "OPTIONS"] {
+                    let r = raw(&st, method, &format!("/v1/{obj}:go/{prop}"), Some(&tok), Some("application/json"), "{}").await;
+                    assert_400(n, &format!("{method} {obj}:go/{prop}"), &r);
+                }
+            }
+        }
+    }
+}
+
+/// Compose to a target that names a dot-segment (or `@`) object gets the error compose already
+/// gives a target that does not resolve, and the target verb never runs.
+#[tokio::test]
+async fn compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
+        // Targets whose patterns match the dot / `@` forms by segment count.
+        for route in [format!("{t}/{{a}}/{{b}}:put"), format!("{t}/{{a}}:put")] {
+            let r = deploy_js(&st, &route, SET_K, "").await;
+            assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy target {route}: {}", r.text);
+        }
+        let caller = format!("{t}c/{{id}}:go");
+        let r = deploy_js(&st, &caller, r#"function invoke(i){ return compose(i, ""); }"#, "&calls=*:put").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy caller: {}", r.text);
+        let go = |target: String| {
+            let st = st.clone();
+            let url = format!("/v1/{t}c/1:go");
+            async move { raw(&st, "POST", &url, Some(&token("alice")), Some("text/plain"), &target).await }
+        };
+        // Control: an ordinary target runs, so the refusals are the rule.
+        let r = go(format!("{t}/ok/1:put")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control compose: {}", r.text);
+        assert!(exists(&st, &format!("{t}/ok/1")), "[{n}] control: the target ran");
+        let r = go(format!("{t}/a.b/1:put")).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control dotted compose: {}", r.text);
+        // Reference: a target that matches no deployed route.
+        let reference = go(format!("nomatch{t}/x:put")).await;
+        assert_ne!(reference.status, StatusCode::OK, "[{n}] reference unresolved target: {}", reference.text);
+        for target in [format!("{t}/../x:put"), format!("{t}/./x:put"), format!("{t}/@x:put")] {
+            let r = go(target.clone()).await;
+            assert_eq!(r.status, reference.status, "[{n}] compose {target}: {}", r.text);
+            assert_eq!(r.json["restact_code"], reference.json["restact_code"], "[{n}] compose {target}: {}", r.text);
+            let obj = target.trim_end_matches(":put");
+            assert!(!exists(&st, obj), "[{n}] compose {target}: nothing stored at {obj}");
+        }
+    }
+}
+
+fn register_native_composer(exec: &WasmtimeExecutor) {
+    for route in ["natc/{a}/{b}:put", "natc/{a}:put"] {
+        let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+            ctx.set("k", "v")?;
+            Ok(b"ran".to_vec())
+        });
+        let mut policy = crate::policy::Policy::default_for("anonymous");
+        policy.write = vec![crate::policy::Subject::Public];
+        let mut spec = NativeVerbSpec::new(VerbKind::Action, policy);
+        spec.granted_data = true;
+        spec.imports = vec!["rest-act:plugin/object@0.1.0".to_string()];
+        exec.register_native_verb(route, spec, handler);
+    }
+    let handler: NativeHandler = Arc::new(|ctx: &mut NativeCtx| {
+        let target = String::from_utf8(ctx.input().to_vec()).unwrap();
+        Ok(match ctx.compose(&target, Vec::new()) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => e.code,
+        }
+        .into_bytes())
+    });
+    let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    spec.granted_compose = true;
+    spec.granted_data = true;
+    spec.imports = vec!["rest-act:plugin/object@0.1.0".to_string()];
+    spec.allowed_calls.insert("*:put".to_string());
+    exec.register_native_verb("natcomp/{id}:go", spec, handler);
+}
+
+#[test]
+fn native_compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    register_native_composer(&exec);
+    let go = |target: &str| {
+        let out = exec
+            .invoke("natcomp/1:go", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), target.as_bytes().to_vec())
+            .expect("the native verb itself runs");
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(go("natc/ok/1:put"), "ok", "control: an ordinary target composes");
+    assert!(!store.get_attrs("natc/ok/1").unwrap().is_empty(), "control: the target ran");
+    let reference = go("nomatch/x:put");
+    assert_ne!(reference, "ok", "reference: an unresolved target is an error");
+    for target in ["natc/../x:put", "natc/./x:put", "natc/@x:put"] {
+        assert_eq!(go(target), reference, "compose {target}");
+        let obj = target.trim_end_matches(":put");
+        assert!(store.get_attrs(obj).unwrap().is_empty(), "nothing stored at {obj}");
+    }
+}
+
+/// A schedule or subscription target naming a dot-segment object is refused and not registered,
+/// even when a deployed pattern would match it by segment count.
+#[tokio::test]
+async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
+        let r = deploy_js(&st, &format!("{t}/{{a}}/{{b}}:put"), SET_K, "").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy target: {}", r.text);
+        seed(&st, &format!("{t}/topic"));
+        let tok = token("alice");
+        let post = |path: &'static str, body: Value| {
+            let st = st.clone();
+            let tok = tok.clone();
+            async move { raw(&st, "POST", path, Some(&tok), Some("application/json"), &body.to_string()).await }
+        };
+        // Controls: a plain target registers (the harness supports both resources).
+        let ok_target = format!("{t}/1/2:put");
+        let r = post("/v1/schedules", json!({"target": ok_target, "intervalSeconds": 60})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control schedule: {}", r.text);
+        let r = post("/v1/subscriptions", json!({"target": ok_target, "topic": format!("{t}/topic")})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] control subscription: {}", r.text);
+        for target in [format!("{t}/../y:put"), format!("{t}/./y:put"), format!("{t}/1/..:put")] {
+            let r = post("/v1/schedules", json!({"target": target, "intervalSeconds": 60})).await;
+            assert_400(n, &format!("schedule {target}"), &r);
+            let r = post("/v1/subscriptions", json!({"target": target, "topic": format!("{t}/topic")})).await;
+            assert_400(n, &format!("subscription {target}"), &r);
+        }
+        for list in ["/v1/schedules", "/v1/subscriptions"] {
+            let r = raw(&st, "GET", list, Some(&tok), None, "").await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {list}: {}", r.text);
+            assert!(!r.text.contains("/../") && !r.text.contains("/./") && !r.text.contains("/1/.."), "[{n}] {list}: nothing registered: {}", r.text);
+        }
+    }
+}
+
+/// restact#766: an `@` segment on the binding / invoke path is refused 400, never run or stored.
+#[tokio::test]
+async fn an_at_segment_on_the_binding_path_is_refused() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let t = tag();
+        let st = state(b.store.clone(), Cfg::INHERIT, Some(&runner));
+        let tok = token("alice");
+        let r = deploy_js(&st, &format!("{t}/{{id}}:put"), SET_K, "").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy: {}", r.text);
+        let r = deploy_js(&st, &format!("{t}ping:go"), r#"function invoke(i){ return "pong"; }"#, "").await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy root verb: {}", r.text);
+        // Controls: a normal path and an object-less root verb still work.
+        let r = raw(&st, "POST", &format!("/v1/{t}/1:put"), Some(&tok), None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control normal path: {}", r.text);
+        assert!(exists(&st, &format!("{t}/1")), "[{n}] control stored");
+        let r = raw(&st, "POST", &format!("/v1/{t}ping:go"), Some(&tok), None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control root verb: {}", r.text);
+        assert_eq!(r.text, "pong");
+        // The refusals.
+        let r = raw(&st, "POST", &format!("/v1/{t}/@x:put"), Some(&tok), None, "").await;
+        assert_400(n, "POST <t>/@x:put", &r);
+        assert!(!exists(&st, &format!("{t}/@x")), "[{n}] nothing stored at <t>/@x");
+        let r = raw(&st, "POST", &format!("/v1/@shared/{t}/%7Bid%7D:put"), Some(&tok), None, "").await;
+        assert_400(n, "POST @shared/<t>/{id}:put", &r);
+        for route in ["@shared:put".to_string(), format!("@shared/{t}/{{id}}:put"), format!("{t}/@x:put")] {
+            let r = deploy_js(&st, &route, SET_K, "").await;
+            assert_400(n, &format!("deploy {route}"), &r);
+            assert!(st.exec.resolve_kind(&route).is_none(), "[{n}] {route}: nothing deployed");
+        }
+    }
+}
+
+/// The dot-segment refusal precedes authentication: an anonymous or bad-token request is a 400,
+/// not a 401 (and never reveals whether the path exists).
+#[tokio::test]
+async fn a_dot_segment_is_refused_before_authentication() {
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        // Control: auth is on, so a plain anonymous write is a 401 and a bad token is a 401.
+        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), None, Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control anonymous: {}", r.text);
+        let r = raw(&st, "PUT", &format!("/v1/{t}/ok"), Some("not.a.token"), Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] control bad token: {}", r.text);
+        for tok in [None, Some("not.a.token")] {
+            for tail in [format!("{t}/../x"), format!("{t}/%2e%2e/x"), format!("{t}/./x")] {
+                for method in ["GET", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+                    let r = raw(&st, method, &format!("/v1/{tail}"), tok, Some("application/json"), r#"{"k":"v"}"#).await;
+                    assert_400(n, &format!("{method} {tail} tok={tok:?}"), &r);
+                }
+                for suffix in [":go", ":go/code"] {
+                    let r = raw(&st, "POST", &format!("/v1/{tail}{suffix}"), tok, None, "").await;
+                    assert_400(n, &format!("POST {tail}{suffix} tok={tok:?}"), &r);
+                }
+            }
+        }
+    }
+}
+
+/// The listing refusal names the rule (a `.` or `..` segment) without echoing the prefix.
+#[tokio::test]
+async fn the_listing_prefix_refusal_names_the_dot_segment_rule() {
+    for b in backends() {
+        let n = b.name;
+        let st = state(b.store.clone(), Cfg::INHERIT, None);
+        let t = tag();
+        for prefix in [format!("{t}/../"), format!("{t}/./"), format!("{t}/%2e%2e/")] {
+            let r = raw(&st, "GET", &format!("/v1?prefix={prefix}"), Some(&token("alice")), None, "").await;
+            assert_400(n, &format!("prefix={prefix}"), &r);
+            let detail = r.json["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("'.' or '..'"), "[{n}] prefix={prefix}: the detail names the rule: {detail}");
+            assert!(!detail.contains(&t), "[{n}] the detail must not echo the prefix: {detail}");
+        }
     }
 }

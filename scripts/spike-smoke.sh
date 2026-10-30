@@ -659,6 +659,13 @@ for N in "a.b" "..." ".hidden" "x..y"; do
   check_code "control: GET /v1/dots750ok/$N -> 200" 200 --path-as-is "$B/v1/dots750ok/$N"
 done
 check_code "control: GET /v1?prefix=dots750ok/.../ -> 200" 200 -X GET "$B/v1?prefix=dots750ok/.../"
+# A verb deployed at a dot-segment or `@` object route is refused, and nothing is deployed (#750, #766).
+for V in "dots750dep/..:go" "dots750dep/.:go" "dots750dep/../{id}:go" "@shared:put" "@shared/dots750dep/{id}:put"; do
+  check_code "deploy $V -> 400" 400 --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+  check_body "deploy $V is invalid-input" "invalid-input" --path-as-is -X POST --data-binary @"$WC" "$B/v1/modules?verb=$V&kind=action&$WALL"
+done
+check_code "management GET /v1/dots750dep/..:go/code -> 400" 400 --path-as-is "$B/v1/dots750dep/..:go/code"
+check_code "invoke on an @ object path -> 400" 400 -X POST "$B/v1/dots750dep/@x:go"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
