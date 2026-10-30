@@ -209,7 +209,8 @@ Every variable is listed in [Configuration](docs/configuration.md#environment-va
 The Docker image is built on a distroless base and runs as the non-root uid 65532, binds `0.0.0.0:8080` inside the container,
 keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The build arguments
 `WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
-scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The image sets
+scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The released images come in a
+slim and a `-full` flavour (PostgreSQL included); see [Run with Docker](docs/operate/docker.md#released-images). The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`; override it with the host names clients use, or every other `Host` gets `403`
 (see [Run with Docker](docs/operate/docker.md)).
 
