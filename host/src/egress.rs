@@ -9,7 +9,7 @@
 //! there is deliberately **no HTTP route, no WIT method, and no `NativeCtx`
 //! access** (D2).
 //!
-//! ## What this module implements today (T24b.20, part 1 of four)
+//! ## What this module implements today (part 1 of four)
 //!
 //! - The surface + its types, the D9 `restact_code` taxonomy, and the D8 boot
 //!   interlock/config ([`decide_egress_boot`]).
@@ -35,15 +35,15 @@
 //! [`send`] is the single outbound seam and it refuses unconditionally
 //! (`egress-not-implemented`). Nothing in this module opens a socket.
 //!
-//! - **T24b.21** — D4 secret affinity: two-sided binding, mount residency, the
+//! - Part 2 — D4 secret affinity: two-sided binding, mount residency, the
 //!   `read` gate on each reference, `SecretsBackend::resolve()` (its first
 //!   caller), whole-value substitution into the connector's `splice` slots, and
 //!   the `splice-slot-conflict`/`splice-body-not-json` caller-shape refusals.
-//! - **T24b.22** — D5 SSRF (the `RESTACT_EGRESS_ALLOW` destination match, resolve
+//! - Part 3 — D5 SSRF (the `RESTACT_EGRESS_ALLOW` destination match, resolve
 //!   once/verify every address/pin one, TLS + hostname verification, redirect
 //!   refusal, the loopback transport downgrade) and D6 bounds + the three quota
 //!   dimensions.
-//! - **T24b.23** — D7's adversarial fixture, D9's audit record, the black-box
+//! - Part 4 — D7's adversarial fixture, D9's audit record, the black-box
 //!   suite, and the ADR's move to `accepted`.
 
 use std::sync::Arc;
@@ -316,7 +316,7 @@ impl std::fmt::Display for EgressError {
 // D4/D7 — the value types. Nothing here has a `Display`, a `Serialize`, or a
 // `Debug` that can print material: D7's invariant is that a resolved value never
 // enters a caller-visible or persisted string, and the primary guarantee is
-// structural — the host never formats the bytes at all — not the T24b.23 scrub.
+// structural — the host never formats the bytes at all — not the part-4 scrub.
 // ---------------------------------------------------------------------------
 
 /// One resolved secret value, alive only while a request is being built.
@@ -341,7 +341,7 @@ impl SecretValue {
     /// name (`secret-not-utf8`) rather than mangling: "whole-value substitution,
     /// never interpretation" (D4.5) forbids sending U+FFFD in place of a
     /// credential byte, and `from_utf8_lossy` would additionally allocate a
-    /// non-zeroized copy of the material to do it. Two callers (T24b.71): the
+    /// non-zeroized copy of the material to do it. Two callers: the
     /// untyped connector's template substitutor (`substitute`, below) and
     /// ADR-0095's typed `llm` splice, which writes the resolved value into its
     /// ONE fixed credential header slot directly (no template — D2 forbids a
@@ -750,7 +750,7 @@ impl Splice {
 /// One `RESTACT_EGRESS_ALLOW` entry: `host[:port]`, where `host` is a DNS name
 /// or a `*.`-prefixed suffix (D5.1). The operator's reach ceiling — parsed and
 /// validated at boot here; **matched** against a connector's destination in
-/// T24b.22, which owns D5.
+/// part 3, which owns D5.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AllowEntry {
     /// Lowercased host, without any `*.` prefix.
@@ -766,7 +766,7 @@ pub(crate) struct AllowEntry {
 
 /// Host ceilings (D6). Each connector's own `limits` is CLAMPED to these, never
 /// raised past one (the ADR-0071 clamp posture). Parsed at boot so the
-/// configuration table is complete; ENFORCED in T24b.22.
+/// configuration table is complete; ENFORCED in part 3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EgressCeilings {
     pub(crate) max_request_bytes: u64,
@@ -1589,7 +1589,7 @@ fn audit(
 /// [`escape_field`] below instead (fix round 2, review B4),
 /// which also closes the space and `=`-shadowing vector.
 ///
-/// review-B6-c7b-sec.md m-6 (2026-09-24): a C1 control (U+0080-U+009F, e.g.
+/// A C1 control (U+0080-U+009F, e.g.
 /// U+0085 NEL) is invisible to an ASCII-only `is_ascii_control` check and is
 /// itself a line terminator to a Unicode-aware line-oriented reader, so it
 /// is escaped here too, on the same `\xNN` footing as a C0 control or DEL.
@@ -1635,7 +1635,6 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
 /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as line
 /// breaks by a Unicode-aware line-oriented reader (unlike a byte-oriented
 /// one, which stops only at `\n`/`\r`) -- [`escape_for_audit`] and
@@ -1672,11 +1671,11 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// INCLUDING TAB, unlike `escape_for_audit` — plus the space (0x20) and the
 /// backslash (0x5C, so a value can never forge a literal `\xNN` escape
 /// sequence of its own), the FULL C1 range (U+0080-U+009F, matching
-/// `escape_for_audit` — review-B6-c7b-sec.md Round 2 nit, 2026-09-24: CSI
+/// `escape_for_audit`: CSI
 /// (U+009B) and OSC (U+009D) are live terminal-control-injection vectors
 /// on a terminal, not merely line-forgery on a line-oriented reader, so
 /// the whole range is covered, not only U+0085 NEL), and U+2028/U+2029
-/// (review-B6-c7b-sec.md n-5 item 2, orchestrator addendum 2026-09-24: each
+/// (each
 /// is a line break to a Unicode-aware line-oriented reader, not just a
 /// byte-oriented one) — ordinary multibyte UTF-8 outside those ranges
 /// (e.g. an accented letter) still passes through unchanged, and so do
@@ -1823,7 +1822,7 @@ fn splice_request(
 /// gates, and `scrubber.learn()` on each as it resolves (so a refusal AFTER
 /// this point still leaves it protected — C1, fix round 2).
 ///
-/// Extracted (T24b.71) so the untyped connector's own template splice
+/// Extracted so the untyped connector's own template splice
 /// ([`splice_request_inner`]) and ADR-0095's typed `llm` splice
 /// (`host::llm::complete`) share the IDENTICAL implementation — the ONE
 /// place a mediated credential is EVER resolved, so both inherit the same
@@ -2048,7 +2047,7 @@ fn splice_request_inner(
     }
     // D4.1-D4.3 + D4.6 + D7.1: resolve every declared `secretRefs` reference —
     // extracted to [`resolve_secret_refs`] so ADR-0095's typed `llm` splice
-    // (`host::llm::complete`) shares the IDENTICAL logic (T24b.71).
+    // (`host::llm::complete`) shares the IDENTICAL logic.
     let principal = &prepared.principal;
     let values = resolve_secret_refs(
         state.secrets_mount.as_deref(),
@@ -2337,7 +2336,7 @@ pub(crate) fn connector_policy(
     let ungoverned = |rule: &str, why: String| {
         EgressError::new(EGRESS_CONNECTOR_UNGOVERNED, format!("{why}; rule {rule}"))
     };
-    // T24b.71: takes the ALREADY-FETCHED raw `$policy` string rather than
+    // Takes the ALREADY-FETCHED raw `$policy` string rather than
     // `state: &AppState` + a fetch inline — `validate` below fetches it via
     // `state.exec.object_own_policy_raw`; ADR-0095's `host::llm::complete`
     // (which runs inside a wasm invocation, holding an `ExecCtx` rather than
@@ -2401,13 +2400,13 @@ fn validate_record(
         }
     }
     // `destination`: a DNS name, a port, and `tls: "required"` — everywhere,
-    // with no connector-side exception. Extracted (T24b.71) so ADR-0095's typed
+    // with no connector-side exception. Extracted so ADR-0095's typed
     // `llm` connector record — D2 reuses ADR-0094 D1's `destination` member
     // VERBATIM — validates it through the identical logic.
     let dest = parse_destination(connector, record)?;
     // `secretRefs` + `splice`: present iff the other is, on an untyped
     // connector. The splice templates are the ONLY places a placeholder is
-    // honored; the substitution itself is T24b.21's.
+    // honored; the substitution itself is part 2's.
     let secret_refs: Vec<String> = match record.get("secretRefs") {
         None => Vec::new(),
         Some(raw) => {
@@ -2526,7 +2525,7 @@ fn validate_record(
     }
     // `limits`: decimal strings, each CLAMPED to the host ceiling, never raised
     // past one. Parsed + clamped here so a malformed record refuses at the same
-    // gate as every other member; ENFORCED in T24b.22 (D6).
+    // gate as every other member; ENFORCED in part 3 (D6).
     let mut limits = EffectiveLimits {
         max_request_bytes: cfg.ceilings.max_request_bytes,
         max_response_bytes: cfg.ceilings.max_response_bytes,
@@ -2583,7 +2582,7 @@ fn validate_record(
 /// Validate + parse a connector's `destination` member (ADR-0094 D1, reused
 /// verbatim by ADR-0095 D2's typed connector record): a DNS name, a port, and
 /// `tls: "required"` — everywhere, with no connector-side exception. Shared
-/// (T24b.71) by the untyped connector's [`validate_record`] and ADR-0095's
+/// by the untyped connector's [`validate_record`] and ADR-0095's
 /// typed `llm` connector validation (`host::llm`).
 pub(crate) fn parse_destination(
     connector: &str,
@@ -3564,7 +3563,7 @@ mod tests {
         static SEND_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The LAST request handed to the seam, as plain bytes — the only place
         /// in the test suite that looks at spliced material, so a test can prove
-        /// the substitution actually happened (and, in T24b.23's fixture, that
+        /// the substitution actually happened (and, in part 4's fixture, that
         /// nothing else ever sees it).
         static LAST_SENT: std::cell::RefCell<Option<SentRequest>> =
             const { std::cell::RefCell::new(None) };
@@ -5774,7 +5773,7 @@ mod tests {
     fn nothing_in_this_host_touches_rustls_certificate_verification() {
         // D5.3: "No option disables verification." The argument is that we never
         // reach for one — so this asserts it over the SOURCE, which is the only
-        // place that claim can be checked without a TLS listener (T24b.23's
+        // place that claim can be checked without a TLS listener (part 4's
         // fixture adds the live proof).
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let offenders = scan_source_for_disallowed_tls_overrides(&root);
@@ -5961,7 +5960,7 @@ mod tests {
             ("fe80::1", "link-local"),
             ("::ffff:10.0.0.1", "private"),
             ("::ffff:127.0.0.1", "loopback"),
-            // I9 (fix round 2): the three ranges T24b.22's M1 added
+            // I9 (fix round 2): the three ranges part 3's M1 added
             // (192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4) were implemented but
             // UNPINNED — no address in any of them appeared in this table, so
             // `if false &&` on all three blocks left `cargo test -p
@@ -6770,7 +6769,7 @@ mod tests {
     /// A one-shot TLS origin on loopback, serving a self-signed certificate for
     /// `cert_name`. The point is the NAME: the host verifies the certificate
     /// against the connector's DECLARED host, so a certificate for anything else
-    /// must be rejected — the argument T24b.22 could only make in prose.
+    /// must be rejected — the argument part 3 could only make in prose.
     struct TlsListener {
         port: u16,
         addr: std::net::SocketAddr,
@@ -6968,7 +6967,6 @@ mod tests {
         assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
     }
 
-    /// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
     /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
     /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
     /// -- each a line break to a Unicode-aware line-oriented reader, even
@@ -6991,7 +6989,7 @@ mod tests {
         );
     }
 
-    /// review-B6-c7b-sec.md Round 2 nit (2026-09-24): `escape_field`'s
+    /// `escape_field`'s
     /// `needs_escape` special-cases only U+0085 NEL from the C1 range
     /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
     /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
@@ -7099,7 +7097,7 @@ mod tests {
         );
     }
 
-    /// review-B6-c7b-sec.md m-6: the Owned path (`out.push(b as char)` per
+    /// The Owned path (`out.push(b as char)` per
     /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
     /// as its own standalone codepoint once ANY control byte forces that
     /// path -- corrupting every guest error that legitimately mixes a raw
@@ -7118,7 +7116,7 @@ mod tests {
         );
     }
 
-    /// review-B6-c7b-sec.md m-6: C0 (e.g. `\n`) and DEL are already escaped
+    /// C0 (e.g. `\n`) and DEL are already escaped
     /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
     /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
     /// string containing ONLY a C1 control and otherwise plain ASCII takes
@@ -7142,7 +7140,6 @@ mod tests {
         );
     }
 
-    /// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
     /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as
     /// line breaks by a Unicode-aware line splitter (unlike a byte-oriented
     /// reader, which only stops at `\n`/`\r`) -- a value carrying one of

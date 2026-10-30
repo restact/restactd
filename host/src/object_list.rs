@@ -140,6 +140,14 @@ pub(crate) fn list_objects_op(
                 "",
             );
         }
+        Err(crate::PageTokenError::StoreUnavailable) => {
+            return problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the object store could not be read (see the server log)".into(),
+                "",
+            );
+        }
         Err(e) => {
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "host-error", e.to_string(), "");
         }

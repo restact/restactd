@@ -71,14 +71,14 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR branch cancels that branch's in-flight run. A main run always finishes
-# (Chris, 2026-10-27): a merge waits behind it, and a newer merge replaces the waiting run, so
-# every merge's code is checked by a completed run, at a cost of at most one extra run per burst.
-# The docs-only skip for main stays true to that: classify diffs against the last SUCCESSFUL main run,
-# so a replaced run's code is still covered by whichever later run is heavy (restact#675).
+# A new push cancels the same ref's in-flight run, on main as on a PR branch. Every PR is fully
+# tested before it merges, so a main run only re-checks merged code. In a burst of merges the
+# newest main run replaces the older ones and frees the heavy runners for the PRs waiting behind
+# them. The docs-only skip for main classifies diffs against the last SUCCESSFUL main run, so a
+# cancelled run's code is still covered by the next run that completes (restact#675).
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -151,7 +151,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       - uses: ./.github/actions/node-toolchain
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
@@ -210,6 +210,10 @@ jobs:
         run: make check-cli-buildinfo
       - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
         run: make check-sdk-wit
+      - name: host/wit is a byte-identical copy of wit/ (restact#485)
+        run: make check-host-wit check-host-wit-selftest
+      - name: crates.io publish metadata on every publishable crate (restact#485)
+        run: make crate-metadata-test
       - name: wit/ declarations are unchanged (comments excepted)
         run: make check-wit-contract
       # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
@@ -249,8 +253,12 @@ jobs:
         run: make docker-release-version-test
       - name: release.yml release-version static check
         run: make release-yml-version-test
+      - name: pinned runner build inputs static check (restact#485)
+        run: make release-runners-test
       - name: env-namespace guard (host vs client)
         run: make check-env-namespaces check-env-namespaces-selftest
+      - name: seeded docs pages exist and agree (docs-only PRs skip the cargo test)
+        run: make check-seeded-docs check-seeded-docs-selftest
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
@@ -330,6 +338,12 @@ jobs:
       # unpacked package instead of the path dependency (restact#497). Uploads nothing.
       - name: restact-sdk packages and builds from the packed crate (restact#497)
         run: make sdk-package-check
+      # The four publishable crates packaged for real on a scratch copy of the checkout (publish = false stripped
+      # there): file lists, .crate sizes and the wit/migrations/README rules of scripts/release/package-check.sh. Uploads nothing.
+      - name: crates package cleanly (restact#485)
+        run: make package-check
+      - name: package-check fixture tests (restact#485; needs the warm CARGO_HOME of this job)
+        run: make package-check-test
       # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
       # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
       - name: unit tests (workspace except restactd)
@@ -377,7 +391,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       # scripts/oidc-test.sh serves a JWKS from a local node process; the version is mise.toml's.
       - uses: ./.github/actions/node-toolchain
       # cargo-component builds the wasm example guests and the JS runner.
@@ -632,7 +646,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.x'
+          python-version: '3.15.2'
       # The deploy tests upload text/javascript, so the JS runner TCB is required.
       - name: Install cargo-component
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31

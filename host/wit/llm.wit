@@ -1,0 +1,124 @@
+package rest-act:plugin@0.1.0;
+
+// REST:ACT `llm` typed-connector capability: one bounded, synchronous,
+// TEXT-ONLY model completion per call, executed BY THE HOST through a governed
+// connector object the caller names by path. A verb has no raw outbound
+// access; outbound calls exist only through typed interfaces like this one.
+// The guest never sees a socket, a raw request, or a raw response, and never
+// names or sees the model credential (host-spliced).
+//
+// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
+// package, exactly like `object` and `event`: the existing
+// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
+// world.wit keep their contract, so already-compiled components keep linking.
+// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
+// reach it.
+//
+// Purity: `llm.complete` is EFFECTFUL BY CONSTRUCTION — it spends money, is
+// non-deterministic, and leaves the prompt with a counterparty. A `function`
+// frame that calls it receives `forbidden-side-effect`; deploy REJECTS (400) a
+// `function` whose world imports `llm` — the connector's own `purity` member
+// can never make this operation safe. See host/src/wasm_exec.rs's
+// `llm::Host::complete` and host/src/wasm_exec/deploy.rs's
+// `validate_function_llm_purity`.
+//
+// Execution locus: a credentialed call has ONE execution locus, the server
+// process — an isolation worker (`RESTACT_ISOLATION=process`) never resolves a
+// secret value, so `complete` refuses `typed-call-unavailable-under-isolation`
+// under a worker rather than running there.
+interface llm {
+    use types.{invocation-error};
+
+    /// One turn of the completion's message list. `role` is `"user"` or
+    /// `"assistant"` — the host does not further constrain the
+    /// string here; an unrecognized role is a provider-adapter concern.
+    record message {
+        role: string,
+        content: string,
+    }
+
+    /// One bounded completion request. `connector` is the object
+    /// path of a connector of kind `"llm"`; the caller's `read` in
+    /// that connector's OWN explicit `$policy` is the use-grant — the
+    /// connector is never a grant band or a provider namespace. `model`, when
+    /// present, must be in the connector's `models.allowed` if that member
+    /// is set. `max-output-tokens` is clamped to the host ceiling, never raised
+    /// past it. The draft's §Model Completion includes these bounds: at most 64
+    /// messages and 64 KiB per request, and at most 4 calls per invocation tree.
+    record completion-request {
+        connector: string,
+        system: option<string>,
+        messages: list<message>,
+        model: option<string>,
+        max-output-tokens: option<u32>,
+        temperature: option<f32>,
+    }
+
+    /// Token accounting for one completion. `estimated-usd-micros` is a VENDOR ESTIMATE from the connector's
+    /// `pricing` member — the host never knows true billing — and is `none` at
+    /// meter tier 0/1 or when the connector carries no `pricing`. `meter-tier`
+    /// names which rung of the metering ladder produced the usd figure: `0`
+    /// (host-observed bounds only, never a usd figure), `1` (the connector's own
+    /// `estimateUsdMicrosPerCall` reservation), or `2` (the counterparty's own
+    /// reported usage reconciled against `pricing`).
+    record usage {
+        input-tokens: u64,
+        output-tokens: u64,
+        cache-read-tokens: u64,
+        estimated-usd-micros: option<u64>,
+        meter-tier: u8,
+    }
+
+    /// The result of one completion. `text` is the assistant
+    /// turn's TEXT CONTENT ONLY — opaque untrusted data to the verb and to
+    /// everything downstream; the host never interprets, parses, or executes it,
+    /// and a verb that renders it does so under the same presentation-catalog
+    /// rules as any other string (the host stamps no provenance/taint marking
+    /// on it). `stop-reason` is protocol-normalized (`"end"` | `"max-tokens"` |
+    /// `"stop-sequence"` | `"other"`) by the provider adapter — normalization
+    /// loses counterparty nuance by design. `model` is the model the
+    /// counterparty reports having actually used.
+    record completion {
+        text: string,
+        stop-reason: string,
+        model: string,
+        usage: usage,
+    }
+
+    /// Perform ONE bounded, synchronous, text-only completion.
+    /// GATED — linked and granted only for a verb whose world imports `llm`,
+    /// attenuated down a composition tree like `compose`/`object`/`event`,
+    /// and additionally refused for a `function` frame and under
+    /// process isolation. Every refusal is a structured `invocation-error`
+    /// carrying a stable code from the draft's §Model Completion (e.g.
+    /// `llm-calls-exceeded`, `budget-exhausted`) — NEVER a trap — so a verb
+    /// can degrade.
+    complete: func(req: completion-request) -> result<completion, invocation-error>;
+}
+
+/// The minimal `plugin` world plus the gated `llm` typed-connector capability —
+/// a verb that performs bounded model completions but touches no object data
+/// and does not compose (mirroring `plugin-compose`/`plugin-object`).
+world plugin-llm {
+    include plugin;
+    import llm;
+}
+
+/// `plugin-object` plus the gated `llm` capability — a verb that reads/writes
+/// its object's data AND performs bounded model completions (e.g. summarizing a
+/// row into one of its own properties), with no composition.
+world plugin-object-llm {
+    include plugin-object;
+    import llm;
+}
+
+/// The full superset the reference host binds: object data, gated `compose`,
+/// ambient `identity`, gated `event` publish, AND the gated `llm` typed
+/// connector. Wasmtime links only the imports a component actually declares, so
+/// a verb built against any narrower world (including the earlier
+/// `plugin-object-compose-event`, and every world above) still instantiates
+/// against this superset.
+world plugin-object-compose-event-llm {
+    include plugin-object-compose-event;
+    import llm;
+}

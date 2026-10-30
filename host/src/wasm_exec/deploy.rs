@@ -120,11 +120,11 @@ fn validate_function_call_edges(
 /// (a source verb cannot declare an import individually), the runtime (403)
 /// half covers both verb classes.
 ///
-/// Scope note (T24b.70, resolved T24b.73/fix round 1): only
+/// Scope note (resolved in fix round 1): only
 /// [`WasmtimeExecutor::deploy`]'s wasm-component path calls this.
 /// `deploy_source`'s `imports` are the SHARED script runner's declared
 /// imports (its world is the superset), not this verb's own — the rebuilt
-/// runner DOES import `llm` as of T24b.73, and applying this same
+/// runner DOES import `llm` today, and applying this same
 /// declared-import check to `deploy_source` would refuse EVERY function-kind
 /// source-language verb outright, not just ones that actually call
 /// `llm.complete`. The resolution is NOT a deploy-time check for that verb
@@ -151,7 +151,7 @@ fn validate_function_llm_purity(
 /// rather than a deploy-time refusal (`deploy_source`'s own scope note
 /// explains why: the shared runner's imports are the world SUPERSET, not this
 /// verb's own, so a refusal here would — the rebuilt runner DOES import `llm`
-/// as of T24b.73 — refuse EVERY function-kind script verb outright). A
+/// today — refuse EVERY function-kind script verb outright). A
 /// `function` is NEVER granted `llm`, full stop, regardless of what the
 /// runner declares or what `grant_llm` says. As of fix round 1 (I-1),
 /// `llm::Host::complete`'s runtime `forbidden-side-effect` check
@@ -704,13 +704,13 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, allowed_calls)?;
         validate_call_patterns(kind, allowed_calls)?;
         // D4 (ADR-0095) is DELIBERATELY not enforced as a DEPLOY-TIME refusal
-        // here — see `validate_function_llm_purity`'s doc comment (T24b.70
-        // scope note, resolved T24b.73/fix round 1): the shared runner's
+        // here — see `validate_function_llm_purity`'s doc comment (scope
+        // note, resolved in fix round 1): the shared runner's
         // imports are the world SUPERSET, not this verb's own, so applying
         // the same declared-import CHECK here would refuse every
         // function-kind script verb outright rather than only ones that
         // actually import it. No longer hypothetical: the rebuilt js-runner
-        // (`examples/js-runner`) DOES import `llm` as of T24b.73. What IS
+        // (`examples/js-runner`) DOES import `llm` today. What IS
         // enforced here, instead of a deploy-time refusal, is the EFFECTIVE
         // grant itself (below): a `function` never receives
         // `granted_llm = true`, full stop, regardless of what the runner
@@ -993,7 +993,7 @@ mod tests {
 
     /// A minimal, valid `EgressConfig` (ADR-0095 D8's own condition for
     /// `llm-connector`) — used by every test below that deploys a component
-    /// importing `llm`, since T24b.74b's upload gate now refuses that import
+    /// importing `llm`, since the upload gate now refuses that import
     /// on a token-less host. Mirrors `discovery.rs`'s own test fixture
     /// (`decide_egress_boot` with the same arguments) rather than
     /// hand-building an `EgressConfig` literal, so both stay in sync with
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(after.imports, before.imports);
     }
 
-    // ---- T24b.74b: D8's upload gate — "a component importing `llm` on a --
+    // ---- D8's upload gate — "a component importing `llm` on a --
     // ---- host without the token is refused at upload" --------------------
 
     #[test]
@@ -1142,7 +1142,7 @@ mod tests {
             .expect("a component that never imports llm must deploy on a token-less host");
     }
 
-    // ---- T24b.71 review fix round ------------------------------------------
+    // ---- review fix round ------------------------------------------
 
     /// I-2's fix, exercised directly: a `DeploymentRecord` with `granted_llm`
     /// ABSENT (the pre-ADR-0095 shape — no legacy record ever had this field)
@@ -1374,7 +1374,7 @@ mod tests {
         assert_eq!(take_validation_spend(), None, "a refusal before validation ran is free");
     }
 
-    /// The T24b.70 review's M-5 probe, pasted in verbatim as a permanent test:
+    /// A review's M-5 probe, pasted in verbatim as a permanent test:
     /// deploy action+llm, redeploy the SAME route as function+no-llm (so the
     /// route's CURRENT kind is function), then roll back to the llm-importing
     /// history entry — the rollback must still be refused, because
@@ -1407,11 +1407,11 @@ mod tests {
         }
     }
 
-    /// The T24b.71 coordinator ruling's gate item: a `function`-kind script
+    /// A coordinator ruling's gate item: a `function`-kind script
     /// verb is NEVER granted `llm`, even once a rebuilt runner declares the
     /// import — exercised directly against the pure `source_granted_llm` gate
     /// (no wasm instantiation needed, so this holds regardless of whether
-    /// T24b.73 has landed).
+    /// a rebuilt runner declares it).
     #[test]
     fn deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it() {
         let imports_with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];

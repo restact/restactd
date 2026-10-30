@@ -162,7 +162,8 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
   a write-once (`final`) property is already set (`property-final`), or `not-found` when the
   object exists but the caller may not read it (the answer `set` gets for an absent object).
   A creation the host refuses fails here, at the call. Writes to the bound object
-  are held until the verb returns and dropped if it fails.
+  are held until the verb returns and dropped if it fails. `set`, `set-at` and `set-at-if`
+  refuse a name starting with `$` or `@` with `forbidden`.
 - `get-at(path, name)` reads a property of another object, such as an ancestor on the
   inheritance chain, gated by that object's read ACL.
 - `set-at(path, name, value)` writes a property on another object. It is gated exactly as a
@@ -423,6 +424,17 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 | `caller.actor()` | `identity.actor` | the subject acting for the caller under delegation, or `None` |
 | `caller.invoker()` | `identity.invoker` | the subject that invoked the verb, when it was deployed with the invoker grant, else `None` |
+
+The `obj` and `caller` methods, `compose`, `publish` and `llm.complete` check their arguments
+before they call the host. A missing argument, a value that is not a string where one is
+required (`None` included), an extra positional argument or an unknown keyword raises
+`invalid-input`. Each argument may also be passed by its WIT name (`name`, `path`, `value`,
+`verb`, `input`, `topic`, `data`; `req` for `llm.complete`). The last argument of `compose`
+(`input`) and of `publish` (`data`) may be left out, and then reads as empty. If it is given
+it must be a string, and `None` is not a string: unlike `set_at_if` and `query`, which read
+`None` as omitted, `compose("v", None)` raises `invalid-input`. A method belongs to its own
+object, so `caller.get(...)` or `obj.subject()` raises `AttributeError`. The JavaScript tier
+also throws on a missing or non-string argument.
 
 Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
 declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`

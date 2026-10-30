@@ -271,6 +271,11 @@ preserve the currently-registered one. The KEY is matched literally — a percen
 of the key itself (e.g. `%64escription=…`) is not recognized as `description` and is silently
 ignored as an unrelated query parameter; only the *value* is percent-decoded.
 
+`fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
+verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
+of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
+deployed with a higher `fuel`.
+
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
@@ -504,7 +509,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz`, or a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`) |
-| `507` | memory limit exceeded |
+| `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
 A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
@@ -587,7 +592,9 @@ malformed value, after the verb's own policy has allowed the call. `GET /v1/<obj
 after its read or manage check: it has no `ETag`, so a list in `If-Match` is `412` and `*` passes, and `*` in
 `If-None-Match` is `304`. An event-stream subscribe (`Accept: text/event-stream`) with either header is `400`
 once the caller may read the topic. With `RESTACT_ACCESSOR_DISPATCH=off` the bare path is the plain data
-plane described above.
+plane described above. On a secrets-mount path no method dispatches to an accessor, whether it is
+deployed at the slot pattern or at an ancestor: the data plane serves `GET`, `PUT` and `DELETE`, and
+`PATCH` and `POST` answer `405`.
 
 Every `405` carries an `Allow` header listing the same methods `OPTIONS` reports for that path, whether
 the mismatch is a wrong method on a verb, on a verb property, or on a plain object. A method sent to a verb
@@ -639,7 +646,7 @@ These routes are brief here; the guides carry the worked examples.
 |---|---|
 | `POST`/`GET /v1/schedules`, `GET`/`DELETE /v1/schedules/{id}` | Register a timer that invokes an action every `intervalSeconds`; owner-scoped. See [Schedules and subscriptions](guides/schedules.md). |
 | `POST`/`GET /v1/subscriptions`, `GET`/`DELETE /v1/subscriptions/{id}` | Register an action to run on each event published to a topic object. See [Schedules and subscriptions](guides/schedules.md). |
-| `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Add authentication](guides/authentication.md). |
+| `POST /v1/tokens/sub` | Mint a short-lived read-only token limited to a path prefix (feature `path-scoped-tokens`; needs `RESTACT_JWT_SECRET`; `RESTACT_SUB_TOKENS=off` removes the route). See [Hand out a path-scoped sub-token](guides/authentication.md#hand-out-a-path-scoped-sub-token). |
 | `POST`/`GET /v1/tokens/grants`, `GET`/`PATCH`/`DELETE /v1/tokens/grants/{id}`, `POST /v1/tokens/grants/redeem`, `POST /v1/tokens/exchange` | Delegated-token grants and the token exchange (feature `delegated-tokens`; see `RESTACT_DELEGATION`). |
 | `/mcp` | The remote MCP facet, mounted only when `RESTACT_MCP=1` (feature `mcp-facet`). |
 

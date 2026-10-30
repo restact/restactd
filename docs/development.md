@@ -200,9 +200,10 @@ first, then restactd's own tests and the black-box suites. Each later push runs 
 
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
-subdirectory or `docs-site/`, most design records in `spec/decisions/`, and top-level Markdown and
-licence files. The top-level `docs/*.md` pages are not on the list, because the host's tests and the
-smoke suite read them, and neither is Markdown elsewhere in the tree.
+subdirectory or `docs-site/`, top-level `docs/*.md` pages, most design records in `spec/decisions/`, and
+top-level Markdown and licence files. Test hosts seed fixture pages rather than the live ones, so prose
+changes need no heavy run. Markdown elsewhere in the tree (for example under `cli/`, which the bridge
+embeds) and non-Markdown files directly in `docs/` are not on the list.
 
 The otel, PostgreSQL and plugin end-to-end jobs, and the MCP bridge suites inside the `suites` job,
 run only when the change touches what they test.
@@ -215,7 +216,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
   release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
   approval, and a breaking one lands as a single change set across every component built against
-  the package. New
+  the package, including `host/wit/`, the packaged copy the host compiles against; `make
+  check-host-wit` fails when it differs from `wit/`. New
   capabilities arrive as new, individually gated worlds and interfaces. See
   [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend

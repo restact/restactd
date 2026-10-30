@@ -7,6 +7,8 @@
 # The cargo-component version the Dockerfile installs (`cargo install cargo-component --version X`)
 # must equal every `tool: cargo-component@X` install in .github/workflows/ci.yml; a floating
 # install there is drift too.
+# release/build.Dockerfile's literal Rust FROM must carry the same Rust version (and a digest); release/versions.env
+# must carry the same cargo-component version.
 # Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -38,6 +40,23 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ]; then
     err "Dockerfile has no 'FROM rust:<version>-... AS builder' stage"
   elif [ "${df_v%%-*}" != "$mise_v" ]; then
     err "Dockerfile builder 'rust:$df_v' != mise.toml rust '$mise_v' (the tag must start with the exact pinned version)"
+  else
+    # Pair the builder's Debian release with every distroless runtime base (cc-debian<N>), so the
+    # binary's glibc and libssl match the base it runs on. Only FROM and ARG lines count, in any case
+    # and indentation (a comment never does): an ARG default naming cc-debian can feed `FROM ${...}`.
+    # Skipped when there is no cc-debian runtime.
+    rt_all="$(sed -nE '/^[[:space:]]*([Ff][Rr][Oo][Mm]|[Aa][Rr][Gg])[[:space:]]/s/.*cc-debian([0-9]+).*/\1/p' Dockerfile)"
+    if [ -n "$rt_all" ]; then
+      b_name="${df_v#*-}"; b_name="${b_name%%-*}"
+      case "$b_name" in trixie) b_n=13;; bookworm) b_n=12;; bullseye) b_n=11;; *) b_n="";; esac
+      if [ -z "$b_n" ]; then
+        err "Dockerfile builder codename '$b_name' is unknown; cannot pair it with the cc-debian runtime"
+      else
+        for rt_n in $rt_all; do
+          [ "$b_n" = "$rt_n" ] || err "Dockerfile builder '$b_name' (Debian $b_n) != runtime cc-debian$rt_n (the glibc must match)"
+        done
+      fi
+    fi
   fi
 fi
 if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; then
@@ -47,6 +66,31 @@ if [ "$fail" -eq 0 ] && [ -f Dockerfile ] && [ -f .github/workflows/ci.yml ]; th
     cc_ci="${item#cargo-component}"; cc_ci="${cc_ci#@}"
     [ "$cc_ci" = "$cc_df" ] || err "cargo-component in ci.yml '${cc_ci:-floating}' != Dockerfile '$cc_df' (pin every install to the same version)"
   done < <(sed -nE 's/^[[:space:]]*tool:[[:space:]]*(.*)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -E '^cargo-component(@|$)' || true)
+fi
+if [ "$fail" -eq 0 ] && [ -f release/build.Dockerfile ]; then
+  # release/build.Dockerfile (the release runner build): its Rust image is a literal
+  # `FROM [--platform=...] rust:<mise version>-<suite>@sha256:<digest> AS runners`.
+  rel_from="$(sed -nE 's/^FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*(rust:[^[:space:]]*).*$/\2/p' release/build.Dockerfile | head -1)"
+  case "$rel_from" in
+    rust:"$mise_v"-*@sha256:????????????????????????????????????????????????????????????????) ;;
+    *) err "release/build.Dockerfile has no literal 'FROM rust:$mise_v-<suite>@sha256:<digest> AS runners' (found '${rel_from:-none}')";;
+  esac
+fi
+if [ "$fail" -eq 0 ] && [ -f release/versions.env ]; then
+  # release/versions.env: its cargo-component equals the Dockerfile's, and release/build.Dockerfile's
+  # ARG defaults mirror it (a drifted default would build different bytes when invoked without build args).
+  ve() { sed -nE "s/^$1=(.*)\$/\1/p" release/versions.env | head -1; }
+  ve_cc="$(ve CARGO_COMPONENT_VERSION)"
+  [ -n "$ve_cc" ] || err "release/versions.env has no CARGO_COMPONENT_VERSION (a floating cargo-component is drift)"
+  if [ -n "$ve_cc" ] && [ -n "${cc_df:-}" ] && [ "$ve_cc" != "$cc_df" ]; then
+    err "release/versions.env CARGO_COMPONENT_VERSION '$ve_cc' != Dockerfile '$cc_df'"
+  fi
+  if [ -f release/build.Dockerfile ]; then
+    for k in CARGO_COMPONENT_VERSION WASI_SDK_VERSION WASI_SDK_SHA256_X86_64; do
+      d="$(sed -nE "s/^ARG $k=(.*)\$/\1/p" release/build.Dockerfile | head -1)"
+      [ "$d" = "$(ve $k)" ] || err "release/build.Dockerfile ARG $k default '$d' != release/versions.env '$(ve $k)'"
+    done
+  fi
 fi
 if [ "$fail" -ne 0 ]; then
   echo "check-toolchain-pin: bump mise.toml, rust-toolchain.toml, Cargo.toml and the Dockerfile builder together." >&2
