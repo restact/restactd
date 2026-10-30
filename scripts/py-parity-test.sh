@@ -334,6 +334,11 @@ def invoke(i):
         "claim_none": t(lambda: caller.claim(None)),
         "claim_int": t(lambda: caller.claim(1)),
         "subject_extra": t(lambda: caller.subject(1)),
+        "compose_none": t(lambda: compose(None)),
+        "compose_input_int": t(lambda: compose("v", 1)),
+        "publish_data_int": t(lambda: publish("t", "n", 1)),
+        "publish_name_int": t(lambda: publish("t", 1)),
+        "publish_missing_name": t(lambda: publish("t")),
     }'
 # A method name on the wrong receiver is an AttributeError, never another receiver's method.
 VAL_RECV='def t(f):
@@ -387,7 +392,8 @@ validation_matrix() {
   for k in limit_neg limit_str descending_int prefix_int predicate_str predicate_missing cursor_int cursor_missing \
            unknown_kwarg too_many twice cas_noargs cas_value_int cas_expected_int cas_bad_kwarg \
            get_none get_noargs get_at_int get_at_one set_no_value set_value_int set_extra set_at_no_value \
-           get_bytes_at_none shape_at_int path_extra claim_none claim_int subject_extra; do
+           get_bytes_at_none shape_at_int path_extra claim_none claim_int subject_extra \
+           compose_none compose_input_int publish_data_int publish_name_int publish_missing_name; do
     case "$out" in *"\"$k\":\"invalid-input\""*) ok "[$p] malformed $k is a catchable invalid-input";; *) bad "[$p] malformed $k — got '$out'";; esac
   done
   out="$(curl -gs -X POST --data x "$B/v1/val:recv")"
