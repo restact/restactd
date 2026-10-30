@@ -55,7 +55,7 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL  $1"; }
 chk()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (want '$3', got '$2')"; fi; }
 has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1 (no '$3' in: $(echo "$2" | head -c 200))";; esac; }
 hasnt(){ case "$2" in *"$3"*) bad "$1 (found '$3')";; *) ok "$1";; esac; }
-# B-2 (review-B6-c34.md): a LINE-ANCHORED regex match, for the exact
+# B-2: a LINE-ANCHORED regex match, for the exact
 # `egress-audit:` grammar ADR-0100 D3 pins — not the substring `has` above
 # uses, which stays green through a wrapped-in-Debug-quotes line, an extra
 # space, or a reordered field. Matched against the WHOLE multi-line log text;
@@ -262,7 +262,7 @@ JSON
   hasnt "$LABEL: D7 — the host's own stdout+stderr never carry the value" "$hostlog" "$MARKER"
   has   "$LABEL: D9 — the call is audited" "$hostlog" "egress-audit:"
   has   "$LABEL: ... naming the reference PATH" "$hostlog" "secrets=ws/1/secrets/key"
-  # B-2 (review-B6-c34.md): the BYTE-LEVEL grammar, line-anchored, column 0,
+  # B-2: the BYTE-LEVEL grammar, line-anchored, column 0,
   # single spaces between fields, exact field order — masking only the
   # runtime-dependent numeric fields (the origin's ephemeral port,
   # bytes_in/bytes_out, wall_ms, ts). Every field this suite's own fixture

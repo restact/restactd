@@ -171,7 +171,7 @@ fn restact_status(code: &str) -> StatusCode {
         // The backend was unreachable / the key absent at send time (503), and
         // the surface's own two "not here" answers: the feature does not exist
         // on this host (404, the code an embedder's route answers `None` with),
-        // and the T24b.21/.22 send seam (501).
+        // and the send seam (501).
         "secret-unresolvable" | "secret-not-utf8" | "egress-unavailable-in-worker" => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -179,15 +179,15 @@ fn restact_status(code: &str) -> StatusCode {
         // ADR-0095 D7: the ONE execution locus rule restated for the `llm`
         // typed-connector interface — same status as ADR-0094's own
         // `egress-unavailable-in-worker` (an isolation worker never resolves a
-        // secret value; T24b.70's linker-level seam).
+        // secret value; the linker-level seam).
         "typed-call-unavailable-under-isolation" => StatusCode::SERVICE_UNAVAILABLE, // 503
         // D2/D6: the connector carries no `budget` member at all — an
-        // admission check (T24b.71, fix round 1, I-4) AND, past presence,
+        // admission check AND, past presence,
         // ADR-0095 D8's error taxonomy for the budget plane itself
-        // (amendment §8; `budget.rs`, T24b.72: an unusable/legacy-shaped
+        // (amendment §8; `budget.rs`: an unusable/legacy-shaped
         // envelope, or the budget's own owner not matching the connector's
         // own owner, ADR-0095 amendment item 1/B1) — same code, same status,
-        // both arms of one refusal reused by construction (T24b.74 merge:
+        // both arms of one refusal reused by construction (merge:
         // A and B each added this arm; kept the one, folded the comment).
         "budget-unconfigured" => StatusCode::UNPROCESSABLE_ENTITY,     // 422
         // D8: the connector's `provider` is not a registered/implemented row.
@@ -212,7 +212,7 @@ fn restact_status(code: &str) -> StatusCode {
         // bound.
         "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
-        // `store-error` (I-1, review-F2.md): a durable-store write refusal —
+        // `store-error` (I-1): a durable-store write refusal —
         // the same code/status the deploy-management plane's own
         // `DeployError::Io` handling uses (`management.rs`'s
         // `store_error_problem`), reached here via `InvokeError::Refused` on
@@ -403,7 +403,7 @@ mod tests {
             restact_status("typed-call-unavailable-under-isolation"),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        // D8's own `llm` typed-connector codes (T24b.71).
+        // D8's own `llm` typed-connector codes.
         assert_eq!(
             restact_status("budget-unconfigured"),
             StatusCode::UNPROCESSABLE_ENTITY
@@ -432,7 +432,7 @@ mod tests {
             restact_status("llm-upstream-error"),
             StatusCode::BAD_GATEWAY
         );
-        // ADR-0095 D8's budget-plane taxonomy (amendment §8, T24b.72).
+        // ADR-0095 D8's budget-plane taxonomy (amendment §8).
         assert_eq!(restact_status("budget-unconfigured"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(restact_status("budget-ungoverned"), StatusCode::FORBIDDEN);
         assert_eq!(restact_status("budget-exhausted"), StatusCode::TOO_MANY_REQUESTS);
