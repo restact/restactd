@@ -26894,3 +26894,71 @@ async fn ancestor_accessor_still_serves_a_non_mount_object() {
     // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
     assert!(out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""), "the accessor served the non-mount object: {s} {out}");
 }
+
+/// A pre-mount `value` at a mount path is not inherited by a descendant that declares `value`
+/// `inherit`, and `orderBy:"value"` never ranks the slot by it.
+#[tokio::test]
+async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
+    if !artifact(JS_RUNNER).exists() {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
+        return;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_secrets_backend(TestSecretsBackend::new());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice, br#"{"value":"first"}"#).await, StatusCode::NO_CONTENT);
+    let mut attrs = store.get_attrs(MOUNT_PATH).unwrap();
+    attrs.insert("value".to_string(), "LEGACY-PLAINTEXT".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws/{ws}/secrets/{name}/{c}:rd&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "rd=" + String(obj.get("value")) + "|at=" + String(obj.getAt(obj.path(), "value")); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/{ws}/secrets/{name}/{c}:rd/props",
+            &alice,
+            br#"[{"name":"value","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let child = format!("/v1/{MOUNT_PATH}/x");
+    assert_eq!(put_json_as(&st, &child, &alice, br#"{"n":"1"}"#).await, StatusCode::NO_CONTENT);
+    let (s, out) = get_as(&st, &child, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.contains("\"n\":\"1\"") && !out.contains("LEGACY-PLAINTEXT"), "the child inherited the slot's value: {out}");
+    let (s, out) = post_as(&st, &format!("{child}:rd"), &alice, b"{}").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(out.starts_with("rd=") && !out.contains("LEGACY-PLAINTEXT"), "bound get / get-at inherited it: {out}");
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/a", &alice, br#"{"value":"Z"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/z", &alice, br#"{"value":"A"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ws/{ws}:q&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return JSON.stringify(obj.query({prefix: "ws/w1/", orderBy: "value", limit: 10})); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, out) = post_as(&st, "/v1/ws/w1:q", &alice, b"{}").await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
+    let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
+    assert!(
+        at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
+        "orderBy value ranked the slot by its stored value: {out}"
+    );
+}

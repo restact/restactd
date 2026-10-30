@@ -1159,11 +1159,15 @@ impl ExecCtx {
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
+        // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
+        // pre-mount value would rank its row).
         let order_by = order_by.filter(|col| {
-            self.registry
-                .declarations_named(col)
-                .iter()
-                .all(|d| acl_statically_admits_read(&d.acl, principal))
+            !(*col == "value" && self.secrets_mount_pattern.is_some())
+                && self
+                    .registry
+                    .declarations_named(col)
+                    .iter()
+                    .all(|d| acl_statically_admits_read(&d.acl, principal))
         });
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
@@ -1244,7 +1248,6 @@ impl ExecCtx {
                 // Order value from RAW attrs so ordering + cursor stay consistent
                 // even if `order_by` names a property this caller can't read.
                 let order_value = match order_by {
-                    Some(col) if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &row.path, col) => String::new(),
                     Some(col) => row.attrs.get(col).cloned().unwrap_or_default(),
                     None => row.path.clone(),
                 };
@@ -1392,6 +1395,10 @@ impl ExecCtx {
         principal: &Principal,
     ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
+            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+                continue;
+            }
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
                     let Some(v) = attrs.get(&decl.name) else { continue };
