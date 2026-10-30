@@ -85,7 +85,7 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
 /// working directory, which is what the host serves from; `Some(root)` lets a
 /// test serve a fixture tree instead of the live repo.
 pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> Response {
-    const SAFE: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
@@ -442,11 +442,16 @@ mod tests {
         std::fs::create_dir_all(root.path().join("spec/decisions")).unwrap();
         std::fs::write(root.path().join("spec/decisions/0001-x.md"), "ADR-FIXTURE-CONTENT").unwrap();
         let r = Some(root.path().to_path_buf());
+        // An empty root answers the same paths: the 404 must not differ by whether the file exists.
+        let empty = tempfile::tempdir().unwrap();
+        let e = Some(empty.path().to_path_buf());
         for path in ["/spec/decisions/0001-x.md", "/spec", "/spec/", "/spec/decisions", "/spec/decisions/"] {
             let resp = repo_doc_in(r.clone(), path.parse().unwrap()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must be refused");
             let body = body_string(resp).await;
-            assert!(!body.contains("ADR-FIXTURE-CONTENT") && !body.contains("0001-x"), "{path} leaked: {body}");
+            assert!(!body.contains("ADR-FIXTURE-CONTENT"), "{path} leaked: {body}");
+            let absent = body_string(repo_doc_in(e.clone(), path.parse().unwrap()).await).await;
+            assert_eq!(body, absent, "{path}: the 404 must not reveal that the file exists");
         }
         // Control: a safelisted dir in the same root is still served.
         std::fs::create_dir(root.path().join("wit")).unwrap();
