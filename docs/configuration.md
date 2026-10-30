@@ -527,7 +527,8 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   and `wit/` from the process's own working directory. That is a working-directory disclosure
   surface, so it stays off unless the site is explicitly enabled. It never serves `spec/`:
   `/spec/…` answers `404`. A symlink that resolves outside the directory it was requested
-  under, or a listed directory that resolves outside the working directory, answers `404` too.
+  under answers `404` too, as does any of those directories when it resolves outside the
+  working directory or to the working directory itself.
 - **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends.
 - **Host and origin checks.** Every request's `Host` must be a loopback name or listed in

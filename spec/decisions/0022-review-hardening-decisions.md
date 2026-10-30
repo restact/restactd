@@ -54,7 +54,7 @@ together rather than as one ADR each.
    mounted only when the built-in site is on ([ADR-0106](0106-builtin-site-off-by-default.md)).
    The safelisted directories are `docs`, `openapi`, `examples`, `conformance` and `wit`; `spec`
    was dropped before the first public release, since the site links nothing there. A request
-   must resolve inside the safelisted directory it names, and that directory inside the root.
+   must resolve inside the safelisted directory it names, and that directory strictly inside the root.
 
 8. **Lazy verb compilation (PERF-C2).** The registry indexes a deployment without compiling it:
    `imports` is persisted on the `DeploymentRecord`, and the runnable artifact is compiled on first

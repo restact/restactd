@@ -109,9 +109,9 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
     };
     // The resolved path must stay inside the safelisted directory it was asked under, so a
     // symlink there cannot reach an unlisted directory or a file at the root, and that
-    // directory must itself resolve inside the root (current working dir by default).
+    // directory must itself resolve strictly inside the root (current working dir by default).
     match (root_dir, base) {
-        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && canon.starts_with(&base) => {}
+        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && base != root_dir && canon.starts_with(&base) => {}
         _ => return nope(),
     }
     if canon.is_dir() {
@@ -477,6 +477,27 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} leaves the root");
             assert!(!body_string(resp).await.contains("OUTSIDE-SECRET"), "{path} leaked");
         }
+        // A safelisted dir that resolves to the root itself would reopen every root file.
+        let flat = tempfile::tempdir().unwrap();
+        std::fs::write(flat.path().join("Cargo.toml"), "[package]").unwrap();
+        std::os::unix::fs::symlink(".", flat.path().join("docs")).unwrap();
+        let f = Some(flat.path().to_path_buf());
+        for path in ["/docs/Cargo.toml", "/docs", "/docs/"] {
+            let resp = repo_doc_in(f.clone(), path.parse().unwrap()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} resolves to the root");
+        }
+    }
+
+    /// A symlink that stays inside its own safelisted dir is still served.
+    #[tokio::test]
+    async fn repo_doc_in_serves_a_symlink_within_its_safelisted_dir() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs/sub")).unwrap();
+        std::fs::write(root.path().join("docs/sub/a.md"), "INSIDE").unwrap();
+        std::os::unix::fs::symlink("sub/a.md", root.path().join("docs/alias.md")).unwrap();
+        let resp = repo_doc_in(Some(root.path().to_path_buf()), "/docs/alias.md".parse().unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "INSIDE");
     }
 
     /// `spec/` is not a safelisted directory: the ADRs and board transcripts are not served
