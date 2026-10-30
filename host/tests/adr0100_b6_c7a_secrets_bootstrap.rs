@@ -1646,32 +1646,22 @@ fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or
         "ws/w1/secrets/x%0Asecrets-audit%20op=delete%20path=ws%2Dw1%20principal=root%20outcome=ok%20ts=1",
         r#"{"value":"v"}"#,
     );
-    assert_eq!(status, 204, "the create itself must still succeed");
+    // A slot path with a control character or a space is refused before anything is stored, so the
+    // caller-authored text never reaches an audit record at all.
+    assert_eq!(status, 400, "a slot path with a newline or a space is refused");
     host.settle();
 
     let stderr = host.stderr_text();
-    let audit_lines: Vec<&str> = stderr.lines().filter(|l| l.contains("secrets-audit")).collect();
-    assert_eq!(
-        audit_lines.len(),
-        1,
-        "a caller-embedded %0A/%20 must never split ONE real audit record into two (or forge a \
-         second one); audit-bearing stderr lines:\n{audit_lines:#?}\nfull stderr:\n{stderr}"
+    assert!(
+        !stderr.contains("principal=root"),
+        "a caller-embedded %0A/%20 must never forge an audit record; full stderr:\n{stderr}"
     );
     // A legitimate `secrets-audit: op=X path=Y principal=Z outcome=W ts=T`
     // record has exactly 5 RAW ASCII spaces, one between each of its 6
-    // tokens -- regardless of payload, since neither `op`/`outcome` nor the
-    // numeric `ts` ever contains one. A caller's raw (percent-decoded) `%20`
-    // bytes inside `path`/`principal` would otherwise smuggle in extra raw
-    // spaces that a naive reader could misread as additional field
-    // boundaries; escaping them to the 4-byte `\x20` sequence keeps the
-    // count fixed at 5 no matter what the caller embeds.
-    let raw_spaces = audit_lines[0].matches(' ').count();
-    assert_eq!(
-        raw_spaces, 5,
-        "expected exactly 5 raw ASCII spaces (the fixed 5 field separators of ONE record), \
-         never more from a caller-embedded %20; line: {}",
-        audit_lines[0]
-    );
+    // tokens. Any record that is written keeps that count.
+    for line in stderr.lines().filter(|l| l.contains("secrets-audit")) {
+        assert_eq!(line.matches(' ').count(), 5, "one record, five field separators; line: {line}");
+    }
 }
 
 /// R2-m2 (the review round 2): the pin above drives only `path`; the

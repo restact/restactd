@@ -216,7 +216,8 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 - The WIT package `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) becomes frozen at the first public
   release, or earlier if the maintainer declares it. Until then a change needs the maintainer's
   approval, and a breaking one lands as a single change set across every component built against
-  the package. New
+  the package, including `host/wit/`, the packaged copy the host compiles against; `make
+  check-host-wit` fails when it differs from `wit/`. New
   capabilities arrive as new, individually gated worlds and interfaces. See
   [WIT interfaces](reference/wit.md#stability).
 - [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend

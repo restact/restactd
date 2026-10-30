@@ -12,6 +12,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Warn (never fail) when the local cargo-component differs from the release pin: the shipped runner
+# bytes come from `make release-runners`, which uses release/versions.env's exact toolchain.
+if [ -f "$ROOT/release/versions.env" ]; then
+  pin_cc="$(sed -nE 's/^CARGO_COMPONENT_VERSION=(.+)$/\1/p' "$ROOT/release/versions.env" | head -1)"
+  have_cc="$(cargo component --version 2>/dev/null | awk '{print $NF}' | head -1 || true)"
+  if [ -n "$pin_cc" ] && [ "$have_cc" != "$pin_cc" ]; then
+    echo "warning: cargo-component ${have_cc:-unknown} != the release pin $pin_cc (release/versions.env); this build is not byte-identical to a release runner" >&2
+  fi
+fi
+
 cd "$ROOT/examples/js-runner"
 # No step here pins cargo-component's/rustc's
 # version (bootstrap.sh's install_tool installs whatever is latest at

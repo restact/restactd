@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1.7
-#
 # REST:ACT host image. Multi-stage:
 #   builder  — rust:<mise.toml's Rust pin>-trixie: native host binary + the wasm verb guests / the
 #              shared JS & Python runner components (cargo-component).

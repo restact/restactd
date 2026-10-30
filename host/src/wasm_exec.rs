@@ -95,7 +95,7 @@ use frame::{
     frame, looks_like_component, FRAME_RUN, FRAME_VALIDATE, MAX_SOURCE_BYTES, VALIDATE_LIMITS,
 };
 pub(crate) use frame::resolve_source_validate_wall_ms;
-use props::{is_reserved_property, prop_read, prop_write_check, Deny};
+use props::{is_reserved_property, is_reserved_write_name, prop_read, prop_write_check, Deny};
 
 // The host binds the SUPERSET world (host + compose + object + event + llm), so
 // it can instantiate verbs built against any of `plugin`, `plugin-compose`,
@@ -109,7 +109,7 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 // already-compiled component built against a narrower world keeps linking.
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
-    path: "../wit",
+    path: "wit",
     // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
     // through a typed host error. This import, and only it, is trappable.
     imports: { "rest-act:plugin/object.query": trappable },
@@ -1988,7 +1988,7 @@ impl HostState {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(&name) {
+        if is_reserved_write_name(&name) {
             return Err(ie(
                 "forbidden",
                 format!("'{name}' is a reserved system field"),

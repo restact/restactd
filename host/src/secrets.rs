@@ -769,6 +769,22 @@ pub(crate) fn is_mount_reserved_member(
             .unwrap_or(false)
 }
 
+/// Is `object_path` under the host's configured secrets mount? The one answer the
+/// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
+/// branch), so those sites cannot drift apart. Always `false` with no mount configured.
+pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
+    state
+        .secrets_mount
+        .as_deref()
+        .is_some_and(|pattern| mount_matches(pattern, object_path))
+}
+
+/// Is `name` the `value` member of an object under the configured mount? A slot's value
+/// lives only in the backend, so no read path may surface a stored `value` member there.
+pub(crate) fn is_mount_value_member(mount_pattern: Option<&str>, object_path: &str, name: &str) -> bool {
+    name == "value" && mount_pattern.is_some_and(|pattern| mount_matches(pattern, object_path))
+}
+
 /// ADR-0087 D6/R4: the born-owner-only, UNMARKED `$policy` stamp every
 /// mediated CREATION injects into its own creating write (never a second
 /// step) — `read`/`write`/`delete`: `["owner"]`. Unmarked (D6.4): a reference
