@@ -68,4 +68,5 @@ All notable changes to this project are recorded here. The format follows
 ### Fixed
 
 - The Python tier checks the arguments of `obj` and `caller` methods: a missing argument, a non-string, an extra positional or an unknown keyword raises `invalid-input` instead of acting on an empty string, and a method called on the wrong object (`caller.get(...)`, `obj.subject()`, `.get` on a query row) raises `AttributeError` (#752).
+- The Python tier checks the arguments of `compose` and `publish` the same way: `compose(verb, input)` and `publish(topic, name, data)` need a string `verb`, `topic` and `name`, `input` and `data` may be left out (they read as empty) but a given one must be a string, and a missing or non-string argument, an extra positional or an unknown keyword raises `invalid-input` instead of calling the host with an empty string (#768).
 - A verb's `set`, `set-at` and `set-at-if` refuse a property name starting with `@` with `forbidden`, as they already did for `$` (#748).

@@ -380,10 +380,6 @@ fn as_text(v: Option<ObjectRef<'_>>) -> String {
     }
 }
 
-fn as_str(v: Option<ObjectRef<'_>>) -> String {
-    v.and_then(|r| r.as_str().map(str::to_string)).unwrap_or_default()
-}
-
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
@@ -731,23 +727,38 @@ fn set_at_if_call(args: &CallArgs) -> ExtFunctionResult {
     }
 }
 
-/// Strict positional reader for the object and identity methods: exactly the named string
-/// parameters, each given positionally or by keyword. A missing one, a non-string (Python
-/// `None` counts as missing), an extra positional or an unknown keyword is `invalid-input`.
-/// An empty `names` is a method that takes no arguments.
-fn strict_strs<const N: usize>(method: &str, args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
+/// Strict positional reader for the object, identity, compose and publish calls: exactly the
+/// named string parameters, each given positionally or by keyword. The first `required` are
+/// mandatory; the rest may be left out (`None` in the result). A missing required one, a
+/// non-string (Python `None` included, for an optional one too), an extra positional or an
+/// unknown keyword is `invalid-input`. An empty `names` is a method that takes no arguments.
+fn strict_strs_opt<const N: usize>(method: &str, args: &CallArgs, names: [&str; N], required: usize) -> Result<[Option<String>; N], String> {
     let takes = || {
         if N == 0 { format!("`{method}` takes no arguments") } else { format!("`{method}` takes {}", names.join(", ")) }
     };
     if args.args().len() > N || args.kwargs().any(|(k, _)| !k.as_str().is_some_and(|n| names.contains(&n))) {
         return Err(takes());
     }
-    let mut out: [String; N] = std::array::from_fn(|_| String::new());
+    let mut out: [Option<String>; N] = std::array::from_fn(|_| None);
     for (i, n) in names.iter().enumerate() {
-        let v = arg_or_kw(args, i, n)?.ok_or_else(|| format!("`{n}` is required"))?;
-        out[i] = v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?;
+        let v = match (args.arg(i), args.kwarg(n)) {
+            (Some(_), Some(_)) => return Err(format!("`{n}` was given twice")),
+            (a, k) => a.or(k),
+        };
+        out[i] = match v {
+            None if i < required => return Err(format!("`{n}` is required")),
+            None => None,
+            Some(v) if is_none(v) && i < required => return Err(format!("`{n}` is required")),
+            Some(v) => Some(v.as_str().map(str::to_string).ok_or_else(|| format!("`{n}` must be a string"))?),
+        };
     }
     Ok(out)
+}
+
+/// `strict_strs_opt` with every parameter required.
+fn strict_strs<const N: usize>(method: &str, args: &CallArgs, names: [&str; N]) -> Result<[String; N], String> {
+    let got = strict_strs_opt(method, args, names, N)?;
+    Ok(got.map(Option::unwrap_or_default))
 }
 
 /// Read the named string parameters of `method` strictly, then run `f` (which makes the host import).
@@ -764,10 +775,32 @@ fn with_strs<const N: usize>(
     }
 }
 
+/// `with_strs` for calls whose trailing parameters are optional (the first `required` are
+/// mandatory); a left-out optional one reaches `f` as `""`.
+fn with_strs_opt<const N: usize>(
+    method: &str,
+    args: &CallArgs,
+    names: [&str; N],
+    required: usize,
+    f: impl FnOnce([String; N]) -> ExtFunctionResult,
+) -> ExtFunctionResult {
+    match strict_strs_opt(method, args, names, required) {
+        Ok(v) => f(v.map(Option::unwrap_or_default)),
+        Err(m) => invalid_input(m),
+    }
+}
+
 /// A host `result<_, invocation-error>` with no value, as the script sees it.
 fn unit_result(r: Result<(), InvocationError>) -> ExtFunctionResult {
     match r {
         Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
+        Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
+    }
+}
+
+fn compose_result(r: Result<Vec<u8>, InvocationError>) -> ExtFunctionResult {
+    match r {
+        Ok(out) => ExtFunctionResult::Return(MontyObject::string(String::from_utf8_lossy(&out).into_owned())),
         Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
     }
 }
@@ -794,25 +827,10 @@ fn dispatch(function_name: &str, args: &CallArgs, receiver: Option<MontyUuid>) -
             ExtFunctionResult::Return(MontyObject::none())
         }
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
-        "compose" if bare => {
-            let verb = as_str(a(0));
-            let input = as_str(a(1));
-            match compose::invoke(&verb, input.as_bytes()) {
-                Ok(out) => ExtFunctionResult::Return(MontyObject::string(String::from_utf8_lossy(&out).into_owned())),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
-        // publish(topic, name, data) → event.publish (ADR-0030); gated by the
+        "compose" if bare => with_strs_opt(function_name, args, ["verb", "input"], 1, |[v, i]| compose_result(compose::invoke(&v, i.as_bytes()))),
+        // publish(topic, name, data?) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
-        "publish" if bare => {
-            let topic = as_str(a(0));
-            let name = as_str(a(1));
-            let data = as_str(a(2));
-            match event::publish(&topic, &name, &data) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
-                Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
-            }
-        }
+        "publish" if bare => with_strs_opt(function_name, args, ["topic", "name", "data"], 2, |[t, n, d]| unit_result(event::publish(&t, &n, &d))),
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
         "get" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["name"], |[n]| ret(opt_string_to_obj(object::get(&n)))),
         "get_at" if on(OBJ_INSTANCE) => with_strs(function_name, args, ["path", "name"], |[p, n]| ret(opt_string_to_obj(object::get_at(&p, &n)))),
