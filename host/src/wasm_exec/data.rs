@@ -912,6 +912,9 @@ filled: delete and recreate the slot as the anchor owner"
             if stamp_policy {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
+            // The value lives only in the backend: drop any `value` member stored before the
+            // mount was configured.
+            fresh.remove("value");
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
@@ -1164,11 +1167,15 @@ impl ExecCtx {
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
+        // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
+        // pre-mount value would rank its row).
         let order_by = order_by.filter(|col| {
-            self.registry
-                .declarations_named(col)
-                .iter()
-                .all(|d| acl_statically_admits_read(&d.acl, principal))
+            !(*col == "value" && self.secrets_mount_pattern.is_some())
+                && self
+                    .registry
+                    .declarations_named(col)
+                    .iter()
+                    .all(|d| acl_statically_admits_read(&d.acl, principal))
         });
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
@@ -1396,6 +1403,10 @@ impl ExecCtx {
         principal: &Principal,
     ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
+            // ADR-0087 D4: a slot's pre-mount `value` is never inherited.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), &ancestor, &decl.name) {
+                continue;
+            }
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
                     let Some(v) = attrs.get(&decl.name) else { continue };
@@ -1492,6 +1503,11 @@ impl ExecCtx {
         // declaring verb's owner.
         let acl_owner = acl_owner_of(attrs, None);
         for (name, value) in attrs {
+            // A mount slot's value lives only in the backend: a `value` member stored
+            // before the mount was configured is never returned.
+            if crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name) {
+                continue;
+            }
             // Reserved system fields (e.g. `$owner`, `$policy`) are never part of
             // the representation (concepts §13 / ADR-0023 / ADR-0031) — EXCEPT
             // the founding `$create_time`/`$update_time` OUTPUT-ONLY system
@@ -2244,7 +2260,10 @@ impl ExecCtx {
         attrs: &BTreeMap<String, String>,
         pending_create: bool,
     ) -> Option<String> {
-        if !is_addressable_object_path(path) || is_reserved_property(name) {
+        if !is_addressable_object_path(path)
+            || is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: `get-at` on a FOREIGN path (including the atomic-
@@ -2353,7 +2372,9 @@ impl ExecCtx {
         name: &str,
         pending_create: bool,
     ) -> Option<String> {
-        if is_reserved_property(name) {
+        if is_reserved_property(name)
+            || crate::secrets::is_mount_value_member(self.secrets_mount_pattern.as_deref(), object_path, name)
+        {
             return None;
         }
         // ADR-0083 half 1: the bound `object.get` reads `object_path` (`this`).
