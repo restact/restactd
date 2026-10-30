@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: A candidate version X.Y.Z (or X.Y.Z-pre) to dry-run without publishing
+        description: The workspace version, or an X.Y.Z-dev label, to dry-run without publishing
         required: true
 
 permissions:

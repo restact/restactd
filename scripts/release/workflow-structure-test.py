@@ -212,6 +212,9 @@ def check_action(t, d):
         out.append('A01-COMPOSITE release-build must run scripts/release/build-target.sh "$TARGET" "$VERSION" (the script builds, packages and smokes)')
     for m in unresolved_scripts(body):
         out.append(f'A05-SCRIPTS release-build runs {m}, which does not exist or is not executable')
+    envs = [s.get('env', {}) for s in r.get('steps', []) if 'build-target.sh' in s.get('run', '')]
+    if not any(str(e.get('RESTACT_RELEASE_WORK', '')).startswith('${{ runner.temp }}') for e in envs):
+        out.append('A07-WORKDIR release-build must set RESTACT_RELEASE_WORK under ${{ runner.temp }} (ARC dind shares only the work tree and /tmp)')
     if '${{' in body:
         out.append('A02-INJECTION release-build: a ${{ }} expression inside run: (pass it through env:)')
     for s in r.get('steps', []):
@@ -1020,6 +1023,7 @@ MUTANTS = [
     ('action', 'a non-composite action', "using: composite", "using: node20", 'A01-COMPOSITE'),
     ('action', 'an input interpolated into a shell', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh ${{ inputs.target }} \"$VERSION\"", 'A02-INJECTION'),
     ('action', 'the version not passed to the build script', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\"", 'A01-COMPOSITE'),
+    ('action', 'the cargo work dir left under $HOME', "RESTACT_RELEASE_WORK: ${{ runner.temp }}/release-work", "RESTACT_RELEASE_WORK: ~/.cache/release-work", 'A07-WORKDIR'),
     ('action', 'a script that does not exist', "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\"", "run: scripts/release/build-target.sh \"$TARGET\" \"$VERSION\" && scripts/release/no-such-script.sh", 'A05-SCRIPTS'),
 ]
 

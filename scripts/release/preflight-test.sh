@@ -9,8 +9,8 @@
 #   GITHUB_OUTPUT must not be possible); usage error: exit 2.
 # The tree is the one the script lives in (<root>/scripts/release/), like bump-version.sh; the tests
 # copy the scripts into a fixture git repo with a bare `origin`, so "the commit is on main" is real.
-# r1 review (the 2026-10-29 orchestrator decision): a workflow_dispatch version needs only a valid
-# semver shape (no workspace match) and its notes come from `## [X.Y.Z]` when that section exists and
+# r1 review (the 2026-10-29 orchestrator decision): a workflow_dispatch version is the workspace version
+# or an X.Y.Z-dev label (what build-target.sh can stamp), and its notes come from `## [X.Y.Z]` when that section exists and
 # else from `## [Unreleased]` (still non-empty); a TAG stays strict (workspace match, non-empty
 # `## [X.Y.Z]` for a final).
 # The checks: the tag is well formed, equals the workspace version, `bump-version.sh --check` passes,
@@ -102,12 +102,13 @@ expect_refused "a candidate with an empty [Unreleased] section is refused" "$(fx
 # ---- dispatch versions (r1): shape only, and [Unreleased] stands in for a missing [X.Y.Z] ----------
 # A dispatch on a 0.0.0 workspace whose notes live under [Unreleased] passes: no workspace match.
 R="$(fx_repo "$TMP" d-zero 0.0.0 missing)"
-expect_ok "a dispatch on a 0.0.0 workspace falls back to a non-empty [Unreleased] and passes" "$R" --dispatch-version 0.1.0 -- 0.1.0 false
-expect_ok "a dispatch version that differs from the workspace version passes (shape only)" "$R" --dispatch-version 0.2.0 -- 0.2.0 false
-expect_ok "a candidate dispatch on a 0.0.0 workspace passes and is marked prerelease" "$R" --dispatch-version 0.2.0-rc.1 -- 0.2.0-rc.1 true
+expect_ok "a -dev dispatch on a 0.0.0 workspace falls back to a non-empty [Unreleased] and passes" "$R" --dispatch-version 0.1.0-dev -- 0.1.0-dev true
+expect_ok "a dispatch of the workspace version itself falls back to [Unreleased] and passes" "$R" --dispatch-version 0.0.0 -- 0.0.0 false
+expect_refused "a dispatch version that differs from the workspace version is refused before any build" "$R" 'workspace version' --dispatch-version 0.2.0
+expect_refused "a candidate dispatch that is not the workspace version is refused" "$R" 'workspace version' --dispatch-version 0.2.0-rc.1
 # An empty [Unreleased] still fails, naming the CHANGELOG.
-expect_refused "a dispatch with an empty [Unreleased] and no [X.Y.Z] is refused" "$(fx_repo "$TMP" d-empty 0.0.0 rc-empty)" 'changelog|unreleased' --dispatch-version 0.1.0
-expect_refused "a dispatch with an empty [X.Y.Z] and no usable fallback is refused" "$(fx_repo "$TMP" d-blank 0.0.0 empty)" 'changelog|unreleased' --dispatch-version 0.1.0
+expect_refused "a dispatch with an empty [Unreleased] and no [X.Y.Z] is refused" "$(fx_repo "$TMP" d-empty 0.0.0 rc-empty)" 'changelog|unreleased' --dispatch-version 0.1.0-dev
+expect_refused "a dispatch with an empty [X.Y.Z] and no usable fallback is refused" "$(fx_repo "$TMP" d-blank 0.0.0 empty)" 'changelog|unreleased' --dispatch-version 0.1.0-dev
 # The shape is still enforced, and nothing reaches stdout on a refusal.
 R="$(fx_repo "$TMP" d-shape 0.0.0 missing)"
 expect_refused "a dispatch input with shell metacharacters is refused with nothing on stdout" "$R" 'version' --dispatch-version '0.1.0;touch${IFS}pwned'

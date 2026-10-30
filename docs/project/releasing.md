@@ -38,7 +38,7 @@ scripts/release/preflight.sh --tag vX.Y.Z   # what the release workflow runs fir
 ## Local dry runs
 
 ```sh
-make release-local VERSION=0.1.0-dev    # build the tarballs and SHA256SUMS into dist/ and smoke them
+make release-local VERSION=0.1.0-dev    # build the tarballs into dist/, smoke them and run the verify checks
 make release-images VERSION=0.1.0-dev   # build the slim and -full images from those tarballs; nothing is pushed
 ```
 
@@ -46,12 +46,12 @@ make release-images VERSION=0.1.0-dev   # build the slim and -full images from t
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input is a dry run that stops before `publish`. The jobs:
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty and that the commit is on `main`.
 2. The runner components and the binaries are built: Linux x86_64 and aarch64, macOS, and a tarball of the runners.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
-4. `verify` checks the assets and writes `checksums.txt` and the release notes.
+4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
 5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
 
 Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.

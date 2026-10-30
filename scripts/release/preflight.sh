@@ -64,6 +64,9 @@ WS="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]
 [ -n "$WS" ] || die "cannot read the workspace version from Cargo.toml"
 if [ "$MODE" = --tag ]; then
   [ "$VERSION" = "$WS" ] || die "the $WHAT $VERSION does not match the workspace version $WS"
+else
+  # build-target.sh stamps only the crate version or an unstamped *-dev label; refuse anything else before any build.
+  case "$VERSION" in "$WS"|*-dev) ;; *) die "the $WHAT $VERSION is neither the workspace version $WS nor an X.Y.Z-dev label" ;; esac
 fi
 
 CHECK_OUT="$("$ROOT/scripts/release/bump-version.sh" --check 2>&1)" || die "bump-version.sh --check failed: $(printf '%s' "$CHECK_OUT" | tr '\n' ' ')"
