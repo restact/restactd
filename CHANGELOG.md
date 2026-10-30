@@ -77,4 +77,5 @@ All notable changes to this project are recorded here. The format follows
 
 ### Security
 
+- With the built-in site on, the `repo_doc` fallback refuses a symlink that resolves outside the listed directory it was requested under. Before, a symlink inside `docs/` could serve any documentation-type file elsewhere in the working directory, such as `Cargo.toml`. A listed directory that is itself a symlink out of the working directory stays refused.
 - wasmtime 50.0.1 fixes a host memory exhaustion a guest could trigger: a component that passed borrows of its own resources between nested components made the host allocate memory that no limit counted (RUSTSEC-2026-0424). The three other advisories fixed in that release do not reach restactd: the wasip3 UDP policy race (verbs get no network and only WASI preview 2 is linked) and two GC type issues (GC is off) (#779).
