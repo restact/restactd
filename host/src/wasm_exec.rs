@@ -2212,7 +2212,7 @@ impl HostState {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(&name) || name.starts_with('@') {
+        if is_reserved_write_name(&name) {
             return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
         }
         if crate::secrets::is_mount_reserved_member(
@@ -2591,7 +2591,7 @@ impl rest_act::plugin::object::Host for HostState {
             ));
         }
         // D1 step 3: the name checks `set` makes, and the reserved `@` namespace.
-        if is_reserved_property(&name) || name.starts_with('@') {
+        if is_reserved_write_name(&name) {
             return Err(ie("forbidden", format!("'{name}' is a reserved system field")));
         }
         let decision = {

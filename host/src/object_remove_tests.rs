@@ -534,34 +534,20 @@ async fn vr_reserved_names_and_bad_paths_are_forbidden() {
         fx.seed(&other, json!({"a":"1"})).await;
         let policy_before = fx.stored(&o).expect("stored")["$policy"].clone();
         for name in ["$policy", "$owner", "$anything", "@shared", "@x"] {
-            // set/set-at accept @ names today: restactd#748
-            let controls = name.starts_with('$');
-            let script = if controls {
-                format!("set {name} v\nrm {name}\nsetat {other} {name} v\nrmat {other} {name}")
-            } else {
-                format!("rm {name}\nrmat {other} {name}")
-            };
+            let script = format!("set {name} v\nrm {name}\nsetat {other} {name} v\nrmat {other} {name}");
             let out = fx.run("alice", "run", &o, &script);
-            let (rm, rmat) = if controls {
-                assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set {name}: {out:?}");
-                assert_eq!(code(&out[2]), "forbidden", "[{n}] control: setat {name}: {out:?}");
-                (1, 3)
-            } else {
-                (0, 1)
-            };
-            assert_eq!(code(&out[rm]), "forbidden", "[{n}] rm {name}: {out:?}");
-            assert_eq!(code(&out[rmat]), "forbidden", "[{n}] rmat {name}: {out:?}");
+            assert_eq!(code(&out[0]), "forbidden", "[{n}] control: set {name}: {out:?}");
+            assert_eq!(code(&out[2]), "forbidden", "[{n}] control: setat {name}: {out:?}");
+            assert_eq!(code(&out[1]), "forbidden", "[{n}] rm {name}: {out:?}");
+            assert_eq!(code(&out[3]), "forbidden", "[{n}] rmat {name}: {out:?}");
         }
-        let mut refused = 0;
+        // Dot and empty segments are not addressable (restactd#750): all four are refused by
+        // set-at, and rmat must refuse every one the same way.
         for bad in ["", "../x", "//", "a/../b"] {
             let out = fx.run("alice", "run", &o, &format!("setat {bad} a v\nrmat {bad} a"));
-            // Only a path set-at refuses is a bad path; rmat must refuse the same ones the same way.
-            if out[0].starts_with("ERR:") {
-                refused += 1;
-                assert_eq!(code(&out[1]), code(&out[0]), "[{n}] rmat {bad:?} is refused as setat is: {out:?}");
-            }
+            assert!(out[0].starts_with("ERR:"), "[{n}] control: set-at refuses {bad:?}: {out:?}");
+            assert_eq!(code(&out[1]), code(&out[0]), "[{n}] rmat {bad:?} is refused as setat is: {out:?}");
         }
-        assert!(refused > 0, "[{n}] control: set-at refuses at least one of the bad paths");
         let after = fx.stored(&o).expect("stored");
         assert_eq!(after["$policy"], policy_before, "[{n}] the policy is untouched: verbs are policy-blind");
         assert_eq!(after["$owner"], "alice", "[{n}] owner untouched");

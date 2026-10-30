@@ -2855,7 +2855,7 @@ impl ExecCtx {
                 "object path is empty or uses the reserved '@' namespace".into(),
             ));
         }
-        if is_reserved_property(name) || name.starts_with('@') {
+        if is_reserved_write_name(name) {
             return Err(InvokeError::Forbidden(format!(
                 "'{name}' is a reserved system field"
             )));
