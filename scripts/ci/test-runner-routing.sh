@@ -47,7 +47,7 @@ fresh; edit "$t/w/docs-site.yml" "s = s.replace('  pull_request:', '  pull_reque
 expect "pull_request_target" "$t/w" 1
 fresh; edit "$t/w/docs-site.yml" "s = s.replace('    runs-on: ubuntu-latest\n', '    uses: ./.github/workflows/x.yml\n', 1)"
 expect "reusable-workflow job" "$t/w" 1
-fresh; edit "$t/w/release.yml" "s = s.replace('os: macos-14', 'os: self-hosted', 1)"
+fresh; edit "$t/w/release.yml" "s = s.replace('os: macos-15', 'os: self-hosted', 1)"
 expect "matrix.os with a self-hosted value" "$t/w" 1
 
 exit "$fail"
