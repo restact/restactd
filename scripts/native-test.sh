@@ -67,6 +67,11 @@ run_matrix() {  # run_matrix <label> [extra env...]
   code "[$label] GET sys:objects" 200 -X GET "$B/v1/sys:objects"
   body "[$label] sys:objects lists rooms/1" '"rooms/1"' -X GET "$B/v1/sys:objects"
   body "[$label] sys:objects lists rooms/2" '"rooms/2"' -X GET "$B/v1/sys:objects"
+  # restactd#737 (ADR-0136): an undeployed route answers verb-not-deployed on a host with native verbs,
+  # in both backends, while the registered native route never does (the control proves the cell can run).
+  body "[$label] undeployed route: restact_code verb-not-deployed (GET)" '"restact_code":"verb-not-deployed"' -X GET "$B/v1/sys:nosuchnative"
+  body "[$label] undeployed route: restact_code verb-not-deployed (POST)" '"restact_code":"verb-not-deployed"' -X POST -d x "$B/v1/rooms/1:nosuchnative"
+  miss "[$label] a registered native verb never answers verb-not-deployed" 'verb-not-deployed' -X GET "$B/v1/sys:objects"
   # Native ACCESSOR dispatch: a bare GET /v1/notes/<id> resolves to the native
   # `notes/{id}:get` accessor, which echoes its bound object_path().
   body "[$label] native accessor dispatch (notes/{id}:get)" '"path":"notes/5"' -X GET "$B/v1/notes/5"

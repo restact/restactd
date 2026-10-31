@@ -3713,3 +3713,7 @@ mod act;
 // restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]
 mod d266;
+
+// restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
+#[path = "verb_not_deployed_tests.rs"]
+mod vnd;

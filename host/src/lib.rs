@@ -206,6 +206,10 @@ mod ancestry_guard_tests;
 mod secret_slot_path_tests;
 #[cfg(test)]
 mod dot_segment_tests;
+/// restactd#737: native, Wasm, facet, executor and discovery cells for `verb-not-deployed`
+/// (the JavaScript and Python cells are a child of `delegation_stamp_tests`).
+#[cfg(test)]
+mod verb_not_deployed_host_tests;
 /// restact#391: the per-owner object-count cap, end to end over the host's write sites.
 #[cfg(test)]
 mod object_count_tests;

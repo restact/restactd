@@ -195,6 +195,13 @@ say "URL grammar / routing"
 check_code "bare path POST -> 405"  405    -X POST --data-binary x "$B/v1/nocolon"
 check_code "bare path GET (no data) -> 404" 404 -X GET "$B/v1/nocolon"
 check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
+# restactd#737 (ADR-0136): a route that resolves to no verb answers the distinct code, for every
+# method and shape; the stored-data path of the same name stays a plain not-found.
+check_body "unknown verb POST: restact_code verb-not-deployed" '"restact_code":"verb-not-deployed"' -X POST --data-binary x "$B/v1/no:such"
+check_body "unknown verb GET: restact_code verb-not-deployed"  '"restact_code":"verb-not-deployed"' -X GET "$B/v1/no/deep/x:such"
+check_body "unknown unnamed-object verb: restact_code verb-not-deployed" '"restact_code":"verb-not-deployed"' -X POST --data-binary x "$B/v1/:nosuchroot"
+check_nbody "bare path GET (no data) is not-found, not verb-not-deployed" 'verb-not-deployed' -X GET "$B/v1/nocolon"
+check_body "discovery advertises verb-not-deployed" '"verb-not-deployed"' "$B/.well-known/restact"
 # restact#245: a method-mismatch 405 carries an Allow equal to what OPTIONS lists (RFC 9110 15.5.6).
 _allow_of() { curl -gs -o /dev/null -D - "$@" | awk 'tolower($1)=="allow:"{sub(/^[^:]*: */,""); gsub(/\r/,""); print}'; }
 _ALLOW405="$(_allow_of -X POST --data-binary x "$B/v1/nocolon")"

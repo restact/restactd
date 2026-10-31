@@ -2075,7 +2075,51 @@ mod tests {
         let err = pe
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
-        assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+            "got {err:?}"
+        );
+    }
+
+    /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
+    /// taken only when the parent's own registry also resolves nothing for the route. A route the
+    /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
+    /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
+    #[test]
+    fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+        let Some(demo) = demo_bytes() else {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
+            return;
+        };
+        let Some(host) = host_binary() else {
+            require_llm_test_artifacts_or_skip("restactd binary not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        let anon = Principal::anonymous();
+
+        // The intercept fired: the worker speaks the code when neither side resolves the route.
+        let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+            "both agree the route is absent: {err:?}"
+        );
+
+        // Deployed through the parent, then removed from the store behind its back: the worker finds
+        // nothing, the parent's registry still resolves the route.
+        pe.deploy("pw:gone", &demo, opts()).expect("deploy");
+        let out = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("control: it runs");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
+        store.delete_deployment("pw:gone").expect("delete behind the parent");
+        let err = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect_err("the worker cannot find it");
+        assert!(
+            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "not-found"),
+            "the parent still resolves the route, so the worker's verb-not-deployed becomes not-found: {err:?}"
+        );
     }
 
     /// A worker whose wasm deadline has already passed starts no frame: the response is a
