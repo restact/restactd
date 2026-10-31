@@ -61,7 +61,10 @@ verb on a server without the token.
 
 The host answers `verb-not-deployed` only from its own resolution of the route the immediate
 requester named: the HTTP request's route, or the target of one `compose.invoke`. The checks run in
-the order listed. Every row not marked new is today's behaviour.
+the order listed, except that C3's depth, fan-out and cycle bounds are checked after resolution and
+the execute check, as they were before this change, so a target at the depth limit that is also
+absent answers `verb-not-deployed`. Neither order reveals anything the other hides. Every row not
+marked new is today's behaviour.
 
 #### D2.1 Direct invocation (`GET /v1/<path>:<fn>`, `HEAD`, `POST /v1/<path>:<action>`)
 
