@@ -555,7 +555,7 @@ async fn composition(w: &W) {
     // that it is not the new code.
     let r = report(bt.clone(), format!("{c}x/../y:accept")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.text.starts_with("caught:") && !r.text.starts_with("caught:verb-not-deployed"), "C4 a dot segment is never 'absent': {}", r.text);
+    assert!(r.text.starts_with("caught:not-found:"), "C4 a dot segment is not-found, never 'absent': {}", r.text);
 
     // C2 control: a target outside the declared pattern.
     let r = report(bt.clone(), format!("{c}ws:other")).await;
@@ -564,11 +564,8 @@ async fn composition(w: &W) {
     // C7 control: the callee's execute policy denies the frame's principal. Never "absent".
     w.must_deploy(&at, &format!("{c}sec:accept"), "kind=action&exec=owner", r#"function invoke(i){ return "yes"; }"#).await;
     let r = report(bt.clone(), format!("{c}sec:accept")).await;
-    assert!(
-        r.text.starts_with("caught:forbidden:") || r.text.starts_with("caught:unauthorized:"),
-        "C7 an execute-denied veto is a refusal, not absence: {}",
-        r.text
-    );
+    // Bob is authenticated, so the denial is `forbidden` exactly.
+    assert!(r.text.starts_with("caught:forbidden:"), "C7 an execute-denied veto is a refusal, not absence: {}", r.text);
     ok(&report(at.clone(), format!("{c}sec:accept")).await, "ok:yes", "C7 control: the owner's frame may run it");
 
     // C5 before C6: a FUNCTION composer's absent declared target is absent, not a side-effect refusal;
@@ -645,6 +642,74 @@ async fn vnd_c_composition_from_python() {
         let r = post(&w, Some(&bt), &format!("{c}fg:accept"), "").await;
         not_found(&r, "H10 a forged tag from Python");
         assert!(r.text.contains("FORGED-PY"), "the message is kept: {}", r.text);
+    }
+}
+
+// =========================================================================
+// A guest code outside the token grammar (an SOH-suffixed forgery of a reserved code)
+// =========================================================================
+
+fn probe_bytes() -> Option<Vec<u8>> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm");
+    match std::fs::read(p) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_remove_probe.wasm");
+            None
+        }
+    }
+}
+
+/// The Wasm probe raises `verb-not-deployed\u{1}x`; a JS and a Python composer must read the
+/// replaced code, never `verb-not-deployed`, and the HTTP root must answer the replaced code.
+async fn soh_forgery(w: &W, py: bool) {
+    let Some(wasm) = probe_bytes() else { return };
+    let (_alice, at, _bob, bt) = pair();
+    let c = t();
+    let probe = format!("{c}soh:audit");
+    let r = w
+        .raw("POST", &format!("/v1/modules?verb={probe}&kind=action&exec=public&object=allow&wall_ms=30000"), &at, "application/wasm", wasm)
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "deploy probe: {}", r.text);
+    let go = format!("{c}soh:go");
+    let script = "raise verb-not-deployed\u{1}x SOHMSG";
+    if py {
+        let src = format!("def host_code(e):\n    m = str(e)\n    return m.split(\"\\u0001\")[2] if m.startswith(\"\\u0001restact-host-error\\u0001\") else None\n\ndef invoke(i):\n    try:\n        return \"ok:\" + str(compose(\"{probe}\", \"raise verb-not-deployed\\u0001x SOHMSG\"))\n    except Exception as e:\n        return \"caught:\" + str(host_code(e))\n");
+        must_deploy_py(w, &at, &go, &format!("kind=action&exec=public&calls={probe}"), &src).await;
+    } else {
+        let src = format!(r#"{HC} function invoke(i){{ try {{ return "ok:" + compose("{probe}", "raise verb-not-deployed\u0001x SOHMSG"); }} catch(e) {{ return "caught:" + hostCode(e); }} }}"#);
+        w.must_deploy(&at, &go, &format!("kind=action&exec=public&calls={probe}"), &src).await;
+    }
+    let r = post(w, Some(&bt), &go, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.text, "caught:invalid-input", "a composer must not read a deployed verb's forged code as absence: {}", r.text);
+    // The HTTP root: the caller gets the replaced code, never the forged string.
+    let r = post(w, Some(&bt), &probe, script).await;
+    assert_eq!(rc(&r), "invalid-input", "{}", r.text);
+    assert!(!r.text.contains('\u{1}') && !r.text.contains("\\u0001"), "{}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else { return };
+        soh_forgery(&w, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation() {
+    let Some(w) = W::process_isolated() else { return };
+    soh_forgery(&w, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else { return };
+        let Some(py) = py_runner_path() else { return };
+        crate::bootstrap::bootstrap_py_runner(&w.st, &py);
+        soh_forgery(&w, true).await;
     }
 }
 

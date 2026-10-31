@@ -3573,7 +3573,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             status(&c.send("POST", "/v1/vndx:own", &[("authorization", ah.as_str())], Some(b"echo ok"))?, 200)
         });
     }
-    if gate(r, "AUTHZ/VND-EXEC-COMPOSE", "§Resolution", "compose-patterns") && has_js && r.features.contains("verb-not-deployed") {
+    if gate(r, "AUTHZ/VND-EXEC-COMPOSE", "§Resolution", "compose-patterns") && js_gate(r, has_js, "AUTHZ/VND-EXEC-COMPOSE", "§Resolution", "verb-not-deployed") {
         // C7: the callee's execute policy denies the frame's principal. Never "absent".
         r.run("AUTHZ/VND-EXEC-COMPOSE", "§Resolution", Level::Optional("verb-not-deployed"), |c| {
             let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
@@ -3588,10 +3588,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, has_js: bo
             )?;
             let r = c.send("POST", "/v1/vndx2hall:go", &b, Some(b"vndx2:accept"))?;
             status(&r, 200)?;
-            if r.body.starts_with("caught:forbidden:") || r.body.starts_with("caught:unauthorized:") {
+            // Bob is authenticated, so the denial is `forbidden` exactly.
+            if r.body.starts_with("caught:forbidden:") {
                 Ok(())
             } else {
-                Err(format!("an execute-denied veto must read as a refusal, got '{}'", r.body))
+                Err(format!("an execute-denied veto must read as a forbidden refusal, got '{}'", r.body))
             }
         });
     }

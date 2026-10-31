@@ -27,6 +27,12 @@ pub(crate) fn options_response(methods: &[&str]) -> Response {
     resp
 }
 
+/// Response extension set on a `404 verb-not-deployed` problem, so a caller that must answer
+/// `not-found` instead (the bare-path accessor arm, ADR-0136 A3) reads a typed marker, never the
+/// rendered body.
+#[derive(Clone, Copy)]
+pub(crate) struct VerbNotDeployedMarker;
+
 pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
     // A quota 429's Retry-After is corrected below: the generic advisory `1`
     // (MIN-8) is honest for a transient compute-budget 429 but not for a quota
@@ -45,7 +51,11 @@ pub(crate) fn invoke_error_to_problem(verb: &str, e: InvokeError) -> Response {
         _ => None,
     };
     let (status, code, detail) = invoke_error_parts(e);
+    let absent = code == "verb-not-deployed";
     let mut resp = problem(status, &code, detail, verb);
+    if absent {
+        resp.extensions_mut().insert(VerbNotDeployedMarker);
+    }
     match quota_retry {
         Some(Some(secs)) => {
             if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {

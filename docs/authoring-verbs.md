@@ -360,8 +360,9 @@ The runners read the tag from the message of the exception that finally propagat
 it ([js-runner](../examples/js-runner/src/lib.rs) and [py-runner](../examples/py-runner/src/lib.rs)
 mirror each other). A script can therefore return any code, as a Rust verb can: rethrowing the
 original exception, or an `Error` built from its `message`, keeps the code and the status that goes
-with it, and a message that carries a tag you wrote yourself is reported under that code. An
-exception without a tag is reported as `script-error`.
+with it, and a message that carries a tag you wrote yourself is reported under that code, provided
+the code is a lower-kebab-case token of at most 64 bytes. Any other code, such as one with a
+trailing `\u0001` field, is reported as `invalid-input` with its message kept. An exception without a tag is reported as `script-error`.
 
 Three codes are asserted by the host, and a verb cannot use them to say something about itself:
 

@@ -1311,19 +1311,19 @@ impl Executor for ProcessExecutor {
             Some(e) => (Err(e), 0, None),
             None => self.run_in_worker(route, required, principal, input),
         };
-        // A worker the parent had to kill reports nothing, so the caller is charged the root
-        // verb's whole fuel limit: a run cut off outside wasm is never free.
-        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
-        // the limit is a charge, not consumption.
         // ADR-0136 D7: the parent never takes a worker's word over its own registry. A worker's
         // `verb-not-deployed` stands only when the parent's resolution also found no verb; a call
-        // racing a deploy gets the fail-closed `not-found`.
+        // racing a deploy gets the fail-closed `not-found`, keyed on the code alone.
         let result = match result {
-            Err(InvokeError::Remote { status: 404, code, detail }) if code == "verb-not-deployed" && info.is_some() => {
+            Err(InvokeError::Remote { code, detail, .. }) if crate::wasm_exec::is_not_deployed_code(&code) && info.is_some() => {
                 Err(InvokeError::Remote { status: 404, code: "not-found".into(), detail })
             }
             other => other,
         };
+        // A worker the parent had to kill reports nothing, so the caller is charged the root
+        // verb's whole fuel limit: a run cut off outside wasm is never free.
+        // The span and the fuel metric keep reporting what the worker measured (nothing, here):
+        // the limit is a charge, not consumption.
         let charged_fuel = charged_fuel(&result, consumed_fuel, info.as_ref().map(|i| i.limits.fuel));
         self.inner.quota_debit(&label, charged_fuel);
         if let Some(span) = &span {

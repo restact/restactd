@@ -520,22 +520,23 @@ impl RestactMcpServer {
         // HTTP parity (ADR-0136 D7): a dot segment is `400 invalid-input`, an unaddressable route
         // `404 not-found`, a route that resolves to no verb `404 verb-not-deployed`.
         let (object_path, _) = crate::wasm_exec::split_route(&route);
-        let refusal = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
-            Some((StatusCode::BAD_REQUEST, "invalid-input", format!("route '{route}' has a '.' or '..' segment")))
+        // One resolution, one match: `kind` is bound by the same lookup that decides the refusal,
+        // so an undeploy between two lookups cannot turn into `internal_error`.
+        let kind = if object_path.split('/').any(|seg| seg == "." || seg == "..") {
+            let detail = format!("route '{route}' has a '.' or '..' segment");
+            return Ok(CallToolResult::structured_error(problem_value(StatusCode::BAD_REQUEST, "invalid-input", detail, &route)));
         } else {
             match self.state.exec.resolve_kind(&route) {
-                Some(_) => None,
-                None if !object_path.is_empty() && !crate::wasm_exec::is_addressable_object_path(object_path) => {
-                    Some((StatusCode::NOT_FOUND, "not-found", "not found".to_string()))
+                Some(kind) => kind,
+                None => {
+                    let (code, detail) = if !object_path.is_empty() && !crate::wasm_exec::is_addressable_object_path(object_path) {
+                        ("not-found", "not found")
+                    } else {
+                        ("verb-not-deployed", "no verb deployed")
+                    };
+                    return Ok(CallToolResult::structured_error(problem_value(StatusCode::NOT_FOUND, code, detail.to_string(), &route)));
                 }
-                None => Some((StatusCode::NOT_FOUND, "verb-not-deployed", "no verb deployed".to_string())),
             }
-        };
-        if let Some((status, code, detail)) = refusal {
-            return Ok(CallToolResult::structured_error(problem_value(status, code, detail, &route)));
-        }
-        let Some(kind) = self.state.exec.resolve_kind(&route) else {
-            return Err(McpError::internal_error("verb vanished during invoke_verb", None));
         };
 
         // D6.1 parity, exactly: the HTTP `:verb` dispatch arm's own action

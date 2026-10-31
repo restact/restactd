@@ -1945,7 +1945,7 @@ impl HostState {
         // itself return `VerbNotDeployed`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
-        let resolved = self.ctx.registry.resolve_def_route(vobject_path, vverb);
+        let resolved = resolve_route_def(&self.ctx.registry, vobject_path, vverb).ok();
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
@@ -3412,10 +3412,7 @@ fn instantiate_and_call(
             .map_err(|e| classify_trap(&store, e))?;
         match plugin.call_invoke(&mut store, &payload) {
             Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(g)) => Err(InvokeError::Guest {
-                code: g.code,
-                message: g.message,
-            }),
+            Ok(Err(g)) => Err(guest_error(g.code, g.message)),
             Err(e) => Err(classify_trap(&store, e)),
         }
     })();
@@ -3446,16 +3443,43 @@ pub(crate) fn resolve_route_def(
     registry.resolve_def_route(object_path, verb).ok_or(InvokeError::VerbNotDeployed)
 }
 
+/// `restact_code` grammar: a stable lower-kebab-case token (ASCII letters a-z, digits, single
+/// interior hyphens), at most 64 bytes.
+fn is_restact_code_token(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && !code.starts_with('-')
+        && !code.ends_with('-')
+        && !code.contains("--")
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The frame boundary for a code a guest or native verb returns, checked before any other
+/// judgement of the code. A code outside the token grammar (an SOH-suffixed forgery of a reserved
+/// code, say) becomes the ordinary application-error code `invalid-input`, which is also what a
+/// non-honoured reserved code becomes; the message is kept.
+pub(crate) fn guest_error(code: String, message: String) -> InvokeError {
+    if is_restact_code_token(&code) {
+        InvokeError::Guest { code, message }
+    } else {
+        InvokeError::Guest { code: "invalid-input".to_string(), message }
+    }
+}
+
+/// True when `code`, or its first SOH-separated field, is the reserved absent-route code.
+pub(crate) fn is_not_deployed_code(code: &str) -> bool {
+    code.split('\u{1}').next() == Some("verb-not-deployed")
+}
+
 /// The D3 rewrite (ADR-0136): an error from a verb that RAN never carries `verb-not-deployed`,
 /// whatever its shape, so no verb can tell its caller that the route it was invoked on is empty.
 /// The message is kept.
 fn rewrite_not_deployed(e: InvokeError) -> InvokeError {
-    const CODE: &str = "verb-not-deployed";
     match e {
         InvokeError::VerbNotDeployed => InvokeError::Guest { code: "not-found".into(), message: "no verb deployed".into() },
-        InvokeError::Guest { code, message } if code == CODE => InvokeError::Guest { code: "not-found".into(), message },
-        InvokeError::Remote { code, detail, .. } if code == CODE => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
-        InvokeError::Refused { code, detail } if code == CODE => InvokeError::Refused { code: "not-found".into(), detail },
+        InvokeError::Guest { code, message } if is_not_deployed_code(&code) => InvokeError::Guest { code: "not-found".into(), message },
+        InvokeError::Remote { code, detail, .. } if is_not_deployed_code(&code) => InvokeError::Remote { status: 404, code: "not-found".into(), detail },
+        InvokeError::Refused { code, detail } if is_not_deployed_code(&code) => InvokeError::Refused { code: "not-found".into(), detail },
         other => other,
     }
 }
@@ -4021,7 +4045,7 @@ fn invoke_native(
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
     // indistinguishable from a wasm one at the boundary.
-    result.map_err(|g| InvokeError::Guest { code: g.code, message: g.message })
+    result.map_err(|g| guest_error(g.code, g.message))
 }
 
 /// The in-process Wasmtime executor: owns the shared execution context (engine,
@@ -5112,5 +5136,69 @@ mod script_blob_read_tests {
             assert!(exec.object_get_blob(&p, &alice).is_some(), "{ct:?}: stored");
         }
         exec.object_put_blob("media/empty", &alice, "", vec![1], None).expect("an empty type still defaults");
+    }
+}
+
+#[cfg(test)]
+mod frame_boundary_tests {
+    use super::*;
+
+    const FORGED: [&str; 3] = ["verb-not-deployed\u{1}x", "delegation-bound\u{1}x", "verb-unlinkable\u{1}x"];
+
+    fn code_of(e: &InvokeError) -> String {
+        match e {
+            InvokeError::Guest { code, .. } | InvokeError::Remote { code, .. } | InvokeError::Refused { code, .. } => code.clone(),
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    #[test]
+    fn the_boundary_replaces_a_code_outside_the_token_grammar_and_keeps_the_message() {
+        for bad in FORGED.iter().copied().chain(["", "Upper", "a b", "a--b", "-a", "a-", "x\n", "caf\u{e9}", "under_score", &"a".repeat(65)]) {
+            let e = guest_error(bad.to_string(), "MSG".into());
+            match e {
+                InvokeError::Guest { code, message } => {
+                    assert_eq!(code, "invalid-input", "{bad:?}");
+                    assert_eq!(message, "MSG");
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundary_passes_a_well_formed_code() {
+        for ok in ["not-found", "verb-not-deployed", "delegation-bound", "verb-unlinkable", "x", "a1-b2", "bad"] {
+            assert_eq!(code_of(&guest_error(ok.to_string(), "m".into())), ok);
+        }
+    }
+
+    #[test]
+    fn rewrite_not_deployed_compares_the_first_soh_field_in_every_arm() {
+        let c = "verb-not-deployed\u{1}x".to_string();
+        let g = rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() });
+        assert_eq!(code_of(&g), "not-found");
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
+        let f = rewrite_not_deployed(InvokeError::Refused { code: c, detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
+        let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&r), "not-found");
+        let f = rewrite_not_deployed(InvokeError::Refused { code: "verb-not-deployed".into(), detail: "m".into() });
+        assert_eq!(code_of(&f), "not-found");
+        let k = rewrite_not_deployed(InvokeError::Guest { code: "other\u{1}x".into(), message: "m".into() });
+        assert_eq!(code_of(&k), "other\u{1}x");
+    }
+
+    #[test]
+    fn the_delegation_gate_never_sees_a_forged_suffix_as_the_reserved_code() {
+        // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
+        for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
+            let e = guest_error(c.to_string(), "m".into());
+            let out = gate_guest_delegation_bound(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
+            assert_eq!(code_of(&out.expect_err("err")), "invalid-input");
+        }
     }
 }

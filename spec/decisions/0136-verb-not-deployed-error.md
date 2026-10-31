@@ -148,6 +148,15 @@ refuses. Forgery gets the same answer: a Rust or native verb returning the code,
 builds or rethrows the tag, is rewritten at its own frame boundary. No verb can make its caller
 believe the route it was invoked on is empty.
 
+The boundary also checks the shape of the code, before any other judgement of it. A code a guest or
+native verb returns that is not a lower-kebab-case token (ASCII lowercase letters, digits and single
+interior hyphens, at most 64 bytes) is replaced at the frame by `invalid-input`, the code the host
+already gives an application error, and its message is kept. A forged `verb-not-deployed\u0001x`
+therefore never reaches a composer as a string whose first SOH-separated field a script's
+`hostCode` would read as the reserved code, and the exact-match judgements of `delegation-bound` and
+`verb-unlinkable` cannot be sidestepped the same way. The rewrite additionally compares the first
+SOH-separated field, as defence in depth.
+
 The target is `not-found`, not ADR-0130's `invalid-input`: the commonest source is a legitimate
 pass-up that already answered `not-found`, `invalid-input` would blame the caller's input, and for
 a caller that reads only `verb-not-deployed` as absence `not-found` fails closed.
