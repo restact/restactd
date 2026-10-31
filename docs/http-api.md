@@ -501,7 +501,9 @@ the fixed detail `no verb deployed`, for every method and every caller. Resoluti
 deployed definitions (the ones discovery lists), never the object's stored data or who may read it,
 so the answer says nothing about which objects exist. Other checks keep their place: a `.` or `..`
 segment is `400`, a bad credential is `401`/`403`, and a wrong method on a deployed verb is `405`.
-A route with an `@` or empty segment, and a bare path that names no verb, are plain `404 not-found`.
+A route with an empty segment, and a bare path that names no verb, are plain `404 not-found`. A route
+with an `@` segment is refused `400 invalid-input` at the edge, before resolution (the `@` namespace is
+reserved).
 The host advertises the feature `verb-not-deployed` in `service.features`.
 
 A verb that ran never produces the code for its caller. When a verb returns `verb-not-deployed`, or
