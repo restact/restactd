@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [43]
 summary: >-
   An invocation or composed call whose route resolves to no verb answers 404 verb-not-deployed
@@ -9,8 +9,11 @@ summary: >-
 ---
 # ADR-0136 — A route that resolves to no verb answers 404 `verb-not-deployed` (restactd#737)
 
-Proposed 2026-10-30. Chris approved the standard change on 2026-10-29 (stackumi/restact#30, ruling
-on stackumi/stackumi#746). Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
+Proposed 2026-10-30; accepted 2026-10-30. Chris approved the standard change on 2026-10-29
+(stackumi/restact#30, ruling on stackumi/stackumi#746), and on 2026-10-30 accepted this design as
+proposed: the `featureToken` enum value falls within that approval, the token is the code's own
+string, the verb-property plane and `OPTIONS` keep `not-found`, P4 goes into the draft, and a code a
+verb returned is answered `not-found`. Driven by restactd#737. Amends [ADR-0043](0043-compose-call-patterns.md)
 (what a pattern edge to an absent target returns). Feature token `verb-not-deployed`.
 
 **No `wit/` change**: the code is a new value of the existing `invocation-error.code` string, and
@@ -47,7 +50,8 @@ no existence oracle for objects or verbs and no change to the guest contract. Fa
 
 `verb-not-deployed`, status `404`: the invoked route, or a composed call's target, resolves to no
 verb definition, so no verb ran for that route. Over HTTP: `restact_code` `verb-not-deployed`,
-`detail` `no verb deployed`, `restact_verb` the route as requested. In composition the calling verb
+`detail` `no verb deployed`, `restact_verb` the verb part of the route from the colon on (for example `:nosuch`), as every
+problem response gives it. In composition the calling verb
 receives `invocation-error { code: "verb-not-deployed", message: "sub-verb not deployed" }`. Both
 texts are fixed host sentences that interpolate nothing. `not-found` keeps every other meaning: an
 absent or unreadable object, a verb's own `not-found`, an unaddressable route (D2.4), and an absent
@@ -82,10 +86,10 @@ the order listed. Every row not marked new is today's behaviour.
 | C1 | The caller has no compose grant | `forbidden` |
 | C2 | `target` matches no declared edge, exact or `*:<verb>` | `not-declared` |
 | C3 | Depth, fan-out or cycle bound | `composition-cycle` |
-| C4 | The target's object part is not addressable (`.`, `..`, `@`, an empty segment) | `not-found` (D2.4) |
+| C4 | The target's object part is not addressable (`.`, `..`, `@`, an empty segment) | `not-found` (D2.4); the composed target is an argument, not a request target, so it does not get the HTTP dot-segment `400` |
 | C5 | The target resolves to no definition | **new: `verb-not-deployed`**, `sub-verb not deployed` |
 | C6 | A function calls an action | `forbidden-side-effect` |
-| C7 | The callee's execute policy denies the frame's principal | `unauthorized` / `forbidden` |
+| C7 | The callee's execute policy denies the frame's principal | unchanged: `unauthorized` for an anonymous principal, `forbidden` for an authenticated one |
 | C8 | A `runs_as=owner` or delegation refusal; a link failure | unchanged codes |
 | C9 | The callee ran and failed with `not-found` | `not-found` |
 | C10 | The callee ran and its result carries `verb-not-deployed` | **new: `not-found`**, message kept (D3) |
