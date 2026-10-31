@@ -1605,6 +1605,13 @@ impl ExecCtx {
         pending: u64,
     ) -> std::result::Result<(bool, bool), InvokeError> {
         let caller = principal.label();
+        // restact#784: a verb never removes a reserved name (the capability layer refuses it
+        // too). Before any store read, so an absent and an existing object answer alike.
+        if verb_remove {
+            if let Some(n) = removals.iter().find(|n| is_reserved_property(n)) {
+                return Err(InvokeError::Forbidden(format!("'{n}' is in a reserved namespace")));
+            }
+        }
         // A removal is authorized exactly as a write of the same name (ADR-0127 D2), so the
         // authority gates below see each removed name as a member being written. The creation
         // rules, which ask whether the write carries its own `$policy`, see `incoming` alone.
@@ -8988,6 +8995,69 @@ mod tests {
         assert!(super::check_object_size(&after).is_ok(), "the shared commit overshot the per-object cap");
         assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
         assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
+    }
+
+    /// restact#784: a buffered tombstone for a reserved name (what a verb's `remove` leaves) is refused
+    /// by both commit paths with the capability's error, and nothing from the invocation commits.
+    #[test]
+    fn vr784_both_commit_paths_refuse_a_reserved_tombstone() {
+        for atomic in [false, true] {
+            for name in ["$policy", "$owner", "@x"] {
+                let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+                let mut exec = WasmtimeExecutor::new(store).expect("executor");
+                exec.set_atomic_invocation(atomic);
+                put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+                let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+                let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+                d.instance_attrs.insert("ip".into(), "i".into());
+                d.wrote_instance.insert("ip".into());
+                // The tombstone: written, absent from the overlay.
+                d.instance_attrs.remove(name);
+                d.wrote_instance.insert(name.into());
+                let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+                assert!(
+                    matches!(&r, Err(InvokeError::Forbidden(m)) if *m == format!("'{name}' is in a reserved namespace")),
+                    "[atomic={atomic}] {name}: {r:?}"
+                );
+                assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "[atomic={atomic}] {name}: nothing committed");
+            }
+        }
+    }
+
+    /// restact#784: an atomic foreign `remove-at` (buffered by `buffer_foreign_remove`, never through the
+    /// write core) leaves a reserved tombstone in `d.foreign`; the commit refuses it and stores nothing.
+    #[test]
+    fn vr784_atomic_commit_refuses_a_reserved_tombstone_in_a_foreign_buffer() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_atomic_invocation(true);
+        put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+        put_protected(&exec, "m1/2", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with("carol", vec![acl_pdef("ip", PropScope::Instance, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.instance_attrs.insert("ip".into(), "i".into());
+        d.wrote_instance.insert("ip".into());
+        let fstored = exec.ctx.store.get_attrs("m1/2").expect("attrs");
+        assert!(fstored.contains_key("$policy"), "control: the foreign object has a policy");
+        d.foreign.insert(
+            "m1/2".to_string(),
+            super::ForeignBuf {
+                stored: fstored.clone(),
+                attrs: BTreeMap::new(),
+                wrote: ["$policy".to_string()].into_iter().collect(),
+                pending_create: false,
+                ancestry_admitted: false,
+            },
+        );
+        let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob());
+        assert!(
+            matches!(&r, Err(InvokeError::Forbidden(m)) if m == "'$policy' is in a reserved namespace"),
+            "{r:?}"
+        );
+        assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "the bound object is unchanged");
+        assert_eq!(exec.ctx.store.get_attrs("m1/2").expect("attrs"), fstored, "the foreign object is unchanged");
     }
 
     /// The ancestor-creation guard's commit-time refusal (restact#292) discards the whole
