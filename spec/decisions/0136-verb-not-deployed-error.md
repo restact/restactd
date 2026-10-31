@@ -69,7 +69,7 @@ the order listed. Every row not marked new is today's behaviour.
 |---|---|---|
 | H1 | A `.` or `..` path segment, literal or percent-encoded (#750) | `400 invalid-input` |
 | H2 | A refusal decided from the credential and request alone: a bad credential, the Host allowlist or cross-origin guard (ADR-0117), a path-scoped sub-token on any verb route (ADR-0092), a read-only grant on `POST` (ADR-0109) | `401` / `403`, the same whether or not a verb resolves |
-| H3 | The object part is not addressable (an `@` or empty segment) | `404 not-found` (D2.4) |
+| H3 | The object part is not addressable (an `@` or empty segment) | over HTTP an `@` segment is refused `400 invalid-input` at the edge, like a dot segment; any other unaddressable route `404 not-found` (D2.4). Never `verb-not-deployed` |
 | H4 | The route resolves to no definition | **new: `404 verb-not-deployed`**, identical for every caller, whatever is stored at the path and whoever may read it |
 | H5 | A definition resolves; the method does not match its kind | `405` |
 | H6 | The caller is over quota | `429` (#803 covers the isolation order) |
@@ -123,7 +123,7 @@ guards its descendants. C5 applies only when none holds one.
 
 #### D2.4 An unaddressable route is never "absent"
 
-H3 and C4 stay `not-found`: the shared resolution step checks addressability first. (Today
+H3 and C4 are never `verb-not-deployed` (C4 and the HTTP edge's remaining unaddressable routes answer `not-found`; an `@` segment over HTTP is refused `400` before resolution): the shared resolution step checks addressability first. (Today
 `WasmtimeExecutor::invoke` resolves before any such check, so `a/@b:v` would otherwise get the new
 code.) A composer that builds `<id>:accept` from an attacker's id (`../x`, `@host`, an empty
 segment) must never hear "nothing deployed there", or it skips the guard; `not-found` makes it
@@ -341,7 +341,7 @@ public surfaces (the router, `Executor::invoke`), so they compile today and fail
   mapping.
 - **HTTP, in-process** (`host/src/http_tests.rs` or a new `verb_not_deployed_tests.rs`): H4 for
   `GET`, `HEAD` and `POST`, bound and unbound (B1), with the B2 and B3 controls running; H1 (`..`)
-  and H3 (`@`, still `not-found`); H2 (a sub-token and a read-only grant get the same `403` on an
+  and H3 (`@`, the edge's `400 invalid-input`); H2 (a sub-token and a read-only grant get the same `403` on an
   absent and a present route); H5; H7 (bob `403`, anonymous `401`, born-private `403`); H9 (an
   obj-probe read of a hidden object); H10 (a forged tag from JS and Python, a native returning the
   code); H11; D4 (bob's absent route at alice's private object and at a never-stored path: same
